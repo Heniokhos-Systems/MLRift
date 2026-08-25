@@ -1,0 +1,78 @@
+// std/gpu_portable.mlr — OS-AGNOSTIC GPU register access. ZERO syscalls.
+//
+// Everything here is pure MMIO on caller-supplied virtual pointers to
+// physical MMIO regions. It works on ANY platform that can turn a physical
+// address into a usable pointer:
+//   * a freestanding OS (KernRift kernel / your own OS): identity-map the
+//     physical address, or map it into your page tables, and pass the pointer.
+//   * Linux userspace (for testing): mmap /dev/mem at the physical address.
+//
+// This module has NO import of sys.mlr and makes NO OS call. The platform
+// supplies two things only: the ECAM (PCIe MMCONFIG) base pointer and, after
+// reading a BAR from config space, a pointer to that BAR's physical address.
+//
+// PCIe config is accessed via ECAM (Enhanced Config Access Mechanism): a flat
+// MMIO window where device (bus,dev,fn) config space is at
+//   ecam_base + (bus<<20 | dev<<15 | fn<<12) + reg_off
+// The ECAM base comes from the ACPI MCFG table (on this box: 0xe0000000).
+
+// --- SMN-indirect ports on the GPU register BAR (BAR5), BIF BX0 BASE_IDX=0 ---
+static uint64 SMN_INDEX2 = 0x38     // regBIF_BX0_PCIE_INDEX2 (dword 0x0e)
+static uint64 SMN_DATA2  = 0x3c     // regBIF_BX0_PCIE_DATA2  (dword 0x0f)
+static uint64 SMN_SHIFT  = 2        // SMN byte addr = reg << 2  (ABL1 convention)
+
+// --- PCI config register offsets ---
+static uint64 PCI_CFG_VENDOR_DEVICE = 0x00
+static uint64 PCI_CFG_COMMAND       = 0x04
+static uint64 PCI_CFG_BAR0          = 0x10
+static uint64 PCI_CFG_BAR5          = 0x24
+
+// =====================================================================
+// Pure 32-bit MMIO. `base` is a virtual pointer to a physical MMIO region.
+// =====================================================================
+fn mmio_r32(uint64 base, uint64 off) -> uint64 {
+    uint32 v = 0
+    unsafe { *((base + off) as uint32) -> v }
+    uint64 r = v
+    return r
+}
+fn mmio_w32(uint64 base, uint64 off, uint64 val) {
+    uint32 v = val
+    unsafe { *((base + off) as uint32) = v }
+}
+
+// =====================================================================
+// ECAM PCIe config-space access (pure MMIO).
+//   ecam_base = virtual pointer to the ECAM window's physical base.
+// =====================================================================
+fn ecam_dev_off(uint64 bus, uint64 dev, uint64 pfn) -> uint64 {
+    return ((bus << 20) | (dev << 15)) | (pfn << 12)
+}
+fn ecam_cfg_r32(uint64 ecam_base, uint64 bus, uint64 dev, uint64 pfn, uint64 off) -> uint64 {
+    return mmio_r32(ecam_base + ecam_dev_off(bus, dev, pfn), off)
+}
+fn ecam_cfg_w32(uint64 ecam_base, uint64 bus, uint64 dev, uint64 pfn, uint64 off, uint64 val) {
+    mmio_w32(ecam_base + ecam_dev_off(bus, dev, pfn), off, val)
+}
+
+// Read a BAR's base physical address from config space (masks the low flag
+// bits). For 64-bit BARs the high dword is at off+4; SMN BAR5 here is 32-bit.
+fn pci_bar_base(uint64 ecam_base, uint64 bus, uint64 dev, uint64 pfn, uint64 bar_off) -> uint64 {
+    uint64 lo = ecam_cfg_r32(ecam_base, bus, dev, pfn, bar_off)
+    return lo & 0xfffffff0
+}
+
+// =====================================================================
+// SMN-indirect register access on the GPU register BAR (BAR5).
+//   bar5 = virtual pointer to BAR5's physical base.
+// smn_r32 is read-only from the card's perspective apart from setting the
+// index pointer; smn_w32 drives the register (dangerous on a live PHY).
+// =====================================================================
+fn smn_r32(uint64 bar5, uint64 reg) -> uint64 {
+    mmio_w32(bar5, SMN_INDEX2, reg << SMN_SHIFT)
+    return mmio_r32(bar5, SMN_DATA2)
+}
+fn smn_w32(uint64 bar5, uint64 reg, uint64 val) {
+    mmio_w32(bar5, SMN_INDEX2, reg << SMN_SHIFT)
+    mmio_w32(bar5, SMN_DATA2, val)
+}

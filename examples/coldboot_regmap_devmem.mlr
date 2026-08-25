@@ -1,0 +1,118 @@
+// coldboot_regmap_devmem.mlr — OS-AGNOSTIC validation of the RE'd cold-boot
+// register map, proven on Linux via raw /dev/mem physical access.
+//
+// This is the portability demonstrator for the "runs on my own OS" goal.
+// ALL the real work — PCIe enumeration (ECAM), reading the GPU's BAR5, and
+// SMN register access — is done by std/gpu_portable.mlr with PURE MMIO on
+// physical addresses (ZERO syscalls, no driver, no sysfs). The only OS calls
+// are the two map_phys() shims below (open+mmap /dev/mem), which on your own
+// OS become a single identity-map / page-table map of the physical address.
+//
+// Flow (identical on any platform once map_phys is provided):
+//   1. map ECAM (PCIe MMCONFIG) window   -> read vendor/device + BAR5 of 03:00.0
+//   2. map BAR5 at the physical base ECAM reported
+//   3. SMN-read the extracted UMC/PHY registers, print read-back
+//
+// PLATFORM PORT: replace map_phys() with your OS's phys->virt mapping. The
+// rest is unchanged. ECAM base + device BDF come from your ACPI MCFG / bus scan.
+//
+// BUILD: ./build/mlrc --target=linux --emit=elfexe examples/coldboot_regmap_devmem.mlr -o /tmp/cbval_dm
+// RUN:   sudo /tmp/cbval_dm     (needs /dev/mem; amdgpu stays bound; read-only)
+
+import "../std/sys.mlr"
+import "../std/gpu_portable.mlr"
+
+@dynamic extern fn puts(uint64 s) -> uint32
+@dynamic extern fn exit(uint64 code)
+
+static uint64 O_RDWR     = 2
+static uint64 PROT_READ  = 1
+static uint64 PROT_WRITE = 2
+static uint64 MAP_SHARED = 1
+static uint64 DEVMEM_LEN = 8            // "/dev/mem"
+
+// Platform values (this box). On your OS these come from ACPI MCFG + bus scan.
+static uint64 ECAM_PHYS  = 0xe0000000   // PCIe MMCONFIG base (ACPI MCFG)
+static uint64 GPU_BUS    = 3
+static uint64 GPU_DEV    = 0
+static uint64 GPU_FN     = 0
+
+// ===== PLATFORM SHIM (Linux): map a physical MMIO region -> virtual pointer.
+// The ONLY syscalls in this program. On a freestanding OS: identity map / map
+// the phys page into your address space and return the pointer instead. =====
+fn map_phys(uint64 phys, uint64 size) -> uint64 {
+    uint64 path = alloc(16)
+    uint64 src = "/dev/mem"
+    uint64 i = 0
+    while i < DEVMEM_LEN { uint8 c = 0; unsafe { *((src + i) as uint8) -> c } unsafe { *((path + i) as uint8) = c } i = i + 1 }
+    unsafe { *((path + DEVMEM_LEN) as uint8) = 0 }
+    uint64 fd = sys_open(path, O_RDWR, 0)
+    dealloc(path)
+    if fd > 0xFFFFFFFFFFFFFF00 { return 0 }
+    uint64 v = sys_mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, phys)
+    if v > 0xFFFFFFFFFFFFF000 { return 0 }
+    return v
+}
+
+fn _hex(uint64 lab, uint64 ll, uint64 v) {
+    uint64 b = alloc(96)
+    uint64 i = 0
+    while i < ll { uint8 c = 0; unsafe { *((lab + i) as uint8) -> c } unsafe { *((b + i) as uint8) = c } i = i + 1 }
+    uint8 eq = 61; unsafe { *((b + ll) as uint8) = eq }
+    uint8 zx = 48; unsafe { *((b + ll + 1) as uint8) = zx }
+    uint8 xc = 120; unsafe { *((b + ll + 2) as uint8) = xc }
+    uint64 j = 0
+    while j < 8 { uint64 sh = (7 - j) * 4; uint64 nyb = (v >> sh) & 0xF; uint8 ch = nyb + 48; if nyb >= 10 { ch = nyb + 87 } unsafe { *((b + ll + 3 + j) as uint8) = ch } j = j + 1 }
+    unsafe { *((b + ll + 11) as uint8) = 0 }
+    puts(b); dealloc(b)
+}
+
+fn main() {
+    puts("coldboot_regmap_devmem (OS-agnostic path via /dev/mem phys access)")
+
+    // 1) Map ECAM window for the GPU's bus (1 MiB = one bus). ecam_base_virt is
+    //    the *virtual* pointer that corresponds to ECAM phys 0 for the API math;
+    //    we only touch this bus's offsets (which land inside the mapped MiB).
+    uint64 bus_phys = ECAM_PHYS + ecam_dev_off(GPU_BUS, 0, 0)
+    uint64 bus_virt = map_phys(bus_phys, 0x100000)
+    if bus_virt == 0 { puts("FAIL map ECAM"); exit(1) }
+    uint64 ecam_base_virt = bus_virt - ecam_dev_off(GPU_BUS, 0, 0)
+
+    // 2) Enumerate: vendor/device + BAR5 base — pure ECAM MMIO.
+    uint64 vd = ecam_cfg_r32(ecam_base_virt, GPU_BUS, GPU_DEV, GPU_FN, PCI_CFG_VENDOR_DEVICE)
+    _hex("  vendor", 7, vd & 0xffff)
+    _hex("  device", 7, (vd >> 16) & 0xffff)
+    uint64 bar5_phys = pci_bar_base(ecam_base_virt, GPU_BUS, GPU_DEV, GPU_FN, PCI_CFG_BAR5)
+    _hex("  BAR5_phys", 10, bar5_phys)
+    if vd == 0xffffffff { puts("no device at BDF"); exit(1) }
+    if bar5_phys == 0 { puts("BAR5 unset"); exit(1) }
+
+    // 3) Map BAR5 and SMN-read the extracted register map.
+    uint64 bar5 = map_phys(bar5_phys, 0x100000)
+    if bar5 == 0 { puts("FAIL map BAR5"); exit(1) }
+
+    puts("== SMN read-back of RE'd PHY channel bases (via ECAM-discovered BAR5) ==")
+    // op=0x96 per-channel PHY base regs (the 4 that responded 0x1 before)
+    uint64 n = 0
+    uint64 regs = alloc(8 * 8)
+    unsafe { *((regs + 0) as uint64) = 0x0c400000 }
+    unsafe { *((regs + 8) as uint64) = 0x0cc00000 }
+    unsafe { *((regs + 16) as uint64) = 0x0d400000 }
+    unsafe { *((regs + 24) as uint64) = 0x0dc00000 }
+    unsafe { *((regs + 32) as uint64) = 0x0c40127f }   // ABL1 cmd/doorbell
+    unsafe { *((regs + 40) as uint64) = 0x00016000 }   // UMC ctrl global
+    uint64 cnt = 6
+    uint64 live = 0
+    while n < cnt {
+        uint64 reg = 0; unsafe { *((regs + n*8) as uint64) -> reg }
+        uint64 v = smn_r32(bar5, reg)
+        _hex("  reg", 5, reg)
+        _hex("    val", 7, v)
+        if v != 0xffffffff { if v != 0 { live = live + 1 } }
+        n = n + 1
+    }
+    _hex("live", 4, live)
+    dealloc(regs)
+    puts("done (OS-agnostic core; only map_phys is platform-specific)")
+    exit(0)
+}
