@@ -1,0 +1,65 @@
+// gpu_engine_status.mlr — read live GC engine status from a POSTed GPU using
+// the OS-agnostic layer (discover -> map BAR5 -> direct SOC15 register reads).
+// Proves an OS driver can see the running graphics/compute engines. Read-only.
+//
+// BUILD: ./build/mlrc --target=linux --emit=elfexe examples/gpu_engine_status.mlr -o /tmp/gpustat
+// RUN:   sudo /tmp/gpustat
+
+import "../std/sys.mlr"
+import "../std/gpu_portable.mlr"
+import "../std/gpu_navi32.mlr"
+
+@dynamic extern fn puts(uint64 s) -> uint32
+@dynamic extern fn exit(uint64 code)
+
+static uint64 O_RDWR=2
+static uint64 PROT_READ=1
+static uint64 PROT_WRITE=2
+static uint64 MAP_SHARED=1
+static uint64 ECAM_PHYS=0xe0000000
+static uint64 GPU_BUS=3
+
+fn map_phys(uint64 phys, uint64 size) -> uint64 {
+    uint64 path=alloc(16); uint64 src="/dev/mem"; uint64 i=0
+    while i<8 { uint8 c=0; unsafe{*((src+i) as uint8)->c} unsafe{*((path+i) as uint8)=c} i=i+1 }
+    unsafe{*((path+8) as uint8)=0}
+    uint64 fd=sys_open(path,O_RDWR,0); dealloc(path)
+    if fd>0xFFFFFFFFFFFFFF00 {return 0}
+    uint64 v=sys_mmap(0,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,phys)
+    if v>0xFFFFFFFFFFFFF000 {return 0}
+    return v
+}
+fn _hex(uint64 lab, uint64 ll, uint64 v) {
+    uint64 b=alloc(96); uint64 i=0
+    while i<ll { uint8 c=0; unsafe{*((lab+i) as uint8)->c} unsafe{*((b+i) as uint8)=c} i=i+1 }
+    unsafe{*((b+ll) as uint8)=61} unsafe{*((b+ll+1) as uint8)=48} unsafe{*((b+ll+2) as uint8)=120}
+    uint64 j=0
+    while j<8 { uint64 sh=(7-j)*4; uint64 nyb=(v>>sh)&0xF; uint8 ch=nyb+48; if nyb>=10 {ch=nyb+87} unsafe{*((b+ll+3+j) as uint8)=ch} j=j+1 }
+    unsafe{*((b+ll+11) as uint8)=0} puts(b); dealloc(b)
+}
+
+fn main() {
+    puts("gpu_engine_status (live GC engine readout, OS-agnostic)")
+
+    uint64 busw = map_phys(ECAM_PHYS + (GPU_BUS << 20), 0x100000)
+    if busw == 0 { puts("FAIL map ECAM"); exit(1) }
+    uint64 df = pci_scan_bus_for_gpu(busw, PCI_VENDOR_AMD)
+    if df == 0xffff { puts("no AMD GPU"); exit(1) }
+    uint64 cfg = busw + pci_dev_off((df >> 3) & 0x1f, df & 0x7)
+    uint64 bar5p = pci_bar(cfg, PCI_CFG_BAR5)
+    uint64 bar5 = map_phys(bar5p, 0x100000)
+    if bar5 == 0 { puts("FAIL map BAR5"); exit(1) }
+
+    // Always-on NBIO register: confirms direct BAR5 addressing + gives VRAM MB.
+    _hex("  VRAM_MB     ", 12, gpu_reg_r32(bar5, NAVI32_NBIF2, regRCC_CONFIG_MEMSIZE))
+
+    // Direct SOC15 GC register reads (byte off = (GC0_base + reg)*4).
+    // NOTE: GC is in GFXOFF when idle -> these read 0 until the block is woken.
+    _hex("  GRBM_STATUS ", 12, gpu_reg_r32(bar5, NAVI32_GC0, regGRBM_STATUS))
+    _hex("  GRBM_STATUS2", 12, gpu_reg_r32(bar5, NAVI32_GC0, regGRBM_STATUS2))
+    _hex("  CP_STAT     ", 12, gpu_reg_r32(bar5, NAVI32_GC0, regCP_STAT))
+    _hex("  CP_CPC_STAT ", 12, gpu_reg_r32(bar5, NAVI32_GC0, regCP_CPC_STATUS))
+
+    puts("done — read live GC engine status via direct BAR5 (no driver)")
+    exit(0)
+}
