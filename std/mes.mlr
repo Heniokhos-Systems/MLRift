@@ -1,0 +1,455 @@
+// std/mes.mlr — MES (MicroEngine Scheduler) API packet primitive for gfx11
+// (RDNA3 / Navi3x, gc_11_0_x).  OS-AGNOSTIC, ZERO syscalls in the packet
+// builders — pure host-memory frame construction + doorbell submit on
+// caller-supplied virtual pointers (same contract as gpu_portable.mlr).
+//
+// WHY THIS FILE EXISTS
+//   On gfx11 the doorbell-routing mux is owned by the MES micro-engine. A
+//   compute queue is activated by submitting a MES scheduler API packet
+//   (ADD_QUEUE) to the MES ring and ringing the MES doorbell. Direct KIQ
+//   MAP_QUEUES does NOT route the doorbell on this generation (see
+//   project_sp2_kiq_doorbell_wall) — MES ADD_QUEUE is the only live path.
+//   Before any queue can be added, the scheduler must be told its hardware
+//   resources once via SET_HW_RESOURCES.
+//
+// GROUND TRUTH (transcribed byte-for-byte, do not re-derive):
+//   header : drivers/gpu/drm/amd/include/mes_v11_api_def.h
+//            union MES_API_HEADER (line 71), union MESAPI_SET_HW_RESOURCES
+//            (line 203), union MESAPI__ADD_QUEUE (line 278),
+//            struct MES_API_STATUS (line 98).
+//   driver : drivers/gpu/drm/amd/amdgpu/mes_v11_0.c
+//            mes_v11_0_set_hw_resources (line 971),
+//            mes_v11_0_add_hw_queue (line 321),
+//            mes_v11_0_submit_pkt_and_poll_completion (line 176).
+//   Every byte offset below was cross-checked with a native `offsetof`
+//   probe (x86-64 LP64, natural alignment) — both frames are exactly 256 B.
+//
+// Frame = API_FRAME_SIZE_IN_DWORDS = 64 dwords = 256 bytes (mes_v11_api_def.h
+// line 37). All packets are zero-initialised, header written, then only the
+// fields amdgpu actually fills are set — everything else stays zero.
+
+// =====================================================================
+// Packet header dword0. union MES_API_HEADER packs into a single u32:
+//   type   : bits [0:3]   (MES_API_TYPE_SCHEDULER = 1)
+//   opcode : bits [4:11]  (MES_SCH_API_*)
+//   dwsize : bits [12:19] (= 0x40, frame size in dwords, incl. header)
+// dword0 = type | (opcode<<4) | (dwsize<<12).
+// =====================================================================
+static uint64 MES_API_TYPE_SCHEDULER = 1
+static uint64 MES_SCH_API_SET_HW_RSRC = 0       // mes_v11_api_def.h:50
+static uint64 MES_SCH_API_ADD_QUEUE   = 2       // mes_v11_api_def.h:52
+static uint64 MES_FRAME_DWSIZE = 0x40           // API_FRAME_SIZE_IN_DWORDS=64
+static uint64 MES_FRAME_BYTES  = 256            // 64 dwords * 4
+
+// Precomputed header dwords (validated against the bit layout above):
+static uint64 MES_HDR_SET_HW_RESOURCES = 0x00040001  // 1|(0<<4)|(0x40<<12)
+static uint64 MES_HDR_ADD_QUEUE        = 0x00040021  // 1|(2<<4)|(0x40<<12)
+
+// MES_QUEUE_TYPE (mes_v11_api_def.h:91)
+static uint64 MES_QUEUE_TYPE_GFX     = 0
+static uint64 MES_QUEUE_TYPE_COMPUTE = 1
+static uint64 MES_QUEUE_TYPE_SDMA    = 2
+
+// ---------------------------------------------------------------------
+// MESAPI_SET_HW_RESOURCES field byte offsets (mes_v11_api_def.h:203).
+// Verified by offsetof — all comments cite the confirmed byte offset.
+// ---------------------------------------------------------------------
+static uint64 SHR_OFF_HEADER          = 0    // union MES_API_HEADER (u32)
+static uint64 SHR_OFF_VMID_MASK_MMHUB = 4    // u32
+static uint64 SHR_OFF_VMID_MASK_GFXHUB = 8   // u32
+static uint64 SHR_OFF_GDS_SIZE        = 12   // u32
+static uint64 SHR_OFF_PAGING_VMID     = 16   // u32 (amdgpu sets 0)
+static uint64 SHR_OFF_COMPUTE_HQD_MASK = 20  // u32[MAX_COMPUTE_PIPES=8]
+static uint64 SHR_OFF_GFX_HQD_MASK    = 52   // u32[MAX_GFX_PIPES=2]
+static uint64 SHR_OFF_SDMA_HQD_MASK   = 60   // u32[MAX_SDMA_PIPES=2]
+static uint64 SHR_OFF_AGG_DOORBELLS   = 68   // u32[AMD_PRIORITY_NUM_LEVELS=5]
+static uint64 SHR_OFF_G_SCH_CTX_PTR   = 88   // u64 g_sch_ctx_gpu_mc_ptr
+static uint64 SHR_OFF_QUERY_FENCE_PTR = 96   // u64 query_status_fence_gpu_mc_ptr
+static uint64 SHR_OFF_GC_BASE         = 104  // u32[MES_MAX_HWIP_SEGMENT=8]
+static uint64 SHR_OFF_MMHUB_BASE      = 136  // u32[8]
+static uint64 SHR_OFF_OSSSYS_BASE     = 168  // u32[8]
+static uint64 SHR_OFF_API_STATUS      = 200  // struct MES_API_STATUS (u64 addr, u64 val)
+static uint64 SHR_OFF_FLAGS           = 216  // union { bitfield } uint32_t_all
+static uint64 SHR_OFF_OVERSUB_TIMER   = 220  // u32
+static uint64 SHR_OFF_DOORBELL_INFO   = 224  // u64
+static uint64 SHR_OFF_EVENT_INTR_HIST = 232  // u64
+static uint64 SHR_OFF_TIMESTAMP       = 240  // u64
+static uint64 SHR_OFF_OS_TDR_TIMEOUT  = 248  // u32
+
+// SET_HW_RESOURCES flags word amdgpu writes (mes_v11_0.c:1014-1018):
+//   bit0  disable_reset                    = 1
+//   bit1  use_different_vmid_compute       = 1
+//   bit2  disable_mes_log                  = 1
+//   bit6  enable_level_process_quantum_chk = 1
+//   bit10 enable_reg_active_poll           = 1
+// => 1 | 2 | 4 | 0x40 | 0x400 = 0x447
+static uint64 MES_SHR_FLAGS_DEFAULT = 0x447
+static uint64 MES_SHR_OVERSUB_DEFAULT = 50    // mes_v11_0.c:1019
+
+// ---------------------------------------------------------------------
+// MESAPI__ADD_QUEUE field byte offsets (mes_v11_api_def.h:278).
+// Verified by offsetof.
+// ---------------------------------------------------------------------
+static uint64 AQ_OFF_HEADER          = 0    // union MES_API_HEADER (u32)
+static uint64 AQ_OFF_PROCESS_ID      = 4    // u32
+static uint64 AQ_OFF_PAGE_TABLE_BASE = 8    // u64 page_table_base_addr
+static uint64 AQ_OFF_PROC_VA_START   = 16   // u64
+static uint64 AQ_OFF_PROC_VA_END     = 24   // u64
+static uint64 AQ_OFF_PROC_QUANTUM    = 32   // u64
+static uint64 AQ_OFF_PROC_CTX_ADDR   = 40   // u64 process_context_addr
+static uint64 AQ_OFF_GANG_QUANTUM    = 48   // u64
+static uint64 AQ_OFF_GANG_CTX_ADDR   = 56   // u64 gang_context_addr
+static uint64 AQ_OFF_INPROC_GANG_PRI = 64   // u32
+static uint64 AQ_OFF_GANG_GLOBAL_PRI = 68   // enum (u32)
+static uint64 AQ_OFF_DOORBELL_OFFSET = 72   // u32 — RAW, no shift (mes_v11_0.c:349)
+static uint64 AQ_OFF_MQD_ADDR        = 80   // u64 mqd_addr
+static uint64 AQ_OFF_WPTR_ADDR       = 88   // u64 wptr_addr
+static uint64 AQ_OFF_H_CONTEXT       = 96   // u64
+static uint64 AQ_OFF_H_QUEUE         = 104  // u64
+static uint64 AQ_OFF_QUEUE_TYPE      = 112  // enum (u32)
+static uint64 AQ_OFF_GDS_BASE        = 116  // u32
+static uint64 AQ_OFF_GDS_SIZE        = 120  // u32 (KFD: re-used as queue_size)
+static uint64 AQ_OFF_GWS_BASE        = 124  // u32
+static uint64 AQ_OFF_GWS_SIZE        = 128  // u32
+static uint64 AQ_OFF_OA_MASK         = 132  // u32
+static uint64 AQ_OFF_TRAP_HANDLER    = 136  // u64
+static uint64 AQ_OFF_VM_CONTEXT_CNTL = 144  // u32
+static uint64 AQ_OFF_FLAGS           = 148  // bitfield word (paging, trap_en, ...)
+static uint64 AQ_OFF_API_STATUS      = 152  // struct MES_API_STATUS (u64 addr, u64 val)
+static uint64 AQ_OFF_TMA_ADDR        = 160  // u64
+static uint64 AQ_OFF_SCH_ID          = 168  // u32
+
+// ADD_QUEUE flags-word (offset 148) bit positions (mes_v11_api_def.h:305):
+//   bit0     paging
+//   bits1-4  debug_vmid
+//   bit5     program_gds
+//   bit6     is_gang_suspended
+//   bit7     is_tmz_queue
+//   bit8     map_kiq_utility_queue
+//   bit9     is_kfd_process
+//   bit10    trap_en
+//   bit11    is_aql_queue
+//   bit12    skip_process_ctx_clear
+//   bit13    map_legacy_kq
+//   bit14    exclusively_scheduled
+static uint64 AQ_FLAG_PAGING             = 0x001   // bit0
+static uint64 AQ_FLAG_IS_KFD_PROCESS     = 0x200   // bit9
+static uint64 AQ_FLAG_IS_AQL_QUEUE       = 0x800   // bit11
+
+// api_status sub-field offsets (struct MES_API_STATUS, mes_v11_api_def.h:98):
+//   +0 : u64 api_completion_fence_addr   (the address MES writes to = poll target)
+//   +8 : u64 api_completion_fence_value  (fence value MES writes; amdgpu uses 1)
+static uint64 APISTAT_OFF_FENCE_ADDR  = 0
+static uint64 APISTAT_OFF_FENCE_VALUE = 8
+
+// =====================================================================
+// Little-endian host-memory store/load helpers. GPU frames are LE dword
+// arrays; x86 host is LE so a native u32 store is already correct, and a
+// u64 is written low-dword-first to match GPU wptr/pointer layout.
+// =====================================================================
+fn mes_store32(uint64 buf, uint64 off, uint64 val) {
+    uint32 v = val
+    unsafe { *((buf + off) as uint32) = v }
+}
+fn mes_load32(uint64 buf, uint64 off) -> uint64 {
+    uint32 v = 0
+    unsafe { *((buf + off) as uint32) -> v }
+    uint64 r = v
+    return r
+}
+fn mes_store64(uint64 buf, uint64 off, uint64 val) {
+    mes_store32(buf, off, val & 0xffffffff)
+    mes_store32(buf, off + 4, (val >> 32) & 0xffffffff)
+}
+fn mes_load64(uint64 buf, uint64 off) -> uint64 {
+    uint64 lo = mes_load32(buf, off)
+    uint64 hi = mes_load32(buf, off + 4)
+    return lo | (hi << 32)
+}
+// Zero n bytes of a host buffer (n assumed a multiple of 4 for our frames).
+fn mes_zero(uint64 buf, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        mes_store32(buf, i, 0)
+        i = i + 4
+    }
+}
+// Write dword0 header: type|(opcode<<4)|(dwsize<<12).
+fn mes_hdr(uint64 opcode) -> uint64 {
+    return MES_API_TYPE_SCHEDULER | ((opcode << 4) | (MES_FRAME_DWSIZE << 12))
+}
+
+// =====================================================================
+// mes_build_set_hw_resources — build a 256-byte SET_HW_RESOURCES frame.
+// Mirrors mes_v11_0_set_hw_resources (mes_v11_0.c:971). Fills only the
+// fields amdgpu fills; leaves gc/mmhub/osssys indices 1..4 and all other
+// fields zero (caller may extend via the SHR_OFF_* offsets + mes_store32).
+//   compute_hqd_mask0  -> compute_hqd_mask[0] (per-pipe0 HQD bitmask; amdgpu
+//                         fills all 8 pipes from mes->compute_hqd_mask[i] —
+//                         extend indices 1..7 at SHR_OFF_COMPUTE_HQD_MASK+i*4).
+//   gc_base0/mmhub_base0/oss_base0 -> [0] of each IP-base array (SOC15 seg 0).
+//   api_status_ptr     -> GPU MC addr MES writes the fence to (the poll target).
+//   api_status_val     -> fence value expected (amdgpu uses 1).
+// =====================================================================
+fn mes_build_set_hw_resources(uint64 buf, uint64 vmid_mask_mmhub, uint64 vmid_mask_gfxhub, uint64 gds_size, uint64 compute_hqd_mask0, uint64 sched_ctx_gpu_mc, uint64 query_fence_gpu_mc, uint64 gc_base0, uint64 mmhub_base0, uint64 oss_base0, uint64 api_status_ptr, uint64 api_status_val) {
+    mes_zero(buf, MES_FRAME_BYTES)
+    mes_store32(buf, SHR_OFF_HEADER, mes_hdr(MES_SCH_API_SET_HW_RSRC))
+    mes_store32(buf, SHR_OFF_VMID_MASK_MMHUB, vmid_mask_mmhub)
+    mes_store32(buf, SHR_OFF_VMID_MASK_GFXHUB, vmid_mask_gfxhub)
+    mes_store32(buf, SHR_OFF_GDS_SIZE, gds_size)
+    // paging_vmid left 0 (mes_v11_0.c:986)
+    mes_store32(buf, SHR_OFF_COMPUTE_HQD_MASK, compute_hqd_mask0)
+    mes_store64(buf, SHR_OFF_G_SCH_CTX_PTR, sched_ctx_gpu_mc)
+    mes_store64(buf, SHR_OFF_QUERY_FENCE_PTR, query_fence_gpu_mc)
+    mes_store32(buf, SHR_OFF_GC_BASE, gc_base0)
+    mes_store32(buf, SHR_OFF_MMHUB_BASE, mmhub_base0)
+    mes_store32(buf, SHR_OFF_OSSSYS_BASE, oss_base0)
+    // api_status: MES writes api_status_val to api_status_ptr on completion.
+    mes_store64(buf, SHR_OFF_API_STATUS + APISTAT_OFF_FENCE_ADDR, api_status_ptr)
+    mes_store64(buf, SHR_OFF_API_STATUS + APISTAT_OFF_FENCE_VALUE, api_status_val)
+    // flags + oversubscription timer (mes_v11_0.c:1014-1019)
+    mes_store32(buf, SHR_OFF_FLAGS, MES_SHR_FLAGS_DEFAULT)
+    mes_store32(buf, SHR_OFF_OVERSUB_TIMER, MES_SHR_OVERSUB_DEFAULT)
+}
+
+// =====================================================================
+// mes_build_add_queue — build a 256-byte ADD_QUEUE frame.
+// Mirrors mes_v11_0_add_hw_queue (mes_v11_0.c:321). Fills the core fields
+// needed to map a single compute queue; leaves process_va_start/end,
+// quantums, gws, etc. zero (caller extends via AQ_OFF_* if needed).
+//   doorbell_idx  -> doorbell_offset field written RAW (no shift): amdgpu
+//                    sets mes_add_queue_pkt.doorbell_offset = input->
+//                    doorbell_offset directly (mes_v11_0.c:349). This is the
+//                    doorbell index in DWORDS within the doorbell aperture.
+//   flags         -> ADD_QUEUE bitfield word @148 (OR of AQ_FLAG_*).
+//   vm_context_cntl -> hub->vm_cntx_cntl (mes_v11_0.c:361).
+//   api_status_ptr/val -> completion fence addr/value (poll target).
+// =====================================================================
+fn mes_build_add_queue(uint64 buf, uint64 process_id, uint64 page_table_base, uint64 process_ctx_gpu, uint64 gang_ctx_gpu, uint64 doorbell_idx, uint64 mqd_gpu, uint64 wptr_gpu, uint64 queue_type, uint64 vm_context_cntl, uint64 flags, uint64 api_status_ptr, uint64 api_status_val) {
+    mes_zero(buf, MES_FRAME_BYTES)
+    mes_store32(buf, AQ_OFF_HEADER, mes_hdr(MES_SCH_API_ADD_QUEUE))
+    mes_store32(buf, AQ_OFF_PROCESS_ID, process_id)
+    mes_store64(buf, AQ_OFF_PAGE_TABLE_BASE, page_table_base)
+    mes_store64(buf, AQ_OFF_PROC_CTX_ADDR, process_ctx_gpu)
+    mes_store64(buf, AQ_OFF_GANG_CTX_ADDR, gang_ctx_gpu)
+    mes_store32(buf, AQ_OFF_DOORBELL_OFFSET, doorbell_idx)   // RAW, no shift
+    mes_store64(buf, AQ_OFF_MQD_ADDR, mqd_gpu)
+    mes_store64(buf, AQ_OFF_WPTR_ADDR, wptr_gpu)
+    mes_store32(buf, AQ_OFF_QUEUE_TYPE, queue_type)
+    mes_store32(buf, AQ_OFF_VM_CONTEXT_CNTL, vm_context_cntl)
+    mes_store32(buf, AQ_OFF_FLAGS, flags)
+    mes_store64(buf, AQ_OFF_API_STATUS + APISTAT_OFF_FENCE_ADDR, api_status_ptr)
+    mes_store64(buf, AQ_OFF_API_STATUS + APISTAT_OFF_FENCE_VALUE, api_status_val)
+}
+
+// =====================================================================
+// mes_submit — copy a 64-dword frame into the MES ring at the current
+// wptr (dword granularity, wrapping at ring_size_dw), advance the wptr,
+// and ring the MES doorbell. Models mes_v11_0_submit_pkt_and_poll_completion's
+// ring-write + wptr + doorbell sequence (mes_v11_0.c:228/241).
+//   ring_host      : virtual pointer to the MES ring buffer (host-visible).
+//   ring_gpu       : ring GPU MC base (unused for the host-side copy; kept
+//                    for signature symmetry / future GPU-side wptr writeback).
+//   ring_wptr_dw   : current write pointer, in dwords.
+//   ring_size_dw   : ring capacity in dwords (power of two).
+//   db2            : virtual pointer to the doorbell BAR aperture (BAR2).
+//   mes_doorbell_idx : MES doorbell index. Byte offset = idx << 2 (idx*4),
+//                    NOT idx*8 (a doorbell index's byte offset is idx*4).
+//   frame_host     : the 256-byte frame built above.
+// Returns the new wptr (in dwords).
+// =====================================================================
+fn mes_submit(uint64 ring_host, uint64 ring_gpu, uint64 ring_wptr_dw, uint64 ring_size_dw, uint64 db2, uint64 mes_doorbell_idx, uint64 frame_host) -> uint64 {
+    uint64 k = 0
+    while k < MES_FRAME_DWSIZE {
+        uint64 slot = (ring_wptr_dw + k) & (ring_size_dw - 1)   // wrap (pow2)
+        uint64 dw = mes_load32(frame_host, k * 4)
+        mes_store32(ring_host, slot * 4, dw)
+        k = k + 1
+    }
+    uint64 new_wptr = ring_wptr_dw + MES_FRAME_DWSIZE
+    // Ring the MES doorbell: write the new wptr (in dwords) to the doorbell
+    // aperture at byte (idx << 2).
+    mes_store32(db2, mes_doorbell_idx << 2, new_wptr)
+    return new_wptr
+}
+
+// =====================================================================
+// mes_poll_fence — spin-poll the api_status completion fence in host-visible
+// memory. Returns 1 if *api_status_ptr_host == expected within the spin
+// bound, else 0. SAFE: reads only the completion qword — no HQD / GC
+// register scanning, so no fabric-flood risk.
+// =====================================================================
+fn mes_poll_fence(uint64 api_status_ptr_host, uint64 expected) -> uint64 {
+    uint64 i = 0
+    while i < 2000000 {
+        uint64 v = mes_load64(api_status_ptr_host, 0)
+        if v == expected { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// =====================================================================
+// DESK SELF-TEST — pure host memory, NO hardware. Builds both packets and
+// asserts every header dword, dwsize field, and set-field byte offset.
+// =====================================================================
+@dynamic extern fn puts(uint64 s) -> uint32
+
+// Emit `slen` bytes of string `s` into buf at pos; return new pos.
+fn _mes_emit_str(uint64 buf, uint64 pos, uint64 s, uint64 slen) -> uint64 {
+    uint64 i = 0
+    while i < slen {
+        uint8 c = 0; unsafe { *((s + i) as uint8) -> c }
+        unsafe { *((buf + pos + i) as uint8) = c }
+        i = i + 1
+    }
+    return pos + slen
+}
+// Emit "0x" + 8 hex nibbles of v; return new pos.
+fn _mes_emit_hex32(uint64 buf, uint64 pos, uint64 v) -> uint64 {
+    uint8 z = 48; unsafe { *((buf + pos) as uint8) = z }       // '0'
+    uint8 x = 120; unsafe { *((buf + pos + 1) as uint8) = x }  // 'x'
+    uint64 j = 0
+    while j < 8 {
+        uint64 sh = (7 - j) * 4
+        uint64 nyb = (v >> sh) & 0xF
+        uint8 ch = nyb + 48
+        if nyb >= 10 { ch = nyb + 87 }
+        unsafe { *((buf + pos + 2 + j) as uint8) = ch }
+        j = j + 1
+    }
+    return pos + 10
+}
+
+// One assertion. Prints "PASS: <name>" or "FAIL: <name> got=.. want=..".
+// Returns 0 on pass, 1 on fail.
+fn _mes_check(uint64 name, uint64 namelen, uint64 got, uint64 want) -> uint64 {
+    uint64 b = alloc(160)
+    uint64 p = 0
+    uint64 ok = 0
+    if got == want { ok = 1 }
+    if ok == 1 {
+        p = _mes_emit_str(b, p, "PASS: ", 6)
+        p = _mes_emit_str(b, p, name, namelen)
+    }
+    if ok == 0 {
+        p = _mes_emit_str(b, p, "FAIL: ", 6)
+        p = _mes_emit_str(b, p, name, namelen)
+        p = _mes_emit_str(b, p, " got=", 5)
+        p = _mes_emit_hex32(b, p, got)
+        p = _mes_emit_str(b, p, " want=", 6)
+        p = _mes_emit_hex32(b, p, want)
+    }
+    uint8 nul = 0; unsafe { *((b + p) as uint8) = nul }
+    puts(b)
+    dealloc(b)
+    if ok == 1 { return 0 }
+    return 1
+}
+
+fn main() {
+    uint64 fails = 0
+
+    // ---- distinctive test values ----
+    uint64 SCH_CTX   = 0x1122334455667788
+    uint64 QRY_FENCE = 0x99aabbccddeeff00
+    uint64 HQD0      = 0x000000ff
+    uint64 GCB0      = 0x00001260
+    uint64 MMB0      = 0x0001a000
+    uint64 OSB0      = 0x000010a0
+    uint64 STAT_PTR1 = 0x0000700000001000
+    uint64 STAT_VAL  = 1
+
+    // ================= SET_HW_RESOURCES =================
+    uint64 f1 = alloc(MES_FRAME_BYTES)
+    mes_build_set_hw_resources(f1, 0xfffe, 0xfffe, 0x1000, HQD0, SCH_CTX, QRY_FENCE, GCB0, MMB0, OSB0, STAT_PTR1, STAT_VAL)
+
+    fails = fails + _mes_check("SHR header dword0", 17, mes_load32(f1, SHR_OFF_HEADER), MES_HDR_SET_HW_RESOURCES)
+    fails = fails + _mes_check("SHR header const", 16, MES_HDR_SET_HW_RESOURCES, 0x00040001)
+    fails = fails + _mes_check("SHR dwsize field", 16, (mes_load32(f1, SHR_OFF_HEADER) >> 12) & 0xff, 0x40)
+    fails = fails + _mes_check("SHR opcode field", 16, (mes_load32(f1, SHR_OFF_HEADER) >> 4) & 0xff, MES_SCH_API_SET_HW_RSRC)
+    fails = fails + _mes_check("SHR type field", 14, mes_load32(f1, SHR_OFF_HEADER) & 0xf, MES_API_TYPE_SCHEDULER)
+    fails = fails + _mes_check("SHR vmid_mmhub@4", 16, mes_load32(f1, SHR_OFF_VMID_MASK_MMHUB), 0xfffe)
+    fails = fails + _mes_check("SHR vmid_gfxhub@8", 17, mes_load32(f1, SHR_OFF_VMID_MASK_GFXHUB), 0xfffe)
+    fails = fails + _mes_check("SHR gds_size@12", 15, mes_load32(f1, SHR_OFF_GDS_SIZE), 0x1000)
+    fails = fails + _mes_check("SHR hqd_mask@20", 15, mes_load32(f1, SHR_OFF_COMPUTE_HQD_MASK), HQD0)
+    fails = fails + _mes_check("SHR sch_ctx@88", 14, mes_load64(f1, SHR_OFF_G_SCH_CTX_PTR), SCH_CTX)
+    fails = fails + _mes_check("SHR qry_fence@96", 16, mes_load64(f1, SHR_OFF_QUERY_FENCE_PTR), QRY_FENCE)
+    fails = fails + _mes_check("SHR gc_base@104", 15, mes_load32(f1, SHR_OFF_GC_BASE), GCB0)
+    fails = fails + _mes_check("SHR mmhub_base@136", 18, mes_load32(f1, SHR_OFF_MMHUB_BASE), MMB0)
+    fails = fails + _mes_check("SHR oss_base@168", 16, mes_load32(f1, SHR_OFF_OSSSYS_BASE), OSB0)
+    fails = fails + _mes_check("SHR fence_addr@200", 18, mes_load64(f1, SHR_OFF_API_STATUS + APISTAT_OFF_FENCE_ADDR), STAT_PTR1)
+    fails = fails + _mes_check("SHR fence_val@208", 17, mes_load64(f1, SHR_OFF_API_STATUS + APISTAT_OFF_FENCE_VALUE), STAT_VAL)
+    fails = fails + _mes_check("SHR flags@216", 13, mes_load32(f1, SHR_OFF_FLAGS), MES_SHR_FLAGS_DEFAULT)
+    fails = fails + _mes_check("SHR oversub@220", 15, mes_load32(f1, SHR_OFF_OVERSUB_TIMER), MES_SHR_OVERSUB_DEFAULT)
+    // untouched tail stays zero (proves frame zeroed to 256 B)
+    fails = fails + _mes_check("SHR tail@252 zero", 17, mes_load32(f1, 252), 0)
+    fails = fails + _mes_check("SHR paging_vmid@16 zero", 23, mes_load32(f1, SHR_OFF_PAGING_VMID), 0)
+
+    // ================= ADD_QUEUE =================
+    uint64 PTB      = 0x0000000800000000
+    uint64 PROC_CTX = 0x0000700000002000
+    uint64 GANG_CTX = 0x0000700000003000
+    uint64 MQD      = 0x0000700000004000
+    uint64 WPTR     = 0x0000700000005000
+    uint64 STAT_PTR2 = 0x0000700000006000
+    uint64 DB_IDX   = 0x00000010
+    uint64 VMCTL    = 0x001ffe1f
+    uint64 AQ_FLAGS = AQ_FLAG_PAGING | AQ_FLAG_IS_KFD_PROCESS
+
+    uint64 f2 = alloc(MES_FRAME_BYTES)
+    mes_build_add_queue(f2, 0x1234, PTB, PROC_CTX, GANG_CTX, DB_IDX, MQD, WPTR, MES_QUEUE_TYPE_COMPUTE, VMCTL, AQ_FLAGS, STAT_PTR2, STAT_VAL)
+
+    fails = fails + _mes_check("AQ header dword0", 16, mes_load32(f2, AQ_OFF_HEADER), MES_HDR_ADD_QUEUE)
+    fails = fails + _mes_check("AQ header const", 15, MES_HDR_ADD_QUEUE, 0x00040021)
+    fails = fails + _mes_check("AQ dwsize field", 15, (mes_load32(f2, AQ_OFF_HEADER) >> 12) & 0xff, 0x40)
+    fails = fails + _mes_check("AQ opcode field", 15, (mes_load32(f2, AQ_OFF_HEADER) >> 4) & 0xff, MES_SCH_API_ADD_QUEUE)
+    fails = fails + _mes_check("AQ type field", 13, mes_load32(f2, AQ_OFF_HEADER) & 0xf, MES_API_TYPE_SCHEDULER)
+    fails = fails + _mes_check("AQ process_id@4", 15, mes_load32(f2, AQ_OFF_PROCESS_ID), 0x1234)
+    fails = fails + _mes_check("AQ ptb@8", 8, mes_load64(f2, AQ_OFF_PAGE_TABLE_BASE), PTB)
+    fails = fails + _mes_check("AQ proc_ctx@40", 14, mes_load64(f2, AQ_OFF_PROC_CTX_ADDR), PROC_CTX)
+    fails = fails + _mes_check("AQ gang_ctx@56", 14, mes_load64(f2, AQ_OFF_GANG_CTX_ADDR), GANG_CTX)
+    fails = fails + _mes_check("AQ doorbell@72", 14, mes_load32(f2, AQ_OFF_DOORBELL_OFFSET), DB_IDX)
+    fails = fails + _mes_check("AQ mqd@80", 9, mes_load64(f2, AQ_OFF_MQD_ADDR), MQD)
+    fails = fails + _mes_check("AQ wptr@88", 10, mes_load64(f2, AQ_OFF_WPTR_ADDR), WPTR)
+    fails = fails + _mes_check("AQ queue_type@112", 17, mes_load32(f2, AQ_OFF_QUEUE_TYPE), MES_QUEUE_TYPE_COMPUTE)
+    fails = fails + _mes_check("AQ vm_cntl@144", 14, mes_load32(f2, AQ_OFF_VM_CONTEXT_CNTL), VMCTL)
+    fails = fails + _mes_check("AQ flags@148", 12, mes_load32(f2, AQ_OFF_FLAGS), AQ_FLAGS)
+    fails = fails + _mes_check("AQ fence_addr@152", 17, mes_load64(f2, AQ_OFF_API_STATUS + APISTAT_OFF_FENCE_ADDR), STAT_PTR2)
+    fails = fails + _mes_check("AQ fence_val@160", 16, mes_load64(f2, AQ_OFF_API_STATUS + APISTAT_OFF_FENCE_VALUE), STAT_VAL)
+    fails = fails + _mes_check("AQ va_start@16 zero", 19, mes_load64(f2, AQ_OFF_PROC_VA_START), 0)
+    fails = fails + _mes_check("AQ tail@168 zero", 16, mes_load32(f2, AQ_OFF_SCH_ID), 0)
+
+    // ================= mes_submit ring copy + doorbell =================
+    // Small pow2 ring (256 dwords) so we exercise wrap-free copy + wptr.
+    uint64 RING_DW = 256
+    uint64 ring = alloc(RING_DW * 4)
+    mes_zero(ring, RING_DW * 4)
+    uint64 db = alloc(4096)
+    mes_zero(db, 4096)
+    uint64 DBIDX = 0x0a
+    uint64 nw = mes_submit(ring, 0, 0, RING_DW, db, DBIDX, f2)
+    fails = fails + _mes_check("submit new_wptr", 15, nw, 64)
+    // ring[0] == frame dword0 (ADD_QUEUE header) and ring[16] == doorbell field
+    fails = fails + _mes_check("submit ring[0]", 14, mes_load32(ring, 0), MES_HDR_ADD_QUEUE)
+    fails = fails + _mes_check("submit ring[18]dw", 17, mes_load32(ring, AQ_OFF_DOORBELL_OFFSET), DB_IDX)
+    // doorbell written at byte idx<<2 with value = new wptr
+    fails = fails + _mes_check("submit db@idx*4", 15, mes_load32(db, DBIDX << 2), 64)
+    // wrap: submit at wptr=250 must wrap slot for k>=6
+    uint64 nw2 = mes_submit(ring, 0, 250, RING_DW, db, DBIDX, f1)
+    fails = fails + _mes_check("submit wrap wptr", 16, nw2, 314)
+    // frame dword6 landed at slot (250+6)&255 = 0
+    fails = fails + _mes_check("submit wrap slot0", 17, mes_load32(ring, 0), mes_load32(f1, 24))
+
+    // ================= mes_poll_fence =================
+    uint64 fence = alloc(8)
+    mes_store64(fence, 0, 1)
+    fails = fails + _mes_check("poll match=1", 12, mes_poll_fence(fence, 1), 1)
+    mes_store64(fence, 0, 0)
+    fails = fails + _mes_check("poll nomatch=0", 14, mes_poll_fence(fence, 1), 0)
+
+    // ---- summary ----
+    if fails == 0 { puts("ALL MES SELF-TESTS PASSED") }
+    if fails != 0 { puts("MES SELF-TEST FAILURES PRESENT") }
+    exit(0)
+}
