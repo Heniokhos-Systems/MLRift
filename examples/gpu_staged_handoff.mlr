@@ -1,0 +1,61 @@
+// gpu_staged_handoff.mlr — STAGED warm-handoff test (amdgpu unbound, mp1_nokill
+// loaded). Stage A: SMU DisallowGfxOff on the owned card; then read MES PC +
+// GRBM_STATUS. READ-mostly (one SMU mailbox message + 2 reg reads). Abort-safe.
+import "../std/sys.mlr"
+import "../std/gpu_portable.mlr"
+import "../std/gpu_navi32.mlr"
+@dynamic extern fn puts(uint64 s) -> uint32
+@dynamic extern fn exit(uint64 code)
+static uint64 O_RDWR=2
+static uint64 PROT_READ=1
+static uint64 PROT_WRITE=2
+static uint64 MAP_SHARED=1
+static uint64 BAR5_PHYS=0xdfb00000
+// SMU C2PMSG (MP1 base 0x16000)
+static uint64 C2PMSG_MSG=0x0282
+static uint64 C2PMSG_ARG=0x0292
+static uint64 C2PMSG_RESP=0x029a
+static uint64 SMU_DisallowGfxOff=0x29
+static uint64 regCP_MES_INSTR_PNTR=0x2813
+static uint64 regGRBM_STATUS=0x0da4
+fn map_phys(uint64 phys,uint64 size)->uint64{
+    uint64 path=alloc(16);uint64 src="/dev/mem";uint64 i=0
+    while i<8{uint8 c=0;unsafe{*((src+i) as uint8)->c}unsafe{*((path+i) as uint8)=c}i=i+1}
+    unsafe{*((path+8) as uint8)=0}
+    uint64 fd=sys_open(path,O_RDWR,0);dealloc(path)
+    if fd>0xFFFFFFFFFFFFFF00{return 0}
+    uint64 v=sys_mmap(0,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,phys)
+    if v>0xFFFFFFFFFFFFF000{return 0}
+    return v
+}
+fn _hex(uint64 lab,uint64 ll,uint64 v){
+    uint64 b=alloc(96);uint64 i=0
+    while i<ll{uint8 c=0;unsafe{*((lab+i) as uint8)->c}unsafe{*((b+i) as uint8)=c}i=i+1}
+    unsafe{*((b+ll) as uint8)=61}unsafe{*((b+ll+1) as uint8)=48}unsafe{*((b+ll+2) as uint8)=120}
+    uint64 j=0
+    while j<8{uint64 sh=(7-j)*4;uint64 nyb=(v>>sh)&0xF;uint8 ch=nyb+48;if nyb>=10{ch=nyb+87}unsafe{*((b+ll+3+j) as uint8)=ch}j=j+1}
+    unsafe{*((b+ll+11) as uint8)=0}puts(b);dealloc(b)
+}
+fn main(){
+    puts("STAGED warm-handoff test (stage A: SMU + reads)")
+    uint64 bar=map_phys(BAR5_PHYS,0x100000)
+    if bar==0{puts("FAIL map BAR5");exit(1)}
+    // pre-read (GFXOFF likely gating -> 0)
+    _hex("  pre GRBM_STATUS ",16,gpu_reg_r32(bar,NAVI32_GC0,regGRBM_STATUS))
+    _hex("  pre MES_PC      ",16,gpu_reg_r32(bar,NAVI32_GC1,regCP_MES_INSTR_PNTR))
+    // Stage A: SMU DisallowGfxOff
+    puts("  -> SMU DisallowGfxOff")
+    uint64 spin=0
+    while spin<2000000{if gpu_reg_r32(bar,NAVI32_MP1,C2PMSG_RESP)!=0{spin=2000000}else{spin=spin+1}}
+    gpu_reg_w32(bar,NAVI32_MP1,C2PMSG_RESP,0)
+    gpu_reg_w32(bar,NAVI32_MP1,C2PMSG_ARG,0)
+    gpu_reg_w32(bar,NAVI32_MP1,C2PMSG_MSG,SMU_DisallowGfxOff)
+    uint64 resp=0;uint64 s2=0
+    while s2<2000000{resp=gpu_reg_r32(bar,NAVI32_MP1,C2PMSG_RESP);if resp!=0{s2=2000000}else{s2=s2+1}}
+    _hex("  SMU resp        ",16,resp)
+    // post-read (if GFXOFF defeated, GC regs should read live now)
+    _hex("  post GRBM_STATUS",16,gpu_reg_r32(bar,NAVI32_GC0,regGRBM_STATUS))
+    _hex("  post MES_PC     ",16,gpu_reg_r32(bar,NAVI32_GC1,regCP_MES_INSTR_PNTR))
+    puts("done (stage A only; no firmware reload)")
+    exit(0)
+}
