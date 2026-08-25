@@ -1,0 +1,130 @@
+// coldboot_regmap_validate_ro.mlr — READ-ONLY validation of the RE'd cold-boot
+// GDDR6 register map against the LIVE card, WITHOUT unbinding amdgpu.
+//
+// Unlike coldboot_regmap_validate.mlr (which uses gpu_open → VFIO/mlrift_pci →
+// requires unbinding amdgpu = the froze-twice path), this variant mmaps sysfs
+// resource5 directly (Linux allows root mmap of the BAR regardless of the bound
+// driver — see phase3_mmio_dump.mlr). amdgpu stays bound; no mp1 interaction.
+//
+// It reads the extracted UMC/PHY registers via SMN-indirect (PCIE_INDEX2 @ BAR5
+// byte 0x38, PCIE_DATA2 @ 0x3c) and prints read-back values.
+//
+// CAVEAT (the one residual risk): PCIE_INDEX2/DATA2 are the same index/data
+// ports amdgpu uses for its own SMN accesses. While amdgpu is live, our unlocked
+// use races amdgpu's. Run ONLY with the card idle (no games / GPU compute /
+// heavy display work). We only WRITE the INDEX2 address pointer and READ DATA2;
+// we never write DATA2 (no register on the card is modified).
+//
+// BUILD:  ./build/mlrc --target=linux --emit=elfexe examples/coldboot_regmap_validate_ro.mlr -o /tmp/cbval_ro
+// RUN:    sudo /tmp/cbval_ro     (explicit go + TTY + card idle)
+
+import "../std/sys.mlr"
+
+@dynamic extern fn puts(uint64 s) -> uint32
+@dynamic extern fn exit(uint64 code)
+
+static uint64 O_RDWR     = 2
+static uint64 PROT_READ  = 1
+static uint64 PROT_WRITE = 2
+static uint64 MAP_SHARED = 1
+static uint64 RES5_PATH_LEN = 43     // /sys/bus/pci/devices/0000:03:00.0/resource5
+
+static uint64 SMN_INDEX2_BYTE = 0x38
+static uint64 SMN_DATA2_BYTE  = 0x3c
+static uint64 SMN_ADDR_SHIFT  = 2
+
+fn _mmio_r32(uint64 bar, uint64 off) -> uint64 {
+    uint32 v = 0; unsafe { *((bar + off) as uint32) -> v }
+    uint64 r = v; return r
+}
+fn _mmio_w32(uint64 bar, uint64 off, uint64 val) {
+    uint32 v = val; unsafe { *((bar + off) as uint32) = v }
+}
+fn smn_r32(uint64 bar, uint64 reg) -> uint64 {
+    uint64 addr = reg << SMN_ADDR_SHIFT
+    _mmio_w32(bar, SMN_INDEX2_BYTE, addr)      // set SMN address pointer
+    return _mmio_r32(bar, SMN_DATA2_BYTE)      // read (never write) data port
+}
+
+fn _hex32(uint64 lab, uint64 ll, uint64 v) {
+    uint64 b = alloc(96)
+    uint64 i = 0
+    while i < ll { uint8 c = 0; unsafe { *((lab + i) as uint8) -> c } unsafe { *((b + i) as uint8) = c } i = i + 1 }
+    uint8 eq = 61; unsafe { *((b + ll) as uint8) = eq }
+    uint8 zx = 48; unsafe { *((b + ll + 1) as uint8) = zx }
+    uint8 xc = 120; unsafe { *((b + ll + 2) as uint8) = xc }
+    uint64 j = 0
+    while j < 8 {
+        uint64 sh = (7 - j) * 4
+        uint64 nyb = (v >> sh) & 0xF
+        uint8 ch = nyb + 48
+        if nyb >= 10 { ch = nyb + 87 }
+        unsafe { *((b + ll + 3 + j) as uint8) = ch }
+        j = j + 1
+    }
+    unsafe { *((b + ll + 11) as uint8) = 0 }
+    puts(b); dealloc(b)
+}
+
+fn _build_regmap(uint64 np) -> uint64 {
+    uint64 n = 0
+    uint64 buf = alloc(64 * 8)
+    unsafe { *((buf + n*8) as uint64) = 0x0c40127f } n = n + 1   // ABL1 cmd/doorbell
+    unsafe { *((buf + n*8) as uint64) = 0x0c401280 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0c401286 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0c4017c2 } n = n + 1   // channel-select
+    unsafe { *((buf + n*8) as uint64) = 0x0c40000b } n = n + 1   // per-lane init
+    unsafe { *((buf + n*8) as uint64) = 0x0c004000 } n = n + 1   // UMC tbl op96 ch0
+    unsafe { *((buf + n*8) as uint64) = 0x0c400000 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0c804000 } n = n + 1   // ch1
+    unsafe { *((buf + n*8) as uint64) = 0x0cc00000 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0d004000 } n = n + 1   // ch2
+    unsafe { *((buf + n*8) as uint64) = 0x0d400000 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0d804000 } n = n + 1   // ch3
+    unsafe { *((buf + n*8) as uint64) = 0x0dc00000 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x02402c00 } n = n + 1   // UMC datapath
+    unsafe { *((buf + n*8) as uint64) = 0x0243fc00 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x00016000 } n = n + 1   // UMC ctrl global
+    unsafe { *((np) as uint64) = n }
+    return buf
+}
+
+fn main() {
+    puts("coldboot_regmap_validate_ro (READ-ONLY, amdgpu stays bound)")
+
+    // sysfs resource5 path on heap
+    uint64 path = alloc(64)
+    uint64 src = "/sys/bus/pci/devices/0000:03:00.0/resource5"
+    uint64 i = 0
+    while i < RES5_PATH_LEN { uint8 c = 0; unsafe { *((src + i) as uint8) -> c } unsafe { *((path + i) as uint8) = c } i = i + 1 }
+    unsafe { *((path + RES5_PATH_LEN) as uint8) = 0 }
+
+    uint64 fd = sys_open(path, O_RDWR, 0)
+    dealloc(path)
+    if fd > 0xFFFFFFFFFFFFFF00 { puts("FAIL sys_open resource5"); exit(1) }
+
+    uint64 bar = sys_mmap(0, 0x100000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+    if bar > 0xFFFFFFFFFFFFF000 { puts("FAIL sys_mmap BAR5"); exit(1) }
+
+    // read-only validation
+    puts("== cold-boot register-map READ-ONLY validation (SMN via INDEX2/DATA2) ==")
+    uint64 np = alloc(8)
+    uint64 map = _build_regmap(np)
+    uint64 n = 0; unsafe { *((np) as uint64) -> n }
+    uint64 k = 0
+    uint64 live = 0
+    while k < n {
+        uint64 reg = 0; unsafe { *((map + k*8) as uint64) -> reg }
+        uint64 v = smn_r32(bar, reg)
+        _hex32("  reg", 5, reg)
+        _hex32("    val", 7, v)
+        if v != 0xffffffff { if v != 0 { live = live + 1 } }
+        k = k + 1
+    }
+    _hex32("regs_read", 9, n)
+    _hex32("live", 4, live)
+    dealloc(map); dealloc(np)
+    sys_munmap(bar, 0x100000)
+    puts("done (read-only, no writes to card)")
+    exit(0)      // explicit exit → flush libc stdio (return-from-main path doesn't)
+}

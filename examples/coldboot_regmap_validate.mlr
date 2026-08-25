@@ -1,0 +1,193 @@
+// coldboot_regmap_validate.mlr — validate the reverse-engineered cold-boot
+// GDDR6 register map (from the RX 7800 XT VBIOS) against the LIVE card.
+//
+// This is the hardware-validation harness for the cold-boot RE work
+// (see memory: project_coldboot_dram_training_in_vbios_abl). It reads the
+// UMC/PHY registers we extracted from:
+//   - PSP ABL1 PHY-training code   (cmd/doorbell reg 0x0c40127f, etc.)
+//   - UMC uCode register table      (blob 0x1005: op=0x96 per-channel PHY bases,
+//                                     op=0x2a/2b UMC datapath, op=0xff/01 UMC ctrl)
+// via SMN-indirect access, and prints the read-back values so we can confirm
+// (a) the addresses are real (not 0xffffffff / 0x0), and
+// (b) on an amdgpu-trained card they hold sane trained values.
+//
+// SMN-indirect mechanism (amdgpu RREG32_PCIE equivalent):
+//   PCIE_INDEX2 @ BAR5 byte 0x38  (regBIF_BX0_PCIE_INDEX2 = dword 0x0e, BASE_IDX=0)
+//   PCIE_DATA2  @ BAR5 byte 0x3c  (regBIF_BX0_PCIE_DATA2  = dword 0x0f, BASE_IDX=0)
+//   These live at low BAR5 offsets (<0x100 = the safe zone; blind reads past
+//   +0x100 can PANIC the box, so we only ever touch 0x38/0x3c + the SMN target).
+//
+// SMN address convention: ABL1's write wrapper does `lsls r0,#2` before MapSmn,
+// so the SMN *byte* address = reg << 2 (SMN_ADDR_SHIFT). The descriptor-table
+// values (0x0c400000 ...) use the same dword-reg convention. Read-back on
+// hardware confirms whether shift=2 (dword regs) or shift=0 (byte addrs) is right.
+//
+// !!! SAFETY / EXECUTION POLICY !!!
+//   * DEFAULT mode is READ-ONLY (validate_read). No writes to the card.
+//   * Reads go ONLY to low BAR5 index/data ports + the specific SMN targets
+//     we extracted (no blanket BAR scan).
+//   * DO NOT RUN without: (1) explicit per-run permission, (2) a TTY session,
+//     (3) amdgpu still bound (read-only sanity does NOT unbind / touch mp1).
+//   * replay_write_seq() is DANGEROUS (drives the card) and is NEVER called by
+//     main(). It exists only as the staged next step for a supervised session.
+//
+// BUILD (safe, no hardware):
+//   ./build/mlrift --target=... examples/coldboot_regmap_validate.mlr -o /tmp/cbval
+// RUN (requires explicit go + TTY):
+//   sudo /tmp/cbval
+
+import "../std/gpudev.mlr"
+import "../std/nbio.mlr"
+
+@dynamic extern fn puts(uint64 s) -> uint32
+@dynamic extern fn exit(uint64 code)
+
+// ---- SMN-indirect ports (BAR5 byte offsets, BASE_IDX=0 low aperture) ----
+static uint64 SMN_INDEX2_BYTE = 0x38     // regBIF_BX0_PCIE_INDEX2 (dword 0x0e)
+static uint64 SMN_DATA2_BYTE  = 0x3c     // regBIF_BX0_PCIE_DATA2  (dword 0x0f)
+static uint64 SMN_ADDR_SHIFT  = 2        // byte SMN addr = reg << 2  (ABL1 wrapper)
+
+// ---- raw BAR5 MMIO (host pointer from gpu_map_bar) ----
+fn _mmio_r32(uint64 bar, uint64 byte_off) -> uint64 {
+    uint32 v = 0
+    unsafe { *((bar + byte_off) as uint32) -> v }
+    uint64 r = v
+    return r
+}
+fn _mmio_w32(uint64 bar, uint64 byte_off, uint64 val) {
+    uint32 v = val
+    unsafe { *((bar + byte_off) as uint32) = v }
+}
+
+// ---- SMN read/write via PCIE_INDEX2/DATA2 (read-only path uses smn_r32 only) ----
+fn smn_r32(uint64 bar, uint64 reg) -> uint64 {
+    uint64 addr = reg << SMN_ADDR_SHIFT
+    _mmio_w32(bar, SMN_INDEX2_BYTE, addr)
+    return _mmio_r32(bar, SMN_DATA2_BYTE)
+}
+fn smn_w32(uint64 bar, uint64 reg, uint64 val) {
+    uint64 addr = reg << SMN_ADDR_SHIFT
+    _mmio_w32(bar, SMN_INDEX2_BYTE, addr)
+    _mmio_w32(bar, SMN_DATA2_BYTE, val)
+}
+
+// ---- hex print (label=0xVALUE) ----
+fn _hex32(uint64 lab, uint64 ll, uint64 v) {
+    uint64 b = alloc(96)
+    uint64 i = 0
+    while i < ll { uint8 c = 0; unsafe { *((lab + i) as uint8) -> c } unsafe { *((b + i) as uint8) = c } i = i + 1 }
+    uint8 eq = 61; unsafe { *((b + ll) as uint8) = eq }
+    uint8 zx = 48; unsafe { *((b + ll + 1) as uint8) = zx }
+    uint8 xc = 120; unsafe { *((b + ll + 2) as uint8) = xc }
+    uint64 j = 0
+    while j < 8 {
+        uint64 sh = (7 - j) * 4
+        uint64 nyb = (v >> sh) & 0xF
+        uint8 ch = nyb + 48
+        if nyb >= 10 { ch = nyb + 87 }
+        unsafe { *((b + ll + 3 + j) as uint8) = ch }
+        j = j + 1
+    }
+    unsafe { *((b + ll + 11) as uint8) = 0 }
+    puts(b)
+    dealloc(b)
+}
+
+// =====================================================================
+// The RE'd register map. Each entry: an SMN register (dword) we extracted.
+// Grouped by source. Stored as a flat u64 array [reg0, reg1, ...] built at
+// runtime (MLRift has no array literals). N returned via out-pointer.
+// =====================================================================
+fn _build_regmap(uint64 np) -> uint64 {
+    uint64 n = 0
+    uint64 buf = alloc(64 * 8)
+    // -- ABL1 PHY-training command/config registers (from thumb_emu extraction) --
+    unsafe { *((buf + n*8) as uint64) = 0x0c40127f } n = n + 1   // cmd/doorbell
+    unsafe { *((buf + n*8) as uint64) = 0x0c401280 } n = n + 1   // adjacent config
+    unsafe { *((buf + n*8) as uint64) = 0x0c401286 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0c401287 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0c401288 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0c4017c2 } n = n + 1   // channel-select
+    unsafe { *((buf + n*8) as uint64) = 0x0c40000b } n = n + 1   // per-lane init
+    unsafe { *((buf + n*8) as uint64) = 0x0c40002d } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0c400051 } n = n + 1
+    // -- UMC uCode table op=0x96: per-channel PHY base quads (4 channels shown) --
+    unsafe { *((buf + n*8) as uint64) = 0x0c004000 } n = n + 1   // ch0
+    unsafe { *((buf + n*8) as uint64) = 0x0c400000 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0c804000 } n = n + 1   // ch1
+    unsafe { *((buf + n*8) as uint64) = 0x0cc00000 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0d004000 } n = n + 1   // ch2
+    unsafe { *((buf + n*8) as uint64) = 0x0d400000 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0d804000 } n = n + 1   // ch3
+    unsafe { *((buf + n*8) as uint64) = 0x0dc00000 } n = n + 1
+    // -- UMC uCode table op=0x2a/2b: UMC datapath init --
+    unsafe { *((buf + n*8) as uint64) = 0x02402c00 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x02414000 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x0243fc00 } n = n + 1
+    // -- UMC uCode table op=0xff/0x01: UMC controller globals --
+    unsafe { *((buf + n*8) as uint64) = 0x00016000 } n = n + 1
+    unsafe { *((buf + n*8) as uint64) = 0x000dc000 } n = n + 1
+    unsafe { *((np) as uint64) = n }
+    return buf
+}
+
+// =====================================================================
+// validate_read — READ-ONLY. Read every register in the map via SMN and
+// print reg + value. Confirms addresses are live and (on a trained card)
+// hold sane values. NO writes to the card.
+// =====================================================================
+fn validate_read(uint64 bar) {
+    puts("== cold-boot register-map READ-ONLY validation ==")
+    uint64 np = alloc(8)
+    uint64 map = _build_regmap(np)
+    uint64 n = 0; unsafe { *((np) as uint64) -> n }
+    uint64 i = 0
+    uint64 live = 0
+    while i < n {
+        uint64 reg = 0; unsafe { *((map + i*8) as uint64) -> reg }
+        uint64 v = smn_r32(bar, reg)
+        _hex32("  reg", 5, reg)
+        _hex32("    value", 9, v)
+        // count 'live' = neither all-ones (unmapped) nor forced 0
+        if v != 0xffffffff { if v != 0 { live = live + 1 } }
+        i = i + 1
+    }
+    _hex32("registers read", 14, n)
+    _hex32("live (non-0/non-ff)", 19, live)
+    dealloc(map)
+    dealloc(np)
+}
+
+// =====================================================================
+// replay_write_seq — DANGEROUS. Drives the ABL1 training command sequence
+// onto the live PHY. NEVER called by main(). Staged for a supervised
+// cold/reset-card session ONLY, with explicit go. Left here as the spec of
+// the next step. The command values are the distinct ones extracted from
+// the ABL1 doorbell register 0x0c40127f.
+// =====================================================================
+fn replay_write_seq(uint64 bar) {
+    // GUARD: refuse unless a caller flips an explicit arm flag (none here).
+    puts("!! replay_write_seq is disabled — supervised hardware session only")
+    return
+    // (spec, unreachable) the extracted command ramp:
+    //   smn_w32(bar, 0x0c40127f, 0x00017e00)
+    //   smn_w32(bar, 0x0c40127f, 0x00017e18)
+    //   smn_w32(bar, 0x0c40127f, 0x00017e20)
+    //   smn_w32(bar, 0x0c40127f, 0x00017e34)
+    //   smn_w32(bar, 0x0c4017c2, 0x80000000)   // per-channel kick
+}
+
+fn main() {
+    puts("coldboot_regmap_validate (READ-ONLY harness — do not run without a go)")
+
+    uint64 dev = gpu_open("0000:03:00.0")
+    if dev == GPU_HANDLE_INVALID { puts("FAIL gpu_open"); exit(1) }
+
+    uint64 bar = gpu_map_bar(dev, GPU_BAR_REGISTERS)
+    if bar == GPU_VA_INVALID { puts("FAIL map BAR5"); gpu_close(dev); exit(1) }
+
+    validate_read(bar)
+
+    gpu_close(dev)
+    puts("done (read-only)")
+}
