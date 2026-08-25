@@ -1,0 +1,57 @@
+// gpu_mes_probe.mlr — READ-ONLY probe of live MES/CP/RLC state (amdgpu bound).
+// Shows the activation template + where GFXOFF gates. No writes to the card.
+import "../std/sys.mlr"
+import "../std/gpu_portable.mlr"
+import "../std/gpu_navi32.mlr"
+@dynamic extern fn puts(uint64 s) -> uint32
+@dynamic extern fn exit(uint64 code)
+static uint64 O_RDWR=2
+static uint64 PROT_READ=1
+static uint64 PROT_WRITE=2
+static uint64 MAP_SHARED=1
+static uint64 ECAM_PHYS=0xe0000000
+static uint64 GPU_BUS=3
+// BASE_IDX 1 (GC1) regs
+static uint64 regCP_MES_INSTR_PNTR=0x2813
+static uint64 regCP_MEC_RS64_INSTR_PNTR=0x2908
+static uint64 regRLC_GPM_STAT=0x4e6b
+static uint64 regRLC_RLCS_BOOTLOAD_STATUS=0x4e82
+// BASE_IDX 0 (GC0)
+static uint64 regCP_ME_CNTL=0x0803
+fn map_phys(uint64 phys, uint64 size) -> uint64 {
+    uint64 path=alloc(16); uint64 src="/dev/mem"; uint64 i=0
+    while i<8 { uint8 c=0; unsafe{*((src+i) as uint8)->c} unsafe{*((path+i) as uint8)=c} i=i+1 }
+    unsafe{*((path+8) as uint8)=0}
+    uint64 fd=sys_open(path,O_RDWR,0); dealloc(path)
+    if fd>0xFFFFFFFFFFFFFF00 {return 0}
+    uint64 v=sys_mmap(0,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,phys)
+    if v>0xFFFFFFFFFFFFF000 {return 0}
+    return v
+}
+fn _hex(uint64 lab, uint64 ll, uint64 v) {
+    uint64 b=alloc(96); uint64 i=0
+    while i<ll { uint8 c=0; unsafe{*((lab+i) as uint8)->c} unsafe{*((b+i) as uint8)=c} i=i+1 }
+    unsafe{*((b+ll) as uint8)=61} unsafe{*((b+ll+1) as uint8)=48} unsafe{*((b+ll+2) as uint8)=120}
+    uint64 j=0
+    while j<8 { uint64 sh=(7-j)*4; uint64 nyb=(v>>sh)&0xF; uint8 ch=nyb+48; if nyb>=10 {ch=nyb+87} unsafe{*((b+ll+3+j) as uint8)=ch} j=j+1 }
+    unsafe{*((b+ll+11) as uint8)=0} puts(b); dealloc(b)
+}
+fn main() {
+    puts("gpu_mes_probe (READ-ONLY live MES/CP/RLC state)")
+    uint64 busw=map_phys(ECAM_PHYS+(GPU_BUS<<20),0x100000)
+    if busw==0 {puts("FAIL ecam");exit(1)}
+    uint64 df=pci_scan_bus_for_gpu(busw,PCI_VENDOR_AMD)
+    if df==0xffff {puts("no gpu");exit(1)}
+    uint64 cfg=busw+pci_dev_off((df>>3)&0x1f, df&0x7)
+    uint64 bar5=map_phys(pci_bar(cfg,PCI_CFG_BAR5),0x100000)
+    if bar5==0 {puts("FAIL bar5");exit(1)}
+    // always-on RLC (manages GFXOFF) — should read even when GC gated
+    _hex("  RLC_GPM_STAT      ",18, gpu_reg_r32(bar5,NAVI32_GC1,regRLC_GPM_STAT))
+    _hex("  RLC_BOOTLOAD_STAT ",18, gpu_reg_r32(bar5,NAVI32_GC1,regRLC_RLCS_BOOTLOAD_STATUS))
+    // MES / MEC / CP — GC domain (GFXOFF-gated when idle)
+    _hex("  CP_MES_INSTR_PNTR ",18, gpu_reg_r32(bar5,NAVI32_GC1,regCP_MES_INSTR_PNTR))
+    _hex("  CP_MEC_INSTR_PNTR ",18, gpu_reg_r32(bar5,NAVI32_GC1,regCP_MEC_RS64_INSTR_PNTR))
+    _hex("  CP_ME_CNTL        ",18, gpu_reg_r32(bar5,NAVI32_GC0,regCP_ME_CNTL))
+    puts("done (read-only)")
+    exit(0)
+}
