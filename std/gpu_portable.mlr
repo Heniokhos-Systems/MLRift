@@ -63,6 +63,66 @@ fn pci_bar_base(uint64 ecam_base, uint64 bus, uint64 dev, uint64 pfn, uint64 bar
 }
 
 // =====================================================================
+// PCI enumeration: find the GPU and read all its BARs. OS-agnostic.
+//   A device's config space base = ecam_base + (bus<<20 | dev<<15 | pfn<<12).
+//   The scan helpers take a *bus window* pointer = ecam_base + (bus<<20), i.e.
+//   a pointer to the start of one bus's 1 MiB config region.
+// =====================================================================
+static uint64 PCI_VENDOR_AMD    = 0x1002
+static uint64 PCI_CFG_CLASS_REV = 0x08     // [31:8] class/subclass/progif
+static uint64 PCI_CLASS_DISPLAY = 0x03     // base class 0x03 = display controller
+
+// ACPI MCFG: parse the ECAM base of the first segment (entry at table+0x2c,
+// entries begin after the 44-byte header). base_address is a u64.
+fn mcfg_ecam_base(uint64 mcfg) -> uint64 {
+    uint64 lo = mmio_r32(mcfg, 0x2c)
+    uint64 hi = mmio_r32(mcfg, 0x30)
+    return lo | (hi << 32)
+}
+
+fn pci_dev_off(uint64 dev, uint64 pfn) -> uint64 {
+    return (dev << 15) | (pfn << 12)
+}
+// vendor/device dword at a device's config base pointer
+fn pci_vendor(uint64 cfg) -> uint64 { return mmio_r32(cfg, PCI_CFG_VENDOR_DEVICE) & 0xffff }
+fn pci_device(uint64 cfg) -> uint64 { return (mmio_r32(cfg, PCI_CFG_VENDOR_DEVICE) >> 16) & 0xffff }
+fn pci_baseclass(uint64 cfg) -> uint64 { return (mmio_r32(cfg, PCI_CFG_CLASS_REV) >> 24) & 0xff }
+
+// Scan one bus (bus_base = ecam_base + bus<<20) for the first fn whose vendor
+// matches and base-class is display. Returns (dev<<3 | pfn), or 0xffff if none.
+fn pci_scan_bus_for_gpu(uint64 bus_base, uint64 want_vendor) -> uint64 {
+    uint64 dev = 0
+    while dev < 32 {
+        uint64 pfn = 0
+        while pfn < 8 {
+            uint64 cfg = bus_base + pci_dev_off(dev, pfn)
+            uint64 vd = mmio_r32(cfg, PCI_CFG_VENDOR_DEVICE)
+            if (vd & 0xffff) != 0xffff {
+                if (vd & 0xffff) == want_vendor {
+                    if pci_baseclass(cfg) == PCI_CLASS_DISPLAY { return (dev << 3) | pfn }
+                }
+            }
+            pfn = pfn + 1
+        }
+        dev = dev + 1
+    }
+    return 0xffff
+}
+
+// Read a BAR from a device config base. Handles 32-bit mem, 64-bit mem
+// (type bits [2:1]==0b10 → high dword at bar_off+4), and I/O BARs (bit0=1).
+fn pci_bar(uint64 cfg, uint64 bar_off) -> uint64 {
+    uint64 lo = mmio_r32(cfg, bar_off)
+    if (lo & 0x1) != 0 { return lo & 0xfffffffc }        // I/O BAR
+    uint64 base = lo & 0xfffffff0
+    if (lo & 0x6) == 0x4 {                               // 64-bit memory BAR
+        uint64 hi = mmio_r32(cfg, bar_off + 4)
+        base = base | (hi << 32)
+    }
+    return base
+}
+
+// =====================================================================
 // SMN-indirect register access on the GPU register BAR (BAR5).
 //   bar5 = virtual pointer to BAR5's physical base.
 // smn_r32 is read-only from the card's perspective apart from setting the

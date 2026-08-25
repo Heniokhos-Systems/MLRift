@@ -1,0 +1,92 @@
+// gpu_discover_devmem.mlr — OS-agnostic GPU DISCOVERY + BAR mapping, the
+// foundation of a GPU driver for a from-scratch OS. Proven on Linux via
+// /dev/mem (no driver / no sysfs). Uses only std/gpu_portable.mlr for the
+// real work; the sole platform shim is map_phys (open+mmap /dev/mem), which
+// on your KernRift OS becomes an identity map.
+//
+// Flow (identical on any platform):
+//   1. ECAM base from ACPI MCFG (here: 0xe0000000; parse via mcfg_ecam_base)
+//   2. scan the GPU's bus for vendor 0x1002 + display class -> (dev,fn)
+//   3. read vendor/device + BAR0 (VRAM, 64-bit), BAR2 (doorbell), BAR5 (regs)
+//   4. map BAR5 and SMN-read to confirm the register aperture is live
+//
+// BUILD: ./build/mlrc --target=linux --emit=elfexe examples/gpu_discover_devmem.mlr -o /tmp/gpudisc
+// RUN:   sudo /tmp/gpudisc
+
+import "../std/sys.mlr"
+import "../std/gpu_portable.mlr"
+
+@dynamic extern fn puts(uint64 s) -> uint32
+@dynamic extern fn exit(uint64 code)
+
+static uint64 O_RDWR     = 2
+static uint64 PROT_READ  = 1
+static uint64 PROT_WRITE = 2
+static uint64 MAP_SHARED = 1
+static uint64 DEVMEM_LEN = 8
+
+static uint64 ECAM_PHYS = 0xe0000000    // from ACPI MCFG (mcfg_ecam_base on your OS)
+static uint64 GPU_BUS   = 3             // scan this bus (from your topology / full scan)
+
+fn map_phys(uint64 phys, uint64 size) -> uint64 {
+    uint64 path = alloc(16)
+    uint64 src = "/dev/mem"
+    uint64 i = 0
+    while i < DEVMEM_LEN { uint8 c = 0; unsafe { *((src + i) as uint8) -> c } unsafe { *((path + i) as uint8) = c } i = i + 1 }
+    unsafe { *((path + DEVMEM_LEN) as uint8) = 0 }
+    uint64 fd = sys_open(path, O_RDWR, 0)
+    dealloc(path)
+    if fd > 0xFFFFFFFFFFFFFF00 { return 0 }
+    uint64 v = sys_mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, phys)
+    if v > 0xFFFFFFFFFFFFF000 { return 0 }
+    return v
+}
+
+fn _hex(uint64 lab, uint64 ll, uint64 v) {
+    uint64 b = alloc(96)
+    uint64 i = 0
+    while i < ll { uint8 c = 0; unsafe { *((lab + i) as uint8) -> c } unsafe { *((b + i) as uint8) = c } i = i + 1 }
+    unsafe { *((b + ll) as uint8) = 61 } unsafe { *((b + ll + 1) as uint8) = 48 } unsafe { *((b + ll + 2) as uint8) = 120 }
+    uint64 j = 0
+    while j < 16 { uint64 sh = (15 - j) * 4; uint64 nyb = (v >> sh) & 0xF; uint8 ch = nyb + 48; if nyb >= 10 { ch = nyb + 87 } unsafe { *((b + ll + 3 + j) as uint8) = ch } j = j + 1 }
+    unsafe { *((b + ll + 19) as uint8) = 0 }
+    puts(b); dealloc(b)
+}
+
+fn main() {
+    puts("gpu_discover_devmem (auto-discover GPU + BARs, OS-agnostic)")
+
+    // 1) map the GPU bus's ECAM window
+    uint64 bus_phys = ECAM_PHYS + (GPU_BUS << 20)
+    uint64 bus_base = map_phys(bus_phys, 0x100000)
+    if bus_base == 0 { puts("FAIL map ECAM bus window"); exit(1) }
+
+    // 2) scan the bus for an AMD display device
+    uint64 df = pci_scan_bus_for_gpu(bus_base, PCI_VENDOR_AMD)
+    if df == 0xffff { puts("no AMD GPU on bus"); exit(1) }
+    uint64 dev = (df >> 3) & 0x1f
+    uint64 pfn = df & 0x7
+    _hex("  found dev", 10, dev)
+    _hex("  found fn", 9, pfn)
+
+    // 3) read identity + BARs
+    uint64 cfg = bus_base + pci_dev_off(dev, pfn)
+    _hex("  vendor", 7, pci_vendor(cfg))
+    _hex("  device", 7, pci_device(cfg))
+    _hex("  class", 6, pci_baseclass(cfg))
+    uint64 bar0 = pci_bar(cfg, PCI_CFG_BAR0)          // VRAM (64-bit)
+    uint64 bar2 = pci_bar(cfg, PCI_CFG_BAR0 + 0x8)    // doorbell (BAR2, 64-bit)
+    uint64 bar5 = pci_bar(cfg, PCI_CFG_BAR5)          // registers (32-bit)
+    _hex("  BAR0_VRAM", 10, bar0)
+    _hex("  BAR2_DBELL", 11, bar2)
+    _hex("  BAR5_REGS", 10, bar5)
+
+    // 4) map BAR5, SMN read to confirm live register aperture
+    uint64 regs = map_phys(bar5, 0x100000)
+    if regs == 0 { puts("FAIL map BAR5"); exit(1) }
+    _hex("  SMN[0x0c400000]", 16, smn_r32(regs, 0x0c400000))
+    _hex("  SMN[0x0cc00000]", 16, smn_r32(regs, 0x0cc00000))
+
+    puts("done — GPU discovered + register aperture live, no driver")
+    exit(0)
+}
