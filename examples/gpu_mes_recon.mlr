@@ -1,0 +1,59 @@
+// gpu_mes_recon.mlr — READ-ONLY recon of live MES + doorbell layout on the
+// warm-handoff'd card (amdgpu unbound, mp1_nokill loaded). Learns: is MES PC
+// advancing (actively executing)? which BAR2 doorbell slots are in use (active
+// queues) -> which are free for our own queue. No queue writes.
+import "../std/sys.mlr"
+import "../std/gpu_portable.mlr"
+import "../std/gpu_navi32.mlr"
+@dynamic extern fn puts(uint64 s) -> uint32
+@dynamic extern fn exit(uint64 code)
+static uint64 O_RDWR=2
+static uint64 PROT_READ=1
+static uint64 PROT_WRITE=2
+static uint64 MAP_SHARED=1
+static uint64 BAR5_PHYS=0xdfb00000
+static uint64 BAR2_PHYS=0xfc00000000
+static uint64 regCP_MES_INSTR_PNTR=0x2813
+fn map_phys(uint64 phys,uint64 size)->uint64{
+    uint64 path=alloc(16);uint64 src="/dev/mem";uint64 i=0
+    while i<8{uint8 c=0;unsafe{*((src+i) as uint8)->c}unsafe{*((path+i) as uint8)=c}i=i+1}
+    unsafe{*((path+8) as uint8)=0}
+    uint64 fd=sys_open(path,O_RDWR,0);dealloc(path)
+    if fd>0xFFFFFFFFFFFFFF00{return 0}
+    uint64 v=sys_mmap(0,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,phys)
+    if v>0xFFFFFFFFFFFFF000{return 0}
+    return v
+}
+fn _hex(uint64 lab,uint64 ll,uint64 v){
+    uint64 b=alloc(96);uint64 i=0
+    while i<ll{uint8 c=0;unsafe{*((lab+i) as uint8)->c}unsafe{*((b+i) as uint8)=c}i=i+1}
+    unsafe{*((b+ll) as uint8)=61}unsafe{*((b+ll+1) as uint8)=48}unsafe{*((b+ll+2) as uint8)=120}
+    uint64 j=0
+    while j<8{uint64 sh=(7-j)*4;uint64 nyb=(v>>sh)&0xF;uint8 ch=nyb+48;if nyb>=10{ch=nyb+87}unsafe{*((b+ll+3+j) as uint8)=ch}j=j+1}
+    unsafe{*((b+ll+11) as uint8)=0}puts(b);dealloc(b)
+}
+fn main(){
+    puts("MES + doorbell recon (read-only, warm-handoff'd)")
+    uint64 bar5=map_phys(BAR5_PHYS,0x100000)
+    if bar5==0{puts("FAIL bar5");exit(1)}
+    // MES PC x3 -> advancing means MES actively executing
+    _hex("  MES_PC t0",9,gpu_reg_r32(bar5,NAVI32_GC1,regCP_MES_INSTR_PNTR))
+    uint64 sp=0; while sp<500000{sp=sp+1}
+    _hex("  MES_PC t1",9,gpu_reg_r32(bar5,NAVI32_GC1,regCP_MES_INSTR_PNTR))
+    sp=0; while sp<500000{sp=sp+1}
+    _hex("  MES_PC t2",9,gpu_reg_r32(bar5,NAVI32_GC1,regCP_MES_INSTR_PNTR))
+    // BAR2 doorbell aperture: find active (non-zero) doorbell slots (8B each)
+    uint64 bar2=map_phys(BAR2_PHYS,0x2000)
+    if bar2==0{puts("  (BAR2 map failed)");exit(0)}
+    puts("  active doorbell slots (idx : value) in first 0x400:")
+    uint64 off=0; uint64 found=0
+    while off<0x800{
+        uint32 lo=0; unsafe{*((bar2+off) as uint32)->lo}
+        uint64 v=lo
+        if v!=0{ _hex("    slot",8,off>>3); _hex("      val",9,v); found=found+1 }
+        off=off+8
+    }
+    _hex("  active slots",13,found)
+    puts("done (read-only recon)")
+    exit(0)
+}
