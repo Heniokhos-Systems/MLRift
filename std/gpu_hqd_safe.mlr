@@ -68,6 +68,30 @@ fn hqd_slot_backed_navi32(uint64 me, uint64 pipe, uint64 queue) -> uint64 {
     return 1
 }
 
+// An all-ones (0xffffffff) read from a GC/HQD register is the PCIe UR sentinel:
+// the completion never returned real data, the block is dead/unbacked. On this
+// board (no DPC/AER) a UR escalates to a DF sync flood, and CONTINUING to read
+// after the first all-ones AMPLIFIES one UR into many -> reboot (this is how
+// the 2026-08-26 bare-metal recon flooded: it read 0xffffffff & 1 as "active"
+// and kept reading). Callers MUST abort the instant this returns 1.
+fn hqd_read_is_ur(uint64 v) -> uint64 {
+    if v == 0xffffffff { return 1 }
+    return 0
+}
+
+// GC-domain liveness. GRBM_STATUS (GC0 0x0da4) decodes on the always-on GC
+// register island whether or not the micro-engines are initialised — a direct
+// GC read that is known to survive when CP_HQD_* is already dead. If it reads
+// all-ones the GC block is gone and NO HQD access is safe. Gate the sweep on
+// THIS, not on NBIF MEMSIZE: MEMSIZE lives in a separate always-on NBIF domain
+// that stays alive after the GC block (or PSP) has died, so it is a false
+// "alive". Returns 1 if the GC block answers, 0 if dead.
+fn gc_alive(uint64 bar5) -> uint64 {
+    uint64 s = gpu_reg_r32(bar5, NAVI32_GC0, regGRBM_STATUS)
+    if s == 0xffffffff { return 0 }
+    return 1
+}
+
 // Select an HQD slot on the direct BAR5 path, but ONLY if it is backed.
 //   bar5 = mapped BAR5 base (gpu_portable raw path).
 // Returns 0 if GRBM was pointed at the slot (caller may now read CP_HQD_*),

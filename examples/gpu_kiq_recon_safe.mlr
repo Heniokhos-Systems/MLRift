@@ -54,6 +54,10 @@ fn main(){
     if bar==0{puts("FAIL bar5 map");exit(1)}
     if alive(bar)==0{puts("!! dGPU INACCESSIBLE (MEMSIZE 0xffffffff) -> ABORT");exit(2)}
     _hex("  MEMSIZE(alive)",14,gpu_reg_r32(bar,NAVI32_NBIF2,regRCC_CONFIG_MEMSIZE))
+    // GC-domain liveness — the gate that MATTERS for HQD access. MEMSIZE above
+    // is NBIF (always-on) and stays alive after the GC block dies; GRBM_STATUS
+    // is the GC block itself. If GC is dead, touching any CP_HQD_* would UR.
+    if gc_alive(bar)==0{puts("!! GC block DEAD (GRBM_STATUS=0xffffffff) -> ABORT, do NOT touch HQD");exit(3)}
     // Sweep ONLY the backed MEC (ME=3) — reading CP_HQD_* on any other
     // micro-engine is an unbacked-context UR that floods the box. Every select
     // goes through grbm_select_hqd_safe, which refuses non-backed slots so the
@@ -65,12 +69,15 @@ fn main(){
     uint64 nact=0
     uint64 pipe=0
     while pipe<RECON_MAX_PIPE{
-        if alive(bar)==0{puts("!! dGPU died mid-scan -> ABORT");exit(2)}
+        if gc_alive(bar)==0{puts("!! GC died mid-scan (GRBM_STATUS UR) -> ABORT");exit(3)}
         uint64 q=0
         while q<8{
             // Guard: no GRBM write and NO CP_HQD_* read for a non-backed slot.
             if grbm_select_hqd_safe(bar,me,pipe,q)==0{
                 uint64 act=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_ACTIVE)
+                // UR sentinel: all-ones = dead block. STOP now — reading further
+                // amplifies one UR into a DF sync flood (the 2026-08-26 reboot).
+                if hqd_read_is_ur(act)==1{puts("!! CP_HQD_ACTIVE=0xffffffff (UR) -> GC dead, ABORT");exit(4)}
                 if (act & 1)==1{
                     nact=nact+1
                     uint64 pqb=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_PQ_BASE)

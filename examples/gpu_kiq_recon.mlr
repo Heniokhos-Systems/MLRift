@@ -54,6 +54,10 @@ fn main(){
     // is refused by grbm_select_hqd_safe unless the slot actually answers.
     uint64 me=GFX11_MEC_ME
     _hex("  scanning MEC ME",16,me)
+    // GC-domain liveness gate (GRBM_STATUS): if the GC block is dead, any
+    // CP_HQD_* read would UR -> flood. NBIF stays alive after GC dies, so it is
+    // no substitute. Abort before touching a single HQD register.
+    if gc_alive(bar)==0{puts("!! GC block DEAD (GRBM_STATUS=0xffffffff) -> ABORT, do NOT touch HQD");exit(3)}
     puts("  pipe0-3 queue0-7 for active HQDs (UR-guarded):")
     uint64 nact=0
     uint64 pipe=0
@@ -62,6 +66,8 @@ fn main(){
         while q<8{
             if grbm_select_hqd_safe(bar,me,pipe,q)==0{
                 uint64 act=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_ACTIVE)
+                // UR sentinel: all-ones = dead block -> STOP (reading on amplifies to a flood).
+                if hqd_read_is_ur(act)==1{puts("!! CP_HQD_ACTIVE=0xffffffff (UR) -> GC dead, ABORT");exit(4)}
                 if (act & 1)==1{
                     nact=nact+1
                     uint64 pqb=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_PQ_BASE)
