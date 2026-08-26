@@ -1,0 +1,94 @@
+// gpu_kiq_recon_safe.mlr — LIVENESS-GATED KIQ/HQD recon (BAR5-only, no ECAM,
+// no BAR2). Liveness = read always-on NBIO MEMSIZE via BAR5 (0x3ff0 alive /
+// 0xffffffff dead). Aborts the instant the dGPU stops answering. Scans compute
+// HQD slots for active queues -> dumps ring base + doorbell index (the data to
+// map our own queue). Run only inside the mitigated warm-handoff.
+import "../std/sys.mlr"
+import "../std/gpu_portable.mlr"
+import "../std/gpu_navi32.mlr"
+import "../std/gpu_hqd_safe.mlr"
+@dynamic extern fn puts(uint64 s) -> uint32
+@dynamic extern fn exit(uint64 code)
+static uint64 O_RDWR=2
+static uint64 PROT_READ=1
+static uint64 PROT_WRITE=2
+static uint64 MAP_SHARED=1
+static uint64 BAR5_PHYS=0xdfb00000
+// First live run = ZERO EXTRAPOLATION: the on-card amdgpu mmiotrace directly
+// proves CP_HQD_* decodes at me=3 pipe 0 and 1 only. pipe 2/3 are safe by
+// architecture (pipe/queue sub-select within an already-decoding ME) but not
+// trace-proven, so cap the first sweep at pipe 0-1. Widen to 4 once pipe0-1
+// runs clean (no reboot).
+static uint64 RECON_MAX_PIPE=2
+static uint64 regCP_HQD_ACTIVE=0x1fab
+static uint64 regCP_HQD_PQ_BASE=0x1fb1
+static uint64 regCP_HQD_PQ_BASE_HI=0x1fb2
+static uint64 regCP_HQD_PQ_DOORBELL_CONTROL=0x1fb8
+fn map_phys(uint64 phys,uint64 size)->uint64{
+    uint64 path=alloc(16);uint64 src="/dev/mem";uint64 i=0
+    while i<8{uint8 c=0;unsafe{*((src+i) as uint8)->c}unsafe{*((path+i) as uint8)=c}i=i+1}
+    unsafe{*((path+8) as uint8)=0}
+    uint64 fd=sys_open(path,O_RDWR,0);dealloc(path)
+    if fd>0xFFFFFFFFFFFFFF00{return 0}
+    uint64 v=sys_mmap(0,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,phys)
+    if v>0xFFFFFFFFFFFFF000{return 0}
+    return v
+}
+fn _hex(uint64 lab,uint64 ll,uint64 v){
+    uint64 b=alloc(96);uint64 i=0
+    while i<ll{uint8 c=0;unsafe{*((lab+i) as uint8)->c}unsafe{*((b+i) as uint8)=c}i=i+1}
+    unsafe{*((b+ll) as uint8)=61}unsafe{*((b+ll+1) as uint8)=48}unsafe{*((b+ll+2) as uint8)=120}
+    uint64 j=0
+    while j<8{uint64 sh=(7-j)*4;uint64 nyb=(v>>sh)&0xF;uint8 ch=nyb+48;if nyb>=10{ch=nyb+87}unsafe{*((b+ll+3+j) as uint8)=ch}j=j+1}
+    unsafe{*((b+ll+11) as uint8)=0}puts(b);dealloc(b)
+}
+// BAR5 liveness: always-on NBIO RCC_CONFIG_MEMSIZE. 0xffffffff => dGPU dead.
+fn alive(uint64 bar)->uint64{
+    uint64 m=gpu_reg_r32(bar,NAVI32_NBIF2,regRCC_CONFIG_MEMSIZE)
+    if m==0xffffffff{return 0}
+    return 1
+}
+fn main(){
+    puts("KIQ/HQD recon SAFE (BAR5 liveness, no ECAM/BAR2)")
+    uint64 bar=map_phys(BAR5_PHYS,0x100000)
+    if bar==0{puts("FAIL bar5 map");exit(1)}
+    if alive(bar)==0{puts("!! dGPU INACCESSIBLE (MEMSIZE 0xffffffff) -> ABORT");exit(2)}
+    _hex("  MEMSIZE(alive)",14,gpu_reg_r32(bar,NAVI32_NBIF2,regRCC_CONFIG_MEMSIZE))
+    // Sweep ONLY the backed MEC (ME=3) — reading CP_HQD_* on any other
+    // micro-engine is an unbacked-context UR that floods the box. Every select
+    // goes through grbm_select_hqd_safe, which refuses non-backed slots so the
+    // read below is only ever issued on a slot that actually answers.
+    uint64 me=GFX11_MEC_ME
+    _hex("  scanning MEC ME",16,me)
+    _hex("  pipe cap (excl)",16,RECON_MAX_PIPE)
+    puts("  queue0-7 HQDs (BAR5 only, UR-guarded, trace-proven pipes):")
+    uint64 nact=0
+    uint64 pipe=0
+    while pipe<RECON_MAX_PIPE{
+        if alive(bar)==0{puts("!! dGPU died mid-scan -> ABORT");exit(2)}
+        uint64 q=0
+        while q<8{
+            // Guard: no GRBM write and NO CP_HQD_* read for a non-backed slot.
+            if grbm_select_hqd_safe(bar,me,pipe,q)==0{
+                uint64 act=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_ACTIVE)
+                if (act & 1)==1{
+                    nact=nact+1
+                    uint64 pqb=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_PQ_BASE)
+                    uint64 pqbh=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_PQ_BASE_HI)
+                    uint64 dc=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_PQ_DOORBELL_CONTROL)
+                    _hex("  ACTIVE me.pipe.q",17,((me<<8)|(pipe<<4)|q))
+                    _hex("    ring_base(<<8)",17,pqb)
+                    _hex("    ring_base_hi ",17,pqbh)
+                    _hex("    doorbell_idx ",17,(dc>>2)&0x1fffffff)
+                }
+            }
+            q=q+1
+        }
+        pipe=pipe+1
+    }
+    // Restore GRBM to a backed slot (ME=3/P0/Q0), never me=0 via a bare write.
+    grbm_select_hqd_safe(bar,me,0,0)
+    _hex("  active HQDs",13,nact)
+    puts("done (safe recon)")
+    exit(0)
+}

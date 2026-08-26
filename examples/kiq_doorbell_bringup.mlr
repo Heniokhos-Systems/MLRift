@@ -15,8 +15,8 @@
 //           (GC1 0x2849, traced); prints "MEC ALIVE" / "MEC DEAD".
 //   5. KIQ HQD (ME=3/PIPE=1/QUEUE=0, direct-HQD not MES):
 //        MQD in VRAM; ring+rptr+wptr in a GTT writeback page (IOMMU-mapped
-//        sysmem, top 0x7fff).  HQD slot selected via regGRBM_GFX_INDEX
-//        (GC0 0x96a0) raw instance index 0xd; HQD bank cleared first via
+//        sysmem, top 0x7fff).  HQD slot selected via GRBM_GFX_CNTL
+//        (GC1 0x0900) packed index 0xd; HQD bank cleared first via
 //        DEQUEUE_REQUEST=1/wait/0.
 //        CP_HQD_PQ_BASE = ring_iova>>8, RPTR_REPORT = ring_iova,
 //        WPTR_POLL_ADDR = ring_iova+0x20.
@@ -71,9 +71,11 @@ static uint64 regCP_RB_DOORBELL_RANGE_UPPER            = 0x1dfb
 static uint64 regCP_MEC_DOORBELL_RANGE_LOWER           = 0x1dfc
 static uint64 regCP_MEC_DOORBELL_RANGE_UPPER           = 0x1dfd
 // CP registers BASE_IDX=1
-// regGRBM_GFX_INDEX (GC0 0x96a0): raw instance-index select for direct-HQD.
-// For KIQ slot ME=3/PIPE=1/QUEUE=0 on Navi 32: instance index = 0xd.
-static uint64 regGRBM_GFX_INDEX = 0x96a0
+// regGRBM_GFX_CNTL (GC1 0x0900): packed pipe/me/queue select for direct-HQD.
+// For KIQ slot ME=3/PIPE=1/QUEUE=0 on Navi 32 the packed value is 0xd
+// (= (pipe=1) | (me=3<<2)) — trace-confirmed against stock amdgpu. This is the
+// register actually written; GRBM_GFX_INDEX (0x96a0, SE/SA/instance broadcast)
+// is NOT used on this path.
 static uint64 regGRBM_GFX_CNTL = 0x0900
 static uint64 regCP_ME_CNTL_dw                        = 0x0803
 static uint64 regCP_MEC_RS64_CNTL_dw                  = 0x2904
@@ -146,12 +148,25 @@ fn _dec(uint64 lab, uint64 ll, uint64 v) {
 }
 
 fn _select_hqd(uint64 dev, uint64 me, uint64 pipe, uint64 q, uint64 vmid) {
-    // KIQ is direct-HQD (not MES): select via regGRBM_GFX_INDEX (GC0 0x96a0)
-    // raw instance index.  For ME=3/PIPE=1/QUEUE=0 on Navi 32 the instance
-    // index is 0xd (trace-confirmed amdgpu order).
-    // GRBM_GFX_CNTL packed select read back DBELL=0x40000060 (correct slot);
-    // GRBM_GFX_INDEX swap regressed it to 0. Keep the working select.
-    uint64 sel = (pipe << 0) | (me << 2) | (vmid << 4) | (q << 8)
+    // KIQ is direct-HQD (not MES): select via GRBM_GFX_CNTL (GC1 0x0900)
+    // packed pipe/me/queue index. For ME=3/PIPE=1/QUEUE=0 on Navi 32 the packed
+    // value is 0xd (trace-confirmed against stock amdgpu); it read back
+    // DBELL=0x40000060 (correct slot). GRBM_GFX_INDEX (0x96a0) is a different
+    // register and swapping to it regressed the select to 0 — do not.
+    //
+    // UR GUARD: only ME=3 (the MEC) backs the CP_HQD_* register file on gfx11.
+    // Selecting any other micro-engine and then reading a CP_HQD_* register
+    // returns a PCIe UR that the Data Fabric escalates into a whole-platform
+    // sync flood (no DPC/AER on this board). Every caller here passes ME=3.
+    // If a future edit ever passes me!=3, we do NOT honor it: we warn loudly and
+    // COERCE the select to the MEC (me=3), so any CP_HQD_* read that follows
+    // lands on a backed slot (benign wrong-queue read) instead of flooding.
+    uint64 sel_me = me
+    if sel_me != 3 {
+        puts("WARN _select_hqd: non-MEC ME coerced to 3 (CP_HQD_* on me!=3 would UR -> flood)")
+        sel_me = 3
+    }
+    uint64 sel = (pipe << 0) | (sel_me << 2) | (vmid << 4) | (q << 8)
     uint32 sel32 = sel
     gpu_reg_w32(dev, GPU_IP_GC1, regGRBM_GFX_CNTL, sel32)
     uint32 _rb = gpu_reg_r32(dev, GPU_IP_GC1, regGRBM_GFX_CNTL)
@@ -326,31 +341,40 @@ fn main() {
     uint64 cntl_rb = cntl_rb_w
     _hex32("MEC_RS64_CNTL_post", 18, cntl_rb)
 
-    // INSTR_PNTR: select GC via GRBM (pipe=0,me=3) then read
+    // INSTR_PNTR liveness: a RUNNING engine's PC MOVES between samples. A nonzero
+    // INSTR_PNTR alone is NOT "alive" (a reset vector is nonzero too), so sample
+    // each pipe twice across a delay and require the PC to change.
     _select_hqd(dev, 3, 0, 0, 0)
-    uint32 pntr0_w = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MEC_RS64_INSTR_PNTR_dw)
-    uint64 pntr0 = pntr0_w
-    _hex32("MEC_RS64_INSTR_PNTR_pipe0", 25, pntr0)
+    uint32 p0a_w = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MEC_RS64_INSTR_PNTR_dw)
+    _delay(20000)
+    uint32 p0b_w = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MEC_RS64_INSTR_PNTR_dw)
+    uint64 pntr0 = p0a_w
+    uint64 pntr0b = p0b_w
+    _hex32("MEC_PC_pipe0_a", 14, pntr0)
+    _hex32("MEC_PC_pipe0_b", 14, pntr0b)
 
     _select_hqd(dev, 3, 1, 0, 0)
-    uint32 pntr1_w = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MEC_RS64_INSTR_PNTR_dw)
-    uint64 pntr1 = pntr1_w
-    _hex32("MEC_RS64_INSTR_PNTR_pipe1", 25, pntr1)
+    uint32 p1a_w = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MEC_RS64_INSTR_PNTR_dw)
+    _delay(20000)
+    uint32 p1b_w = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MEC_RS64_INSTR_PNTR_dw)
+    uint64 pntr1 = p1a_w
+    uint64 pntr1b = p1b_w
+    _hex32("MEC_PC_pipe1_a", 14, pntr1)
+    _hex32("MEC_PC_pipe1_b", 14, pntr1b)
 
     // Re-select default (pipe=1, me=3) for HQD work below.
     _select_hqd(dev, 3, 1, 0, 0)
 
-    // halt-bit = bit 30 of CNTL; INSTR_PNTR nonzero = MEC executing code.
+    // Running = halt-bit clear AND the PC moved on at least one pipe.
     uint64 halt_bit = (cntl_rb >> 30) & 0x1
+    uint64 pc_moved = 0
+    if pntr0 != pntr0b { pc_moved = 1 }
+    if pntr1 != pntr1b { pc_moved = 1 }
     if halt_bit == 0 {
-        if pntr0 != 0 {
-            puts("MEC ALIVE")
+        if pc_moved != 0 {
+            puts("MEC RUNNING (PC advancing)")
         } else {
-            if pntr1 != 0 {
-                puts("MEC ALIVE")
-            } else {
-                puts("MEC DEAD (INSTR_PNTR=0 on both pipes)")
-            }
+            puts("MEC NOT RUNNING (unhalted but PC static — RS64 ucode likely not loaded)")
         }
     } else {
         puts("MEC DEAD (halt-bit set)")
@@ -530,9 +554,10 @@ fn main() {
     _delay(200000)
 
     // -------------------------------------------------------
-    // 8) Check DOORBELL_HIT bit31 + HQD_RPTR.
+    // 8) Check the REAL success signal: HQD_RPTR advance (queue serviced).
     //    RPTR-report is written by MEC into the GTT sysmem page (rptr_hva).
-    //    The DOORBELL_HIT latch lives in the DOORBELL_CONTROL reg (bit31).
+    //    DOORBELL_HIT (DBELL_CTL bit31) is printed for info only — amdgpu never
+    //    polls it as an arrival latch, so it is NOT a reliable success signal.
     // -------------------------------------------------------
     _select_hqd(dev, 3, 1, 0, 0)
     uint32 db_post_w = gpu_reg_r32(dev, GPU_IP_GC0, regCP_HQD_PQ_DOORBELL_CONTROL)
@@ -629,8 +654,10 @@ fn main() {
         _hex32("byte_off",    8,  byte_off)
         _hex32("  DBELL_CTL", 11, db_sv)
         _hex32("  HQD_RPTR",  10, rptr_sv)
-        if (db_sv & 0x80000000) != 0 {
-            puts("  *** DOORBELL_HIT SET ***")
+        // Success = queue SERVICED (rptr advanced), NOT DOORBELL_HIT. amdgpu only
+        // writes bit31 during dequeue and never polls it, so it is info-only here.
+        if rptr_sv > 0 {
+            puts("  *** QUEUE SERVICED (rptr advanced) ***")
             if found_hit == 0 {
                 found_hit = 1
                 hit_offset = byte_off
@@ -644,10 +671,10 @@ fn main() {
 
     puts("")
     if found_hit != 0 {
-        _hex32("HIT at byte_off", 15, hit_offset)
+        _hex32("SERVICED at byte_off", 20, hit_offset)
         puts("  Use this offset for dispatch")
     } else {
-        puts("NO HIT in sweep — doorbell delivery broken")
+        puts("NO SERVICE at any offset — engine-liveness, not doorbell offset")
     }
 
     gpu_dma_free(dev, gtt_host, gtt_iova, 4096)

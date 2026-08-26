@@ -1,0 +1,181 @@
+// std/mes_ucode.mlr — SP3 Task 0b: backdoor-load + ICACHE-prime + unhalt the MES
+// SCHEDULER (me3/pipe0) on gfx11 / Navi 32 (GC 11.0.3).
+//
+// Spec source-verified against amdgpu mes_v11_0.c (mes_v11_0_load_microcode:1015,
+// mes_v11_0_enable:951, get_fw_version:925) + gc_11_0_0_offset.h/sh_mask.h + the
+// mes_firmware_header_v1_0 layout (Fable 5 review, 2026-07-02).
+//
+// The CALLER stages two GPU BOs and passes their GPU byte VAs:
+//   * IC (instruction) BO: size = mes_ucode_size, content = blob + mes_ucode_off.
+//   * MD (data) BO: size = 0x80000 (GFX_MES_DRAM_SIZE, FIXED), 64KiB-aligned,
+//     content = blob + mes_data_off (len mes_data_size), rest zero.
+// Header field readers below give those sizes/offsets + the internal uc_start addr.
+//
+// FRAGILE (per spec): IC_BASE/MDBASE take the raw byte VA with NO >>8. Only
+// PRGRM_CNTR is shifted (>>2) and it's applied to the INTERNAL uc_start addr
+// (0xFFFFFFFF_F0005000 → 0xFC001400 / HI 0x3FFFFFFF), NOT a BO address. The
+// ACTIVE write is a full overwrite (0x04000000), the RESET write is read-modify.
+
+import "gpudev.mlr"
+
+// --- GC (BASE_IDX 1 / GPU_IP_GC1) register dword offsets, all verified ---
+static uint64 regGRBM_GFX_CNTL              = 0x0900
+static uint64 regCP_MES_PRGRM_CNTR_START    = 0x2800
+static uint64 regCP_MES_PRGRM_CNTR_START_HI = 0x289d
+static uint64 regCP_MES_CNTL                = 0x2807
+static uint64 regCP_MES_INSTR_PNTR          = 0x2813
+static uint64 regCP_MES_IC_OP_CNTL          = 0x2820
+static uint64 regCP_MES_GP3_LO              = 0x2849
+static uint64 regCP_MES_IC_BASE_LO          = 0x5850
+static uint64 regCP_MES_IC_BASE_HI          = 0x5851
+static uint64 regCP_MES_IC_BASE_CNTL        = 0x5852
+static uint64 regCP_MES_MDBASE_LO           = 0x5854
+static uint64 regCP_MES_MDBASE_HI           = 0x5855
+static uint64 regCP_MES_MIBOUND_LO          = 0x585b
+static uint64 regCP_MES_MDBOUND_LO          = 0x585d
+
+// --- mes_firmware_header_v1_0 byte offsets (32B common header + ext fields) ---
+static uint64 MESH_UCODE_SIZE  = 36
+static uint64 MESH_UCODE_OFF   = 40
+static uint64 MESH_DATA_SIZE   = 48
+static uint64 MESH_DATA_OFF    = 52
+static uint64 MESH_UC_START_LO = 56
+static uint64 MESH_UC_START_HI = 60
+
+static uint64 MES_DRAM_SIZE     = 0x80000     // GFX_MES_DRAM_SIZE (fixed, 512 KiB)
+static uint64 MES_GRBM_SEL_P0   = 0x0000000C  // soc21_grbm_select(3,0,0,0)
+static uint64 MES_MIBOUND       = 0x001FFFFF
+static uint64 MES_MDBOUND       = 0x0007FFFF
+static uint64 MES_CNTL_ACTIVE   = 0x04000000  // enable(true) pipe0 full-overwrite
+// enable(false) from clean state: INVALIDATE_ICACHE(4)|PIPE0_RESET(0x10)|HALT(0x1e)
+static uint64 MES_CNTL_HALTSET  = 0x40010010
+static uint64 MES_ACTIVE_MASK   = 0x0C000000  // PIPE0_ACTIVE|PIPE1_ACTIVE (bits 26,27)
+static uint64 MES_PIPE0_RESET   = 0x00010000  // bit 16
+static uint64 MES_PIPE1_RESET   = 0x00020000  // bit 17
+
+// ---- header field readers (blob = decompressed firmware base) ----
+fn _mes_u32(uint64 blob, uint64 off) -> uint64 {
+    uint32 v = 0; unsafe { *((blob + off) as uint32) -> v }
+    uint64 vv = v
+    return vv
+}
+fn mes_hdr_ucode_size(uint64 blob) -> uint64 { return _mes_u32(blob, MESH_UCODE_SIZE) }
+fn mes_hdr_ucode_off(uint64 blob)  -> uint64 { return _mes_u32(blob, MESH_UCODE_OFF) }
+fn mes_hdr_data_size(uint64 blob)  -> uint64 { return _mes_u32(blob, MESH_DATA_SIZE) }
+fn mes_hdr_data_off(uint64 blob)   -> uint64 { return _mes_u32(blob, MESH_DATA_OFF) }
+fn mes_hdr_uc_start_lo(uint64 blob)-> uint64 { return _mes_u32(blob, MESH_UC_START_LO) }
+fn mes_hdr_uc_start_hi(uint64 blob)-> uint64 { return _mes_u32(blob, MESH_UC_START_HI) }
+fn mes_dram_bo_size() -> uint64 { return MES_DRAM_SIZE }
+
+// ---- GRBM select helpers (me3/pipe0) ----
+fn _mes_sel_p0(uint64 dev) {
+    uint32 s = MES_GRBM_SEL_P0
+    gpu_reg_w32(dev, GPU_IP_GC1, regGRBM_GFX_CNTL, s)
+    uint32 _rb = gpu_reg_r32(dev, GPU_IP_GC1, regGRBM_GFX_CNTL)
+}
+fn _mes_desel(uint64 dev) {
+    // Park GRBM on the BACKED MEC pipe0 (me=3/p0 = 0xC), never me=0. Writing 0
+    // here would leave GRBM selected to the GFX ME, which has no CP_HQD_*
+    // decode — so any later CP_HQD_* read (in this or a following program)
+    // would be a PCIe UR and flood the box (no DPC/AER on this board).
+    uint32 s = MES_GRBM_SEL_P0
+    gpu_reg_w32(dev, GPU_IP_GC1, regGRBM_GFX_CNTL, s)
+}
+fn _mes_spin(uint64 n) { uint64 i = 0; while i < n { i = i + 1 } }
+
+// enable(false): drive pipe0 MES into halt+reset+icache-invalidate (== 0x40010010
+// from a clean CNTL). Load starts from this state.
+fn mes_enable_false_pipe0(uint64 dev) {
+    uint32 cur = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MES_CNTL)
+    uint64 v = cur
+    v = v & 0xF3FFFFFF          // clear PIPE0/1_ACTIVE (bits 26,27)
+    v = v | MES_CNTL_HALTSET    // set INVALIDATE_ICACHE|PIPE0_RESET|HALT
+    uint32 vw = v
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_CNTL, vw)
+}
+
+// load_microcode(pipe0): program IC/MD base + bounds + prime the ICACHE.
+// ic_gpu / md_gpu = raw GPU byte VAs of the staged BOs (NO shift).
+fn mes_load_microcode_pipe0(uint64 dev, uint64 ic_gpu, uint64 md_gpu,
+                            uint64 uc_start_lo, uint64 uc_start_hi) {
+    uint64 uc_start = (uc_start_hi << 32) | uc_start_lo
+    uint64 pc = uc_start >> 2
+    uint32 pc_lo = pc & 0xFFFFFFFF
+    uint32 pc_hi = (pc >> 32) & 0xFFFFFFFF
+    uint32 ic_lo = ic_gpu & 0xFFFFFFFF
+    uint32 ic_hi = (ic_gpu >> 32) & 0xFFFFFFFF
+    uint32 md_lo = md_gpu & 0xFFFFFFFF
+    uint32 md_hi = (md_gpu >> 32) & 0xFFFFFFFF
+
+    _mes_sel_p0(dev)
+    uint32 zero = 0
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_IC_BASE_CNTL, zero)
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_PRGRM_CNTR_START, pc_lo)
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_PRGRM_CNTR_START_HI, pc_hi)
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_IC_BASE_LO, ic_lo)
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_IC_BASE_HI, ic_hi)
+    uint32 mib = MES_MIBOUND
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_MIBOUND_LO, mib)
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_MDBASE_LO, md_lo)
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_MDBASE_HI, md_hi)
+    uint32 mdb = MES_MDBOUND
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_MDBOUND_LO, mdb)
+    // prime: invalidate (clear PRIME bit4, set INVALIDATE bit0) then prime (set bit4)
+    uint32 op0 = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MES_IC_OP_CNTL)
+    uint64 inv = op0
+    inv = inv & 0xFFFFFFEF     // clear bit4
+    inv = inv | 0x00000001     // set bit0
+    uint32 invw = inv
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_IC_OP_CNTL, invw)
+    uint32 op1 = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MES_IC_OP_CNTL)
+    uint64 prm = op1
+    prm = prm | 0x00000010     // set bit4 PRIME_ICACHE
+    uint32 prmw = prm
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_IC_OP_CNTL, prmw)
+    _mes_desel(dev)
+}
+
+// enable(true) pipe0: RESET (rmw) → re-write PRGRM_CNTR under select → ACTIVE
+// (full overwrite 0x04000000) → mandatory ~udelay(500).
+fn mes_enable_true_pipe0(uint64 dev, uint64 uc_start_lo, uint64 uc_start_hi) {
+    uint64 uc_start = (uc_start_hi << 32) | uc_start_lo
+    uint64 pc = uc_start >> 2
+    uint32 pc_lo = pc & 0xFFFFFFFF
+    uint32 pc_hi = (pc >> 32) & 0xFFFFFFFF
+
+    // RESET step: PIPE0_RESET=1, PIPE1_RESET=0 (read-modify-write)
+    uint32 cur = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MES_CNTL)
+    uint64 rv = cur
+    rv = rv | MES_PIPE0_RESET
+    rv = rv & 0xFFFDFFFF        // clear PIPE1_RESET (bit 17)
+    uint32 rvw = rv
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_CNTL, rvw)
+
+    _mes_sel_p0(dev)
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_PRGRM_CNTR_START, pc_lo)
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_PRGRM_CNTR_START_HI, pc_hi)
+    _mes_desel(dev)
+
+    // ACTIVE step: FULL overwrite (clears RESET+HALT in one shot)
+    uint32 act = MES_CNTL_ACTIVE
+    gpu_reg_w32(dev, GPU_IP_GC1, regCP_MES_CNTL, act)
+    _mes_spin(600000)          // ~udelay(500) — MANDATORY before reading version
+}
+
+// Success: the running scheduler writes its version into GP3_LO (≈0x52, nonzero).
+fn mes_read_sched_version(uint64 dev) -> uint64 {
+    _mes_sel_p0(dev)
+    uint32 v = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MES_GP3_LO)
+    _mes_desel(dev)
+    uint64 vv = v
+    return vv
+}
+
+// Independent liveness: real MES PC advancing between two samples.
+fn mes_read_pc(uint64 dev) -> uint64 {
+    _mes_sel_p0(dev)
+    uint32 v = gpu_reg_r32(dev, GPU_IP_GC1, regCP_MES_INSTR_PNTR)
+    _mes_desel(dev)
+    uint64 vv = v
+    return vv
+}

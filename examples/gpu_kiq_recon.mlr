@@ -1,0 +1,86 @@
+// gpu_kiq_recon.mlr — READ-ONLY: scan compute HQD slots on the warm-handoff'd
+// card for ACTIVE queues (KIQ + MES-mapped), dumping each queue's ring base +
+// doorbell index. grbm_select writes GRBM_GFX_CNTL (indexing reg; safe since
+// amdgpu is unbound). This recovers the layout needed to map our own queue.
+import "../std/sys.mlr"
+import "../std/gpu_portable.mlr"
+import "../std/gpu_navi32.mlr"
+import "../std/gpu_hqd_safe.mlr"
+@dynamic extern fn puts(uint64 s) -> uint32
+@dynamic extern fn exit(uint64 code)
+static uint64 O_RDWR=2
+static uint64 PROT_READ=1
+static uint64 PROT_WRITE=2
+static uint64 MAP_SHARED=1
+static uint64 BAR5_PHYS=0xdfb00000
+static uint64 regCP_HQD_ACTIVE=0x1fab          // GC0
+static uint64 regCP_HQD_PQ_BASE=0x1fb1
+static uint64 regCP_HQD_PQ_BASE_HI=0x1fb2
+static uint64 regCP_HQD_PQ_WPTR_POLL=0x1fb6
+static uint64 regCP_HQD_PQ_DOORBELL_CONTROL=0x1fb8
+static uint64 C2PMSG_MSG=0x0282
+static uint64 C2PMSG_ARG=0x0292
+static uint64 C2PMSG_RESP=0x029a
+fn map_phys(uint64 phys,uint64 size)->uint64{
+    uint64 path=alloc(16);uint64 src="/dev/mem";uint64 i=0
+    while i<8{uint8 c=0;unsafe{*((src+i) as uint8)->c}unsafe{*((path+i) as uint8)=c}i=i+1}
+    unsafe{*((path+8) as uint8)=0}
+    uint64 fd=sys_open(path,O_RDWR,0);dealloc(path)
+    if fd>0xFFFFFFFFFFFFFF00{return 0}
+    uint64 v=sys_mmap(0,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,phys)
+    if v>0xFFFFFFFFFFFFF000{return 0}
+    return v
+}
+fn _hex(uint64 lab,uint64 ll,uint64 v){
+    uint64 b=alloc(96);uint64 i=0
+    while i<ll{uint8 c=0;unsafe{*((lab+i) as uint8)->c}unsafe{*((b+i) as uint8)=c}i=i+1}
+    unsafe{*((b+ll) as uint8)=61}unsafe{*((b+ll+1) as uint8)=48}unsafe{*((b+ll+2) as uint8)=120}
+    uint64 j=0
+    while j<8{uint64 sh=(7-j)*4;uint64 nyb=(v>>sh)&0xF;uint8 ch=nyb+48;if nyb>=10{ch=nyb+87}unsafe{*((b+ll+3+j) as uint8)=ch}j=j+1}
+    unsafe{*((b+ll+11) as uint8)=0}puts(b);dealloc(b)
+}
+fn main(){
+    puts("KIQ/HQD recon (read-only, warm-handoff'd)")
+    uint64 bar=map_phys(BAR5_PHYS,0x100000)
+    if bar==0{puts("FAIL bar5");exit(1)}
+    // keep GC awake
+    uint64 sp=0; while sp<2000000{if gpu_reg_r32(bar,NAVI32_MP1,C2PMSG_RESP)!=0{sp=2000000}else{sp=sp+1}}
+    gpu_reg_w32(bar,NAVI32_MP1,C2PMSG_RESP,0)
+    gpu_reg_w32(bar,NAVI32_MP1,C2PMSG_ARG,0)
+    gpu_reg_w32(bar,NAVI32_MP1,C2PMSG_MSG,0x29)
+    uint64 s2=0; while s2<2000000{if gpu_reg_r32(bar,NAVI32_MP1,C2PMSG_RESP)!=0{s2=2000000}else{s2=s2+1}}
+    // Sweep ONLY the backed MEC (ME=3). Reading CP_HQD_* on any other
+    // micro-engine is an unbacked-context UR that reboots the box; every select
+    // is refused by grbm_select_hqd_safe unless the slot actually answers.
+    uint64 me=GFX11_MEC_ME
+    _hex("  scanning MEC ME",16,me)
+    puts("  pipe0-3 queue0-7 for active HQDs (UR-guarded):")
+    uint64 nact=0
+    uint64 pipe=0
+    while pipe<4{
+        uint64 q=0
+        while q<8{
+            if grbm_select_hqd_safe(bar,me,pipe,q)==0{
+                uint64 act=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_ACTIVE)
+                if (act & 1)==1{
+                    nact=nact+1
+                    uint64 pqb=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_PQ_BASE)
+                    uint64 pqbh=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_PQ_BASE_HI)
+                    uint64 dc=gpu_reg_r32(bar,NAVI32_GC0,regCP_HQD_PQ_DOORBELL_CONTROL)
+                    uint64 mpq=(me<<8)|(pipe<<4)|q
+                    _hex("  ACTIVE me.pipe.q",17,mpq)
+                    _hex("    ring_base(<<8)",17,pqb)
+                    _hex("    ring_base_hi ",17,pqbh)
+                    _hex("    doorbell_ctrl",17,dc)
+                    _hex("    doorbell_idx ",17,(dc>>2)&0x1fffffff)
+                }
+            }
+            q=q+1
+        }
+        pipe=pipe+1
+    }
+    grbm_select_hqd_safe(bar,me,0,0)
+    _hex("  active HQDs found",18,nact)
+    puts("done (read-only)")
+    exit(0)
+}

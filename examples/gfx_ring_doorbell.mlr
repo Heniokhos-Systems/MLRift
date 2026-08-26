@@ -161,7 +161,14 @@ fn _dec(uint64 lab, uint64 ll, uint64 v) {
 }
 
 fn _select_hqd(uint64 dev, uint64 me, uint64 pipe, uint64 q, uint64 vmid) {
-    uint64 sel = (pipe << 0) | (me << 2) | (vmid << 4) | (q << 8)
+    // UR GUARD: only ME=3 (MEC) backs CP_HQD_* on gfx11; selecting any other
+    // micro-engine and reading a CP_HQD_* register is a PCIe UR that the Data
+    // Fabric escalates into a whole-platform sync flood (no DPC/AER here).
+    // Coerce a non-MEC me to 3 (warn) so any following read lands on a backed
+    // slot — and so GRBM is never parked at me=0.
+    uint64 sel_me = me
+    if sel_me != 3 { puts("WARN _select_hqd: non-MEC ME coerced to 3 (CP_HQD_* on me!=3 would UR)"); sel_me = 3 }
+    uint64 sel = (pipe << 0) | (sel_me << 2) | (vmid << 4) | (q << 8)
     uint32 sel32 = sel
     gpu_reg_w32(dev, GPU_IP_GC1, regGRBM_GFX_CNTL, sel32)
     uint32 _rb = gpu_reg_r32(dev, GPU_IP_GC1, regGRBM_GFX_CNTL)
@@ -339,8 +346,8 @@ fn main() {
     uint64 pntr1 = pntr1_w
     _hex32("MEC_RS64_INSTR_PNTR_pipe1", 25, pntr1)
 
-    // Reset GRBM selector to default.
-    _select_hqd(dev, 0, 0, 0, 0)
+    // Reset GRBM selector to a BACKED default (me=3/p0), never me=0.
+    _select_hqd(dev, 3, 0, 0, 0)
 
     uint64 halt_bit = (cntl_rb >> 30) & 0x1
     if halt_bit == 0 {
