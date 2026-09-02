@@ -16024,6 +16024,62 @@ fn amdgpu_subtree_has_ptrload_kind(uint32 node, uint64 k3) -> uint64 {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Deferred recogniser diagnostics.
+//
+// amdgpu_lower_kernel_to_table probes ~40 structural recognisers in a
+// fixed order and keeps the first that matches; EVERY earlier probe
+// rejects, and that is normal dispatch, not an error. The prologue
+// checks below used to write(2, ...) straight out of the probe, so a
+// perfectly good build printed one line per rejected candidate
+// (16 for examples/llm/gemv_f32.mlr, 2 for gemm_f32.mlr) — and a
+// genuine rejection was indistinguishable from that noise.
+//
+// A probe now records what it wanted in a bitmask instead of printing.
+// amdgpu_lower_kernel_to_table flushes the collected set once, and only
+// when every recogniser has failed and the kernel is being rejected —
+// so a real failure reports what ALL the candidates wanted rather than
+// only the first one's complaint.
+static uint64 AMDGPU_DIAG_GID256   = 1   // block_idx_x() * 256 + tid_local_x()
+static uint64 AMDGPU_DIAG_BLOCKIDX = 2   // block_idx_x()
+static uint64 AMDGPU_DIAG_TIDX     = 4   // tid_x()
+static uint64 AMDGPU_DIAG_TIDLOCAL = 8   // tid_local_x()
+
+static uint64 amdgpu_diag_want = 0
+
+fn amdgpu_diag_note_prologue(uint64 bit) -> uint64 {
+    amdgpu_diag_want = amdgpu_diag_want | bit
+    return 0
+}
+
+fn amdgpu_diag_reset() -> uint64 {
+    amdgpu_diag_want = 0
+    return 0
+}
+
+// Print the collected prologue expectations. Called only from the
+// total-failure path, so anything it prints is a real diagnostic.
+fn amdgpu_diag_flush(uint64 kname_ptr, uint64 nl) -> uint64 {
+    if amdgpu_diag_want == 0 { return 0 }
+    write(2, "mlrc: amdgpu-native: no lowerer matched kernel `", 48)
+    write(2, kname_ptr, nl)
+    write(2, "`\nmlrc: amdgpu-native:   candidate lowerers rejected it at the index prologue; they accept only:\n", 97)
+    if (amdgpu_diag_want & AMDGPU_DIAG_GID256) != 0 {
+        write(2, "mlrc: amdgpu-native:     block_idx_x() * 256 + tid_local_x()\n", 61)
+    }
+    if (amdgpu_diag_want & AMDGPU_DIAG_BLOCKIDX) != 0 {
+        write(2, "mlrc: amdgpu-native:     block_idx_x()\n", 39)
+    }
+    if (amdgpu_diag_want & AMDGPU_DIAG_TIDX) != 0 {
+        write(2, "mlrc: amdgpu-native:     tid_x()\n", 33)
+    }
+    if (amdgpu_diag_want & AMDGPU_DIAG_TIDLOCAL) != 0 {
+        write(2, "mlrc: amdgpu-native:     tid_local_x()\n", 39)
+    }
+    amdgpu_diag_want = 0
+    return 0
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // amdgpu_check_bare_call_shape — validate a 3b/3c row-index prologue.
 //
 // Same defect as the 3a family (see amdgpu_check_gid_shape): these lowerers
@@ -16106,7 +16162,7 @@ fn amdgpu_lower_pointwise_3a(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }  // 10 = VarDecl (gid)
     if amdgpu_check_gid_shape(stmt0, 256) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x() * 256 + tid_local_x()`\n", 97)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_GID256)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -16333,7 +16389,7 @@ fn amdgpu_lower_pointwise_2in_3a(uint64 fn_node, uint64 source,
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 || ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_gid_shape(stmt0, 256) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x() * 256 + tid_local_x()`\n", 97)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_GID256)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -16525,7 +16581,7 @@ fn amdgpu_lower_silu_mul_3a(uint64 fn_node, uint64 source,
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 || ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_gid_shape(stmt0, 256) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x() * 256 + tid_local_x()`\n", 97)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_GID256)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -16716,7 +16772,7 @@ fn amdgpu_lower_silu_f32_3a(uint64 fn_node, uint64 source,
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 || ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_gid_shape(stmt0, 256) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x() * 256 + tid_local_x()`\n", 97)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_GID256)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -16878,7 +16934,7 @@ fn amdgpu_lower_bf16_to_f32_3a(uint64 fn_node, uint64 source,
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 || ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_gid_shape(stmt0, 256) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x() * 256 + tid_local_x()`\n", 97)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_GID256)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -17015,7 +17071,7 @@ fn amdgpu_lower_rmsnorm_f32_3b(uint64 fn_node, uint64 source,
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 || ast_kind(stmt0) != 10 { return 1 }   // VarDecl row
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -17120,7 +17176,7 @@ fn amdgpu_lower_rmsnorm_f32_N1024_3b(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -17190,7 +17246,7 @@ fn amdgpu_lower_rmsnorm_f32_N5120_3b(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -17261,7 +17317,7 @@ fn amdgpu_lower_qknorm_f32_3b(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -17337,7 +17393,7 @@ fn amdgpu_lower_qknorm_rope_qk_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -17412,7 +17468,7 @@ fn amdgpu_lower_softmax_f32_N128_3b(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -17500,7 +17556,7 @@ fn amdgpu_lower_softmax_f32_3b(uint64 fn_node, uint64 source,
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 || ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -17583,7 +17639,7 @@ fn amdgpu_lower_layernorm_f32_N128_3b(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -17673,7 +17729,7 @@ fn amdgpu_lower_layernorm_f32_3b(uint64 fn_node, uint64 source,
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 || ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -17775,7 +17831,7 @@ fn amdgpu_lower_rope_f32_3c(uint64 fn_node, uint64 source,
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 || ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -17910,7 +17966,7 @@ fn amdgpu_lower_softmax_causal_f32_N128_3b(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -17997,7 +18053,7 @@ fn amdgpu_lower_softmax_causal_f32_3b(uint64 fn_node, uint64 source,
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 || ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -18089,7 +18145,7 @@ fn amdgpu_lower_rope_qwen3_f32_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -18178,7 +18234,7 @@ fn amdgpu_lower_gemv_f32_3c(uint64 fn_node, uint64 source,
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 || ast_kind(stmt0) != 10 { return 1 }   // VarDecl row
     if amdgpu_check_bare_call_shape(stmt0, "tid_x", 5) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `tid_x()`\n", 69)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_TIDX)
         return 1
     }
     uint32 stmt1 = ast_next(stmt0)
@@ -18319,7 +18375,7 @@ fn amdgpu_lower_gemv_coop_f32_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -18424,7 +18480,7 @@ fn amdgpu_lower_attn_decode_f32_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -18523,7 +18579,7 @@ fn amdgpu_lower_attn_decode_f32_batched_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -18623,7 +18679,7 @@ fn amdgpu_lower_attn_decode_f32_speck4_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -18722,7 +18778,7 @@ fn amdgpu_lower_attn_decode_f32_14b_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -18795,7 +18851,7 @@ fn amdgpu_lower_extract_q_qwen3_f32_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -18871,7 +18927,7 @@ fn amdgpu_lower_insert_k_qwen3_f32_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -18942,7 +18998,7 @@ fn amdgpu_lower_extract_k_qwen3_f32_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19011,7 +19067,7 @@ fn amdgpu_lower_extract_k_qwen3_f32_speck4_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19080,7 +19136,7 @@ fn amdgpu_lower_insert_k_qwen3_f32_speck4_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19154,7 +19210,7 @@ fn amdgpu_lower_qkv_split_f32_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19242,7 +19298,7 @@ fn amdgpu_lower_qkv_split_f32_batched_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19314,7 +19370,7 @@ fn amdgpu_lower_qkv_split_f32_speck4_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19390,7 +19446,7 @@ fn amdgpu_lower_qkv_split_f32_14b_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19461,7 +19517,7 @@ fn amdgpu_lower_qkv_split_f32_batched_14b_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19538,7 +19594,7 @@ fn amdgpu_lower_gemv_coop_q4_0_f32_batched_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19643,7 +19699,7 @@ fn amdgpu_lower_gemv_coop_f32_batched_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19745,7 +19801,7 @@ fn amdgpu_lower_gemv_coop_bf16_f32_batched_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -19834,7 +19890,7 @@ fn amdgpu_lower_gemv_coop_bf16_f32_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -20027,7 +20083,7 @@ fn amdgpu_lower_gemm_f32_accum_3c(uint64 fn_node, uint64 source,
     if gstmt1 == 0 { return 1 }
     if ast_kind(gstmt1) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(gstmt1, "tid_x", 5) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `tid_x()`\n", 69)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_TIDX)
         return 5
     }
 
@@ -20192,7 +20248,7 @@ fn amdgpu_lower_gemm_f32_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "tid_x", 5) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `tid_x()`\n", 69)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_TIDX)
         return 1
     }
     // Recursive search for any While in the body subtree.
@@ -20361,7 +20417,7 @@ fn amdgpu_lower_gemm_f32_lds_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "tid_local_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `tid_local_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_TIDLOCAL)
         return 1
     }
 
@@ -20535,7 +20591,7 @@ fn amdgpu_lower_gemm_f16f32_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "tid_local_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `tid_local_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_TIDLOCAL)
         return 1
     }
 
@@ -20716,7 +20772,7 @@ fn amdgpu_lower_gemm_f16f32_wmma_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "tid_local_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `tid_local_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_TIDLOCAL)
         return 1
     }
 
@@ -20943,7 +20999,7 @@ fn amdgpu_lower_silu_mul_f32_batched_3c(uint64 fn_node, uint64 source,
     if stmt0 == 0 { return 1 }
     if ast_kind(stmt0) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(stmt0, "block_idx_x", 11) != 0 {
-        write(2, "mlrc: amdgpu-native: kernel index prologue must be exactly `block_idx_x()`\n", 75)
+        amdgpu_diag_note_prologue(AMDGPU_DIAG_BLOCKIDX)
         return 1
     }
 
@@ -22580,7 +22636,24 @@ fn emit_amdgpu_adamw_fused_blob(uint64 out_path) -> uint64 {
 //     @kernel fn name(uint64 out, uint32 value) {
 //         unsafe { *(out as uint32) = value }
 //     }
+// Public entry: probe the recognisers with diagnostics deferred, and
+// report the collected expectations only if nothing matched (rc 1).
+// rc 5 means a name-matched lowerer claimed the kernel and printed its
+// own pointed diagnostic — the probe expectations are noise there.
 fn amdgpu_lower_kernel_to_table(uint64 fn_node, uint64 source) -> uint64 {
+    amdgpu_diag_reset()
+    uint64 rc = amdgpu_lower_kernel_to_table_probe(fn_node, source)
+    if rc == 1 {
+        uint32 dname_tok = ast_data1(fn_node)
+        uint64 dns = tok_text_start(dname_tok)
+        uint64 dnl = tok_text_len(dname_tok)
+        amdgpu_diag_flush(source + dns, dnl)
+    }
+    amdgpu_diag_reset()
+    return rc
+}
+
+fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
     // Kernel name.
     uint32 name_tok = ast_data1(fn_node)
     uint64 ns = tok_text_start(name_tok)
