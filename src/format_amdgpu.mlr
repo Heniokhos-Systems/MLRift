@@ -13836,9 +13836,11 @@ fn emit_amdgpu_from_module(uint64 mod_node, uint64 source, uint64 out_path) -> u
                 // 0 = success, 1 = unsupported (hard error),
                 // 2 = skip-this-kernel (soft, drop it from the .co
                 //     and resolve from a fallback module at launch).
-                // 1 = nothing matched. 5 = a lowerer's dedicated marker claimed
-                // this kernel and then found the body malformed. Both fatal,
-                // both already printed a pointed diagnostic.
+                // 1 = nothing matched — amdgpu_lower_kernel_to_table has
+                // already printed the deferred report. 5 = a lowerer's
+                // dedicated marker claimed this kernel and then found the
+                // body malformed; that lowerer prints its own pointed
+                // diagnostic inline. Both fatal, both already reported.
                 if lrc == 1 { return 1 }
                 if lrc == 5 { return 1 }
             }
@@ -16046,36 +16048,82 @@ static uint64 AMDGPU_DIAG_TIDLOCAL = 8   // tid_local_x()
 
 static uint64 amdgpu_diag_want = 0
 
+// The last-tried lowerer's own complaint, deferred so it prints UNDER the
+// "no lowerer matched" header instead of above it.
+static uint64 amdgpu_diag_reason_ptr     = 0
+static uint64 amdgpu_diag_reason_len     = 0
+static uint64 amdgpu_diag_reason_num     = 0
+static uint64 amdgpu_diag_reason_has_num = 0
+
 fn amdgpu_diag_note_prologue(uint64 bit) -> uint64 {
     amdgpu_diag_want = amdgpu_diag_want | bit
     return 0
 }
 
-fn amdgpu_diag_reset() -> uint64 {
-    amdgpu_diag_want = 0
+fn amdgpu_diag_note_reason(uint64 ptr, uint64 len) -> uint64 {
+    amdgpu_diag_reason_ptr     = ptr
+    amdgpu_diag_reason_len     = len
+    amdgpu_diag_reason_has_num = 0
     return 0
 }
 
-// Print the collected prologue expectations. Called only from the
-// total-failure path, so anything it prints is a real diagnostic.
+fn amdgpu_diag_note_reason_num(uint64 ptr, uint64 len, uint64 n) -> uint64 {
+    amdgpu_diag_reason_ptr     = ptr
+    amdgpu_diag_reason_len     = len
+    amdgpu_diag_reason_num     = n
+    amdgpu_diag_reason_has_num = 1
+    return 0
+}
+
+fn amdgpu_diag_reset() -> uint64 {
+    amdgpu_diag_want           = 0
+    amdgpu_diag_reason_ptr     = 0
+    amdgpu_diag_reason_len     = 0
+    amdgpu_diag_reason_num     = 0
+    amdgpu_diag_reason_has_num = 0
+    return 0
+}
+
+// Report a kernel that no lowerer accepted. Called only from the
+// total-failure path (rc 1), so everything it prints is a real
+// diagnostic. Note what the mask does and does NOT know: a bit is set
+// when some candidate stopped AT the index prologue. Candidates that
+// accepted the prologue and rejected the body set nothing, so the list
+// is "where these candidates stopped first", never "the requirements".
+// Claiming otherwise would tell the user to break a correct prologue —
+// examples/llm/vzscale_f32.mlr has a valid gid256 prologue and still
+// collects block_idx_x()/tid_x() bits from candidates it never fit.
 fn amdgpu_diag_flush(uint64 kname_ptr, uint64 nl) -> uint64 {
-    if amdgpu_diag_want == 0 { return 0 }
     write(2, "mlrc: amdgpu-native: no lowerer matched kernel `", 48)
     write(2, kname_ptr, nl)
-    write(2, "`\nmlrc: amdgpu-native:   candidate lowerers rejected it at the index prologue; they accept only:\n", 97)
-    if (amdgpu_diag_want & AMDGPU_DIAG_GID256) != 0 {
-        write(2, "mlrc: amdgpu-native:     block_idx_x() * 256 + tid_local_x()\n", 61)
+    write(2, "`\n", 2)
+    if amdgpu_diag_reason_len != 0 {
+        write(2, "mlrc: amdgpu-native:   last candidate stopped here: ", 52)
+        write(2, amdgpu_diag_reason_ptr, amdgpu_diag_reason_len)
+        if amdgpu_diag_reason_has_num != 0 {
+            uint8[24] rbuf
+            uint64 rlen = fmt_uint(rbuf, amdgpu_diag_reason_num)
+            write(2, rbuf, rlen)
+        }
+        write(2, "\n", 1)
     }
-    if (amdgpu_diag_want & AMDGPU_DIAG_BLOCKIDX) != 0 {
-        write(2, "mlrc: amdgpu-native:     block_idx_x()\n", 39)
+    if amdgpu_diag_want != 0 {
+        write(2, "mlrc: amdgpu-native:   candidates that stopped at the index prologue wanted one of:\n", 84)
+        if (amdgpu_diag_want & AMDGPU_DIAG_GID256) != 0 {
+            write(2, "mlrc: amdgpu-native:     block_idx_x() * 256 + tid_local_x()\n", 61)
+        }
+        if (amdgpu_diag_want & AMDGPU_DIAG_BLOCKIDX) != 0 {
+            write(2, "mlrc: amdgpu-native:     block_idx_x()\n", 39)
+        }
+        if (amdgpu_diag_want & AMDGPU_DIAG_TIDX) != 0 {
+            write(2, "mlrc: amdgpu-native:     tid_x()\n", 33)
+        }
+        if (amdgpu_diag_want & AMDGPU_DIAG_TIDLOCAL) != 0 {
+            write(2, "mlrc: amdgpu-native:     tid_local_x()\n", 39)
+        }
+        write(2, "mlrc: amdgpu-native:   that is only where those candidates stopped first, not a\nmlrc: amdgpu-native:   specification: other candidates accepted the prologue and\nmlrc: amdgpu-native:   rejected the body, so a prologue from this list need not suffice.\n", 250)
     }
-    if (amdgpu_diag_want & AMDGPU_DIAG_TIDX) != 0 {
-        write(2, "mlrc: amdgpu-native:     tid_x()\n", 33)
-    }
-    if (amdgpu_diag_want & AMDGPU_DIAG_TIDLOCAL) != 0 {
-        write(2, "mlrc: amdgpu-native:     tid_local_x()\n", 39)
-    }
-    amdgpu_diag_want = 0
+    amdgpu_diag_reset()
     return 0
 }
 
@@ -20083,7 +20131,12 @@ fn amdgpu_lower_gemm_f32_accum_3c(uint64 fn_node, uint64 source,
     if gstmt1 == 0 { return 1 }
     if ast_kind(gstmt1) != 10 { return 1 }
     if amdgpu_check_bare_call_shape(gstmt1, "tid_x", 5) != 0 {
-        amdgpu_diag_note_prologue(AMDGPU_DIAG_TIDX)
+        // NOT a probe rejection: gemm_accum_marker() above already claimed
+        // this kernel, so nothing after us can lower it. Print here and now —
+        // the deferred path never runs for rc 5.
+        write(2, "mlrc: amdgpu-native: kernel `", 29)
+        write(2, kname_ptr, nl)
+        write(2, "` matched gemm_accum_marker(), so no other lowerer can claim it, but its index prologue must be exactly `tid_x()`\n", 114)
         return 5
     }
 
@@ -22637,9 +22690,14 @@ fn emit_amdgpu_adamw_fused_blob(uint64 out_path) -> uint64 {
 //         unsafe { *(out as uint32) = value }
 //     }
 // Public entry: probe the recognisers with diagnostics deferred, and
-// report the collected expectations only if nothing matched (rc 1).
-// rc 5 means a name-matched lowerer claimed the kernel and printed its
-// own pointed diagnostic — the probe expectations are noise there.
+// report on rc 1 (nothing matched) — header, the last lowerer's own
+// complaint, then the prologue shapes some candidate wanted.
+// rc 5 is NOT reported here: it means a name-matched lowerer claimed the
+// kernel, so it is the only one that could have lowered it and it prints
+// its own complete diagnostic at the point of rejection. Verified: the
+// single `return 5` in this file (amdgpu_lower_gemm_f32_accum_3c) does
+// exactly that. If another rc-5 site is ever added it MUST print too, or
+// the kernel fails with an empty stderr.
 fn amdgpu_lower_kernel_to_table(uint64 fn_node, uint64 source) -> uint64 {
     amdgpu_diag_reset()
     uint64 rc = amdgpu_lower_kernel_to_table_probe(fn_node, source)
@@ -23041,11 +23099,7 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
         wp = np
     }
     if n_params != 1 && n_params != 2 && n_params != 3 && n_params != 4 && n_params != 5 {
-        write(2, "mlrc: amdgpu-native lowering supports 1-5 params (got ", 54)
-        uint8[24] cbuf
-        uint64 clen = fmt_uint(cbuf, n_params)
-        write(2, cbuf, clen)
-        write(2, ")\n", 2)
+        amdgpu_diag_note_reason_num("lowering supports 1-5 params, got ", 34, n_params)
         return 1
     }
 
@@ -23054,12 +23108,12 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
     // single If stmt guarding a tid-aware block (M1g guarded shape).
     uint32 body = ast_data3(fn_node)
     if body == 0 {
-        write(2, "mlrc: amdgpu-native: kernel has empty body\n", 43)
+        amdgpu_diag_note_reason("kernel has empty body", 21)
         return 1
     }
     uint32 stmt0 = ast_child(body)
     if stmt0 == 0 {
-        write(2, "mlrc: amdgpu-native: kernel body has no statements\n", 51)
+        amdgpu_diag_note_reason("kernel body has no statements", 29)
         return 1
     }
 
@@ -23079,11 +23133,11 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
     if s0_kind == 13 {
         uint32 after_if = ast_next(stmt0)
         if after_if != 0 {
-            write(2, "mlrc: amdgpu-native: guarded shape: expect exactly one If stmt\n", 63)
+            amdgpu_diag_note_reason("guarded shape: expect exactly one If stmt", 41)
             return 1
         }
         if n_params != 2 && n_params != 3 && n_params != 4 && n_params != 5 {
-            write(2, "mlrc: amdgpu-native: guarded shape expects 2-5 params\n", 54)
+            amdgpu_diag_note_reason("guarded shape expects 2-5 params", 32)
             return 1
         }
         // If AST layout (kind 13, per ir.kr): child=cond expr,
@@ -23092,14 +23146,14 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
         uint32 cond_node = ast_child(stmt0)
         uint64 wcond = cond_node
         if ast_kind(wcond) != 38 {
-            write(2, "mlrc: amdgpu-native: guarded shape: if cond must be a comparison\n", 65)
+            amdgpu_diag_note_reason("guarded shape: if cond must be a comparison", 43)
             return 1
         }
         uint32 cond_op_tok = ast_data1(wcond)
         uint64 cond_op_kind = tok_kind_at_raw(cond_op_tok)
         if cond_op_kind != 37 {
             // 37 = `<` per ir.kr BinOp LT mapping.
-            write(2, "mlrc: amdgpu-native: guarded shape: if cond must use `<`\n", 57)
+            amdgpu_diag_note_reason("guarded shape: if cond must use `<`", 35)
             return 1
         }
         uint32 cond_lhs = ast_child(wcond)
@@ -23113,22 +23167,22 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
         // BinOp here.
         if n_params != 4 && n_params != 5 {
             if ast_kind(wclhs) != 35 {
-                write(2, "mlrc: amdgpu-native: guarded shape: cond lhs must be a Call\n", 60)
+                amdgpu_diag_note_reason("guarded shape: cond lhs must be a Call", 38)
                 return 1
             }
             uint32 lhs_callee = ast_data1(wclhs)
             if tok_matches(lhs_callee, "tid_x", 5) == 0 {
-                write(2, "mlrc: amdgpu-native: guarded shape: cond lhs must be tid_x()\n", 61)
+                amdgpu_diag_note_reason("guarded shape: cond lhs must be tid_x()", 39)
                 return 1
             }
         }
         if ast_kind(wcrhs) != 32 {
-            write(2, "mlrc: amdgpu-native: guarded shape: cond rhs must be an Ident\n", 62)
+            amdgpu_diag_note_reason("guarded shape: cond rhs must be an Ident", 40)
             return 1
         }
         uint32 rhs_ident = ast_data1(wcrhs)
         if tok_text_eq(rhs_ident, param1_tok) == 0 {
-            write(2, "mlrc: amdgpu-native: guarded shape: cond rhs must name the 2nd param\n", 69)
+            amdgpu_diag_note_reason("guarded shape: cond rhs must name the 2nd param", 47)
             return 1
         }
         // The then-block content is *assumed* to match the tid body
@@ -23169,38 +23223,38 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
         // (we don't verify the arithmetic yet — that's next cut).
         uint32 third = ast_next(stmt1)
         if third != 0 {
-            write(2, "mlrc: amdgpu-native: kernel body has more than 2 stmts\n", 55)
+            amdgpu_diag_note_reason("kernel body has more than 2 stmts", 33)
             return 1
         }
         uint64 ws0 = stmt0
         uint64 ws1 = stmt1
         if ast_kind(ws0) != 10 {
-            write(2, "mlrc: amdgpu-native: tid shape: first stmt must be VarDecl\n", 59)
+            amdgpu_diag_note_reason("tid shape: first stmt must be VarDecl", 37)
             return 1
         }
         if ast_kind(ws1) != 42 {
-            write(2, "mlrc: amdgpu-native: tid shape: second stmt must be PtrStore\n", 61)
+            amdgpu_diag_note_reason("tid shape: second stmt must be PtrStore", 39)
             return 1
         }
         uint32 ws1_ts = ast_data1(ws1)
         uint64 ws1_tsz = ws1_ts
         if ws1_tsz != 4 {
-            write(2, "mlrc: amdgpu-native: tid shape: only u32 store supported\n", 57)
+            amdgpu_diag_note_reason("tid shape: only u32 store supported", 35)
             return 1
         }
         uint32 ws1_val = ast_data2(ws1)
         uint64 wval1 = ws1_val
         if ast_kind(wval1) != 35 {
-            write(2, "mlrc: amdgpu-native: tid shape: store value must be a Call\n", 59)
+            amdgpu_diag_note_reason("tid shape: store value must be a Call", 37)
             return 1
         }
         uint32 callee = ast_data1(wval1)
         if tok_matches(callee, "tid_x", 5) == 0 {
-            write(2, "mlrc: amdgpu-native: tid shape: only tid_x() calls supported\n", 61)
+            amdgpu_diag_note_reason("tid shape: only tid_x() calls supported", 39)
             return 1
         }
         if n_params != 1 {
-            write(2, "mlrc: amdgpu-native: tid shape expects exactly 1 param\n", 55)
+            amdgpu_diag_note_reason("tid shape expects exactly 1 param", 33)
             return 1
         }
         is_tid_shape = 1
@@ -23211,7 +23265,7 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
         wstmt = stmt0
         skind = ast_kind(wstmt)
         if skind != 42 {
-            write(2, "mlrc: amdgpu-native: first stmt must be PtrStore\n", 49)
+            amdgpu_diag_note_reason("first stmt must be PtrStore", 27)
             return 1
         }
     }
@@ -23221,7 +23275,7 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
         uint32 ts = ast_data1(wstmt)
         uint64 type_size = ts
         if type_size != 4 {
-            write(2, "mlrc: amdgpu-native: only u32 stores supported\n", 47)
+            amdgpu_diag_note_reason("only u32 stores supported", 25)
             return 1
         }
         uint32 val_node = ast_data2(wstmt)
@@ -23235,21 +23289,21 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
             uint32 lit_tok = ast_data1(wvn)
             lit32 = parse_int_token(lit_tok) & 0xFFFFFFFF
             if n_params != 1 {
-                write(2, "mlrc: amdgpu-native: 1-arg sentinel shape expects exactly 1 param\n", 66)
+                amdgpu_diag_note_reason("1-arg sentinel shape expects exactly 1 param", 44)
                 return 1
             }
         } else if vkind == 32 {
             uint32 ident_tok = ast_data1(wvn)
             if n_params != 2 {
-                write(2, "mlrc: amdgpu-native: 2-arg forwarder shape expects exactly 2 params\n", 68)
+                amdgpu_diag_note_reason("2-arg forwarder shape expects exactly 2 params", 46)
                 return 1
             }
             if tok_text_eq(ident_tok, param1_tok) == 0 {
-                write(2, "mlrc: amdgpu-native: store value must reference the 2nd kernel param\n", 69)
+                amdgpu_diag_note_reason("store value must reference the 2nd kernel param", 47)
                 return 1
             }
         } else {
-            write(2, "mlrc: amdgpu-native: store value must be an IntLit or a param Ident\n", 68)
+            amdgpu_diag_note_reason("store value must be an IntLit or a param Ident", 46)
             return 1
         }
     }
