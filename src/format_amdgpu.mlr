@@ -16086,26 +16086,48 @@ fn amdgpu_diag_reset() -> uint64 {
 
 // Report a kernel that no lowerer accepted. Called only from the
 // total-failure path (rc 1), so everything it prints is a real
-// diagnostic. Note what the mask does and does NOT know: a bit is set
-// when some candidate stopped AT the index prologue. Candidates that
-// accepted the prologue and rejected the body set nothing, so the list
-// is "where these candidates stopped first", never "the requirements".
-// Claiming otherwise would tell the user to break a correct prologue —
-// examples/llm/vzscale_f32.mlr has a valid gid256 prologue and still
-// collects block_idx_x()/tid_x() bits from candidates it never fit.
+// diagnostic.
+//
+// Be precise about what the two recorded things ARE — both are narrower
+// than they look, and overstating either sends the reader the wrong way.
+//
+//  - amdgpu_diag_want: a bit is set when some candidate stopped AT the
+//    index prologue. A candidate that ACCEPTED the prologue and rejected
+//    the body sets nothing, so the list is "where these candidates
+//    stopped first", never "the requirements". Claiming otherwise would
+//    tell the user to break a correct prologue: examples/llm/vzscale_f32.mlr
+//    has a valid gid256 prologue and still collects block_idx_x()/tid_x()
+//    bits from candidates it was never going to fit.
+//
+//  - amdgpu_diag_reason: ALWAYS the legacy M1d/M1e/M1f/M1g sentinel-tid
+//    fallback's complaint. The ~40 structural recognisers never `return 1`
+//    — they return non-zero only through this same fallback at the end of
+//    the chain — so the only `return 1` sites in the probe are that
+//    fallback's 24. Labelling it "the last candidate" was true but read as
+//    prescriptive: an LLM-shaped kernel would be told "tid shape: second
+//    stmt must be PtrStore", a 2-statement sentinel shape it was never
+//    aiming at. It is named for what it is instead.
+//
+// GAP (deliberately not closed on this branch — diagnostics-only, and
+// recording it properly is a larger change): a kernel rejected by one of
+// the ~40 structural recognisers IN ITS BODY contributes nothing to this
+// report. The mask captures prologue rejections, the reason captures the
+// fallback's, and body rejections from the real recognisers are recorded
+// nowhere. Closing it means giving each recogniser a way to say where it
+// stopped, then picking the most informative rather than the last.
 fn amdgpu_diag_flush(uint64 kname_ptr, uint64 nl) -> uint64 {
     write(2, "mlrc: amdgpu-native: no lowerer matched kernel `", 48)
     write(2, kname_ptr, nl)
     write(2, "`\n", 2)
     if amdgpu_diag_reason_len != 0 {
-        write(2, "mlrc: amdgpu-native:   last candidate stopped here: ", 52)
+        write(2, "mlrc: amdgpu-native:   the generic sentinel/tid fallback rejected it: ", 70)
         write(2, amdgpu_diag_reason_ptr, amdgpu_diag_reason_len)
         if amdgpu_diag_reason_has_num != 0 {
             uint8[24] rbuf
             uint64 rlen = fmt_uint(rbuf, amdgpu_diag_reason_num)
             write(2, rbuf, rlen)
         }
-        write(2, "\n", 1)
+        write(2, "\nmlrc: amdgpu-native:   (that fallback is the last thing tried, not a shape to aim for.)\n", 89)
     }
     if amdgpu_diag_want != 0 {
         write(2, "mlrc: amdgpu-native:   candidates that stopped at the index prologue wanted one of:\n", 84)
