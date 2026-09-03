@@ -102,6 +102,454 @@ fn kfd_die(uint64 msg, uint64 code) {
     exit(1)
 }
 
+// ---------------------------------------------------------------------
+// KFD topology-driven device selection
+// ---------------------------------------------------------------------
+//
+// /dev/dri/renderD<N> minors are handed out in PCI probe order, so the
+// mapping from minor -> physical GPU is NOT stable: it flips when a card is
+// rebound (vfio-pci <-> amdgpu), when the iGPU is enabled/disabled in UEFI,
+// or when a second card is fitted. A hardcoded renderD path is therefore a
+// latent wrong-device bug, and it bit this box: after an amdgpu rebind the
+// dGPU and the Raphael iGPU swapped minors, so the shim opened the iGPU's
+// render node while asking for the dGPU's aperture, and every launcher died
+// far downstream in dev_alloc_aql_ring with mmap EINVAL.
+//
+// The fix is to read /sys/class/kfd/kfd/topology and rank the GPU nodes,
+// then derive BOTH the render node path and the aperture gpu_id from the one
+// winning node, so they cannot disagree.
+//
+// Ranking key is simd_count, not VRAM. On this box the iGPU advertises
+// 15475 MiB of shared system RAM against the dGPU's 16368 MiB — a 6% gap
+// that inverts on any machine with more system RAM, silently selecting the
+// iGPU. simd_count (120 vs 4) is the honest discriminator; VRAM size is only
+// used to break a tie between nodes of equal width.
+//
+// MLRIFT_KFD_GPU_ID=<decimal> forces a specific node by gpu_id (multi-GPU
+// boxes, A/B debugging). If that gpu_id is not present, init dies — there is
+// deliberately no silent fallback, because a silent fallback onto the wrong
+// device is exactly the failure mode being fixed here.
+
+// Two distinct outcomes, deliberately NOT the same value: ABSENT means the
+// path genuinely does not exist (ENOENT/ENOTDIR — the end of the node list),
+// IO_ERROR means it exists but could not be read (EACCES, EIO, a short-read
+// failure). Conflating them is how a scan silently truncates and hands back
+// whatever it had already seen. _kfd_parse_dec refuses to return any value in
+// the sentinel range, so a parsed number can never be mistaken for either.
+static uint64 KFD_SYS_NOT_FOUND = 0xFFFFFFFFFFFFFFFF
+static uint64 KFD_SYS_IO_ERROR  = 0xFFFFFFFFFFFFFFFE
+static uint64 KFD_SYS_SENTINEL_MIN = 0xFFFFFFFFFFFFF000
+static uint64 KFD_SYSFS_OPEN_FLAGS = 0x80000       // O_RDONLY | O_CLOEXEC
+
+// errno captured at the point _kfd_read_small_file gave up, so the diagnostic
+// can report it without an intervening alloc/syscall clobbering _sys_last_errno.
+static uint64 _kfd_sysfs_errno = 0
+
+// Winning node, filled in by _kfd_select_device().
+static uint64 _kfd_sel_node   = 0xFFFFFFFFFFFFFFFF
+static uint64 _kfd_sel_gpu_id = 0
+static uint64 _kfd_sel_minor  = 0
+static uint64 _kfd_sel_simd   = 0
+static uint64 _kfd_sel_vram   = 0
+static uint64 _kfd_sel_gfx    = 0
+static uint64 _kfd_nodes_seen = 0
+
+// Write a uint64 in decimal to stderr (the _kfd_eprint_u32 above truncates,
+// which is wrong for VRAM byte counts).
+fn _kfd_eprint_u64(uint64 v) {
+    uint64 buf = alloc(24)
+    uint64 n = 0
+    uint64 tmp = v
+    if tmp == 0 { store8(buf, 48); n = 1 }
+    while tmp > 0 { n = n + 1; tmp = tmp / 10 }
+    uint64 i = n; tmp = v
+    while i > 0 {
+        i = i - 1
+        store8(buf + i, (tmp - (tmp / 10) * 10) + 48)
+        tmp = tmp / 10
+    }
+    write(2, buf, n)
+    dealloc(buf)
+}
+
+// Print a u64 field, rendering the not-found sentinel as "n/a".
+fn _kfd_eprint_opt(uint64 v) {
+    if v == KFD_SYS_NOT_FOUND { _kfd_eprint_str("n/a") }
+    else { _kfd_eprint_u64(v) }
+}
+
+// Append a NUL-terminated string to dst at byte offset off; returns the new
+// offset. Caller NUL-terminates.
+fn _kfd_sb_str(uint64 dst, uint64 off, uint64 src) -> uint64 {
+    uint64 i = 0
+    while 1 == 1 {
+        uint64 c = 0
+        unsafe { *((src + i) as uint8) -> c }
+        if c == 0 { break }
+        store8(dst + off + i, c)
+        i = i + 1
+    }
+    return off + i
+}
+
+// Append a decimal u64 to dst at byte offset off; returns the new offset.
+fn _kfd_sb_u64(uint64 dst, uint64 off, uint64 v) -> uint64 {
+    if v == 0 { store8(dst + off, 48); return off + 1 }
+    uint64 nd = 0
+    uint64 tmp = v
+    while tmp > 0 { nd = nd + 1; tmp = tmp / 10 }
+    uint64 i = nd
+    tmp = v
+    while i > 0 {
+        i = i - 1
+        store8(dst + off + i, (tmp - (tmp / 10) * 10) + 48)
+        tmp = tmp / 10
+    }
+    return off + nd
+}
+
+// Parse a leading decimal number out of `s`, looking at no more than maxlen
+// bytes. Returns KFD_SYS_NOT_FOUND for anything malformed: a non-digit
+// ("12abc"), no digits at all, no terminator inside maxlen, a value that does
+// not fit in a u64, or a value inside the sentinel range (so a parsed number
+// can never be confused with KFD_SYS_NOT_FOUND / KFD_SYS_IO_ERROR).
+//
+// `allow_space` picks the terminator set:
+//   1 — NUL, newline or space. For sysfs, whose files end in "\n".
+//   0 — NUL only. For the MLRIFT_KFD_GPU_ID override, where the WHOLE string
+//       must be a clean integer: "17812 junk" must be rejected outright, not
+//       quietly accepted as 17812.
+// A leading space is rejected under both (32 < 48 falls into the digit check)
+// and an empty string is rejected by the digit count.
+fn _kfd_parse_dec(uint64 s, uint64 maxlen, uint64 allow_space) -> uint64 {
+    if s == 0 { return KFD_SYS_NOT_FOUND }
+    uint64 v = 0
+    uint64 nd = 0
+    uint64 i = 0
+    uint64 term = 0
+    while i < maxlen {
+        uint64 c = 0
+        unsafe { *((s + i) as uint8) -> c }
+        if c == 0  { term = 1; break }
+        if allow_space != 0 {
+            if c == 10 { term = 1; break }
+            if c == 32 { term = 1; break }
+        }
+        if c < 48 { return KFD_SYS_NOT_FOUND }
+        if c > 57 { return KFD_SYS_NOT_FOUND }
+        // Reject on overflow instead of wrapping. 1844674407370955161 is
+        // floor(2^64-1 / 10): anything above it overflows on the multiply,
+        // and the add is checked separately against the u64 ceiling.
+        if v > 1844674407370955161 { return KFD_SYS_NOT_FOUND }
+        v = v * 10
+        uint64 dv = c - 48
+        if v > 0xFFFFFFFFFFFFFFFF - dv { return KFD_SYS_NOT_FOUND }
+        v = v + dv
+        nd = nd + 1
+        i = i + 1
+    }
+    if term == 0 { return KFD_SYS_NOT_FOUND }
+    if nd == 0 { return KFD_SYS_NOT_FOUND }
+    if v >= KFD_SYS_SENTINEL_MIN { return KFD_SYS_NOT_FOUND }
+    return v
+}
+
+// Slurp a small file into buf (which must hold cap+1 bytes; the extra byte
+// takes a NUL terminator). sysfs files report size 0 through lseek, so
+// file_size() is useless here and file_read() is a single read(2) with no
+// fill loop — hence the explicit loop.
+//
+// Returns the byte count, KFD_SYS_NOT_FOUND if the path genuinely does not
+// exist (ENOENT/ENOTDIR), or KFD_SYS_IO_ERROR if it exists but could not be
+// read. Callers must not treat the second as end-of-list. The failing errno
+// is stashed in _kfd_sysfs_errno.
+fn _kfd_read_small_file(uint64 path, uint64 buf, uint64 cap) -> uint64 {
+    _kfd_sysfs_errno = 0
+    uint64 fd = sys_open(path, KFD_SYSFS_OPEN_FLAGS, 0)
+    if fd > 0xFFFFFFFFFFFFF000 {
+        uint64 eo = sys_errno_get()
+        _kfd_sysfs_errno = eo
+        if eo == 2  { return KFD_SYS_NOT_FOUND }   // ENOENT
+        if eo == 20 { return KFD_SYS_NOT_FOUND }   // ENOTDIR
+        return KFD_SYS_IO_ERROR
+    }
+    uint64 got = 0
+    while got < cap {
+        uint64 n = file_read(fd, buf + got, cap - got)
+        if n == 0 { break }
+        if n > 0xFFFFFFFFFFFFF000 {
+            // file_read is the raw read(2), so rax carries -errno directly.
+            _kfd_sysfs_errno = 0 - n
+            sys_close(fd)
+            return KFD_SYS_IO_ERROR
+        }
+        got = got + n
+    }
+    sys_close(fd)
+    store8(buf + got, 0)
+    return got
+}
+
+// A topology file that exists but will not read is never end-of-list — say so
+// and stop, rather than truncating the scan and quietly keeping whatever node
+// happened to be winning at the time.
+fn _kfd_die_unreadable(uint64 path) {
+    uint64 eo = _kfd_sysfs_errno
+    _kfd_eprint_str("kfd_init: KFD topology file exists but could not be read: ")
+    _kfd_eprint_str(path)
+    _kfd_eprint_str("\n  errno ")
+    _kfd_eprint_u64(eo)
+    _kfd_eprint_str(" (")
+    _kfd_eprint_str(kfd_errno_name(eo))
+    _kfd_eprint_str(") — not ENOENT, so this is a read failure, not the end of\n")
+    _kfd_eprint_str("  the node list. Refusing to guess which GPU you meant.\n")
+    kfd_die("kfd_init: unreadable KFD topology file", eo)
+}
+
+// Look up `key` in a KFD sysfs `properties` blob (lines of "key value\n",
+// decimal values). The separator must be a space so that a key is not
+// matched as the prefix of a longer one. Returns KFD_SYS_NOT_FOUND when the
+// key is absent or its value is not decimal.
+fn _kfd_prop_u64(uint64 buf, uint64 len, uint64 key) -> uint64 {
+    uint64 i = 0
+    while i < len {
+        uint64 j = i
+        uint64 k = 0
+        uint64 matched = 1
+        while 1 == 1 {
+            uint64 kc = 0
+            unsafe { *((key + k) as uint8) -> kc }
+            if kc == 0 { break }
+            if j >= len { matched = 0; break }
+            uint64 bc = 0
+            unsafe { *((buf + j) as uint8) -> bc }
+            if bc != kc { matched = 0; break }
+            j = j + 1
+            k = k + 1
+        }
+        if matched == 1 {
+            uint64 sep = 0
+            if j < len { unsafe { *((buf + j) as uint8) -> sep } }
+            if sep == 32 {
+                while j < len {
+                    uint64 c2 = 0
+                    unsafe { *((buf + j) as uint8) -> c2 }
+                    if c2 != 32 { break }
+                    j = j + 1
+                }
+                // len - j + 1, not len - j: buf[len] is the NUL that
+                // _kfd_read_small_file appended, and including it is what
+                // lets a final line with no trailing newline terminate.
+                uint64 got = _kfd_parse_dec(buf + j, len - j + 1, 1)
+                if got != KFD_SYS_NOT_FOUND { return got }
+            }
+        }
+        while i < len {
+            uint64 c4 = 0
+            unsafe { *((buf + i) as uint8) -> c4 }
+            i = i + 1
+            if c4 == 10 { break }
+        }
+    }
+    return KFD_SYS_NOT_FOUND
+}
+
+// Walk /sys/class/kfd/kfd/topology/nodes/0,1,2,... until the node directory
+// stops existing, skipping non-GPU nodes (node 0 is the CPU:
+// gfx_target_version == 0 and gpu_id == 0). Returns the index of the winning
+// node and fills the _kfd_sel_* statics, or KFD_SYS_NOT_FOUND if no node
+// qualifies. `want` is either KFD_SYS_NOT_FOUND (rank by simd_count, tie-break
+// on VRAM) or a gpu_id that must be matched exactly. `verbose` != 0 prints one
+// line per node to stderr.
+fn _kfd_scan_nodes(uint64 want, uint64 verbose) -> uint64 {
+    // The rest of std/kfd.mlr treats alloc() as infallible (see kfd_die,
+    // _kfd_alloc_tab_ensure, kernel_load_from_blob, ...) — that is the file's
+    // long-standing convention, not an oversight. Device selection runs before
+    // anything else and its failure mode is "pick the wrong GPU", so the three
+    // buffers it depends on are checked here rather than inherited.
+    uint64 pbuf = alloc(8193)
+    uint64 gbuf = alloc(65)
+    uint64 path = alloc(256)
+    if pbuf == 0 { kfd_die("kfd_init: alloc failed for topology properties buffer", 8193) }
+    if gbuf == 0 { kfd_die("kfd_init: alloc failed for topology gpu_id buffer", 65) }
+    if path == 0 { kfd_die("kfd_init: alloc failed for topology path buffer", 256) }
+
+    uint64 best       = KFD_SYS_NOT_FOUND
+    uint64 best_simd  = 0
+    uint64 best_vram  = 0
+    uint64 best_gid   = 0
+    uint64 best_minor = 0
+    uint64 best_gfx   = 0
+
+    _kfd_nodes_seen = 0
+
+    uint64 n = 0
+    while n < 256 {
+        uint64 base = _kfd_sb_str(path, 0, "/sys/class/kfd/kfd/topology/nodes/")
+        base = _kfd_sb_u64(path, base, n)
+
+        uint64 off = _kfd_sb_str(path, base, "/properties")
+        store8(path + off, 0)
+        uint64 plen = _kfd_read_small_file(path, pbuf, 8192)
+        // ABSENT ends the walk; unreadable does not — see _kfd_die_unreadable.
+        if plen == KFD_SYS_IO_ERROR { _kfd_die_unreadable(path) }
+        if plen == KFD_SYS_NOT_FOUND { break }
+        _kfd_nodes_seen = _kfd_nodes_seen + 1
+
+        uint64 simd  = _kfd_prop_u64(pbuf, plen, "simd_count")
+        uint64 gfx   = _kfd_prop_u64(pbuf, plen, "gfx_target_version")
+        uint64 minor = _kfd_prop_u64(pbuf, plen, "drm_render_minor")
+
+        off = _kfd_sb_str(path, base, "/gpu_id")
+        store8(path + off, 0)
+        uint64 gid = KFD_SYS_NOT_FOUND
+        uint64 glen = _kfd_read_small_file(path, gbuf, 64)
+        if glen == KFD_SYS_IO_ERROR { _kfd_die_unreadable(path) }
+        if glen != KFD_SYS_NOT_FOUND { gid = _kfd_parse_dec(gbuf, 64, 1) }
+
+        // VRAM is a tie-break only; a missing mem_banks entry is not fatal.
+        off = _kfd_sb_str(path, base, "/mem_banks/0/properties")
+        store8(path + off, 0)
+        uint64 vram = 0
+        uint64 mlen = _kfd_read_small_file(path, pbuf, 8192)
+        if mlen == KFD_SYS_IO_ERROR { _kfd_die_unreadable(path) }
+        if mlen != KFD_SYS_NOT_FOUND {
+            uint64 sz = _kfd_prop_u64(pbuf, mlen, "size_in_bytes")
+            if sz != KFD_SYS_NOT_FOUND { vram = sz }
+        }
+
+        // Skip anything that is not a GPU: the CPU node reports
+        // gfx_target_version 0 / gpu_id 0, and a node with no render minor
+        // cannot be opened at all.
+        uint64 is_gpu = 1
+        if gfx == KFD_SYS_NOT_FOUND   { is_gpu = 0 }
+        if gfx == 0                   { is_gpu = 0 }
+        if gid == KFD_SYS_NOT_FOUND   { is_gpu = 0 }
+        if gid == 0                   { is_gpu = 0 }
+        if minor == KFD_SYS_NOT_FOUND { is_gpu = 0 }
+        if minor == 0                 { is_gpu = 0 }
+        if simd == KFD_SYS_NOT_FOUND  { is_gpu = 0 }
+
+        uint64 take = 0
+        if is_gpu != 0 {
+            if want != KFD_SYS_NOT_FOUND {
+                if gid == want { take = 1 }
+            } else {
+                if best == KFD_SYS_NOT_FOUND { take = 1 }
+                else {
+                    if simd > best_simd { take = 1 }
+                    if simd == best_simd {
+                        if vram > best_vram { take = 1 }
+                    }
+                }
+            }
+        }
+
+        if verbose != 0 {
+            _kfd_eprint_str("kfd_init: topology node ")
+            _kfd_eprint_u64(n)
+            _kfd_eprint_str(": gpu_id=");    _kfd_eprint_opt(gid)
+            _kfd_eprint_str(" gfx=");        _kfd_eprint_opt(gfx)
+            _kfd_eprint_str(" simd_count="); _kfd_eprint_opt(simd)
+            _kfd_eprint_str(" renderD=");    _kfd_eprint_opt(minor)
+            _kfd_eprint_str(" vram=");       _kfd_eprint_u64(vram)
+            if is_gpu == 0 { _kfd_eprint_str(" [skipped: not a GPU node]") }
+            if take != 0   { _kfd_eprint_str(" [best so far]") }
+            _kfd_eprint_str("\n")
+        }
+
+        if take != 0 {
+            best = n
+            best_simd = simd
+            best_vram = vram
+            best_gid = gid
+            best_minor = minor
+            best_gfx = gfx
+        }
+
+        n = n + 1
+    }
+
+    dealloc(pbuf)
+    dealloc(gbuf)
+    dealloc(path)
+
+    _kfd_sel_node   = best
+    _kfd_sel_gpu_id = best_gid
+    _kfd_sel_minor  = best_minor
+    _kfd_sel_simd   = best_simd
+    _kfd_sel_vram   = best_vram
+    _kfd_sel_gfx    = best_gfx
+    return best
+}
+
+// Pick the GPU this process will drive. Dies loudly on every failure path —
+// never falls back to a hardcoded path or to "node 0", because opening the
+// wrong device silently is the bug this function exists to prevent.
+fn _kfd_select_device() {
+    uint64 dbg = 0
+    uint64 dbg_env = sys_getenv("MLRIFT_KFD_DEBUG")
+    if dbg_env != 0 { dbg = 1 }
+
+    uint64 want = KFD_SYS_NOT_FOUND
+    uint64 want_env = sys_getenv("MLRIFT_KFD_GPU_ID")
+    if want_env != 0 {
+        // allow_space = 0: the whole variable must be a clean integer, so
+        // MLRIFT_KFD_GPU_ID="17812 junk" is rejected rather than accepted
+        // as 17812.
+        want = _kfd_parse_dec(want_env, 64, 0)
+        if want == KFD_SYS_NOT_FOUND {
+            _kfd_eprint_str("kfd_init: MLRIFT_KFD_GPU_ID is not a decimal gpu_id: '")
+            _kfd_eprint_str(want_env)
+            _kfd_eprint_str("'\n")
+            kfd_die("kfd_init: bad MLRIFT_KFD_GPU_ID", 0)
+        }
+        if want == 0 {
+            kfd_die("kfd_init: MLRIFT_KFD_GPU_ID=0 is the CPU node, not a GPU", 0)
+        }
+    }
+
+    uint64 best = _kfd_scan_nodes(want, dbg)
+
+    if best == KFD_SYS_NOT_FOUND {
+        // Re-scan verbosely so the death message names what was actually
+        // found, not just what was missing.
+        uint64 _ignored = 0
+        if dbg == 0 { _ignored = _kfd_scan_nodes(want, 1) }
+        _kfd_eprint_str("kfd_init: device selection FAILED\n")
+        _kfd_eprint_str("  topology  = /sys/class/kfd/kfd/topology/nodes/\n")
+        _kfd_eprint_str("  nodes read= ")
+        _kfd_eprint_u64(_kfd_nodes_seen)
+        _kfd_eprint_str("\n")
+        if want != KFD_SYS_NOT_FOUND {
+            _kfd_eprint_str("  MLRIFT_KFD_GPU_ID requested gpu_id ")
+            _kfd_eprint_u64(want)
+            _kfd_eprint_str(" — no topology node reports it (see the node list above)\n")
+            kfd_die("kfd_init: MLRIFT_KFD_GPU_ID names an absent gpu_id", want)
+        }
+        if _kfd_nodes_seen == 0 {
+            _kfd_eprint_str("  could not read node 0 — is amdkfd loaded and is /sys mounted?\n")
+            kfd_die("kfd_init: KFD topology unreadable", 0)
+        }
+        _kfd_eprint_str("  no node qualified as a GPU (need gfx_target_version != 0,\n")
+        _kfd_eprint_str("  gpu_id != 0 and a drm_render_minor)\n")
+        kfd_die("kfd_init: no GPU node in KFD topology", _kfd_nodes_seen)
+    }
+
+    if dbg != 0 {
+        _kfd_eprint_str("kfd_init: selected KFD node ")
+        _kfd_eprint_u64(_kfd_sel_node)
+        _kfd_eprint_str(" gpu_id=");     _kfd_eprint_u64(_kfd_sel_gpu_id)
+        _kfd_eprint_str(" renderD");     _kfd_eprint_u64(_kfd_sel_minor)
+        _kfd_eprint_str(" simd_count="); _kfd_eprint_u64(_kfd_sel_simd)
+        _kfd_eprint_str(" gfx=");        _kfd_eprint_u64(_kfd_sel_gfx)
+        _kfd_eprint_str(" vram=");       _kfd_eprint_u64(_kfd_sel_vram)
+        if want != KFD_SYS_NOT_FOUND { _kfd_eprint_str(" (forced by MLRIFT_KFD_GPU_ID)") }
+        else { _kfd_eprint_str(" (highest simd_count)") }
+        _kfd_eprint_str("\n")
+    }
+}
+
 fn kfd_init() -> uint32 {
     if _kfd_initialized != 0 { return 0 }
 
@@ -111,10 +559,31 @@ fn kfd_init() -> uint32 {
     if fd > 0xFFFFFFF0 { kfd_die("kfd_init: open /dev/kfd failed", fd) }
     _kfd_fd = fd
 
-    uint64 path_drm = "/dev/dri/renderD128"
+    // Pick the GPU from the KFD topology (highest simd_count, or whatever
+    // MLRIFT_KFD_GPU_ID names). Dies loudly rather than guessing. Both the
+    // render node opened here and the aperture selected below come from the
+    // one winning node, so they cannot disagree.
+    _kfd_select_device()
+
+    uint64 path_drm = alloc(64)
+    if path_drm == 0 { kfd_die("kfd_init: alloc failed for DRM render path", 64) }
+    uint64 drm_off = _kfd_sb_str(path_drm, 0, "/dev/dri/renderD")
+    drm_off = _kfd_sb_u64(path_drm, drm_off, _kfd_sel_minor)
+    store8(path_drm + drm_off, 0)
     uint64 drm64 = sys_open(path_drm, KFD_OPEN_FLAGS, 0)
     uint32 drm = drm64 & 0xFFFFFFFF
-    if drm > 0xFFFFFFF0 { kfd_die("kfd_init: open /dev/dri/renderD128 failed", drm) }
+    if drm > 0xFFFFFFF0 {
+        _kfd_eprint_str("kfd_init: open ")
+        _kfd_eprint_str(path_drm)
+        _kfd_eprint_str(" failed (KFD node ")
+        _kfd_eprint_u64(_kfd_sel_node)
+        _kfd_eprint_str(", gpu_id ")
+        _kfd_eprint_u64(_kfd_sel_gpu_id)
+        _kfd_eprint_str(", simd_count ")
+        _kfd_eprint_u64(_kfd_sel_simd)
+        _kfd_eprint_str(")\n")
+        kfd_die("kfd_init: open selected DRM render node failed", drm)
+    }
     _kfd_drm_fd = drm
 
     // GET_VERSION sanity check (no minimum version assertion here — smoke
@@ -143,8 +612,38 @@ fn kfd_init() -> uint32 {
     r = raw_kfd_get_process_apertures_new(fd, apertures, nn, nn_slot)
     if r != 0 { kfd_die("kfd_init: GET_PROCESS_APERTURES_NEW failed", r) }
 
-    // Cache the FIRST GPU's apertures.
-    uint64 e = apertures
+    // Take the aperture belonging to the SAME node whose render fd we opened
+    // above. The old code hardcoded a gpu_id here and a renderD path there;
+    // when the two disagreed the failure surfaced far away, as
+    // dev_alloc_aql_ring's mmap returning EINVAL. No fallback to entry 0:
+    // an aperture from a different device is worse than not starting.
+    uint32 _want_gid = _kfd_sel_gpu_id
+    uint64 e = 0
+    uint64 _sel = 0
+    while _sel < nn {
+        uint64 _ee = apertures + _sel * KFD_APERTURE_ENTRY_SIZE
+        uint32 _gg = 0; unsafe { *((_ee + KFD_APERTURE_GPU_ID_OFFSET) as uint32) -> _gg }
+        if _gg == _want_gid { e = _ee }
+        _sel = _sel + 1
+    }
+    if e == 0 {
+        _kfd_eprint_str("kfd_init: KFD node ")
+        _kfd_eprint_u64(_kfd_sel_node)
+        _kfd_eprint_str(" (gpu_id ")
+        _kfd_eprint_u64(_kfd_sel_gpu_id)
+        _kfd_eprint_str(") has no GET_PROCESS_APERTURES_NEW entry; kernel returned ")
+        _kfd_eprint_u32(nn)
+        _kfd_eprint_str(" entries with gpu_ids:")
+        uint64 _d = 0
+        while _d < nn {
+            uint64 _de = apertures + _d * KFD_APERTURE_ENTRY_SIZE
+            uint32 _dg = 0; unsafe { *((_de + KFD_APERTURE_GPU_ID_OFFSET) as uint32) -> _dg }
+            _kfd_eprint_str(" "); _kfd_eprint_u32(_dg)
+            _d = _d + 1
+        }
+        _kfd_eprint_str("\n")
+        kfd_die("kfd_init: selected gpu_id absent from process apertures", _kfd_sel_gpu_id)
+    }
     uint64 lb = 0; unsafe { *((e + 0x00) as uint64) -> lb }; _kfd_lds_base = lb
     uint64 ll = 0; unsafe { *((e + 0x08) as uint64) -> ll }; _kfd_lds_limit = ll
     uint64 sb = 0; unsafe { *((e + 0x10) as uint64) -> sb }; _kfd_scratch_base = sb
@@ -183,9 +682,12 @@ fn kfd_init() -> uint32 {
         write(2, "  drm_fd    = ", 14); _kfd_eprint_u32(drm);       write(2, "\n", 1)
         write(2, "  gpu_id    = ", 14); _kfd_eprint_u32(gid);       write(2, "\n", 1)
         write(2, "  num_gpus  = ", 14); _kfd_eprint_u32(nn);        write(2, "\n", 1)
+        write(2, "  drm_path  = ", 14); _kfd_eprint_str(path_drm);   write(2, "\n", 1)
         if errno_val == 16 {       // EBUSY
             write(2, "  hint: another KFD client already owns this GPU's VM context.\n", 64)
-            write(2, "        check `fuser /dev/kfd` and `lsof /dev/dri/renderD128`.\n", 63)
+            _kfd_eprint_str("        check `fuser /dev/kfd` and `lsof ")
+            _kfd_eprint_str(path_drm)
+            _kfd_eprint_str("`.\n")
         } else if errno_val == 11 { // EAGAIN
             write(2, "  hint: KFD transiently busy; firmware is mid-handoff. Retry,\n", 63)
             write(2, "        or wait for the holding process to release its queues.\n", 64)
@@ -196,7 +698,9 @@ fn kfd_init() -> uint32 {
             write(2, "  hint: KFD VMID / PASID slots exhausted. Likely fragmented\n", 61)
             write(2, "        after many resets; a reboot will recover.\n", 51)
         } else if errno_val == 13 || errno_val == 1 {  // EACCES / EPERM
-            write(2, "  hint: insufficient permission on /dev/kfd or /dev/dri/renderD128.\n", 69)
+            _kfd_eprint_str("  hint: insufficient permission on /dev/kfd or ")
+            _kfd_eprint_str(path_drm)
+            _kfd_eprint_str(".\n")
         } else if errno_val == 5 || errno_val == 110 { // EIO / ETIMEDOUT
             write(2, "  hint: firmware fault or hang. Check `dmesg | grep -i amdgpu`.\n", 65)
         }
@@ -249,6 +753,11 @@ fn kfd_init() -> uint32 {
             kfd_die("kfd_init: RUNTIME_ENABLE failed", r)
         }
     }
+
+    // path_drm outlives the open() only because the ACQUIRE_VM diagnostics
+    // above print it; every one of those paths exits, so this is the single
+    // point where it is still live and no longer needed.
+    dealloc(path_drm)
 
     _kfd_initialized = 1
     return 0
