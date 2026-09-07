@@ -758,6 +758,18 @@ fn ir_emit_arm64_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         emit_a64_mov_imm(4, 0)            // x4 = NULL (overlapped)
         emit_a64_mov(2, 12)               // x2 = len
         emit_a64_mov(1, 11)               // x1 = buf
+        // CLAMP THE LENGTH. x2 carries a full 64-bit value but the callee's
+        // count parameter is a DWORD, so a request of 2^32 or more was
+        // truncated mod 2^32 -- an exact multiple of 4 GiB asked for ZERO
+        // bytes and the call "succeeded". Same fix as both x86 backends, and
+        // it must sit HERE, after the hand-counted B.HI/B branch block above
+        // has been jumped over and after x1/x2 are restored: inserting
+        // instructions between those branches and their landing pads would
+        // silently move the targets. x9/x10 are caller-saved scratch, not
+        // arguments.
+        emit_a64_mov_imm(9, 0x7FFFFFFF)
+        emit_a64_cmp(2, 9)
+        emit_a64_csel(2, 2, 9, 9)         // csel x2, x2, x9, ls  (unsigned <=)
         emit_a64_win_call_iat(2)          // WriteFile
         // AND READ THE COUNT BACK. The slot was allocated, zeroed and pointed
         // at correctly; only the load was missing, so x0 stayed WriteFile's
@@ -765,7 +777,16 @@ fn ir_emit_arm64_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         // records that this same BOOL "made the CI test read 1 instead of 8
         // on ARM64 Windows" -- the write side was left as it was. Ported from
         // KernRift.
-        emit_a64(0xB94003E0)              // ldr w0, [sp]   — bytesWritten (zero-extends)
+        // AND LOOK AT THE BOOL, which was ignored. Reading the count back is
+        // not enough on its own: a call that FAILS reports 0, and 0 is also
+        // what a clean end-of-file reports (ReadFile returns TRUE with a count
+        // of 0 there), so an I/O error was indistinguishable from EOF and
+        // every caller's error branch was unreachable. read(2)/write(2) answer
+        // -errno on failure on every other target; so does this one now.
+        emit_a64(0xB94003E9)              // ldr w9, [sp]   — the count
+        emit_a64_movn(10, 4)              // mov x10, #-5   (EIO)
+        emit_a64_cmp(0, 31)               // cmp x0, xzr    — the BOOL
+        emit_a64_csel(0, 9, 10, 1)        // csel x0, x9, x10, ne
         emit_a64_add_sp_imm(16)           // add sp, sp, #16
     }
 
@@ -797,8 +818,29 @@ fn ir_emit_arm64_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         emit_a64_mov_imm(4, 0)            // x4 = NULL (overlapped)
         emit_a64_mov(2, 12)               // x2 = len
         emit_a64_mov(1, 11)               // x1 = buf
+        // CLAMP THE LENGTH. x2 carries a full 64-bit value but the callee's
+        // count parameter is a DWORD, so a request of 2^32 or more was
+        // truncated mod 2^32 -- an exact multiple of 4 GiB asked for ZERO
+        // bytes and the call "succeeded". Same fix as both x86 backends, and
+        // it must sit HERE, after the hand-counted B.HI/B branch block above
+        // has been jumped over and after x1/x2 are restored: inserting
+        // instructions between those branches and their landing pads would
+        // silently move the targets. x9/x10 are caller-saved scratch, not
+        // arguments.
+        emit_a64_mov_imm(9, 0x7FFFFFFF)
+        emit_a64_cmp(2, 9)
+        emit_a64_csel(2, 2, 9, 9)         // csel x2, x2, x9, ls  (unsigned <=)
         emit_a64_win_call_iat(4)          // ReadFile
-        emit_a64(0xB94003E0)              // ldr w0, [sp]   — bytesRead (zero-extends)
+        // AND LOOK AT THE BOOL, which was ignored. Reading the count back is
+        // not enough on its own: a call that FAILS reports 0, and 0 is also
+        // what a clean end-of-file reports (ReadFile returns TRUE with a count
+        // of 0 there), so an I/O error was indistinguishable from EOF and
+        // every caller's error branch was unreachable. read(2)/write(2) answer
+        // -errno on failure on every other target; so does this one now.
+        emit_a64(0xB94003E9)              // ldr w9, [sp]   — the count
+        emit_a64_movn(10, 4)              // mov x10, #-5   (EIO)
+        emit_a64_cmp(0, 31)               // cmp x0, xzr    — the BOOL
+        emit_a64_csel(0, 9, 10, 1)        // csel x0, x9, x10, ne
         emit_a64_add_sp_imm(16)           // add sp, sp, #16
     }
 
@@ -854,8 +896,35 @@ fn ir_emit_arm64_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         // process segfaults deep inside compile() the moment anyone calls
         // file_size() on Windows ARM64.
         emit_a64_add_imm(11, 31, ir_a64_scratch_off)
-        // Load size from [X11]
-        emit_a64_ldr(0, 11, 0)
+        // rax's counterpart: x0 is GetFileSizeEx's BOOL, and it was IGNORED --
+        // the size was loaded back whether the call succeeded or not. The slot
+        // is pre-zeroed above, so a failure returned 0, which is a legitimate
+        // size for an empty file: file_size() on a stale handle answered
+        // "empty file", the caller alloc()'d one byte and read nothing, in
+        // silence. -EIO on failure, the same code the read and write arms use
+        // (none of the three can tell WHY the Win32 call failed, so a
+        // per-primitive errno would be a guess, and an inconsistent one).
+        emit_a64_ldr(9, 11, 0)            // x9 = size
+        emit_a64_movn(10, 4)              // x10 = -5 (EIO)
+        emit_a64_cmp(0, 31)               // cmp x0, xzr — the BOOL
+        emit_a64_csel(0, 9, 10, 1)        // csel x0, x9, x10, ne
+    }
+
+    // ANY OTHER ABSTRACT SYSCALL: -ENOSYS, not whatever is in x0.
+    //
+    // This shim implements exactly six -- 0 read, 1 write, 2 open, 3 close,
+    // 8 lseek/GetFileSizeEx, 231 exit. Every other number matched no arm,
+    // emitted NO INSTRUCTIONS AT ALL, and then moved the leftover contents of
+    // x0 to the destination: not errno-shaped, so is_errno() called it a
+    // success. Identical to the x86 twin closed one round earlier, and to the
+    // syscall_raw bug before that. A compile-time refusal would be wrong here
+    // for the same reason: a fat binary compiles one source into every slice,
+    // so a Linux-only syscall on a dead path would fail the whole build.
+    uint64 wa_known = 0
+    if abstract_nr == 0 || abstract_nr == 1 || abstract_nr == 2 { wa_known = 1 }
+    if abstract_nr == 3 || abstract_nr == 8 || abstract_nr == 231 { wa_known = 1 }
+    if wa_known == 0 {
+        emit_a64_movn(0, 37)              // mov x0, #-38 (ENOSYS)
     }
 
     // Move result to dest
@@ -2078,6 +2147,25 @@ fn ir_emit_arm64_insn(uint64 ii) {
         // both arm64 colour files (it is the linker-veneer / ADRP scratch),
         // and op 85 is not in ir_a64_op_widesafe, so writing it here cannot
         // clobber an allocated value.
+        // AND ON WINDOWS THERE IS NO svc THAT MEANS ANYTHING WE WANT: a raw
+        // supervisor call on Windows ARM64 does not reach a Linux-shaped
+        // syscall table, and whatever comes back is not errno-shaped, so
+        // is_errno() calls it a success. That is the shape of the
+        // mlr_map_file bug, and the same one the abstract-syscall shim
+        // answers -ENOSYS for one function above. -ENOSYS rather than a
+        // compile-time refusal, because a fat binary compiles one source into
+        // every slice and a Linux-only syscall_raw on a slice-dead path (the
+        // gate in std/io.mlr is exactly that) must not fail the whole build.
+        if target_os == 2 {
+            emit_a64_movn(0, 37)              // x0 = -38 (ENOSYS)
+            if dst_r != 0xFFFFFFFF && dst_r != 0 {
+                emit_a64_mov(dst_r, 0)
+            }
+            if dst_r == 0xFFFFFFFF {
+                ir_a64_emit_store_spill(0, dest_v)
+            }
+            return
+        }
         uint64 nr_r = ir_a64_resolve_src(s1_v, 9)
         if target_os == 1 {
             emit_a64_mov(16, nr_r)

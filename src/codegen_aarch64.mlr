@@ -321,6 +321,25 @@ fn emit_a64_cmp(uint64 rn, uint64 rm) {
     emit_a64(insn)
 }
 
+// MOVN Xd, #imm16 — Xd = ~imm16, i.e. the only single-instruction way to load
+// a small NEGATIVE constant. Encoding: sf=1 opc=00 100101 hw=00 imm16 Rd.
+// MOVN #4 gives -5 (EIO) and MOVN #37 gives -38 (ENOSYS), which is what the
+// Windows syscall shim needs to report a failure the way every other target
+// does.
+fn emit_a64_movn(uint64 rd, uint64 imm16) {
+    uint64 insn = 0x92800000 | (imm16 << 5) | rd
+    emit_a64(insn)
+}
+
+// CSEL Xd, Xn, Xm, cond — Xd = cond ? Xn : Xm, branchless.
+// Encoding: sf=1 op=0 S=0 11010100 Rm cond 00 Rn Rd.
+// The aarch64 counterpart of the x86 CMOV the Windows shim uses to pick
+// between a real result and an errno; there is no cmov on this architecture.
+fn emit_a64_csel(uint64 rd, uint64 rn, uint64 rm, uint64 cond) {
+    uint64 insn = 0x9A800000 | (rm << 16) | (cond << 12) | (rn << 5) | rd
+    emit_a64(insn)
+}
+
 // CSET Xd, cond (alias for CSINC Xd, XZR, XZR, invert(cond))
 fn emit_a64_cset(uint64 rd, uint64 cond) {
     uint64 inv_cond = cond ^ 1
@@ -2311,14 +2330,32 @@ fn gen_expr_a64(uint64 node) {
                 emit_a64_add_imm(3, 31, a64_var_base + temp_slot_1)
                 // x2 = len
                 emit_a64_load_x0(rd_extra)
+                // CLAMP THE LENGTH before it becomes a DWORD argument. x2's
+                // count parameter is 32-bit, so a request of 2^32 or more was
+                // truncated mod 2^32 and an exact multiple of 4 GiB asked for
+                // ZERO bytes. Same fix as the other three backends; x9 is
+                // caller-saved scratch and is not an argument here.
+                emit_a64_mov_imm(9, 0x7FFFFFFF)
+                emit_a64_cmp(0, 9)
+                emit_a64_csel(0, 0, 9, 9)          // csel x0, x0, x9, ls
                 emit_a64_mov(2, 0)
                 // x4 = NULL (lpOverlapped)
                 emit_a64_mov_imm(4, 0)
                 // x0 = handle
                 emit_a64_load_x0(temp_slot_0)
                 emit_a64_win_call_iat(4)
-                // Load bytesRead from temp_slot_1
+                // AND LOOK AT THE BOOL, which was ignored: x0 held the
+                // count whether the call succeeded or not, and a failure
+                // reports 0 -- exactly what a clean end-of-file reports -- so
+                // an I/O error was indistinguishable from EOF and every
+                // caller's error branch was unreachable. -EIO on failure, the
+                // same code the other three backends use.
+                emit_a64_mov(9, 0)                 // x9 = the BOOL
                 emit_a64_load_x0(temp_slot_1)
+                emit_a64_movn(10, 4)               // x10 = -5 (EIO)
+                emit_a64_cmp(9, 31)                // cmp x9, xzr
+                emit_a64_csel(0, 0, 10, 1)         // csel x0, x0, x10, ne
+
             } else {
                 emit_a64_mov(2, 0)
                 emit_a64_load_x0(temp_slot_1)
@@ -2365,11 +2402,29 @@ fn gen_expr_a64(uint64 node) {
                 emit_a64_add_imm(3, 31, a64_var_base + temp_slot_1)  // x3 = &bytesWritten
                 emit_a64_mov_imm(4, 0)             // x4 = NULL (lpOverlapped)
                 emit_a64_load_x0(fw_extra)
+                // CLAMP THE LENGTH before it becomes a DWORD argument. x2's
+                // count parameter is 32-bit, so a request of 2^32 or more was
+                // truncated mod 2^32 and an exact multiple of 4 GiB asked for
+                // ZERO bytes. Same fix as the other three backends; x9 is
+                // caller-saved scratch and is not an argument here.
+                emit_a64_mov_imm(9, 0x7FFFFFFF)
+                emit_a64_cmp(0, 9)
+                emit_a64_csel(0, 0, 9, 9)          // csel x0, x0, x9, ls
                 emit_a64_mov(2, 0)                 // x2 = len
                 emit_a64_load_x0(temp_slot_0)    // x0 = handle
                 emit_a64_win_call_iat(2)
-                // x0 = bytesWritten, not the BOOL
+                // AND LOOK AT THE BOOL, which was ignored: x0 held the
+                // count whether the call succeeded or not, and a failure
+                // reports 0 -- exactly what a clean end-of-file reports -- so
+                // an I/O error was indistinguishable from EOF and every
+                // caller's error branch was unreachable. -EIO on failure, the
+                // same code the other three backends use.
+                emit_a64_mov(9, 0)                 // x9 = the BOOL
                 emit_a64_load_x0(temp_slot_1)
+                emit_a64_movn(10, 4)               // x10 = -5 (EIO)
+                emit_a64_cmp(9, 31)                // cmp x9, xzr
+                emit_a64_csel(0, 0, 10, 1)         // csel x0, x0, x10, ne
+
             } else {
                 emit_a64_mov(2, 0)
                 emit_a64_load_x0(temp_slot_1)
@@ -2414,8 +2469,18 @@ fn gen_expr_a64(uint64 node) {
                 // x1 = &temp_slot_1 (pointer to output in our frame)
                 emit_a64_add_imm(1, 31, a64_var_base + temp_slot_1)
                 emit_a64_win_call_iat(8)
-                // Load size from temp_slot_1
+                // The BOOL was IGNORED and the size loaded back regardless. The
+                // slot is pre-zeroed, so a failure returned 0 -- a legitimate
+                // size for an empty file -- and file_size() on a stale handle
+                // answered "empty file" while the caller alloc()'d one byte and
+                // read nothing, in silence. -EIO on failure, matching the other
+                // three backends (none of them can tell WHY the Win32 call
+                // failed, so a per-primitive errno would be a guess).
+                emit_a64_mov(9, 0)                 // x9 = the BOOL
                 emit_a64_load_x0(temp_slot_1)
+                emit_a64_movn(10, 4)               // x10 = -5 (EIO)
+                emit_a64_cmp(9, 31)                // cmp x9, xzr
+                emit_a64_csel(0, 0, 10, 1)         // csel x0, x0, x10, ne
             } else {
                 emit_a64_mov(19, 0)
                 emit_a64_mov_imm(1, 0)
@@ -4083,6 +4148,27 @@ fn gen_expr_a64(uint64 node) {
             }
             // a0 -> x0
             emit_a64_load_x0(sc_base + 8)
+            // PE HAS NO `svc` INSTRUCTION THAT MEANS ANYTHING WE WANT. A raw
+            // syscall on Windows enters the NT kernel at whatever ordinal
+            // happens to be in the number register and returns an NTSTATUS --
+            // a small POSITIVE value, which is not errno-shaped, so
+            // is_errno() calls it a success. That is precisely the bug that
+            // made mlr_map_file hand back a garbage pointer on every PE
+            // build, and the same shape the abstract-syscall shims answer
+            // -ENOSYS for. std/io.mlr is gated now so nothing in-tree reaches
+            // this, but the NEXT syscall_raw on Windows would corrupt in
+            // silence.
+            //
+            // -ENOSYS, NOT A COMPILE-TIME REFUSAL. A fat binary compiles one
+            // source into every slice, so refusing would make any program
+            // containing a Linux-only syscall_raw unbuildable as a fat binary
+            // even when that call sits on a slice-dead path -- and the gate in
+            // std/io.mlr is exactly such a path. An errno-shaped answer lets
+            // the caller's existing is_errno() test do the work.
+            if target_os == 2 {
+                emit_a64_movn(0, 37)                   // x0 = -38 (ENOSYS)
+                return
+            }
             // svc #0
             emit_a64_svc()
             // Result is in x0
