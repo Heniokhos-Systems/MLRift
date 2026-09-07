@@ -1,0 +1,1340 @@
+// MLRift — built on KernRift — NVIDIA PTX device-module emitter
+//
+// Behind `--target=nvptx`. Walks the parsed AST and writes PTX text for every
+// `@kernel` function into a caller-supplied buffer; `emit_nvptx_sidecar()` in
+// main.mlr writes that buffer to `<output>.ptx`.
+//
+// WHY A GENERIC WALKER, NOT NAME ROUTING
+// The AMD side name-routes each noesis kernel to a bespoke hand emitter
+// (format_amdgpu.mlr:22604-22618) because it has to produce final gfx1100
+// machine code — register allocation, encodings, hazard slots. PTX is a
+// virtual ISA with `add.f32`, `div.u64`, `rem.u64` and friends natively, and
+// the driver does instruction selection, register allocation and scheduling.
+// So there is nothing to hand-schedule here and no reason to pattern-match
+// kernel names: this file walks statements and expressions.
+//
+// WHAT SLICE 0 SUPPORTS
+//   - `@kernel` functions whose parameters are all `uint64`, no return type
+//   - `uint64` and `f32` locals (with or without an initialiser)
+//   - integer arithmetic / bitwise ops / shifts on `uint64`
+//   - `+ - * /` on `f32`, and unary `-`
+//   - `unsafe { *(p as f32) -> v }` / `unsafe { *(p as f32) = v }`
+//   - `if <u64 compare> { ... }` (no `else`)
+//   - `block_idx_x()`, `tid_local_x()`, `block_dim_x()`
+//
+// EVERYTHING ELSE IS REFUSED, LOUDLY, NAMING THE CONSTRUCT. A silently
+// skipped statement would yield PTX that JITs cleanly and computes the wrong
+// thing — the worst possible failure mode, and the exact defect class
+// ("vacuous gate") this project has already paid for once.
+//
+// REGISTER MODEL
+// One PTX register per MLRift local, reassigned in place — NOT SSA. So
+// `f32 a = 0.0` followed by `unsafe { *(ap as f32) -> a }` emits
+// `mov.f32 %f1, 0f00000000;` and then `ld.global.f32 %f1, [%rd7];` into the
+// SAME %f1. Temporaries take fresh registers; a VarDecl whose initialiser
+// produced a fresh temp ADOPTS that temp as the local's register instead of
+// copying it, which is what keeps `uint64 gid = <index form>` down to the
+// single `cvt.u64.u32` the AMD-side prologue also emits.
+//
+// `.reg` counts are the per-type high-water marks, so the body has to be
+// emitted before the declarations can be printed. The body therefore goes
+// into a second buffer (ptx_body_*) and is concatenated after the `.reg`
+// block. That is the only reason two buffers exist.
+
+// ─────────────────────────────────────────────────────────────────────
+// Emitter state
+// ─────────────────────────────────────────────────────────────────────
+
+static uint64 ptx_out_buf = 0        // caller's module buffer
+static uint64 ptx_out_cap = 0
+static uint64 ptx_out_len = 0
+
+static uint64 ptx_body_buf = 0       // per-kernel body scratch
+static uint64 ptx_body_cap = 0
+static uint64 ptx_body_len = 0
+static uint64 ptx_to_body = 0        // 0 = append to module, 1 = append to body
+
+static uint64 ptx_src = 0            // source text, for token spelling
+static uint64 ptx_kernel_tok = 0     // name token of the kernel being walked
+
+// Per-kernel register high-water marks. Registers are 1-based; a class with
+// a high-water mark of N is declared as `%x<N+1>` so %xN is in range.
+static uint64 ptx_n_pred = 0
+static uint64 ptx_n_r32 = 0
+static uint64 ptx_n_r64 = 0
+static uint64 ptx_n_f32 = 0
+
+// Local/parameter table: name token index -> (class, register number).
+// class 0 = uint64 (%rd), class 1 = f32 (%f).
+static uint64 ptx_var_tok = 0
+static uint64 ptx_var_cls = 0
+static uint64 ptx_var_reg = 0
+static uint64 ptx_var_count = 0
+
+static uint64 ptx_label_seq = 0
+
+// Set by every ptx_eval_* on return: 1 when the returned register is a fresh
+// temporary that a VarDecl may adopt, 0 when it is a live named local/param
+// whose register must not be aliased.
+static uint64 ptx_last_fresh = 0
+
+// Scratch slot for reinterpreting an f32 as its IEEE-754 bit pattern.
+static uint64 ptx_bits_slot = 0
+
+// Path of the sidecar this emitter is producing, or 0. Set by
+// emit_nvptx_sidecar() BEFORE the emitter runs so a refusal can truncate a
+// sidecar left behind by an EARLIER successful build. Without that, a source
+// edited into an unsupported shape exits non-zero while the previous run's
+// valid-looking .ptx stays on disk, and the launcher happily loads it. Only
+// an already-existing file is touched — a refusal must never CREATE a .ptx,
+// which is the invariant emit_nvptx_sidecar's call position exists to keep.
+static uint64 ptx_stale_path = 0
+
+// The pinned three-directive header. Single source of truth: main.mlr's
+// rc==3 (no @kernel) path writes this same string, so the two cannot drift.
+// `.target sm_120` — never sm_120a/sm_120f, which are not forward-compatible.
+fn ptx_header_text() -> uint64 {
+    uint64 h = ".version 8.7\n.target sm_120\n.address_size 64\n"
+    return h
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Token helpers (independent of codegen's cg_source/cg_tokens, which are
+// only valid mid-codegen; the emitter runs after compile() has returned)
+// ─────────────────────────────────────────────────────────────────────
+
+fn ptx_tok_kind(uint64 tok) -> uint64 {
+    uint64 p = p_tok_buf + tok * 16
+    uint32 v = 0
+    unsafe { *(p as uint32) -> v }
+    uint64 wv = v
+    return wv
+}
+
+fn ptx_tok_start(uint64 tok) -> uint64 {
+    uint64 p = p_tok_buf + tok * 16 + 4
+    uint32 v = 0
+    unsafe { *(p as uint32) -> v }
+    uint64 wv = v
+    return wv
+}
+
+fn ptx_tok_len(uint64 tok) -> uint64 {
+    uint64 p = p_tok_buf + tok * 16 + 8
+    uint32 v = 0
+    unsafe { *(p as uint32) -> v }
+    uint64 wv = v
+    return wv
+}
+
+fn ptx_tok_byte(uint64 tok, uint64 i) -> uint64 {
+    uint64 p = ptx_src + ptx_tok_start(tok) + i
+    uint64 b = 0
+    unsafe { *(p as uint8) -> b }
+    return b
+}
+
+// Do two tokens spell the same identifier?
+fn ptx_tok_same(uint64 a, uint64 b) -> uint64 {
+    uint64 la = ptx_tok_len(a)
+    if la != ptx_tok_len(b) { return 0 }
+    uint64 i = 0
+    while i < la {
+        if ptx_tok_byte(a, i) != ptx_tok_byte(b, i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn ptx_tok_is(uint64 tok, uint64 s, uint64 n) -> uint64 {
+    if ptx_tok_len(tok) != n { return 0 }
+    uint64 i = 0
+    while i < n {
+        uint64 p = s + i
+        uint64 c = 0
+        unsafe { *(p as uint8) -> c }
+        if ptx_tok_byte(tok, i) != c { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Diagnostics
+// ─────────────────────────────────────────────────────────────────────
+
+// Truncate an already-existing sidecar so a refusal cannot leave a stale
+// module on disk. Best effort by design: if the file does not exist we must
+// NOT create one (see ptx_stale_path's comment), and if it cannot be reopened
+// there is nothing useful to say beyond the refusal already printed.
+fn ptx_drop_stale_sidecar() {
+    if ptx_stale_path == 0 { return }
+    uint64 probe = file_open(ptx_stale_path, 0)
+    if probe > 0xFFFFFFFFFFFFF000 { return }
+    file_close(probe)
+    uint64 tr = file_open(ptx_stale_path, 1)
+    if tr > 0xFFFFFFFFFFFFF000 { return }
+    file_close(tr)
+}
+
+fn ptx_write_kernel_name() {
+    if ptx_kernel_tok == 0 {
+        write(2, "<module>", 8)
+        return
+    }
+    write(2, ptx_src + ptx_tok_start(ptx_kernel_tok), ptx_tok_len(ptx_kernel_tok))
+}
+
+// The one refusal path. Prints the offending construct and the supported
+// subset, then exits non-zero. Never returns.
+fn ptx_refuse(uint64 what) {
+    uint64 m1 = "error: --target=nvptx: unsupported construct in @kernel '"
+    write(2, m1, str_len(m1))
+    ptx_write_kernel_name()
+    uint64 m2 = "': "
+    write(2, m2, str_len(m2))
+    write(2, what, str_len(what))
+    uint64 m3 = "\nerror: --target=nvptx: slice 0 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, one `if` guard, and the block_idx_x() * N + tid_local_x() index form\n"
+    write(2, m3, str_len(m3))
+    ptx_drop_stale_sidecar()
+    exit(1)
+}
+
+fn ptx_refuse_kind(uint64 what, uint64 kind) {
+    uint64 m1 = "error: --target=nvptx: unsupported construct in @kernel '"
+    write(2, m1, str_len(m1))
+    ptx_write_kernel_name()
+    uint64 m2 = "': "
+    write(2, m2, str_len(m2))
+    write(2, what, str_len(what))
+    uint64 m4 = " (AST kind "
+    write(2, m4, str_len(m4))
+    uint8[24] kbuf
+    uint64 kn = fmt_uint(kbuf, kind)
+    write(2, kbuf, kn)
+    write(2, ")", 1)
+    uint64 m3 = "\nerror: --target=nvptx: slice 0 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, one `if` guard, and the block_idx_x() * N + tid_local_x() index form\n"
+    write(2, m3, str_len(m3))
+    ptx_drop_stale_sidecar()
+    exit(1)
+}
+
+// which: 0 = the caller's module buffer, 1 = the per-kernel body scratch.
+// The two live in different files, so a single message would point at the
+// wrong constant half the time.
+fn ptx_overflow(uint64 which) {
+    uint64 m = "error: --target=nvptx: PTX module exceeds the emitter's output buffer; raise ptx_cap in emit_nvptx_sidecar() (src/main.mlr)\n"
+    if which != 0 {
+        m = "error: --target=nvptx: one kernel's PTX body exceeds the emitter's scratch buffer; raise ptx_body_cap in src/format_ptx.mlr\n"
+    }
+    write(2, m, str_len(m))
+    ptx_drop_stale_sidecar()
+    exit(1)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Text output
+// ─────────────────────────────────────────────────────────────────────
+
+fn ptx_put(uint64 ptr, uint64 n) {
+    if ptx_to_body != 0 {
+        if ptx_body_len + n > ptx_body_cap { ptx_overflow(1) }
+        memcpy(ptx_body_buf + ptx_body_len, ptr, n)
+        ptx_body_len = ptx_body_len + n
+        return
+    }
+    if ptx_out_len + n > ptx_out_cap { ptx_overflow(0) }
+    memcpy(ptx_out_buf + ptx_out_len, ptr, n)
+    ptx_out_len = ptx_out_len + n
+}
+
+fn ptx_s(uint64 s) {
+    ptx_put(s, str_len(s))
+}
+
+fn ptx_dec(uint64 v) {
+    uint8[24] dbuf
+    uint64 n = fmt_uint(dbuf, v)
+    ptx_put(dbuf, n)
+}
+
+// 8 uppercase hex digits — PTX f32 immediates MUST be hex-typed
+// (`0f3F800000`). A bare decimal in PTX is f64-typed and will not type-check
+// against an `.f32` operand.
+fn ptx_hex8(uint64 v) {
+    uint8[8] hbuf
+    uint64 i = 0
+    while i < 8 {
+        uint64 shift = 28 - i * 4
+        uint64 nib = (v >> shift) & 15
+        uint64 ch = 48 + nib
+        if nib > 9 { ch = 55 + nib }
+        uint64 dp = hbuf + i
+        uint8 c8 = ch
+        unsafe { *(dp as uint8) = c8 }
+        i = i + 1
+    }
+    ptx_put(hbuf, 8)
+}
+
+fn ptx_tok_text(uint64 tok) {
+    ptx_put(ptx_src + ptx_tok_start(tok), ptx_tok_len(tok))
+}
+
+// Emit `%rdN` / `%fN` for (class, register).
+fn ptx_reg(uint64 cls, uint64 n) {
+    if cls == 0 { ptx_s("%rd") } else { ptx_s("%f") }
+    ptx_dec(n)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Register + variable allocation
+// ─────────────────────────────────────────────────────────────────────
+
+fn ptx_new_pred() -> uint64 {
+    ptx_n_pred = ptx_n_pred + 1
+    return ptx_n_pred
+}
+
+fn ptx_new_r32() -> uint64 {
+    ptx_n_r32 = ptx_n_r32 + 1
+    return ptx_n_r32
+}
+
+fn ptx_new_r64() -> uint64 {
+    ptx_n_r64 = ptx_n_r64 + 1
+    return ptx_n_r64
+}
+
+fn ptx_new_f32() -> uint64 {
+    ptx_n_f32 = ptx_n_f32 + 1
+    return ptx_n_f32
+}
+
+fn ptx_new_reg(uint64 cls) -> uint64 {
+    if cls == 0 { return ptx_new_r64() }
+    return ptx_new_f32()
+}
+
+// 512 locals + params per kernel. Exceeding it is refused rather than
+// wrapped: a silently reused slot would alias two variables.
+fn ptx_var_tables_init() {
+    if ptx_var_tok != 0 { return }
+    ptx_var_tok = alloc(512 * 8)
+    ptx_var_cls = alloc(512 * 8)
+    ptx_var_reg = alloc(512 * 8)
+}
+
+fn ptx_var_add(uint64 name_tok, uint64 cls, uint64 reg) {
+    if ptx_var_count >= 512 {
+        ptx_refuse("more than 512 locals and parameters in one kernel")
+    }
+    uint64 p = ptx_var_tok + ptx_var_count * 8
+    unsafe { *(p as uint64) = name_tok }
+    uint64 pc = ptx_var_cls + ptx_var_count * 8
+    unsafe { *(pc as uint64) = cls }
+    uint64 pr = ptx_var_reg + ptx_var_count * 8
+    unsafe { *(pr as uint64) = reg }
+    ptx_var_count = ptx_var_count + 1
+}
+
+// Innermost-first lookup so a shadowing inner declaration wins. Returns the
+// slot index, or 0xFFFFFFFF when the name is not a kernel local/parameter.
+fn ptx_var_find(uint64 name_tok) -> uint64 {
+    uint64 i = ptx_var_count
+    while i > 0 {
+        i = i - 1
+        uint64 p = ptx_var_tok + i * 8
+        uint64 t = 0
+        unsafe { *(p as uint64) -> t }
+        if ptx_tok_same(t, name_tok) != 0 { return i }
+    }
+    return 0xFFFFFFFF
+}
+
+fn ptx_var_class_at(uint64 slot) -> uint64 {
+    uint64 p = ptx_var_cls + slot * 8
+    uint64 v = 0
+    unsafe { *(p as uint64) -> v }
+    return v
+}
+
+fn ptx_var_reg_at(uint64 slot) -> uint64 {
+    uint64 p = ptx_var_reg + slot * 8
+    uint64 v = 0
+    unsafe { *(p as uint64) -> v }
+    return v
+}
+
+fn ptx_var_set_reg(uint64 slot, uint64 reg) {
+    uint64 p = ptx_var_reg + slot * 8
+    unsafe { *(p as uint64) = reg }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Literals
+// ─────────────────────────────────────────────────────────────────────
+
+// Decimal or 0x-hex integer literal token -> value. Underscores are allowed
+// (the lexer keeps them in the token text) and skipped.
+fn ptx_int_lit_value(uint64 tok) -> uint64 {
+    uint64 n = ptx_tok_len(tok)
+    uint64 val = 0
+    if n > 2 {
+        if ptx_tok_byte(tok, 0) == 48 {
+            uint64 c1 = ptx_tok_byte(tok, 1)
+            if c1 == 120 || c1 == 88 {
+                uint64 i = 2
+                while i < n {
+                    uint64 c = ptx_tok_byte(tok, i)
+                    if c != 95 {
+                        uint64 d = 16
+                        if c >= 48 && c <= 57 { d = c - 48 }
+                        else if c >= 97 && c <= 102 { d = c - 87 }
+                        else if c >= 65 && c <= 70 { d = c - 55 }
+                        if d > 15 {
+                            ptx_refuse("malformed hexadecimal integer literal")
+                        }
+                        val = val * 16 + d
+                    }
+                    i = i + 1
+                }
+                return val
+            }
+        }
+    }
+    uint64 j = 0
+    while j < n {
+        uint64 c2 = ptx_tok_byte(tok, j)
+        if c2 != 95 {
+            if c2 < 48 || c2 > 57 {
+                ptx_refuse("integer literal that is not plain decimal or 0x-hex")
+            }
+            val = val * 10 + (c2 - 48)
+        }
+        j = j + 1
+    }
+    return val
+}
+
+// Float literal token -> IEEE-754 binary32 bit pattern.
+//
+// The decimal is parsed into an integer part and a fraction over a power of
+// ten, evaluated in the HOST's f64 and narrowed with f64_to_f32, then
+// reinterpreted through memory. Using the host FPU rather than hand-rolled
+// bit twiddling is what makes the rounding correct for the general case.
+//
+// Exponent notation is REFUSED, not approximated: codegen.mlr's own float
+// parser silently drops the exponent, and a `1e-5` that emitted 0f3F800000
+// would be exactly the "JITs cleanly, computes the wrong thing" failure this
+// file exists to prevent.
+fn ptx_f32_lit_bits(uint64 tok) -> uint64 {
+    uint64 n = ptx_tok_len(tok)
+    uint64 int_val = 0
+    uint64 frac_val = 0
+    uint64 frac_div = 1
+    uint64 frac_digits = 0
+    uint64 past_dot = 0
+    uint64 i = 0
+    while i < n {
+        uint64 c = ptx_tok_byte(tok, i)
+        if c == 101 || c == 69 {
+            ptx_refuse("float literal with an exponent (e/E)")
+        }
+        if c == 46 {
+            past_dot = 1
+        } else if c == 102 {
+            // trailing `f` suffix — the value is f32 either way here
+        } else if c == 95 {
+            // digit separator
+        } else if c >= 48 && c <= 57 {
+            if past_dot == 0 {
+                int_val = int_val * 10 + (c - 48)
+            } else {
+                // f64 carries ~15-16 significant digits, and beyond 18 the
+                // divisor would overflow u64; extra digits are noise.
+                if frac_digits < 15 {
+                    frac_val = frac_val * 10 + (c - 48)
+                    frac_div = frac_div * 10
+                    frac_digits = frac_digits + 1
+                }
+            }
+        } else {
+            ptx_refuse("malformed float literal")
+        }
+        i = i + 1
+    }
+    f64 v = int_to_f64(int_val)
+    if frac_val != 0 {
+        f64 fv = int_to_f64(frac_val)
+        f64 dv = int_to_f64(frac_div)
+        v = v + fv / dv
+    }
+    f32 f = f64_to_f32(v)
+    if ptx_bits_slot == 0 { ptx_bits_slot = alloc(8) }
+    unsafe { *(ptx_bits_slot as f32) = f }
+    uint64 bits = 0
+    unsafe { *(ptx_bits_slot as uint32) -> bits }
+    return bits
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Call recognition
+// ─────────────────────────────────────────────────────────────────────
+
+// Which device index builtin does this Call node name?
+//   1 = block_idx_x  (%ctaid.x)
+//   2 = tid_local_x  (%tid.x)
+//   3 = block_dim_x  (%ntid.x)
+//   0 = something else
+fn ptx_call_special(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk != 35 { return 0 }
+    uint32 ct = ast_data1(node)
+    uint64 tok = ct
+    if ptx_tok_is(tok, "block_idx_x", 11) != 0 { return 1 }
+    if ptx_tok_is(tok, "tid_local_x", 11) != 0 { return 2 }
+    if ptx_tok_is(tok, "block_dim_x", 11) != 0 { return 3 }
+    return 0
+}
+
+fn ptx_call_is_nullary(uint64 node) -> uint64 {
+    uint32 a = ast_child(node)
+    if a != 0 { return 0 }
+    return 1
+}
+
+// Read one 32-bit special register into a fresh %r and return its number.
+fn ptx_read_special(uint64 which) -> uint64 {
+    uint64 r = ptx_new_r32()
+    ptx_s("    mov.u32 %r")
+    ptx_dec(r)
+    ptx_s(", ")
+    if which == 1 { ptx_s("%ctaid.x") }
+    else if which == 2 { ptx_s("%tid.x") }
+    else { ptx_s("%ntid.x") }
+    ptx_s(";\n")
+    return r
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Expression type classification
+// ─────────────────────────────────────────────────────────────────────
+
+// 0 = uint64 (%rd), 1 = f32 (%f). Refuses anything it cannot classify.
+fn ptx_class_of(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk == 30 { return 0 }
+    if wk == 46 { return 1 }
+    if wk == 32 {
+        uint32 t = ast_data1(node)
+        uint64 slot = ptx_var_find(t)
+        if slot == 0xFFFFFFFF {
+            ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
+        }
+        return ptx_var_class_at(slot)
+    }
+    if wk == 33 {
+        uint32 l = ast_child(node)
+        uint64 wl = l
+        return ptx_class_of(wl)
+    }
+    if wk == 34 {
+        uint32 o = ast_child(node)
+        uint64 wo = o
+        return ptx_class_of(wo)
+    }
+    if wk == 35 {
+        if ptx_call_special(node) != 0 { return 0 }
+        ptx_refuse("call to a function other than block_idx_x/tid_local_x/block_dim_x (device-side calls are not lowered in slice 0)")
+    }
+    ptx_refuse_kind("expression", wk)
+    return 0
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Expression lowering
+// ─────────────────────────────────────────────────────────────────────
+
+fn ptx_eval(uint64 node, uint64 cls) -> uint64 {
+    if cls == 0 { return ptx_eval_u64(node) }
+    return ptx_eval_f32(node)
+}
+
+// Is this the fused index form `block_idx_x() * N + tid_local_x()`?
+fn ptx_is_index_form(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk != 33 { return 0 }
+    uint32 op = ast_data1(node)
+    uint64 wop = op
+    if ptx_tok_kind(wop) != 30 { return 0 }        // not `+`
+    uint32 l = ast_child(node)
+    uint64 wl = l
+    uint32 r = ast_data2(node)
+    uint64 wr = r
+    if wl == 0 || wr == 0 { return 0 }
+    if ptx_call_special(wr) != 2 { return 0 }      // rhs is not tid_local_x()
+    uint32 lk = ast_kind(wl)
+    uint64 wlk = lk
+    if wlk != 33 { return 0 }
+    uint32 lop = ast_data1(wl)
+    uint64 wlop = lop
+    if ptx_tok_kind(wlop) != 22 { return 0 }       // lhs is not a `*`
+    uint32 ll = ast_child(wl)
+    uint64 wll = ll
+    uint32 lr = ast_data2(wl)
+    uint64 wlr = lr
+    if wll == 0 || wlr == 0 { return 0 }
+    if ptx_call_special(wll) != 1 { return 0 }     // not block_idx_x()
+    uint32 lrk = ast_kind(wlr)
+    uint64 wlrk = lrk
+    if wlrk != 30 { return 0 }                     // multiplier is not a literal
+    return 1
+}
+
+// `block_idx_x() * N + tid_local_x()` -> the mad.lo.u32 prologue.
+//
+// For the canonical N = 256 the block-size operand is read from `%ntid.x`,
+// which is exact iff the launch uses blockDim.x == 256 — the block size the
+// launcher pins and the same assumption the AMD native emitter documents
+// ("The 'block_dim = 256' assumption is hardcoded", format_amdgpu.mlr).
+// Any OTHER multiplier is emitted as its literal instead, so no non-256
+// block size can silently disagree with the MLRift source.
+fn ptx_emit_index_form(uint64 node) -> uint64 {
+    uint32 l = ast_child(node)
+    uint64 wl = l
+    uint32 lr = ast_data2(wl)
+    uint64 wlr = lr
+    uint32 mt = ast_data1(wlr)
+    uint64 mult = ptx_int_lit_value(mt)
+
+    uint64 rc = ptx_read_special(1)                // %ctaid.x
+    uint64 rn = 0
+    if mult == 256 {
+        rn = ptx_read_special(3)                   // %ntid.x
+    } else {
+        rn = ptx_new_r32()
+        ptx_s("    mov.u32 %r")
+        ptx_dec(rn)
+        ptx_s(", ")
+        ptx_dec(mult)
+        ptx_s(";\n")
+    }
+    uint64 rt = ptx_read_special(2)                // %tid.x
+    uint64 rm = ptx_new_r32()
+    ptx_s("    mad.lo.u32 %r")
+    ptx_dec(rm)
+    ptx_s(", %r")
+    ptx_dec(rc)
+    ptx_s(", %r")
+    ptx_dec(rn)
+    ptx_s(", %r")
+    ptx_dec(rt)
+    ptx_s(";\n")
+    uint64 d = ptx_new_r64()
+    // cvt.u64.u32 zero-extends, which is what an unsigned index wants.
+    ptx_s("    cvt.u64.u32 %rd")
+    ptx_dec(d)
+    ptx_s(", %r")
+    ptx_dec(rm)
+    ptx_s(";\n")
+    ptx_last_fresh = 1
+    return d
+}
+
+// log2 of a power of two, or 64 when v is not one.
+fn ptx_log2_pow2(uint64 v) -> uint64 {
+    if v == 0 { return 64 }
+    if (v & (v - 1)) != 0 { return 64 }
+    uint64 s = 0
+    uint64 x = v
+    while x > 1 {
+        x = x >> 1
+        s = s + 1
+    }
+    return s
+}
+
+fn ptx_eval_u64(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+
+    if wk == 30 {
+        uint32 t = ast_data1(node)
+        uint64 v = ptx_int_lit_value(t)
+        uint64 d = ptx_new_r64()
+        ptx_s("    mov.u64 %rd")
+        ptx_dec(d)
+        ptx_s(", ")
+        ptx_dec(v)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return d
+    }
+
+    if wk == 32 {
+        uint32 t2 = ast_data1(node)
+        uint64 slot = ptx_var_find(t2)
+        if slot == 0xFFFFFFFF {
+            ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
+        }
+        if ptx_var_class_at(slot) != 0 {
+            ptx_refuse("f32 value used where a uint64 was required")
+        }
+        ptx_last_fresh = 0
+        return ptx_var_reg_at(slot)
+    }
+
+    if wk == 35 {
+        uint64 sp = ptx_call_special(node)
+        if sp == 0 {
+            ptx_refuse("call to a function other than block_idx_x/tid_local_x/block_dim_x (device-side calls are not lowered in slice 0)")
+        }
+        if ptx_call_is_nullary(node) == 0 {
+            ptx_refuse("block_idx_x/tid_local_x/block_dim_x called with arguments")
+        }
+        uint64 r = ptx_read_special(sp)
+        uint64 d2 = ptx_new_r64()
+        ptx_s("    cvt.u64.u32 %rd")
+        ptx_dec(d2)
+        ptx_s(", %r")
+        ptx_dec(r)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return d2
+    }
+
+    if wk == 33 {
+        if ptx_is_index_form(node) != 0 { return ptx_emit_index_form(node) }
+
+        uint32 opt = ast_data1(node)
+        uint64 wopt = opt
+        uint64 ok = ptx_tok_kind(wopt)
+        uint32 l = ast_child(node)
+        uint64 wl = l
+        uint32 r2 = ast_data2(node)
+        uint64 wr = r2
+        if wl == 0 || wr == 0 { ptx_refuse("malformed binary expression") }
+        if ptx_class_of(wr) != 0 {
+            ptx_refuse("mixed uint64 and f32 operands in one binary expression")
+        }
+
+        uint64 mn = 0
+        if ok == 30 { mn = "add.u64" }
+        else if ok == 31 { mn = "sub.u64" }
+        else if ok == 22 { mn = "mul.lo.u64" }
+        else if ok == 32 { mn = "div.u64" }
+        else if ok == 33 { mn = "rem.u64" }
+        else if ok == 23 { mn = "and.b64" }
+        else if ok == 24 { mn = "or.b64" }
+        else if ok == 25 { mn = "xor.b64" }
+        else if ok == 43 { mn = "shl.b64" }
+        else if ok == 44 { mn = "shr.u64" }
+        else { ptx_refuse("binary operator on uint64 operands") }
+
+        uint32 rk = ast_kind(wr)
+        uint64 wrk = rk
+        uint64 rhs_lit = 0
+        uint64 rhs_is_lit = 0
+        if wrk == 30 {
+            uint32 rt = ast_data1(wr)
+            rhs_lit = ptx_int_lit_value(rt)
+            rhs_is_lit = 1
+        }
+
+        // Shifts: PTX takes the shift amount as a .u32, so a %rd operand is
+        // not accepted there. A constant amount becomes an immediate; a
+        // variable one is refused rather than silently narrowed.
+        if ok == 43 || ok == 44 {
+            if rhs_is_lit == 0 {
+                ptx_refuse("variable shift amount on uint64 (slice 0 lowers constant shifts only)")
+            }
+            uint64 as1 = ptx_eval_u64(wl)
+            uint64 ds1 = ptx_new_r64()
+            ptx_s("    ")
+            ptx_s(mn)
+            ptx_s(" %rd")
+            ptx_dec(ds1)
+            ptx_s(", %rd")
+            ptx_dec(as1)
+            ptx_s(", ")
+            ptx_dec(rhs_lit)
+            ptx_s(";\n")
+            ptx_last_fresh = 1
+            return ds1
+        }
+
+        // Strength-reduce `x * 2^k` to a shift; the AMD side does the same
+        // and it is what keeps the pointer arithmetic to one instruction.
+        if ok == 22 {
+            if rhs_is_lit != 0 {
+                uint64 sh = ptx_log2_pow2(rhs_lit)
+                if sh < 64 {
+                    uint64 a1 = ptx_eval_u64(wl)
+                    uint64 d3 = ptx_new_r64()
+                    ptx_s("    shl.b64 %rd")
+                    ptx_dec(d3)
+                    ptx_s(", %rd")
+                    ptx_dec(a1)
+                    ptx_s(", ")
+                    ptx_dec(sh)
+                    ptx_s(";\n")
+                    ptx_last_fresh = 1
+                    return d3
+                }
+            }
+        }
+
+        uint64 av = ptx_eval_u64(wl)
+        uint64 bv = ptx_eval_u64(wr)
+        uint64 d4 = ptx_new_r64()
+        ptx_s("    ")
+        ptx_s(mn)
+        ptx_s(" %rd")
+        ptx_dec(d4)
+        ptx_s(", %rd")
+        ptx_dec(av)
+        ptx_s(", %rd")
+        ptx_dec(bv)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return d4
+    }
+
+    if wk == 34 {
+        ptx_refuse("unary operator on a uint64 value")
+    }
+
+    ptx_refuse_kind("expression in uint64 position", wk)
+    return 0
+}
+
+fn ptx_eval_f32(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+
+    if wk == 46 {
+        uint32 t = ast_data1(node)
+        uint64 bits = ptx_f32_lit_bits(t)
+        uint64 d = ptx_new_f32()
+        ptx_s("    mov.f32 %f")
+        ptx_dec(d)
+        ptx_s(", 0f")
+        ptx_hex8(bits)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return d
+    }
+
+    if wk == 30 {
+        ptx_refuse("integer literal used where an f32 was required (write it as a decimal, e.g. 1.0)")
+    }
+
+    if wk == 32 {
+        uint32 t2 = ast_data1(node)
+        uint64 slot = ptx_var_find(t2)
+        if slot == 0xFFFFFFFF {
+            ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
+        }
+        if ptx_var_class_at(slot) != 1 {
+            ptx_refuse("uint64 value used where an f32 was required")
+        }
+        ptx_last_fresh = 0
+        return ptx_var_reg_at(slot)
+    }
+
+    if wk == 34 {
+        uint32 opt = ast_data1(node)
+        uint64 wopt = opt
+        if ptx_tok_kind(wopt) != 31 {
+            ptx_refuse("unary operator other than negation on an f32 value")
+        }
+        uint32 o = ast_child(node)
+        uint64 wo = o
+        if wo == 0 { ptx_refuse("malformed unary expression") }
+        uint64 sv = ptx_eval_f32(wo)
+        uint64 d2 = ptx_new_f32()
+        ptx_s("    neg.f32 %f")
+        ptx_dec(d2)
+        ptx_s(", %f")
+        ptx_dec(sv)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return d2
+    }
+
+    if wk == 33 {
+        uint32 opt2 = ast_data1(node)
+        uint64 wopt2 = opt2
+        uint64 ok = ptx_tok_kind(wopt2)
+        uint32 l = ast_child(node)
+        uint64 wl = l
+        uint32 r2 = ast_data2(node)
+        uint64 wr = r2
+        if wl == 0 || wr == 0 { ptx_refuse("malformed binary expression") }
+        if ptx_class_of(wr) != 1 {
+            ptx_refuse("mixed f32 and uint64 operands in one binary expression")
+        }
+        uint64 mn = 0
+        // .rn = round-to-nearest-even, IEEE-754 default. Naming it keeps the
+        // driver from picking an approximate form for div.
+        if ok == 30 { mn = "add.f32" }
+        else if ok == 31 { mn = "sub.f32" }
+        else if ok == 22 { mn = "mul.f32" }
+        else if ok == 32 { mn = "div.rn.f32" }
+        else { ptx_refuse("binary operator on f32 operands") }
+        uint64 av = ptx_eval_f32(wl)
+        uint64 bv = ptx_eval_f32(wr)
+        uint64 d3 = ptx_new_f32()
+        ptx_s("    ")
+        ptx_s(mn)
+        ptx_s(" %f")
+        ptx_dec(d3)
+        ptx_s(", %f")
+        ptx_dec(av)
+        ptx_s(", %f")
+        ptx_dec(bv)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return d3
+    }
+
+    ptx_refuse_kind("expression in f32 position", wk)
+    return 0
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Statement lowering
+// ─────────────────────────────────────────────────────────────────────
+
+// Type token kind -> register class, refusing every type slice 0 does not
+// model. uint64/u64 = 83, f32 = 95.
+fn ptx_class_of_type_tok(uint64 type_tok) -> uint64 {
+    uint64 tk = ptx_tok_kind(type_tok)
+    if tk == 83 { return 0 }
+    if tk == 95 { return 1 }
+    uint64 m1 = "error: --target=nvptx: unsupported construct in @kernel '"
+    write(2, m1, str_len(m1))
+    ptx_write_kernel_name()
+    uint64 m2 = "': local of type `"
+    write(2, m2, str_len(m2))
+    write(2, ptx_src + ptx_tok_start(type_tok), ptx_tok_len(type_tok))
+    uint64 m3 = "` (slice 0 models uint64 and f32 only)\n"
+    write(2, m3, str_len(m3))
+    ptx_drop_stale_sidecar()
+    exit(1)
+    return 0
+}
+
+// Inverted setp mnemonic for an `if` condition: the guard branches AWAY when
+// the source condition is FALSE, so `gid < n` becomes `setp.ge`.
+fn ptx_inverted_setp(uint64 op_kind) -> uint64 {
+    if op_kind == 37 { return "setp.ge.u64" }      // <   -> >=
+    if op_kind == 38 { return "setp.gt.u64" }      // <=  -> >
+    if op_kind == 39 { return "setp.le.u64" }      // >   -> <=
+    if op_kind == 40 { return "setp.lt.u64" }      // >=  -> <
+    if op_kind == 35 { return "setp.ne.u64" }      // ==  -> !=
+    if op_kind == 36 { return "setp.eq.u64" }      // !=  -> ==
+    return 0
+}
+
+fn ptx_stmt(uint64 node) {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+
+    // Block — new scope, so inner declarations do not leak out.
+    if wk == 15 {
+        uint64 saved = ptx_var_count
+        uint32 c = ast_child(node)
+        uint64 wc = c
+        while wc != 0 {
+            ptx_stmt(wc)
+            uint32 nx = ast_next(wc)
+            wc = nx
+        }
+        ptx_var_count = saved
+        return
+    }
+
+    // VarDecl
+    if wk == 10 {
+        if ast_data3(node) != 0 {
+            ptx_refuse("local array declaration (no shared or local memory in slice 0)")
+        }
+        uint32 tt = ast_data1(node)
+        uint64 wtt = tt
+        uint64 cls = ptx_class_of_type_tok(wtt)
+        uint32 nt = ast_data2(node)
+        uint64 wnt = nt
+        uint32 init = ast_child(node)
+        uint64 wi = init
+        if wi == 0 {
+            // A bare declaration has the implicit value 0.
+            uint64 z = ptx_new_reg(cls)
+            if cls == 0 {
+                ptx_s("    mov.u64 %rd")
+                ptx_dec(z)
+                ptx_s(", 0;\n")
+            } else {
+                ptx_s("    mov.f32 %f")
+                ptx_dec(z)
+                ptx_s(", 0f00000000;\n")
+            }
+            ptx_var_add(wnt, cls, z)
+            return
+        }
+        if ptx_class_of(wi) != cls {
+            if cls == 0 {
+                ptx_refuse("f32 initialiser for a uint64 local")
+            }
+            ptx_refuse("uint64 initialiser for an f32 local")
+        }
+        uint64 sv = ptx_eval(wi, cls)
+        if ptx_last_fresh != 0 {
+            // Adopt the temporary as this local's register — no copy.
+            ptx_var_add(wnt, cls, sv)
+            return
+        }
+        uint64 d = ptx_new_reg(cls)
+        if cls == 0 { ptx_s("    mov.u64 ") } else { ptx_s("    mov.f32 ") }
+        ptx_reg(cls, d)
+        ptx_s(", ")
+        ptx_reg(cls, sv)
+        ptx_s(";\n")
+        ptx_var_add(wnt, cls, d)
+        return
+    }
+
+    // Assign to an existing local — writes into that local's register, in
+    // place, which is the whole point of the one-register-per-local model.
+    if wk == 11 {
+        if ast_data4(node) != 0 {
+            ptx_refuse("struct field assignment")
+        }
+        uint32 nt2 = ast_data1(node)
+        uint64 wnt2 = nt2
+        uint64 slot = ptx_var_find(wnt2)
+        if slot == 0xFFFFFFFF {
+            ptx_refuse("assignment to a name that is not a kernel parameter or local")
+        }
+        uint64 cls2 = ptx_var_class_at(slot)
+        uint32 rhs = ast_child(node)
+        uint64 wrhs = rhs
+        if wrhs == 0 { ptx_refuse("malformed assignment") }
+        if ptx_class_of(wrhs) != cls2 {
+            ptx_refuse("assignment between a uint64 and an f32")
+        }
+        uint64 sv2 = ptx_eval(wrhs, cls2)
+        uint64 dst = ptx_var_reg_at(slot)
+        if sv2 == dst { return }
+        if cls2 == 0 { ptx_s("    mov.u64 ") } else { ptx_s("    mov.f32 ") }
+        ptx_reg(cls2, dst)
+        ptx_s(", ")
+        ptx_reg(cls2, sv2)
+        ptx_s(";\n")
+        return
+    }
+
+    // PtrLoad: unsafe { *(addr as f32) -> dest }
+    if wk == 41 {
+        uint32 ts = ast_data1(node)
+        uint64 wts = ts
+        uint32 fk = ast_data3(node)
+        uint64 wfk = fk & 15
+        if wts != 4 || wfk != 2 {
+            ptx_refuse("unsafe pointer load of a type other than f32 (slice 0 lowers f32 global loads only)")
+        }
+        uint32 ae = ast_child(node)
+        uint64 wae = ae
+        if wae == 0 { ptx_refuse("malformed unsafe pointer load") }
+        if ptx_class_of(wae) != 0 {
+            ptx_refuse("unsafe pointer load whose address is not a uint64")
+        }
+        uint64 ar = ptx_eval_u64(wae)
+        uint32 dt = ast_data2(node)
+        uint64 wdt = dt
+        uint64 slot2 = ptx_var_find(wdt)
+        if slot2 == 0xFFFFFFFF {
+            ptx_refuse("unsafe pointer load into a name that is not a kernel local")
+        }
+        if ptx_var_class_at(slot2) != 1 {
+            ptx_refuse("unsafe f32 pointer load into a uint64 local")
+        }
+        ptx_s("    ld.global.f32 %f")
+        ptx_dec(ptx_var_reg_at(slot2))
+        ptx_s(", [%rd")
+        ptx_dec(ar)
+        ptx_s("];\n")
+        return
+    }
+
+    // PtrStore: unsafe { *(addr as f32) = value }
+    if wk == 42 {
+        uint32 ts2 = ast_data1(node)
+        uint64 wts2 = ts2
+        uint32 fk2 = ast_data3(node)
+        uint64 wfk2 = fk2 & 15
+        if wts2 != 4 || wfk2 != 2 {
+            ptx_refuse("unsafe pointer store of a type other than f32 (slice 0 lowers f32 global stores only)")
+        }
+        uint32 ae2 = ast_child(node)
+        uint64 wae2 = ae2
+        if wae2 == 0 { ptx_refuse("malformed unsafe pointer store") }
+        if ptx_class_of(wae2) != 0 {
+            ptx_refuse("unsafe pointer store whose address is not a uint64")
+        }
+        uint64 ar2 = ptx_eval_u64(wae2)
+        uint32 ve = ast_data2(node)
+        uint64 wve = ve
+        if wve == 0 { ptx_refuse("malformed unsafe pointer store") }
+        if ptx_class_of(wve) != 1 {
+            ptx_refuse("unsafe f32 pointer store of a uint64 value")
+        }
+        uint64 vr = ptx_eval_f32(wve)
+        ptx_s("    st.global.f32 [%rd")
+        ptx_dec(ar2)
+        ptx_s("], %f")
+        ptx_dec(vr)
+        ptx_s(";\n")
+        return
+    }
+
+    // If guard, without else.
+    if wk == 13 {
+        if ast_data2(node) != 0 {
+            ptx_refuse("`else` branch (slice 0 lowers a bare `if` guard only)")
+        }
+        uint32 cond = ast_child(node)
+        uint64 wcond = cond
+        if wcond == 0 { ptx_refuse("malformed if statement") }
+        uint32 ck = ast_kind(wcond)
+        uint64 wck = ck
+        if wck != 38 {
+            ptx_refuse_kind("if condition that is not a single comparison", wck)
+        }
+        uint32 cop = ast_data1(wcond)
+        uint64 wcop = cop
+        uint64 setp = ptx_inverted_setp(ptx_tok_kind(wcop))
+        if setp == 0 { ptx_refuse("comparison operator in an if condition") }
+        uint32 cl = ast_child(wcond)
+        uint64 wcl = cl
+        uint32 cr = ast_data2(wcond)
+        uint64 wcr = cr
+        if wcl == 0 || wcr == 0 { ptx_refuse("malformed if condition") }
+        // f32 compares are refused rather than inverted: inverting an
+        // ordered float compare is not a mechanical opcode swap once NaN is
+        // in play, and getting it wrong is a silent wrong answer.
+        if ptx_class_of(wcl) != 0 || ptx_class_of(wcr) != 0 {
+            ptx_refuse("f32 comparison in an if condition (slice 0 compares uint64 only)")
+        }
+        uint64 lv = ptx_eval_u64(wcl)
+        uint64 rv = ptx_eval_u64(wcr)
+        uint64 p = ptx_new_pred()
+        ptx_label_seq = ptx_label_seq + 1
+        uint64 lbl = ptx_label_seq
+        ptx_s("    ")
+        ptx_s(setp)
+        ptx_s(" %p")
+        ptx_dec(p)
+        ptx_s(", %rd")
+        ptx_dec(lv)
+        ptx_s(", %rd")
+        ptx_dec(rv)
+        ptx_s(";\n")
+        ptx_s("    @%p")
+        ptx_dec(p)
+        ptx_s(" bra $L")
+        ptx_dec(lbl)
+        ptx_s(";\n")
+        uint32 tb = ast_data1(node)
+        uint64 wtb = tb
+        if wtb != 0 { ptx_stmt(wtb) }
+        ptx_s("$L")
+        ptx_dec(lbl)
+        ptx_s(":\n")
+        return
+    }
+
+    if wk == 14 { ptx_refuse_kind("while loop", wk) }
+    if wk == 12 { ptx_refuse_kind("return statement", wk) }
+    if wk == 16 { ptx_refuse_kind("expression statement", wk) }
+    if wk == 19 { ptx_refuse_kind("match statement", wk) }
+    if wk == 43 { ptx_refuse_kind("inline asm block", wk) }
+    ptx_refuse_kind("statement", wk)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Kernel + module emission
+// ─────────────────────────────────────────────────────────────────────
+
+fn ptx_emit_reg_decl(uint64 kind_txt, uint64 pad, uint64 name, uint64 count) {
+    if count == 0 { return }
+    ptx_s("    .reg .")
+    ptx_s(kind_txt)
+    ptx_s(pad)
+    ptx_s(name)
+    ptx_s("<")
+    ptx_dec(count + 1)
+    ptx_s(">;\n")
+}
+
+fn ptx_emit_kernel(uint64 fn_node) {
+    uint32 nt = ast_data1(fn_node)
+    ptx_kernel_tok = nt
+
+    if ast_data2(fn_node) != 0 {
+        ptx_refuse("kernel with a return type (a PTX .entry returns nothing)")
+    }
+
+    ptx_n_pred = 0
+    ptx_n_r32 = 0
+    ptx_n_r64 = 0
+    ptx_n_f32 = 0
+    ptx_var_count = 0
+    ptx_label_seq = 0
+    ptx_body_len = 0
+
+    // Signature. `.visible .entry <name>` is UNMANGLED so
+    // cuModuleGetFunction(..., "<name>") resolves it.
+    ptx_to_body = 0
+    ptx_s("\n.visible .entry ")
+    ptx_tok_text(ptx_kernel_tok)
+    ptx_s("(\n")
+
+    // Parameters, and the ld.param prologue that goes at the head of the
+    // body buffer (the .reg block has to sit between the two, and its counts
+    // are not known until the body has been walked).
+    uint64 np = 0
+    uint32 p0 = ast_child(fn_node)
+    uint64 wp = p0
+    while wp != 0 {
+        uint32 pk = ast_kind(wp)
+        uint64 wpk = pk
+        if wpk != 3 { ptx_refuse_kind("kernel parameter", wpk) }
+        if ast_data4(wp) != 0 {
+            ptx_refuse("slice `[T] name` kernel parameter (pass an explicit pointer and length)")
+        }
+        uint32 ptt = ast_data1(wp)
+        uint64 wptt = ptt
+        if ptx_tok_kind(wptt) != 83 {
+            uint64 m1 = "error: --target=nvptx: unsupported construct in @kernel '"
+            write(2, m1, str_len(m1))
+            ptx_write_kernel_name()
+            uint64 m2 = "': parameter of type `"
+            write(2, m2, str_len(m2))
+            write(2, ptx_src + ptx_tok_start(wptt), ptx_tok_len(wptt))
+            uint64 m3 = "` (slice 0 takes uint64 parameters only)\n"
+            write(2, m3, str_len(m3))
+            ptx_drop_stale_sidecar()
+            exit(1)
+        }
+        if np != 0 { ptx_s(",\n") }
+        ptx_s("    .param .u64 ")
+        ptx_tok_text(ptx_kernel_tok)
+        ptx_s("_param_")
+        ptx_dec(np)
+
+        uint64 reg = ptx_new_r64()
+        uint32 pnt = ast_data2(wp)
+        uint64 wpnt = pnt
+        ptx_to_body = 1
+        ptx_s("    ld.param.u64 %rd")
+        ptx_dec(reg)
+        ptx_s(", [")
+        ptx_tok_text(ptx_kernel_tok)
+        ptx_s("_param_")
+        ptx_dec(np)
+        ptx_s("];\n")
+        ptx_to_body = 0
+        ptx_var_add(wpnt, 0, reg)
+
+        np = np + 1
+        uint32 pn = ast_next(wp)
+        wp = pn
+    }
+    ptx_s("\n)\n{\n")
+
+    // Body.
+    ptx_to_body = 1
+    if np != 0 { ptx_s("\n") }
+    uint32 body = ast_data3(fn_node)
+    uint64 wb = body
+    if wb == 0 { ptx_refuse("kernel with no body") }
+    ptx_stmt(wb)
+    ptx_s("    ret;\n")
+    ptx_to_body = 0
+
+    // .reg declarations from the high-water marks, then the body.
+    ptx_emit_reg_decl("pred", " ", "%p", ptx_n_pred)
+    ptx_emit_reg_decl("u32", "  ", "%r", ptx_n_r32)
+    ptx_emit_reg_decl("u64", "  ", "%rd", ptx_n_r64)
+    ptx_emit_reg_decl("f32", "  ", "%f", ptx_n_f32)
+    uint64 any_reg = ptx_n_pred + ptx_n_r32 + ptx_n_r64 + ptx_n_f32
+    if any_reg != 0 { ptx_s("\n") }
+    ptx_put(ptx_body_buf, ptx_body_len)
+    ptx_s("}\n")
+
+    ptx_kernel_tok = 0
+}
+
+// Emit the whole PTX module for `root` into out_buf.
+//
+// Returns the number of bytes written, or 3 when the module contains no
+// `@kernel` at all. Overloading the length return with 3 is safe because a
+// real module is always far longer than 3 bytes (the pinned header alone is
+// 45), and it mirrors emit_amdgpu_from_module's rc==3 "launcher-only source"
+// contract. On rc==3 the caller still writes the sidecar, containing the
+// pinned header only — Task 1's flag-order test compiles a KERNEL-LESS source
+// and asserts a non-empty .ptx, so "no kernel, no sidecar" would break it.
+//
+// Exits non-zero, with a diagnostic, when out_cap is too small or the module
+// contains a construct slice 0 does not lower.
+fn ptx_emit_from_module(uint64 root, uint64 source, uint64 out_buf, uint64 out_cap) -> uint64 {
+    ptx_src = source
+    ptx_out_buf = out_buf
+    ptx_out_cap = out_cap
+    ptx_out_len = 0
+    ptx_to_body = 0
+    ptx_kernel_tok = 0
+    ptx_var_tables_init()
+    if ptx_body_buf == 0 {
+        // Same size as the module buffer main.mlr hands us: a single
+        // kernel's body can be almost the whole module.
+        ptx_body_cap = 1048576
+        ptx_body_buf = alloc(ptx_body_cap)
+    }
+    ptx_body_len = 0
+
+    // Count kernels first so a kernel-less module returns 3 without having
+    // written anything into out_buf.
+    uint64 kernels = 0
+    uint32 c0 = ast_child(root)
+    uint64 wc = c0
+    while wc != 0 {
+        uint32 k = ast_kind(wc)
+        uint64 wk = k
+        if wk == 2 {
+            if ast_fn_is_kernel(wc) != 0 { kernels = kernels + 1 }
+        }
+        uint32 nx = ast_next(wc)
+        wc = nx
+    }
+    if kernels == 0 { return 3 }
+
+    ptx_s(ptx_header_text())
+    uint32 c1 = ast_child(root)
+    uint64 wc2 = c1
+    while wc2 != 0 {
+        uint32 k2 = ast_kind(wc2)
+        uint64 wk2 = k2
+        if wk2 == 2 {
+            if ast_fn_is_kernel(wc2) != 0 { ptx_emit_kernel(wc2) }
+        }
+        uint32 nx2 = ast_next(wc2)
+        wc2 = nx2
+    }
+    return ptx_out_len
+}

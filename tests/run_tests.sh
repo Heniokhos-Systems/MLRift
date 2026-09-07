@@ -8400,6 +8400,24 @@ else
 fi
 rm -f "$NVBAD" /tmp/nvptx_bad_$$ /tmp/nvptx_bad_$$.ptx
 rm -f "$NVR_SRC"
+
+# Tier 1: golden PTX over the kernel-only fixture. Detects CHANGE, not
+# correctness -- reseeded from hardware-validated output in Task 4.
+TOTAL=$((TOTAL + 1))
+rm -f /tmp/golden_chk_$$ /tmp/golden_chk_$$.ptx
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+    tests/golden/nvptx_add_f32.mlr -o /tmp/golden_chk_$$ >/dev/null 2>&1)
+if diff -u "$DIR/golden/nvptx_add_f32.ptx" /tmp/golden_chk_$$.ptx > /tmp/golden_diff_$$ 2>&1; then
+    if [ -f "$DIR/golden/nvptx_add_f32.PROVISIONAL" ]; then
+        PASS=$((PASS + 1)); echo "  nvptx_golden_ptx: PASS (golden still PROVISIONAL — not hardware-validated)"
+    else
+        PASS=$((PASS + 1)); echo "  nvptx_golden_ptx: PASS"
+    fi
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_golden_ptx — emitted PTX differs from golden"
+    head -20 /tmp/golden_diff_$$ | sed 's/^/    /'
+fi
+rm -f /tmp/golden_chk_$$ /tmp/golden_chk_$$.ptx /tmp/golden_diff_$$
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer rows above.
 #

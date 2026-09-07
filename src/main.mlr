@@ -2506,9 +2506,33 @@ fn unit_front_end_errors(uint64 path) -> uint64 {
 // runnable binary. So for every configuration that reaches here, compile()
 // returned and output_path is a host binary.
 //
-// Slice-0 Task 1 writes only the pinned three-directive header; the real
-// module emitter lands in Task 2. `.target sm_120` (never sm_120a/sm_120f)
-// per the slice's global constraints.
+// The module text itself comes from ptx_emit_from_module() in
+// src/format_ptx.mlr, walking the PRE-INLINE AST snapshot taken by
+// nvptx_snapshot_ast() below. `.target sm_120` (never sm_120a/sm_120f) per
+// the slice's global constraints.
+//
+// WHY A SNAPSHOT. inline_pass() folds every pure single-expression callee
+// into its call sites, and it descends into @kernel bodies as well as host
+// ones. `fn block_idx_x() -> uint64 { return 0 }` is exactly such a callee,
+// so by the time compile() returns, the kernel's index prologue has become
+// `0 * 256 + 0` — the emitter would either refuse a source it fully
+// supports or, worse, lower a constant. The AMD native path sidesteps this
+// by emitting its .co BEFORE inline_pass; this path cannot, because the
+// sidecar must not be written until the host binary is known to exist. So
+// compile() copies the AST arena just before inline_pass and the emitter
+// walks the copy. ast_buf is swapped for the duration and restored after.
+static uint64 nvptx_snap_buf = 0
+static uint64 nvptx_snap_root = 0
+static uint64 nvptx_snap_src = 0
+
+fn nvptx_snapshot_ast(uint64 root, uint64 source) {
+    uint64 bytes = ast_count * 32
+    nvptx_snap_buf = alloc(bytes)
+    memcpy(nvptx_snap_buf, ast_buf, bytes)
+    nvptx_snap_root = root
+    nvptx_snap_src = source
+}
+
 fn emit_nvptx_sidecar(uint64 output_path) {
     uint64 opl_nv = str_len(output_path)
     // ptx_path_buf is 1024 bytes and holds output_path + ".ptx" + NUL.
@@ -2543,15 +2567,53 @@ fn emit_nvptx_sidecar(uint64 output_path) {
     uint64 pxe = ptx_path_buf + opl_nv + 4
     uint8 px_z  = 0;   unsafe { *(pxe as uint8) = px_z }
 
-    uint64 ptx_hdr = ".version 8.7\n.target sm_120\n.address_size 64\n"
+    if nvptx_snap_buf == 0 {
+        // Unreachable: compile() takes the snapshot unconditionally when
+        // target_nvptx is set, and every path that skips compile() is
+        // refused by the pre-dispatch guards in main().
+        write(2, "mlrc: internal: no AST snapshot for the .ptx sidecar\n", 53)
+        exit(1)
+    }
+
+    // 1 MiB. The whole PTX for the slice-0 kernel is a few hundred bytes;
+    // ptx_emit_from_module exits with a diagnostic naming this constant if a
+    // module ever outgrows it, rather than truncating silently.
+    uint64 ptx_cap = 1048576
+    uint64 ptx_buf = alloc(ptx_cap)
+
+    // Let a refusal inside the emitter truncate a sidecar left by an EARLIER
+    // build instead of leaving a stale module for the launcher to load. It
+    // never creates one.
+    ptx_stale_path = ptx_path_buf
+
+    uint64 saved_ast_buf = ast_buf
+    ast_buf = nvptx_snap_buf
+    uint64 ptx_n = ptx_emit_from_module(nvptx_snap_root, nvptx_snap_src, ptx_buf, ptx_cap)
+    ast_buf = saved_ast_buf
+    ptx_stale_path = 0
+
+    // rc 3 = the module has no @kernel (a launcher-only source). The sidecar
+    // is STILL written, carrying the pinned header alone: the flag-order test
+    // compiles a kernel-less source and asserts a non-empty .ptx, and a
+    // header-only module is also what the driver JIT should be handed rather
+    // than a zero-byte file. A real module always exceeds 3 bytes (the header
+    // alone is 45), so overloading the length return with 3 is unambiguous.
+    uint64 ptx_src_ptr = ptx_buf
+    uint64 ptx_out_n = ptx_n
+    if ptx_n == 3 {
+        uint64 ptx_hdr = ptx_header_text()
+        ptx_src_ptr = ptx_hdr
+        ptx_out_n = str_len(ptx_hdr)
+    }
+
     uint64 pfd = file_open(ptx_path_buf, 1)
     if pfd > 0xFFFFFFFFFFFFF000 {
         write(2, "mlrc: cannot open .ptx sidecar for writing\n", 43)
         exit(1)
     }
-    uint64 pwr = file_write(pfd, ptx_hdr, 45)
+    uint64 pwr = file_write(pfd, ptx_src_ptr, ptx_out_n)
     file_close(pfd)
-    if pwr != 45 {
+    if pwr != ptx_out_n {
         write(2, "mlrc: short write on .ptx sidecar\n", 34)
         exit(1)
     }
@@ -2707,6 +2769,14 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             write(1, co_path_buf, opl_an + 3)
             write(1, " (native amdgpu code object)\n", 29)
         }
+    }
+
+    // Snapshot the AST for the nvptx sidecar BEFORE the inliner rewrites
+    // it. See nvptx_snapshot_ast()'s comment: inline_pass folds
+    // `block_idx_x()` into `0` inside @kernel bodies, and the sidecar is
+    // emitted after compile() returns.
+    if target_nvptx != 0 {
+        nvptx_snapshot_ast(root, source)
     }
 
     // Inliner: fold pure single-expression callees into their call
