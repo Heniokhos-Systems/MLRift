@@ -2,7 +2,8 @@
 //
 // PE32+ with .text + .idata sections for Windows x86_64 and AArch64
 // Import table provides: ExitProcess, GetStdHandle, WriteFile,
-// CreateFileA, ReadFile, CloseHandle, VirtualAlloc
+// CreateFileA, ReadFile, CloseHandle, VirtualAlloc, LoadLibraryA,
+// GetProcAddress
 
 // ---------------------------------------------------------------------------
 // PE import table (IAT) layout
@@ -31,17 +32,28 @@ static uint64 IAT_GetModuleFileNameA = 12
 static uint64 IAT_VirtualFree = 13
 static uint64 IAT_QueryPerformanceCounter = 14
 static uint64 IAT_QueryPerformanceFrequency = 15
-static uint64 IAT_ENTRY_COUNT = 16
+// Added for the Win64 foreign-call path: LoadLibraryA + GetProcAddress are
+// what turns a DLL name and a symbol name into a Microsoft-x64 function
+// pointer, which `call_ptr_win64` then calls. See src/ir.mlr, IR_WIN_LOADLIB
+// and IR_WIN_PROCADDR.
+static uint64 IAT_LoadLibraryA = 16
+static uint64 IAT_GetProcAddress = 17
+static uint64 IAT_ENTRY_COUNT = 18
 
 // Compute .idata section size
 fn pe_idata_size() -> uint64 {
     // IDT: 1 entry (20 bytes) + null terminator (20 bytes) = 40
-    // ILT: 16 entries × 8 + null (8) = 136
-    // IAT: same = 136
-    // Hint/Name table: 16 × 32 = 512  (32-byte slots accommodate the longest
+    // ILT: 18 entries x 8 + null (8) = 152
+    // IAT: same = 152
+    // Hint/Name table: 18 x 32 = 576  (32-byte slots accommodate the longest
     //   kernel32 names we import, QueryPerformanceFrequency at 25 chars)
     // DLL name: "kernel32.dll\0" = 13
-    // Total: 40 + 136 + 136 + 512 + 13 = 837, padded to 1024
+    // Total: 40 + 152 + 152 + 576 + 13 = 933, padded to 1024
+    //
+    // 1024 is the CEILING this function returns and the headers reserve. At 18
+    // entries the table is 933 bytes; entry 19 costs 8 (ILT) + 8 (IAT) + 32
+    // (hint/name) = 48, so entries 20 and beyond do not fit and this constant
+    // must grow (with the section's VirtualSize/RawSize, which read it).
     return 1024
 }
 
@@ -51,12 +63,20 @@ fn pe_idata_size() -> uint64 {
 fn emit_pe_idata(uint64 idata_rva) -> uint64 {
     uint64 base = out_len
 
-    // Layout offsets within .idata (16 IAT entries, 32-byte hint/name slots):
+    // Layout offsets within .idata (18 IAT entries, 32-byte hint/name slots).
+    // DERIVED, not guessed — recomputed from IAT_ENTRY_COUNT = 18:
+    //   idt_off     = 0
+    //   ilt_off     = idt_off  + 20 + 20            = 40    (IDT + null IDT)
+    //   iat_off     = ilt_off  + 18*8 + 8   = 40+152 = 192
+    //   hints_off   = iat_off  + 18*8 + 8  = 192+152 = 344
+    //   dllname_off = hints_off + 18*32    = 344+576 = 920
+    //   end         = dllname_off + 13              = 933  <= 1024
+    // The previous values (40/176/312/824) were the same formula at 16.
     uint64 idt_off = 0
     uint64 ilt_off = 40
-    uint64 iat_off = 176
-    uint64 hints_off = 312
-    uint64 dllname_off = 824
+    uint64 iat_off = 192
+    uint64 hints_off = 344
+    uint64 dllname_off = 920
 
     // IDT entry for kernel32.dll (20 bytes)
     emit_u32_le(idata_rva + ilt_off)     // OriginalFirstThunk → ILT
@@ -69,9 +89,9 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
     uint64 z = 0
     while z < 20 { emit_byte(0); z = z + 1 }
 
-    // ILT: 16 entries + null (each is 8 bytes = RVA to hint/name)
+    // ILT: 18 entries + null (each is 8 bytes = RVA to hint/name)
     uint64 h = 0
-    while h < 16 {
+    while h < 18 {
         emit_u64_le(idata_rva + hints_off + h * 32)
         h = h + 1
     }
@@ -79,7 +99,7 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
 
     // IAT: identical to ILT (loader patches this at runtime)
     h = 0
-    while h < 16 {
+    while h < 18 {
         emit_u64_le(idata_rva + hints_off + h * 32)
         h = h + 1
     }
@@ -228,6 +248,23 @@ fn emit_pe_idata(uint64 idata_rva) -> uint64 {
     emit_byte(121); emit_byte(0)
     pe_pad_i = 0
     while pe_pad_i < 4 { emit_byte(0); pe_pad_i = pe_pad_i + 1 }
+
+    // 16: LoadLibraryA
+    emit_u16_le(0)
+    emit_byte(76); emit_byte(111); emit_byte(97); emit_byte(100)
+    emit_byte(76); emit_byte(105); emit_byte(98); emit_byte(114)
+    emit_byte(97); emit_byte(114); emit_byte(121); emit_byte(65); emit_byte(0)
+    pe_pad_i = 0
+    while pe_pad_i < 17 { emit_byte(0); pe_pad_i = pe_pad_i + 1 }
+
+    // 17: GetProcAddress
+    emit_u16_le(0)
+    emit_byte(71); emit_byte(101); emit_byte(116); emit_byte(80)
+    emit_byte(114); emit_byte(111); emit_byte(99); emit_byte(65)
+    emit_byte(100); emit_byte(100); emit_byte(114); emit_byte(101)
+    emit_byte(115); emit_byte(115); emit_byte(0)
+    pe_pad_i = 0
+    while pe_pad_i < 15 { emit_byte(0); pe_pad_i = pe_pad_i + 1 }
 
     // DLL name: "kernel32.dll\0"
     emit_byte(107); emit_byte(101); emit_byte(114); emit_byte(110)

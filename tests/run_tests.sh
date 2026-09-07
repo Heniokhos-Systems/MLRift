@@ -2870,6 +2870,31 @@ fn main() {
     exit(r)
 }' 42
 
+    # call_ptr_win64 off the Win64 slice: on arm64 it is a plain call_ptr on
+    # both backends. The Microsoft ARM64 convention agrees with AAPCS64 for
+    # the integer arguments this builtin accepts, so there is no separate
+    # lowering -- this row is what keeps that claim honest.
+    A64_CPW='fn chkw(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
+    if a != 1 { return 1 }
+    if b != 2 { return 2 }
+    if c != 3 { return 3 }
+    if d != 4 { return 4 }
+    if e != 5 { return 5 }
+    if f != 6 { return 6 }
+    if g != 7 { return 7 }
+    if h != 8 { return 8 }
+    if i != 9 { return 9 }
+    if j != 10 { return 10 }
+    if k != 11 { return 11 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkw")
+    exit(call_ptr_win64(fp, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11))
+}'
+    run_test_a64 "a64_callptr_win64_offtarget_is_sysv" "$A64_CPW" 42
+    run_test_a64_legacy "a64_callptr_win64_offtarget_is_sysv_legacy" "$A64_CPW" 42
+
     run_test_a64 "a64_add" 'fn add(uint64 a, uint64 b) -> uint64 { return a + b }
 fn main() { exit(add(10, 32)) }' 42
     run_test_a64 "a64_atomic" 'fn main() { uint64 buf = alloc(64); atomic_store(buf, 42); exit(atomic_load(buf)) }' 42
@@ -8066,6 +8091,142 @@ for CP65_ARCH in "x86_64" "arm64"; do
     done
 done
 rm -f "$CP65_SRC"
+
+# --- call_ptr_win64 / win_load_library / win_get_proc_address -----------------
+#
+# call_ptr_win64 selects the MICROSOFT x64 ABI at a single call site. Its
+# Windows behaviour is gated on the Windows box (four real kernel32 exports;
+# see docs/superpowers/ledgers/2026-09-07-callptr-win64-port.md). What is
+# gated HERE is everything about it that is checkable on Linux:
+#
+#   1. off the x86-64/PE slice it must lower EXACTLY like call_ptr, because
+#      there is no Microsoft x64 ABI on ELF and a fat binary compiles one
+#      source into every slice;
+#   2. --legacy must accept it as an alias (that backend already picks Win64
+#      by target_os);
+#   3. the two Windows symbol-resolution builtins must yield 0 off PE rather
+#      than emitting nothing and leaving a garbage vreg -- and their argument
+#      expressions must still be evaluated;
+#   4. a float argument must be REFUSED, loudly, at compile time: Win64 puts
+#      floats in xmm0-3 and this lowering moves every argument in a GPR, so
+#      accepting one would be the silent miscompile the whole change exists
+#      to prevent;
+#   5. --emit=pe must still produce a PE whose import table carries the two
+#      new kernel32 names (the .idata offsets at format_pe.mlr:54-57 are
+#      hand-computed from the entry count, and getting them wrong is silent).
+CPW_SRC='fn chkw(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
+    if a != 1 { return 1 }
+    if b != 2 { return 2 }
+    if c != 3 { return 3 }
+    if d != 4 { return 4 }
+    if e != 5 { return 5 }
+    if f != 6 { return 6 }
+    if g != 7 { return 7 }
+    if h != 8 { return 8 }
+    if i != 9 { return 9 }
+    if j != 10 { return 10 }
+    if k != 11 { return 11 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkw")
+    exit(call_ptr_win64(fp, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11))
+}'
+run_test "callptr_win64_offtarget_is_sysv" "$CPW_SRC" 42
+run_test_legacy "callptr_win64_offtarget_is_sysv_legacy" "$CPW_SRC" 42
+
+# The Windows builtins yield 0 off PE, and the argument expression still runs.
+run_test "win_builtins_zero_off_pe" 'static uint64 seen = 0
+fn tag(uint64 p) -> uint64 {
+    seen = seen + 1
+    return p
+}
+fn main() {
+    uint64 dll = "kernel32.dll"
+    uint64 h = win_load_library(tag(dll))
+    if h != 0 { exit(1) }
+    uint64 nm = "GetProcAddress"
+    uint64 f = win_get_proc_address(tag(h), tag(nm))
+    if f != 0 { exit(2) }
+    if seen != 3 { exit(3) }
+    exit(42)
+}' 42
+
+# --legacy has no implementation and must say so, not report the wrong problem.
+WINLEG_SRC="/tmp/mlr_winleg_$$.mlr"
+printf 'fn main() {\n    uint64 n = "kernel32.dll"\n    exit(win_load_library(n) & 255)\n}\n' > "$WINLEG_SRC"
+for WL_ARCH in "x86_64" "arm64"; do
+    TOTAL=$((TOTAL + 1))
+    WL_ERR=$($MLRC --arch=$WL_ARCH --legacy "$WINLEG_SRC" -o "$MA_BIN" 2>&1); WL_ST=$?
+    if [ "$WL_ST" != "0" ] && echo "$WL_ERR" | grep -q "win_load_library is not supported by --legacy"; then
+        PASS=$((PASS + 1)); echo "  win_load_library_legacy_refused_$WL_ARCH: PASS"
+    else
+        echo "FAIL: win_load_library_legacy_refused_$WL_ARCH (expected a --legacy refusal, got exit $WL_ST: '$WL_ERR')"
+        FAIL=$((FAIL + 1))
+    fi
+done
+rm -f "$WINLEG_SRC"
+
+# A float argument to call_ptr_win64 must be refused on the slice where the
+# marker path is live (x86-64 + PE). Nothing here is arch-neutral: on ELF the
+# builtin is a call_ptr alias and floats are fine, which is why this row
+# compiles with --emit=pe.
+CPWF_SRC="/tmp/mlr_cpwf_$$.mlr"
+printf 'fn chkf(uint64 a, f64 b) -> uint64 { return 42 }\nfn main() {\n    uint64 fp = fn_addr("chkf")\n    f64 x = 1.5\n    exit(call_ptr_win64(fp, 7, x))\n}\n' > "$CPWF_SRC"
+TOTAL=$((TOTAL + 1))
+CPWF_ERR=$($MLRC --arch=x86_64 --emit=pe "$CPWF_SRC" -o "$MA_BIN" 2>&1); CPWF_ST=$?
+if [ "$CPWF_ST" != "0" ] && echo "$CPWF_ERR" | grep -q "call_ptr_win64 takes integer/pointer arguments only"; then
+    PASS=$((PASS + 1)); echo "  callptr_win64_float_rejected_pe: PASS (clean diagnostic, exit $CPWF_ST)"
+else
+    echo "FAIL: callptr_win64_float_rejected_pe (expected a float refusal, got exit $CPWF_ST: '$CPWF_ERR')"
+    FAIL=$((FAIL + 1))
+fi
+# ... and the SAME source, on ELF, is a plain call_ptr and must build and run.
+TOTAL=$((TOTAL + 1))
+if $MLRC --arch=x86_64 "$CPWF_SRC" -o "$MA_BIN" >/dev/null 2>&1 && chmod +x "$MA_BIN" && ("$MA_BIN"; [ $? -eq 42 ]); then
+    PASS=$((PASS + 1)); echo "  callptr_win64_float_ok_on_elf: PASS"
+else
+    echo "FAIL: callptr_win64_float_ok_on_elf (expected build + exit 42)"
+    FAIL=$((FAIL + 1))
+fi
+rm -f "$CPWF_SRC"
+
+# The PE import table must carry LoadLibraryA and GetProcAddress. This is the
+# gate on the recomputed .idata offsets: emit them at the wrong place and the
+# names are still in the file, so the check also pins the ILT/IAT entry for
+# slot 17 to the hint/name slot the layout formula predicts.
+CPWPE_SRC="/tmp/mlr_cpwpe_$$.mlr"
+CPWPE_BIN="/tmp/mlr_cpwpe_$$.exe"
+printf 'fn main() { exit(42) }\n' > "$CPWPE_SRC"
+TOTAL=$((TOTAL + 1))
+if $MLRC --arch=x86_64 --emit=pe "$CPWPE_SRC" -o "$CPWPE_BIN" >/dev/null 2>&1 \
+   && [ "$(head -c2 "$CPWPE_BIN" | xxd -p)" = "4d5a" ] \
+   && grep -qa "LoadLibraryA" "$CPWPE_BIN" && grep -qa "GetProcAddress" "$CPWPE_BIN" \
+   && python3 - "$CPWPE_BIN" <<'PYEOF'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+# .idata layout: 18 entries -> dllname_off 920, hints_off 344, iat_off 192.
+i = d.find(b'kernel32.dll')
+assert i > 0, "no kernel32.dll string"
+base = i - 920
+assert d[base+344+16*32:base+344+16*32+15] == b'\x00\x00LoadLibraryA\x00', "hint slot 16 wrong"
+assert d[base+344+17*32:base+344+17*32+17] == b'\x00\x00GetProcAddress\x00', "hint slot 17 wrong"
+ilt17 = struct.unpack('<Q', d[base+40+17*8:base+40+17*8+8])[0]
+iat17 = struct.unpack('<Q', d[base+192+17*8:base+192+17*8+8])[0]
+assert ilt17 == iat17, "ILT/IAT disagree at slot 17"
+# both must equal idata_rva + hints_off + 17*32; idata_rva is 0x2000 here.
+assert ilt17 == 0x2000 + 344 + 17*32, "slot 17 RVA %#x is not the layout formula" % ilt17
+# the null terminators must sit right after entry 17, not entry 15.
+assert struct.unpack('<Q', d[base+40+18*8:base+40+18*8+8])[0] == 0, "ILT not terminated at 18"
+assert struct.unpack('<Q', d[base+192+18*8:base+192+18*8+8])[0] == 0, "IAT not terminated at 18"
+PYEOF
+then
+    PASS=$((PASS + 1)); echo "  pe_idata_18_entries: PASS"
+else
+    echo "FAIL: pe_idata_18_entries (PE import table layout wrong for 18 entries)"
+    FAIL=$((FAIL + 1))
+fi
+rm -f "$CPWPE_SRC" "$CPWPE_BIN"
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer rows above.
 #

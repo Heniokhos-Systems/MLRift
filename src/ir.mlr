@@ -70,6 +70,41 @@ static uint64 IR_CALL = 50
 static uint64 IR_ARG = 51
 static uint64 IR_SYSCALL = 52
 
+// ---------------------------------------------------------------------------
+// IR_ARG imm encoding -- THE COMPLETE MAP.
+//
+// IR_ARG's imm is an overloaded tag, not just an argument index, and every
+// consumer (x86 op 51 at the "if op == 51" emitter, aarch64 ir_aarch64.mlr
+// op 51) decodes it by RANGE. A new marker whose range overlaps an existing
+// one does not fail to build -- it silently lands in the wrong branch and
+// passes arguments in the wrong registers. Anyone adding a marker MUST extend
+// this table and pick a base proven free against ALL of it:
+//
+//   0 .. 5      SysV integer argument register: rdi rsi rdx rcx r8 r9.
+//               On aarch64 the register range is 0 .. 7 (x0-x7) instead.
+//   6 .. 63     SysV stack-overflow slot imm-6 (aarch64: imm-8). 64 is the
+//               hard argument cap in every call/call_ptr lowering, so 63 is
+//               the largest value this can ever take.
+//   100 .. 115  Inline-asm `in(var -> reg)` direct physical register,
+//               reg = imm-100. x86_reg_code returns 0..15 (rax..r15) or
+//               exits, so 115 is the ceiling. Decoded as an OPEN-ENDED
+//               `imm >= 100` on both x86 and aarch64 -- which is exactly why
+//               a new marker must be checked BEFORE that branch.
+//   200 .. 207  SysV float argument register xmm0..xmm7 (libm float ABI,
+//               emitted by the Call lowering as 200 + i).
+//   208 .. 299  RESERVED, unassigned. Left as headroom so the float range
+//               above can grow (float overflow slots, a wider register file)
+//               without colliding with what follows.
+//   300 .. 363  Microsoft x64 (Win64) argument index imm-300, 64 slots.
+//               Emitted ONLY by the call_ptr_win64 lowering, and only when
+//               ir_win64_abi_active() (x86-64 + PE). See IR_ARG_WIN64_BASE.
+//
+// Nothing above reaches 300, and 64 slots (the language-wide argument cap)
+// end at 363, below any conceivable future use of the 200s. Verified by
+// enumerating every `ir_emit(IR_ARG, ...)` call site in src/: the imm is a
+// plain 0..63 index, `rcode + 100`, or `200 + i`.
+static uint64 IR_ARG_WIN64_BASE = 300
+
 static uint64 IR_PHI = 60
 static uint64 IR_COPY = 61
 
@@ -207,6 +242,15 @@ static uint64 IR_ICACHE_INV = 128   // I-cache invalidate by VA (ARM64 IC IVAU; 
 static uint64 IR_DSB = 129          // data-sync barrier (ARM64 DSB SY; x86 MFENCE)
 static uint64 IR_DMB = 130          // data-memory barrier (ARM64 DMB ISH; x86 MFENCE)
 static uint64 IR_ARR_CHECK = 131    // bounds check: trap if s1_v (idx) >= imm (count)
+
+// Windows dynamic symbol resolution. Both are lowered ONLY when
+// ir_win64_abi_active() is true (x86-64 targeting PE); on every other slice
+// the lowering emits a plain IR_CONST 0 instead, so no other backend ever
+// sees these opcodes and none of them needed a handler. They call kernel32
+// through the fixed IAT slots IAT_LoadLibraryA / IAT_GetProcAddress
+// (src/format_pe.mlr), which is why that table had to grow 16 -> 18.
+static uint64 IR_WIN_LOADLIB = 151   // dest = LoadLibraryA(src1)
+static uint64 IR_WIN_PROCADDR = 152  // dest = GetProcAddress(src1, src2)
 
 // ---------------------------------------------------------------------------
 // Instruction arena
@@ -1035,6 +1079,29 @@ fn ir_bi_filter_init() {
     ir_bi_add(98, 9)   // bit_clear
     ir_bi_add(98, 9)   // bit_range
     ir_bi_add(99, 8)   // call_ptr
+    ir_bi_add(99, 14)   // call_ptr_win64
+    ir_bi_add(119, 16)   // win_load_library
+    ir_bi_add(119, 20)   // win_get_proc_address
+}
+
+// Is the slice being emitted right now one where the Microsoft x64 ABI is the
+// FOREIGN calling convention -- i.e. x86-64 machine code inside a PE?
+//
+// Read at LOWERING time, which is legitimate: main.mlr calls set_target_arch()
+// and sets target_os immediately before each slice re-parses and re-lowers the
+// whole module (src/main.mlr:4361 for the fat PE x86 slice, :2492 for a single
+// -target build), and ir_emit_x86_function calls ir_lower_function itself. So
+// each slice lowers with its own arch/os in scope.
+//
+// Gating HERE rather than in the emitters is what keeps this change contained:
+// the Win64 IR_ARG marker and the IR_WIN_LOADLIB / IR_WIN_PROCADDR opcodes are
+// never emitted on any other slice, so ir_aarch64.mlr / ir_riscv.mlr /
+// ir_xtensa.mlr / ir_hip.mlr needed no changes and cannot silently mis-handle
+// a marker they do not know about.
+fn ir_win64_abi_active() -> uint64 {
+    if target_arch != 0 { return 0 }
+    if target_os != 2 { return 0 }
+    return 1
 }
 
 fn ir_var_map_init() {
@@ -2899,8 +2966,51 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             return dest
         }
 
-        // call_ptr(fn_ptr, args...) → indirect call through function pointer
-        if tok_matches(wct, "call_ptr", 8) != 0 {
+        // call_ptr(fn_ptr, args...)       → indirect call, MLRift's internal ABI
+        // call_ptr_win64(fn_ptr, args...) → indirect call, Microsoft x64 ABI
+        //
+        // WHY TWO BUILTINS, and not a target-wide switch.
+        //
+        // KernRift flips its whole backend to Win64 for indirect calls whenever
+        // `cg_emit_mode == 9 && target_arch == 0` (all UEFI x86 emission), which
+        // is exact there because under --emit=uefi every call_ptr IS a firmware
+        // service call. MLRift cannot do that. Its IR backend uses SysV as its
+        // OWN internal convention on PE too -- IR_ARG imm 0..5 is
+        // rdi/rsi/rdx/rcx/r8/r9 unconditionally and the IR function prologue
+        // reads parameters back out of the same registers -- so an
+        // MLRift→MLRift call_ptr under --emit=pe is correct today and is covered
+        // by 18 passing PE gates. Flipping on target_os would break every one of
+        // them.
+        //
+        // So the ABI is chosen PER CALL SITE, by which builtin was written. The
+        // alternative considered was provenance tracking -- infer "this pointer
+        // is foreign" from the construct that produced it -- and it was rejected:
+        // an fn_addr result legitimately travels through variables, arrays and
+        // memory (std/vec_f64_dispatch.mlr builds exactly such a dispatch table),
+        // so provenance would have to survive arbitrary data flow, and any
+        // conservative approximation rejects working code. A distinct builtin is
+        // decidable at the call site with zero analysis.
+        //
+        // The tradeoff, stated plainly: it is the PROGRAMMER who must know the
+        // callee's ABI, and BOTH directions of getting it wrong are silent.
+        // Calling a foreign Win64 entry point through plain call_ptr still
+        // miscompiles, exactly as before this change; and on --emit=pe,
+        // call_ptr_win64 through an fn_addr of an MLRift function miscompiles
+        // the other way, because MLRift's own functions use the internal SysV
+        // convention there. call_ptr_win64 is for pointers that came out of
+        // win_get_proc_address (or were derived from one) and nothing else.
+        // What is new is that there is now a correct way to write the foreign
+        // call at all, and win_get_proc_address -- the only construct in the
+        // language that yields a foreign function pointer -- sits right next to
+        // it. A normal call_ptr is byte-identical to what it was.
+        //
+        // Off the Win64 x86 slice, call_ptr_win64 lowers EXACTLY like call_ptr:
+        // there is no Microsoft x64 ABI on a non-PE target, and on ARM64 Windows
+        // the Microsoft ARM64 convention already agrees with AAPCS64 for integer
+        // and pointer arguments, which is all this builtin accepts.
+        uint64 cp_is_win64 = 0
+        if tok_matches(wct, "call_ptr_win64", 14) != 0 { cp_is_win64 = 1 }
+        if tok_matches(wct, "call_ptr", 8) != 0 || cp_is_win64 != 0 {
             uint32 first_arg = ast_child(node)
             uint64 wfa = first_arg
             // First arg is the function pointer
@@ -2935,15 +3045,48 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 write(2, "error: too many call_ptr arguments (max 64)\n", 44)
                 exit(1)
             }
+            // Does THIS call site get the Microsoft x64 ABI? Only when the
+            // builtin asked for it AND the slice being emitted is x86-64/PE.
+            uint64 cp_win64 = 0
+            if cp_is_win64 != 0 && ir_win64_abi_active() != 0 { cp_win64 = 1 }
+
+            // call_ptr_win64 takes INTEGER AND POINTER ARGUMENTS ONLY.
+            //
+            // Win64 passes a float in xmm0..xmm3 (and burns the matching
+            // integer slot), which this lowering does not model -- the marker
+            // path below moves every argument in a GPR. Rather than place a
+            // float in the wrong register file and return a wrong answer, the
+            // exact failure mode this whole change exists to prevent, refuse.
+            // The check is on the vreg float kind, which the float builtins and
+            // f32/f64-returning calls set; it is deliberately at LOWERING time,
+            // where the source construct is still nameable in the diagnostic.
+            if cp_win64 != 0 {
+                uint64 cfi = 0
+                while cfi < cp_count {
+                    uint64 cfp = cp_arg_vregs + cfi * 8
+                    uint64 cfv = 0
+                    unsafe { *(cfp as uint64) -> cfv }
+                    if ir_vreg_fkind_get(cfv) != 0 {
+                        write(2, "error: call_ptr_win64 takes integer/pointer arguments only (float argument found); Win64 xmm placement is not implemented\n", 122)
+                        exit(1)
+                    }
+                    cfi = cfi + 1
+                }
+            }
+
             // Emit ARGs for call arguments. imm 0..5 are the SysV GPRs; 6..63
             // land in the overflow buffer that op 87 spills to the outgoing
-            // stack slots.
+            // stack slots. Under the Win64 ABI the index is offset by
+            // IR_ARG_WIN64_BASE instead, and op 51 splits it 0..3 = rcx/rdx/r8/r9
+            // and 4+ = overflow. See the IR_ARG imm map beside that constant.
             uint64 cpi = 0
             while cpi < cp_count {
                 uint64 avp = cp_arg_vregs + cpi * 8
                 uint64 av = 0
                 unsafe { *(avp as uint64) -> av }
-                ir_emit(IR_ARG, 0, av, 0, cpi, ir_current_bb)
+                uint64 cp_arg_imm = cpi
+                if cp_win64 != 0 { cp_arg_imm = IR_ARG_WIN64_BASE + cpi }
+                ir_emit(IR_ARG, 0, av, 0, cp_arg_imm, ir_current_bb)
                 cpi = cpi + 1
             }
             uint64 dest = ir_new_vreg()
@@ -2951,8 +3094,66 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             // and use-count read src2 as a vreg for op 87, so a count there
             // would be miscounted as a use of whatever vreg has that number.
             // imm is only read as a vreg for ops 72/76/83/93/98/150.
-            ir_emit(IR_CALL_IND, dest, ptr_v, 0, cp_count, ir_current_bb)
+            //
+            // Bit 8 (0x100) rides alongside the count as the Win64 flag, the
+            // same way IR_CALL carries its libm-ABI flag in src1 bit 8. The
+            // count is capped at 64 so bits 0..7 are all it can ever need, and
+            // the flag is only ever set on the x86-64/PE slice, so no other
+            // backend's op 87 (which reads imm as a bare count) can see it.
+            uint64 cp_call_imm = cp_count
+            if cp_win64 != 0 { cp_call_imm = cp_count | 0x100 }
+            ir_emit(IR_CALL_IND, dest, ptr_v, 0, cp_call_imm, ir_current_bb)
             return dest
+        }
+
+        // win_load_library(name_ptr) -> HMODULE, i.e. kernel32!LoadLibraryA.
+        // win_get_proc_address(hmodule, name_ptr) -> FARPROC, i.e.
+        // kernel32!GetProcAddress.
+        //
+        // These are the ONLY construct in the language that produces a pointer
+        // to foreign Microsoft-x64 code, and they exist so call_ptr_win64 has
+        // something real to call. Both take NUL-terminated C strings.
+        //
+        // OFF THE x86-64/PE SLICE THEY LOWER TO CONSTANT 0. There is no
+        // LoadLibraryA to call on ELF/Mach-O, and a fat binary compiles one
+        // source into every slice, so refusing at compile time would make any
+        // program that uses them unbuildable as a fat binary. 0 is the same
+        // "not found" value the real GetProcAddress returns, so the null check
+        // a caller must write anyway is the portable guard. NOT IMPLEMENTED on
+        // ARM64 Windows either -- that slice also gets 0; wiring it up means
+        // an a64 IAT-call emitter (a64_win_iat_fixup machinery already exists)
+        // plus an AAPCS64 marker path, and neither is written.
+        if tok_matches(wct, "win_load_library", 16) != 0 {
+            uint32 wll_arg = ast_child(node)
+            if wll_arg == 0 {
+                write(2, "error: win_load_library takes 1 argument (dll name pointer)\n", 60)
+                exit(1)
+            }
+            uint64 wll_v = ir_lower_expr(wll_arg)
+            uint64 wll_dest = ir_new_vreg()
+            if ir_win64_abi_active() == 0 {
+                ir_emit(IR_CONST, wll_dest, 0, 0, 0, ir_current_bb)
+                return wll_dest
+            }
+            ir_emit(IR_WIN_LOADLIB, wll_dest, wll_v, 0, 0, ir_current_bb)
+            return wll_dest
+        }
+        if tok_matches(wct, "win_get_proc_address", 20) != 0 {
+            uint32 wgp_a0 = ast_child(node)
+            uint64 wgp_h = ir_lower_expr(wgp_a0)
+            uint32 wgp_a1 = ast_next(wgp_a0)
+            if wgp_a0 == 0 || wgp_a1 == 0 {
+                write(2, "error: win_get_proc_address takes 2 arguments (module handle, symbol name pointer)\n", 83)
+                exit(1)
+            }
+            uint64 wgp_n = ir_lower_expr(wgp_a1)
+            uint64 wgp_dest = ir_new_vreg()
+            if ir_win64_abi_active() == 0 {
+                ir_emit(IR_CONST, wgp_dest, 0, 0, 0, ir_current_bb)
+                return wgp_dest
+            }
+            ir_emit(IR_WIN_PROCADDR, wgp_dest, wgp_h, wgp_n, 0, ir_current_bb)
+            return wgp_dest
         }
 
         // ---------------------------------------------------------------
@@ -4899,6 +5100,8 @@ fn ir_opcode_name(uint64 op) -> uint64 {
     if op == 115 { return "set_exec" }
     if op == 118 { return "fsqrt32" }
     if op == 119 { return "time_ns" }
+    if op == 151 { return "win_loadlib" }
+    if op == 152 { return "win_procaddr" }
     if op == 126 { return "isb" }
     if op == 127 { return "dcache_flush" }
     if op == 128 { return "icache_invalidate" }
@@ -9597,12 +9800,50 @@ fn ir_emit_x86_insn(uint64 ii) {
     if op == 51 {
         // IR_ARG: move src to the correct argument register
         // SysV ABI: rdi(7), rsi(6), rdx(2), rcx(1), r8(8), r9(9)
-        // Encoding of imm:
+        // Encoding of imm — the authoritative map is beside IR_ARG_WIN64_BASE
+        // at the top of this file; keep the two in step:
         //   0..5     = SysV integer arg slots (rdi/rsi/rdx/rcx/r8/r9)
         //   6..N     = stack-overflow arg slot N-6 (saved for IR_CALL)
-        //   100..    = direct GP physical reg (asm I/O constraint), reg = imm-100
+        //   100..115 = direct GP physical reg (asm I/O constraint), reg = imm-100
         //   200..207 = SysV float arg slot (xmm0..xmm7) — for libm float
         //              ABI calls, see Call lowering above.
+        //   300..363 = Microsoft x64 arg index imm-300 (call_ptr_win64).
+        //
+        // The 300-range is decoded BEFORE the `imm >= 100` asm-constraint arm,
+        // which is open-ended and would otherwise swallow it and emit a move
+        // into physical register imm-100 — register 200+, i.e. garbage — with
+        // no diagnostic. Same reason the 200..207 float arm is first.
+        if imm >= IR_ARG_WIN64_BASE {
+            // Microsoft x64: args 1-4 in rcx(1)/rdx(2)/r8(8)/r9(9); args 5+
+            // are recorded in the overflow buffer at slot index-4, which op
+            // 87's Win64 path stores at [rsp + 32 + slot*8], above the
+            // 32-byte shadow. Integer/pointer only — the lowering refuses a
+            // float argument, so no xmm placement is needed here.
+            uint64 w_idx = imm - IR_ARG_WIN64_BASE
+            if w_idx < 4 {
+                uint64 wtarget = 1
+                if w_idx == 1 { wtarget = 2 }
+                if w_idx == 2 { wtarget = 8 }
+                if w_idx == 3 { wtarget = 9 }
+                uint64 wsrc = ir_resolve_src(s1_v, 0)
+                ir_emit_mov_r64_r64(wtarget, wsrc)
+                return
+            }
+            uint64 woi = w_idx - 4
+            // 64 slots = ir_overflow_args' capacity. The lowering caps
+            // call_ptr_win64 at 64 arguments, so woi tops out at 59 and this
+            // is an invariant, not a user-facing limit — kept LOUD because
+            // the SysV arm above it silently drops past its bound.
+            if woi >= 64 {
+                write(2, "error: win64 call_ptr overflow args overflow (max 64 slots)\n", 60)
+                exit(1)
+            }
+            uint64 wop_ptr = ir_overflow_args + woi * 8
+            uint64 wsv = s1_v
+            unsafe { *(wop_ptr as uint64) = wsv }
+            if woi >= ir_overflow_arg_count { ir_overflow_arg_count = woi + 1 }
+            return
+        }
         if imm >= 200 && imm < 208 {
             uint64 xmm_n = imm - 200
             uint64 src_reg = ir_resolve_src(s1_v, 0)
@@ -9888,7 +10129,151 @@ fn ir_emit_x86_insn(uint64 ii) {
         // provenance is still known. Do not let it arrive here silently.
         // The legacy backend (--legacy, src/codegen.mlr) does implement the
         // full Win64 call_ptr ABI and is the working path for that case today.
-        uint64 ci_argc = imm
+        //
+        // THAT GATE IS NOW OWNED, by call_ptr_win64. imm bit 8 says this call
+        // site asked for the Microsoft x64 ABI; the lowering only ever sets it
+        // on the x86-64/PE slice, and only for the call_ptr_win64 builtin, so a
+        // plain call_ptr is byte-for-byte what it was above. The argument count
+        // is the low byte (capped at 64, so it never reaches bit 8).
+        uint64 ci_argc = imm & 0xFF
+        uint64 ci_win64 = (imm >> 8) & 1
+
+        if ci_win64 != 0 {
+            // Microsoft x64. Args 1-4 are already in rcx/rdx/r8/r9 (placed by
+            // the marked IR_ARGs, which ran before this instruction); args 5+
+            // sit in the overflow buffer. Reserve 32 bytes of shadow space
+            // ALWAYS -- the ABI mandates it even for a 0-argument call, and the
+            // callee is free to spill rcx/rdx/r8/r9 into it -- plus one 8-byte
+            // slot per overflow arg, 16-aligned. rsp is 16-aligned throughout
+            // the body (the prologue sizes frame_size to make it so), so a
+            // 16-aligned adjustment leaves it 16-aligned at the call, which
+            // Win64 requires.
+            uint64 w_overflow = ir_overflow_arg_count
+            uint64 w_stack = 32 + w_overflow * 8
+            uint64 w_rem = w_stack & 15
+            if w_rem != 0 { w_stack = w_stack + 16 - w_rem }
+            if w_stack < 128 {
+                emit_byte(0x48); emit_byte(0x83); emit_byte(0xEC)
+                uint8 ws8 = w_stack
+                emit_byte(ws8)
+            } else {
+                emit_byte(0x48); emit_byte(0x81); emit_byte(0xEC)
+                emit_u32_le(w_stack)
+            }
+            // Store overflow args at [rsp + 32 + i*8], re-resolving each vreg
+            // against the SHIFTED frame (+w_stack): the `sub rsp` above moved
+            // every spill slot that far up, and a load that forgets the
+            // adjustment reads a neighbouring slot and miscompiles silently.
+            // rax is the scratch here; the register args in rcx/rdx/r8/r9 are
+            // safe because IR_ARG and IR_CALL_IND are both non-widesafe ops, so
+            // ir_seed_wide_ceilings caps every vreg live across them to the
+            // callee-saved colour prefix (rbx/r12-r15/rbp) -- no overflow arg
+            // can be living in a register this block writes.
+            uint64 wi = 0
+            while wi < w_overflow {
+                uint64 wop_ptr = ir_overflow_args + wi * 8
+                uint64 warg_vreg = 0
+                unsafe { *(wop_ptr as uint64) -> warg_vreg }
+                uint64 warg_r = ir_get_phys_reg(warg_vreg)
+                if warg_r == 0xFFFFFFFF {
+                    // An xmm-homed vreg's spill slot is never written -- same
+                    // check the SysV overflow-store loop makes.
+                    uint64 warg_xh = ir_x86_xmm_home(warg_vreg)
+                    if warg_xh != 0xFFFFFFFF {
+                        ir_emit_movq_r_x(0, warg_xh)
+                        warg_r = 0
+                    }
+                }
+                uint64 wsofs = 32 + wi * 8
+                if warg_r != 0xFFFFFFFF {
+                    // mov [rsp + wsofs], warg_r
+                    uint8 wst_rex = 0x48
+                    if warg_r >= 8 { wst_rex = wst_rex | 4 }
+                    emit_byte(wst_rex); emit_byte(0x89)
+                    if wsofs < 128 {
+                        uint8 wstm = 0x44 | ((warg_r & 7) << 3)
+                        emit_byte(wstm); emit_byte(0x24)
+                        uint8 wso8 = wsofs
+                        emit_byte(wso8)
+                    } else {
+                        uint8 wstm = 0x84 | ((warg_r & 7) << 3)
+                        emit_byte(wstm); emit_byte(0x24)
+                        emit_u32_le(wsofs)
+                    }
+                } else {
+                    // Spilled: load from [rsp + w_stack + (vreg-1)*8] into rax,
+                    // store to [rsp + wsofs]. The (vreg-1)*8 mapping must mirror
+                    // ir_spill_offset's one-slot-per-vreg layout.
+                    uint64 wadj = w_stack + (warg_vreg - 1) * 8
+                    emit_byte(0x48); emit_byte(0x8B)
+                    if wadj < 128 {
+                        emit_byte(0x44); emit_byte(0x24)
+                        uint8 wa8 = wadj
+                        emit_byte(wa8)
+                    } else {
+                        emit_byte(0x84); emit_byte(0x24)
+                        emit_u32_le(wadj)
+                    }
+                    emit_byte(0x48); emit_byte(0x89)
+                    if wsofs < 128 {
+                        emit_byte(0x44); emit_byte(0x24)
+                        uint8 wso8b = wsofs
+                        emit_byte(wso8b)
+                    } else {
+                        emit_byte(0x84); emit_byte(0x24)
+                        emit_u32_le(wsofs)
+                    }
+                }
+                wi = wi + 1
+            }
+            // Resolve the fn pointer into rax AFTER the stores (they use rax as
+            // scratch). A spilled pointer's slot moved up by w_stack too, so
+            // ir_resolve_src cannot be used -- it would read the pre-sub offset.
+            uint64 wptr_phys = ir_get_phys_reg(s1_v)
+            if wptr_phys == 0xFFFFFFFF {
+                uint64 wpxh = ir_x86_xmm_home(s1_v)
+                if wpxh != 0xFFFFFFFF {
+                    ir_emit_movq_r_x(0, wpxh)
+                    wptr_phys = 0
+                }
+            }
+            if wptr_phys != 0xFFFFFFFF {
+                ir_emit_mov_r64_r64(0, wptr_phys)
+            } else {
+                uint64 wpoff = w_stack + (s1_v - 1) * 8
+                emit_byte(0x48); emit_byte(0x8B)
+                if wpoff < 128 {
+                    emit_byte(0x44); emit_byte(0x24)
+                    uint8 wpo8 = wpoff
+                    emit_byte(wpo8)
+                } else {
+                    emit_byte(0x84); emit_byte(0x24)
+                    emit_u32_le(wpoff)
+                }
+            }
+            // call rax
+            emit_byte(0xFF); emit_byte(0xD0)
+            // add rsp, w_stack
+            if w_stack < 128 {
+                emit_byte(0x48); emit_byte(0x83); emit_byte(0xC4)
+                uint8 wc8 = w_stack
+                emit_byte(wc8)
+            } else {
+                emit_byte(0x48); emit_byte(0x81); emit_byte(0xC4)
+                emit_u32_le(w_stack)
+            }
+            ir_overflow_arg_count = 0
+            // Result in rax (integer or pointer; call_ptr_win64 refuses float
+            // arguments and does not model an xmm0 return).
+            if dst_r != 0xFFFFFFFF && dst_r != 0 {
+                ir_emit_mov_r64_r64(dst_r, 0)
+            }
+            if dst_r == 0xFFFFFFFF {
+                ir_emit_store_spill(0, dest_v)
+            }
+            return
+        }
+
         uint64 ci_stack = ir_x86_emit_call_stack_args(ci_argc)
         if ci_stack == 0 {
             // Unchanged six-or-fewer path, byte for byte.
@@ -10615,6 +11000,62 @@ fn ir_emit_x86_insn(uint64 ii) {
         if dst_r != 0xFFFFFFFF {
             ir_emit_mov_r64_r64(dst_r, 0)
         } else {
+            ir_emit_store_spill(0, dest_v)
+        }
+        return
+    }
+
+    if op == 151 {
+        // IR_WIN_LOADLIB: dest = LoadLibraryA(src1)
+        //
+        // Emitted only on the x86-64/PE slice (ir_win64_abi_active gates the
+        // lowering), so target_os == 2 is an invariant here, not a branch.
+        // Microsoft x64: the single argument goes in rcx and the callee gets
+        // 32 bytes of shadow space. rsp is 16-aligned in the body, so a
+        // 32-byte adjustment keeps it 16-aligned at the call.
+        uint64 wl_r = ir_resolve_src(s1_v, 0)
+        ir_emit_mov_r64_r64(1, wl_r)          // rcx = lpLibFileName
+        emit_win_alloc_stack(0x20)
+        emit_win_call_iat(16)                 // LoadLibraryA (IAT slot 16)
+        emit_win_free_stack(0x20)
+        // rax = HMODULE, or NULL if the DLL could not be loaded.
+        if dst_r != 0xFFFFFFFF && dst_r != 0 {
+            ir_emit_mov_r64_r64(dst_r, 0)
+        }
+        if dst_r == 0xFFFFFFFF {
+            ir_emit_store_spill(0, dest_v)
+        }
+        return
+    }
+
+    if op == 152 {
+        // IR_WIN_PROCADDR: dest = GetProcAddress(src1, src2)
+        //
+        // rcx = hModule, rdx = lpProcName.
+        //
+        // BOTH resolves use scratch 0 (rax) DELIBERATELY. ir_resolve_src's
+        // scratch 1 is RCX, so resolving the second operand with scratch 1 --
+        // the natural-looking `ir_resolve_src(s2_v, 1)`, and what op 88 next
+        // door does -- would load lpProcName straight over the hModule this
+        // block has just placed there, whenever that operand is spilled. rax is
+        // free by then: its only use is the move on the line above it.
+        //
+        // Neither operand can itself live in rcx or rdx: the x86 colour file
+        // contains rbx/r12-r15/rbp (+rsi/rdi/r8-r11 when wide), never rax, rcx
+        // or rdx, and op 152 is not in ir_x86_op_widesafe, so its operands are
+        // additionally capped to the callee-saved prefix.
+        uint64 wp_h = ir_resolve_src(s1_v, 0)
+        ir_emit_mov_r64_r64(1, wp_h)          // rcx = hModule
+        uint64 wp_n = ir_resolve_src(s2_v, 0)
+        ir_emit_mov_r64_r64(2, wp_n)          // rdx = lpProcName
+        emit_win_alloc_stack(0x20)
+        emit_win_call_iat(17)                 // GetProcAddress (IAT slot 17)
+        emit_win_free_stack(0x20)
+        // rax = FARPROC, or NULL when the symbol is not exported.
+        if dst_r != 0xFFFFFFFF && dst_r != 0 {
+            ir_emit_mov_r64_r64(dst_r, 0)
+        }
+        if dst_r == 0xFFFFFFFF {
             ir_emit_store_spill(0, dest_v)
         }
         return
@@ -12278,6 +12719,8 @@ fn ir_opt_is_side_effect(uint64 op) -> uint64 {
     if op >= 90 && op <= 96 { return 1 }    // atomics, vstore/vload, asm
     if op >= 109 && op <= 115 { return 1 }  // atomic RMW, exec, set_exec
     if op == 119 { return 1 }  // TIME_NS (reads clock, not pure)
+    if op == 151 { return 1 }  // WIN_LOADLIB  (loads a DLL, refcounts it)
+    if op == 152 { return 1 }  // WIN_PROCADDR (calls into kernel32)
     if op == 126 { return 1 }  // ISB (synchronization barrier)
     if op == 127 { return 1 }  // DCACHE_FLUSH (cache maintenance)
     if op == 128 { return 1 }  // ICACHE_INV (cache maintenance)
