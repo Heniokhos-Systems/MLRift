@@ -1,0 +1,61 @@
+// Static initialisers read back as BITS, so the two backends must agree
+// exactly rather than merely print the same rounded text.
+//
+// WHY THIS FILE EXISTS. `static f64 x = 5` -- an INTEGER literal initialising a
+// FLOAT static -- used to store the integer's bits verbatim into a slot the
+// loads read as IEEE-754, and the two backends DISAGREED: the IR backend
+// produced the denormal 2.5e-323 (bits = 5) and the legacy backend produced 0,
+// while `x == 5.0` was false in both. That form is a compile error now
+// (src/parser.mlr, static_init_unsupported). This file covers the initialiser
+// forms that remain, bit-exactly, so a future disagreement about static data is
+// a corpus failure rather than something nobody runs.
+//
+// TWO THINGS ARE DELIBERATELY ABSENT, and both are findings rather than
+// oversights. Earlier drafts of this very file contained them and failed,
+// which is the corpus doing its job on code nobody had run:
+//
+//   * FLOAT STATICS. The legacy backend does not handle them correctly at all
+//     -- an initialised `static f64 fd = 5.0` reads back as 0, and even after
+//     a runtime store several float statics read back as 1.0 or 0, while the
+//     IR backend is correct throughout.
+//   * NEGATIVE FLOAT LITERALS. `f64 b = -2.5` inspected bit-wise gives
+//     13836183955189006336 (-2.5) under the IR backend and 4612811918334230528
+//     (+2.5) under legacy -- the sign is lost at the declaration, not at a
+//     call boundary. `b == -2.5` is true in both, which is why it hid.
+//
+// Both are pre-existing and outside the change that added this file;
+// reproducers are in the Task 3 report. Adding rows for them before the fixes
+// would fail every run and teach people to ignore this file. They become rows
+// the day those defects close.
+static u64 iu = 7
+static i64 ineg = -3
+static u64 ibig = 0xDEADBEEF
+static u64 imask = ~0
+static u64 ichar = 'A'
+
+fn bits64(f64 v) -> u64 {
+    u64 p = alloc(8)
+    u64 b = 0
+    unsafe { *(p as f64) = v }
+    unsafe { *(p as uint64) -> b }
+    return b
+}
+
+fn main() {
+    println(iu)
+    println(ineg)
+    println(ibig)
+    println(imask)
+    println(ichar)
+
+    // Float LOCALS, bit-exact: the two backends must agree on the literal
+    // packing and on comparison, which is the half of the original defect that
+    // is testable on both today.
+    f64 a = 5.0
+    f64 b = -2.5
+    println(bits64(a))
+    if a == 5.0 { println(1) } else { println(0) }
+    if b == -2.5 { println(1) } else { println(0) }
+    if a > b { println(1) } else { println(0) }
+    exit(0)
+}

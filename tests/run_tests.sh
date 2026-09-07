@@ -8894,7 +8894,10 @@ rm -f "$PEF_IR" "$PEF_LG"
 # duplicating its bookkeeping here would only let the two drift.
 TOTAL=$((TOTAL + 1))
 DIFF_LOG=/tmp/diffcorpus_$$.log
-(cd "$RR" && MLRC="$RR/build/mlrc" bash tests/diff/run.sh > "$DIFF_LOG" 2>&1)
+# Through $MLRC, not build/mlrc directly: `MLRC=<other> bash tests/run_tests.sh`
+# must test <other> here too. run.sh adds its own --arch on top of whatever the
+# wrapper injects; a duplicate --arch is accepted (last wins) and verified.
+(cd "$RR" && MLRC="$MLRC" bash tests/diff/run.sh > "$DIFF_LOG" 2>&1)
 DIFF_RC=$?
 DIFF_SUM=$(grep -o '=== diff (backend):.*===' "$DIFF_LOG" | head -1)
 if [ $DIFF_RC -eq 0 ] && [ -n "$DIFF_SUM" ]; then
@@ -8917,9 +8920,12 @@ TOTAL=$((TOTAL + 1))
 PEA_SRC="$DIR/pe/win_io_freeze.mlr"
 PEA_IR=/tmp/pe_freeze_a64_$$.exe
 PEA_LG=/tmp/pe_freeze_a64lg_$$.exe
-PEA_IR_WANT=179c8d01864d0adb71b96faa55447559
-PEA_LG_WANT=380bf18acfd36851c47740041ec6fc65
+PEA_IR_WANT=eb348f910a287628f7e19d56f581c9d9
+PEA_LG_WANT=2ee2ecf2bf470c2c790be0b917771496
 rm -f "$PEA_IR" "$PEA_LG"
+# build/mlrc DIRECTLY, and this is the one place that is deliberate: $MLRC is a
+# wrapper that injects --arch=x86_64, which would fight the --arch=arm64 these
+# rows exist to exercise. Every other new row goes through $MLRC.
 (cd "$RR" && ./build/mlrc --arch=arm64 --emit=pe "$PEA_SRC" -o "$PEA_IR" >/dev/null 2>&1)
 PEA_IR_RC=$?
 (cd "$RR" && ./build/mlrc --arch=arm64 --legacy --emit=pe "$PEA_SRC" -o "$PEA_LG" >/dev/null 2>&1)
@@ -8938,27 +8944,41 @@ else
     echo "      legacy rc=$PEA_LG_RC magic='$PEA_LG_MZ' md5=$PEA_LG_MD5 want=$PEA_LG_WANT)"
 fi
 
-# Names the invariant, like its x86 twin. The arm64 clamp + BOOL select:
-#   d29fffe9 f2afffe9  movz x9,#0xffff ; movk x9,#0x7fff,lsl 16
-#   eb09005f           cmp  x2, x9
-#   9a899042           csel x2, x2, x9, ls      (unsigned <=, so a "negative"
-#                                                u64 length clamps too)
-# and after the call:
-#   b94003e9           ldr  w9, [sp]            (the count)
-#   9280008a           movn x10, #4             (-5, EIO)
-#   eb1f001f           cmp  x0, xzr             (the BOOL)
-#   9a8a1120           csel x0, x9, x10, ne
+# Names the invariant, like its x86 twin, and for BOTH arm64 backends -- the
+# legacy one emits a different sequence and was previously pinned only by its
+# md5, which says "something moved" without saying what.
+#
+# IR backend:                          legacy backend:
+#   d29fffe9 f2afffe9  movz/movk x9      d29fffe9 f2afffe9  movz/movk x9
+#   eb09005f  cmp  x2, x9               eb09001f  cmp  x0, x9
+#   9a899042  csel x2, x2, x9, ls       9a899000  csel x0, x0, x9, ls
+#   b94003e9  ldr  w9, [sp]             (count comes from a frame slot)
+#   9280008a  movn x10, #4  (-5 EIO)    9280008a  movn x10, #4
+#   6b1f001f  cmp  w0, wzr              6b1f013f  cmp  w9, wzr
+#   9a8a1120  csel x0, x9, x10, ne      9a8a1000  csel x0, x0, x10, ne
+#
+# THE COMPARE IS 32-BIT ON PURPOSE. ReadFile/WriteFile/GetFileSizeEx return a
+# 32-bit BOOL in w0 and both AAPCS64 and the Windows ARM64 ABI leave bits 63:32
+# unspecified, so `cmp x0, xzr` would let a FALSE with stale upper bits test
+# `ne` -- returning the pre-zeroed count, i.e. an I/O error reading as EOF.
+# These patterns pin the w-form; a reversion to the x-form (…1feb) fails here.
 TOTAL=$((TOTAL + 1))
-PEA_PAT1='e9ff9fd2e9ffaff25f0009eb4290899a'
-PEA_PAT2='e90340b98a008092' # ldr w9,[sp] ; movn x10,#4   (little-endian bytes)
-PEA_HEX=$(od -An -tx1 -v < "$PEA_IR" 2>/dev/null | tr -d ' \n')
-PEA_H1=$(echo "$PEA_HEX" | grep -c "$PEA_PAT1")
-PEA_H2=$(echo "$PEA_HEX" | grep -c "$PEA_PAT2")
-if [ "$PEA_H1" != "0" ] && [ "$PEA_H2" != "0" ]; then
-    PASS=$((PASS + 1)); echo "  pe_arm64_read_clamp_and_bool: PASS"
+PEA_IR_PAT1='e9ff9fd2e9ffaff25f0009eb4290899a'
+PEA_IR_PAT2='e90340b98a0080921f001f6b20118a9a'
+PEA_LG_PAT1='e9ff9fd2e9ffaff21f0009eb0090899a'
+PEA_LG_PAT2='8a0080923f011f6b00108a9a'
+PEA_IRHEX=$(od -An -tx1 -v < "$PEA_IR" 2>/dev/null | tr -d ' \n')
+PEA_LGHEX=$(od -An -tx1 -v < "$PEA_LG" 2>/dev/null | tr -d ' \n')
+PEA_A=$(echo "$PEA_IRHEX" | grep -c "$PEA_IR_PAT1")
+PEA_B=$(echo "$PEA_IRHEX" | grep -c "$PEA_IR_PAT2")
+PEA_C=$(echo "$PEA_LGHEX" | grep -c "$PEA_LG_PAT1")
+PEA_D=$(echo "$PEA_LGHEX" | grep -c "$PEA_LG_PAT2")
+if [ "$PEA_A" != "0" ] && [ "$PEA_B" != "0" ] && [ "$PEA_C" != "0" ] && [ "$PEA_D" != "0" ]; then
+    PASS=$((PASS + 1)); echo "  pe_arm64_read_clamp_and_bool: PASS (ir+legacy)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: pe_arm64_read_clamp_and_bool (clamp=$PEA_H1 boolsel=$PEA_H2; the length clamp or the BOOL select is gone from the arm64 PE shim)"
+    echo "FAIL: pe_arm64_read_clamp_and_bool (ir clamp=$PEA_A boolsel=$PEA_B, legacy clamp=$PEA_C boolsel=$PEA_D;"
+    echo "      a length clamp or a 32-bit BOOL select is gone from an arm64 PE shim)"
 fi
 rm -f "$PEA_IR" "$PEA_LG"
 
@@ -9006,6 +9026,88 @@ else
     echo "FAIL: amdgpu_native_refuses_fat (rc=$ANF_RC co_left=$ANF_CO err='$(echo "$ANF_ERR" | head -1)')"
 fi
 rm -f "$ANF_OUT" "$ANF_OUT.co"
+
+# --- G6: syscall_raw must not reach the NT kernel --------------------------
+#
+# A raw `syscall`/`svc` on a PE target enters the NT kernel at whatever ordinal
+# is in the number register and returns an NTSTATUS -- a small POSITIVE value
+# that is not errno-shaped, so is_errno() calls it a success. That is the
+# mechanism behind the original mlr_map_file bug. All four PE configs must
+# answer -ENOSYS instead, and none may contain the trap instruction.
+#
+# The freeze fixture contains no syscall_raw, so its md5 does not pin this.
+# Direct build/mlrc for the arm64 legs only, because $MLRC injects
+# --arch=x86_64; the x86 legs go through $MLRC.
+TOTAL=$((TOTAL + 1))
+SRP_SRC="$DIR/pe/syscall_raw_probe.mlr"
+SRP_OK=1
+SRP_WHY=""
+for SRP_CFG in "x86 $MLRC --emit=pe" "x86leg $MLRC --legacy --emit=pe" \
+               "a64 ./build/mlrc --arch=arm64 --emit=pe" \
+               "a64leg ./build/mlrc --arch=arm64 --legacy --emit=pe"; do
+    SRP_NAME=${SRP_CFG%% *}; SRP_CMD=${SRP_CFG#* }
+    SRP_BIN=/tmp/sr_${SRP_NAME}_$$.exe
+    rm -f "$SRP_BIN"
+    (cd "$RR" && $SRP_CMD "$SRP_SRC" -o "$SRP_BIN" >/dev/null 2>&1)
+    if [ $? -ne 0 ] || [ ! -s "$SRP_BIN" ]; then
+        SRP_OK=0; SRP_WHY="$SRP_WHY $SRP_NAME(build)"; rm -f "$SRP_BIN"; continue
+    fi
+    SRP_HEX=$(od -An -tx1 -v < "$SRP_BIN" | tr -d ' \n')
+    # -ENOSYS: x86 REX.W C7 /0 (48c7c0daffffff) or movabs (48b8daffffffffffffff);
+    # arm64 MOVN x0,#37 (a0048092 little-endian).
+    SRP_E=0
+    if echo "$SRP_HEX" | grep -q '48c7c0daffffff'; then SRP_E=1; fi
+    if echo "$SRP_HEX" | grep -q '48b8daffffffffffffff'; then SRP_E=1; fi
+    if echo "$SRP_HEX" | grep -q 'a0048092'; then SRP_E=1; fi
+    if [ "$SRP_E" = "0" ]; then SRP_OK=0; SRP_WHY="$SRP_WHY $SRP_NAME(no-enosys)"; fi
+    # and the trap instruction must be absent: x86 `syscall` 0f05, arm64 `svc #0`
+    if echo "$SRP_HEX" | grep -q '0f05'; then SRP_OK=0; SRP_WHY="$SRP_WHY $SRP_NAME(syscall)"; fi
+    if echo "$SRP_HEX" | grep -q '010000d4'; then SRP_OK=0; SRP_WHY="$SRP_WHY $SRP_NAME(svc)"; fi
+    rm -f "$SRP_BIN"
+done
+if [ "$SRP_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  pe_syscall_raw_is_enosys: PASS (4 configs)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: pe_syscall_raw_is_enosys ($SRP_WHY)"
+fi
+
+# --- G7 and its mirror: static initialisers the compiler cannot honour -----
+#
+# Each of these compiled CLEAN and produced a wrong value: a string static
+# stayed 0 and segfaulted on first use; an array initialiser was silently
+# zero-filled (and made a diff-corpus row sum zeros for years); a float literal
+# into an integer static stored the IEEE bits verbatim; and an integer literal
+# into a float static stored the integer's bits into a slot read as IEEE-754 --
+# where THE TWO BACKENDS DISAGREED, IR giving the denormal 2.5e-323 and legacy
+# giving 0. All four must now be build errors, and the valid forms beside them
+# must still compile.
+TOTAL=$((TOTAL + 1))
+SIU_DIR=$(mktemp -d)
+SIU_OK=1
+SIU_WHY=""
+si_refuse() {
+    printf "%s\nfn main() { exit(0) }\n" "$1" > "$SIU_DIR/r.mlr"
+    SIU_OUT=$( (cd "$RR" && $MLRC "$SIU_DIR/r.mlr" -o "$SIU_DIR/r.bin" 2>&1 >/dev/null) )
+    SIU_RC=$?
+    if [ $SIU_RC -eq 0 ] || ! echo "$SIU_OUT" | grep -q "$2"; then
+        SIU_OK=0; SIU_WHY="$SIU_WHY [$1 -> rc=$SIU_RC '$(echo "$SIU_OUT" | head -1)']"
+    fi
+}
+si_refuse 'static u64 N = "s"'            'string literal'
+si_refuse 'static uint64[4] A = [1,2,3,4]' 'array initialisers'
+si_refuse 'static u64 h = 1e3'             'float literal cannot initialise'
+si_refuse 'static f64 x = 5'               'integer literal cannot initialise'
+# The neighbouring valid forms must still build, or the refusals are too wide.
+printf 'static u64 a = 7\nstatic i64 b = -3\nstatic u64 c = 0xFF\nstatic u64 d = ~0\nstatic u64 e = %s\nstatic f64 f = 1.5\nstatic f32 g = -2.25\nfn main() { exit(a) }\n' "'A'" > "$SIU_DIR/ok.mlr"
+if ! (cd "$RR" && $MLRC "$SIU_DIR/ok.mlr" -o "$SIU_DIR/ok.bin" >/dev/null 2>&1); then
+    SIU_OK=0; SIU_WHY="$SIU_WHY [valid forms rejected]"
+fi
+if [ "$SIU_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  static_init_refusals: PASS (4 refused, valid forms build)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: static_init_refusals$SIU_WHY"
+fi
+rm -rf "$SIU_DIR"
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer `many_args_*` rows earlier in this file.
 #
