@@ -2674,9 +2674,41 @@ fn clear_stale_ptx_sidecar(uint64 output_path) {
     uint64 cse = cs_path_buf + opl_cs + 4
     uint8 cs_z  = 0;   unsafe { *(cse as uint8) = cs_z }
 
+    // NEVER DESTROY A FILE WE CANNOT PROVE WE WROTE. The exists-probe below is
+    // also a provenance check: the first line of anything this compiler emits
+    // as a .ptx is ptx_sidecar_mark(), so a file that does not start with it is
+    // somebody else's and is left alone. Without this,
+    // `mlrc tests/golden/nvptx_add_f32.mlr -o tests/golden/nvptx_add_f32`
+    // zeroed a golden fixture with nothing but a stdout notice -- and refusing
+    // to clear .co artifacts the compiler did not create while happily zeroing
+    // a .ptx it did not create was the same principle applied inconsistently.
     uint64 probe_fd = file_open(cs_path_buf, 0)
     if probe_fd > 0xFFFFFFFFFFFFF000 { return }
+    uint64 mark = ptx_sidecar_mark()
+    uint64 mark_len = str_len(mark)
+    uint64 head = alloc(mark_len)
+    if head == 0 { file_close(probe_fd) return }
+    uint64 head_got = 0
+    while head_got < mark_len {
+        uint64 hn = file_read(probe_fd, head + head_got, mark_len - head_got)
+        if hn > 0xFFFFFFFFFFFFF000 { break }
+        if hn == 0 { break }
+        head_got = head_got + hn
+    }
     file_close(probe_fd)
+    if head_got != mark_len { dealloc(head) return }
+    uint64 mi = 0
+    while mi < mark_len {
+        uint64 hp = head + mi
+        uint64 mp = mark + mi
+        uint64 hb = 0
+        uint64 mb = 0
+        unsafe { *(hp as uint8) -> hb }
+        unsafe { *(mp as uint8) -> mb }
+        if hb != mb { dealloc(head) return }
+        mi = mi + 1
+    }
+    dealloc(head)
 
     uint64 tfd = file_open(cs_path_buf, 1)
     if tfd > 0xFFFFFFFFFFFFF000 {
@@ -7688,6 +7720,20 @@ fn main() {
     // nvptx must stay orthogonal to the host format: `--emit=pe --target=nvptx`
     // has to keep producing a PE host, in either flag order, and forcing
     // arch_set/target_os is exactly what would break that.
+    // --targets= WITH amdgpu-native EMITTED A FAT BINARY AND NO .co, AT rc 0.
+    // compile_fat's per-slice pipeline never calls compile(), so the snapshot
+    // is never taken and emit_amdgpu_sidecar never runs -- the user asked for a
+    // code object, got an 8-slice MLRB and no diagnostic. The nvptx path
+    // refuses exactly this a few lines below; its peer did not, so the
+    // no-silent-fallback rule was applied to one device target and not the
+    // other. A fat binary has no single host arch to pair a device module with
+    // in either case.
+    if target_amdgpu_native != 0 && want_fat != 0 {
+        uint64 anfat = "error: --target=amdgpu-native cannot produce a fat binary; it emits one <output>.co for one host, so pass --arch=x86_64 (or drop --targets=)\n"
+        write(2, anfat, str_len(anfat))
+        exit(1)
+    }
+
     // THE THREE DEVICE TARGETS ARE MUTUALLY EXCLUSIVE, and until now that was
     // only ASSERTED in a comment beside --target=amdgpu-native ("peer of
     // hip-amd -- the two target paths are mutually exclusive on a
