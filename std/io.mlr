@@ -12,10 +12,66 @@ fn read_file(u64 path) -> u64 {
     // — e.g. a missing path. Using that as an fd segfaults downstream, so
     // bail out with 0 as the doc promises.
     if is_errno(fd) != 0 { return 0 }
+
+    // EVERY RESULT BELOW USED TO BE IGNORED, in a function whose entire job is
+    // "give me this file". file_size's error code went straight into alloc();
+    // the single file_read's return was discarded, so a partial read left the
+    // tail of the buffer uninitialised and a failed read left ALL of it so,
+    // and the caller was handed a NUL-terminated string of garbage with no
+    // way to know. On a PE target the read is also capped at 0x7fffffff per
+    // call (see the shim's clamp), so any file of 2 GiB or more came back
+    // silently truncated.
     u64 size = file_size(fd)
+    if is_errno(size) != 0 {
+        print("[read_file] cannot size ")
+        println_str(path)
+        file_close(fd)
+        return 0
+    }
     u64 buf = alloc(size + 1)
-    file_read(fd, buf, size)
+    if buf == 0 {
+        print("[read_file] out of memory reading ")
+        println_str(path)
+        file_close(fd)
+        return 0
+    }
+    // A fill loop, not one read: file_read lowers to a SINGLE read(2)
+    // (ReadFile on Windows) with no loop of its own.
+    u64 got = 0
+    u64 rf_bad = 0
+    while got < size {
+        u64 n = file_read(fd, buf + got, size - got)
+        if is_errno(n) != 0 {
+            print("[read_file] read failed (errno ")
+            print(get_errno(n))
+            print(") after ")
+            print(got)
+            print(" of ")
+            print(size)
+            print(" bytes on ")
+            println_str(path)
+            rf_bad = 1
+            break
+        }
+        if n == 0 { break }
+        got = got + n
+    }
     file_close(fd)
+    if rf_bad != 0 {
+        dealloc(buf)
+        return 0
+    }
+    if got != size {
+        print("[read_file] short read on ")
+        print_str(path)
+        print(" (got ")
+        print(got)
+        print(" of ")
+        print(size)
+        print(" bytes)\n")
+        dealloc(buf)
+        return 0
+    }
     // Null-terminate
     u64 tp = buf + size
     u8 z = 0
@@ -24,22 +80,64 @@ fn read_file(u64 path) -> u64 {
 }
 
 // Write string to file (creates/overwrites)
-fn write_file(u64 path, u64 content) {
+// Returns 1 on success, 0 on failure, having said why. It used to return
+// nothing and check nothing: a path that could not be opened produced a
+// negative errno that was passed to file_write as an fd, and a short or failed
+// write was indistinguishable from a complete one. Callers that genuinely do
+// not care can ignore the result, but they can no longer do so unknowingly.
+fn write_file(u64 path, u64 content) -> u64 {
     u64 len = str_len(content)
     u64 fd = file_open(path, 1)
-    file_write(fd, content, len)
+    if is_errno(fd) != 0 {
+        print("[write_file] cannot open ")
+        println_str(path)
+        return 0
+    }
+    // file_write is a single write(2)/WriteFile, and on PE it is capped at
+    // 0x7fffffff bytes per call, so this loops too.
+    u64 put = 0
+    u64 wf_bad = 0
+    while put < len {
+        u64 n = file_write(fd, content + put, len - put)
+        if is_errno(n) != 0 {
+            print("[write_file] write failed (errno ")
+            print(get_errno(n))
+            print(") after ")
+            print(put)
+            print(" of ")
+            print(len)
+            print(" bytes on ")
+            println_str(path)
+            wf_bad = 1
+            break
+        }
+        if n == 0 { break }
+        put = put + n
+    }
     file_close(fd)
+    if wf_bad != 0 { return 0 }
+    if put != len {
+        print("[write_file] short write on ")
+        print_str(path)
+        print(" (put ")
+        print(put)
+        print(" of ")
+        print(len)
+        print(" bytes)\n")
+        return 0
+    }
+    return 1
 }
 
-// Append string to file
-fn append_file(u64 path, u64 content) {
+// Append string to file. Returns write_file's 1/0 status.
+fn append_file(u64 path, u64 content) -> u64 {
     // Read existing content
     u64 existing = read_file(path)
     u64 new_content = content
     if existing != 0 {
         new_content = str_cat(existing, content)
     }
-    write_file(path, new_content)
+    return write_file(path, new_content)
 }
 
 // Read a line from stdin (up to max_len bytes)
@@ -49,7 +147,14 @@ fn read_line(u64 max_len) -> u64 {
     u64 i = 0
     u8[1] byte_buf
     while i < max_len {
-        file_read(0, byte_buf, 1)
+        // THE RESULT USED TO BE IGNORED. At end of input file_read writes
+        // nothing, so byte_buf still held the PREVIOUS byte and the loop
+        // appended it again — max_len copies of the last character, or of
+        // uninitialised memory if EOF came first. A read error (which on
+        // Windows is now -EIO rather than a silent 0) did the same.
+        u64 rn = file_read(0, byte_buf, 1)
+        if is_errno(rn) != 0 { break }
+        if rn == 0 { break }
         u64 ch = byte_buf[0]
         if ch == 10 { break }
         if ch == 0 { break }
@@ -98,7 +203,11 @@ fn scan_int() -> u64 {
     u64 i = 0
     u8[1] byte_buf
     while i < 64 {
-        file_read(0, byte_buf, 1)
+        // Same fix as read_line: a byte that was never read must not be
+        // mistaken for one that was.
+        u64 rn = file_read(0, byte_buf, 1)
+        if is_errno(rn) != 0 { break }
+        if rn == 0 { break }
         u64 ch = byte_buf[0]
         if ch == 10 { break }
         if ch == 13 { break }
