@@ -298,10 +298,39 @@ fn main() {
     }
 
     uint64 fd = file_open(mlrbo_path, 0)
+    // A SHORT READ HERE EXTRACTS A TRUNCATED SLICE AND EXECUTES IT. This is
+    // the fat-binary runner: the bytes it reads become a program. file_read is
+    // one read(2) with no loop of its own, so a large .mlrbo short-reads, and
+    // the tail of `data` was whatever alloc() handed back -- then decompressed,
+    // BCJ-filtered and run. Nothing downstream could tell.
     uint64 fsize = file_size(fd)
+    if fsize > 0xFFFFFFFFFFFFF000 {
+        write(2, "mlr: cannot size .mlrbo\n", 24)
+        file_close(fd)
+        exit(1)
+    }
     uint64 data = alloc(fsize)
-    file_read(fd, data, fsize)
+    if data == 0 {
+        write(2, "mlr: out of memory reading .mlrbo\n", 34)
+        file_close(fd)
+        exit(1)
+    }
+    uint64 rd_got = 0
+    while rd_got < fsize {
+        uint64 rd_n = file_read(fd, data + rd_got, fsize - rd_got)
+        if rd_n > 0xFFFFFFFFFFFFF000 {
+            write(2, "mlr: read failed on .mlrbo\n", 27)
+            file_close(fd)
+            exit(1)
+        }
+        if rd_n == 0 { break }
+        rd_got = rd_got + rd_n
+    }
     file_close(fd)
+    if rd_got != fsize {
+        write(2, "mlr: short read on .mlrbo (truncated archive)\n", 46)
+        exit(1)
+    }
 
     uint32 m0 = 0
     unsafe { *(data as uint32) -> m0 }

@@ -8341,6 +8341,27 @@ fn gen_expr(uint64 node) {
             emit_mov_rdi_rax()
             // nr -> rax
             emit_load_rax_from_stack(sc_base)
+            // PE HAS NO `syscall` INSTRUCTION THAT MEANS ANYTHING WE WANT. A raw
+            // syscall on Windows enters the NT kernel at whatever ordinal
+            // happens to be in the number register and returns an NTSTATUS --
+            // a small POSITIVE value, which is not errno-shaped, so
+            // is_errno() calls it a success. That is precisely the bug that
+            // made mlr_map_file hand back a garbage pointer on every PE
+            // build, and the same shape the abstract-syscall shims answer
+            // -ENOSYS for. std/io.mlr is gated now so nothing in-tree reaches
+            // this, but the NEXT syscall_raw on Windows would corrupt in
+            // silence.
+            //
+            // -ENOSYS, NOT A COMPILE-TIME REFUSAL. A fat binary compiles one
+            // source into every slice, so refusing would make any program
+            // containing a Linux-only syscall_raw unbuildable as a fat binary
+            // even when that call sits on a slice-dead path -- and the gate in
+            // std/io.mlr is exactly such a path. An errno-shaped answer lets
+            // the caller's existing is_errno() test do the work.
+            if target_os == 2 {
+                emit_mov_rax_imm(0xFFFFFFFFFFFFFFDD)   // -ENOSYS
+                return
+            }
             // syscall (0F 05)
             emit_byte(0x0F); emit_byte(0x05)
             // Result is in rax

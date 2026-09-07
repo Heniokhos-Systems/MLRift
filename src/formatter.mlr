@@ -10,10 +10,39 @@ fn fmt_file(uint64 path) {
         write(2, "'\n", 2)
         exit(1)
     }
+    // EVERY RESULT HERE USED TO BE IGNORED. file_size's error code went into
+    // alloc(); the single file_read is one read(2) with no loop of its own, so
+    // a short read left the tail of the buffer uninitialised and the formatter
+    // reformatted garbage over the user's file. On a PE target the read is
+    // also capped at 0x7fffffff per call by the shim's clamp.
     uint64 size = file_size(fd)
+    if size > 0xFFFFFFFFFFFFF000 {
+        write(2, "mlrc fmt: cannot size input file\n", 33)
+        file_close(fd)
+        exit(1)
+    }
     uint64 src = alloc(size + 1)
-    file_read(fd, src, size)
+    if src == 0 {
+        write(2, "mlrc fmt: out of memory reading input file\n", 43)
+        file_close(fd)
+        exit(1)
+    }
+    uint64 fmt_got = 0
+    while fmt_got < size {
+        uint64 fmt_n = file_read(fd, src + fmt_got, size - fmt_got)
+        if fmt_n > 0xFFFFFFFFFFFFF000 {
+            write(2, "mlrc fmt: read failed on input file\n", 36)
+            file_close(fd)
+            exit(1)
+        }
+        if fmt_n == 0 { break }
+        fmt_got = fmt_got + fmt_n
+    }
     file_close(fd)
+    if fmt_got != size {
+        write(2, "mlrc fmt: short read on input file\n", 35)
+        exit(1)
+    }
 
     // Null-terminate
     uint64 ep = src + size

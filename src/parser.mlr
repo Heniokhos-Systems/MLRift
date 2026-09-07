@@ -127,9 +127,8 @@ fn tok_kind_name(uint64 kind) -> uint64 {
 // exactly one u64 per static, plus element-size handling for u8/u16/u32/u64 and
 // struct arrays. Both are features. Refusing takes a silent wrong answer and
 // makes it a build error, which is the part that cannot wait.
-fn static_init_unsupported(uint64 what) {
+fn static_init_unsupported(uint64 what, uint64 line_num) {
     uint8[32] nb
-    uint32 line_num = tok_line_at(p_tok_pos)
     uint64 wln = line_num
     write(2, "error at line ", 14)
     uint64 l = fmt_uint(nb, wln)
@@ -2337,8 +2336,9 @@ fn parse_module() -> uint64 {
                 else if wstk == 94 { static_set_fkind_last(3) }
                 // An initialiser here USED TO BE SKIPPED, leaving the array
                 // zero-filled with no diagnostic. See static_init_unsupported.
+                uint32 sa_line = tok_line_at(p_tok_pos)
                 if eat(34) != 0 {
-                    static_init_unsupported("static array initialisers are not implemented (the array would be silently zero-filled)")
+                    static_init_unsupported("static array initialisers are not implemented (the array would be silently zero-filled)", sa_line)
                 }
             } else {
                 // Name token
@@ -2367,6 +2367,11 @@ fn parse_module() -> uint64 {
                 else if wstk_s == 94 { static_set_fkind_last(3) }
                 // Capture literal initializer if present
                 uint64 s_guard_val = 0
+                // The line of the `=`, captured BEFORE the initialiser is
+                // consumed: a float or a multi-token initialiser advances
+                // p_tok_pos, and a diagnostic that reported the line it had
+                // drifted to pointed at the NEXT declaration.
+                uint32 sinit_line = tok_line_at(p_tok_pos)
                 if eat(34) != 0 {
                     uint64 sinit_neg = 0
                     uint64 sinit_inv = 0
@@ -2453,6 +2458,21 @@ fn parse_module() -> uint64 {
                             else { fv = fv * fscale }
                         }
                         if sinit_neg != 0 { fv = 0.0 - fv }
+                        // A FLOAT LITERAL ONLY MAKES SENSE FOR A FLOAT STATIC.
+                        // wstk_s is the declared type: 96 = f64, 95 = f32,
+                        // 94 = f16. Anything else is an integer static, and
+                        // the packing below would write the IEEE-754 BIT
+                        // PATTERN into it -- `static u64 h = 1e3` became
+                        // 4652007308841189376, silently. Same "compiles clean,
+                        // wrong value" family as the initialisers refused
+                        // above, so it gets the same treatment rather than a
+                        // silent conversion: converting would quietly change
+                        // what an existing program means, and there is exactly
+                        // one thing the author can have intended, which the
+                        // note tells them to write.
+                        if wstk_s != 96 && wstk_s != 95 && wstk_s != 94 {
+                            static_init_unsupported("a float literal cannot initialise an integer static (its IEEE-754 bits would be stored verbatim)", sinit_line)
+                        }
                         // Pack bits according to the static's declared type.
                         // emit_static_data writes 8 bytes per scalar slot; for
                         // f32 the runtime load is 4-byte movss, so the f32
@@ -2476,9 +2496,9 @@ fn parse_module() -> uint64 {
                     } else if sinit_kind == 3 {
                         // The case that segfaulted: the static kept its 0 and
                         // the first use dereferenced address 0.
-                        static_init_unsupported("a static cannot be initialised with a string literal")
+                        static_init_unsupported("a static cannot be initialised with a string literal", sinit_line)
                     } else {
-                        static_init_unsupported("a static initialiser must be an integer, character or float literal")
+                        static_init_unsupported("a static initialiser must be an integer, character or float literal", sinit_line)
                     }
                 }
                 // See wzm_check_launcher_const: GPU launcher grid / slot-stride
