@@ -108,6 +108,41 @@ fn tok_kind_name(uint64 kind) -> uint64 {
     return "token"
 }
 
+// A static initialiser MLRift cannot place in static data. Both call sites used
+// to skip the tokens and carry on, which is the whole defect: the declaration
+// was ACCEPTED and the value was silently dropped.
+//
+// `static u64 N = "cuInit"` left N at 0, so the first print_str(N) dereferenced
+// address 0 and the program died with SIGSEGV -- a clean compile, rc 0, and a
+// segfault at run time. `static u64[8] seeds = [3, 5, 7, …]` zero-filled the
+// array, and tests/diff/corpus/static_arr.mlr had been summing zeros across
+// both backends and agreeing.
+//
+// A LOUD COMPILE ERROR, NOT AN IMPLEMENTATION, and the reason is the shape of
+// what is missing rather than effort. A string initialiser needs the ADDRESS of
+// a string constant written into static data, which is a relocation -- and
+// static data is emitted as literal bytes by emit_static_data (src/codegen.mlr)
+// with no relocation mechanism at all, across four backends and four object
+// formats. An array initialiser needs per-element storage where the table holds
+// exactly one u64 per static, plus element-size handling for u8/u16/u32/u64 and
+// struct arrays. Both are features. Refusing takes a silent wrong answer and
+// makes it a build error, which is the part that cannot wait.
+fn static_init_unsupported(uint64 what) {
+    uint8[32] nb
+    uint32 line_num = tok_line_at(p_tok_pos)
+    uint64 wln = line_num
+    write(2, "error at line ", 14)
+    uint64 l = fmt_uint(nb, wln)
+    write(2, nb, l)
+    write(2, ": ", 2)
+    write(2, what, str_len(what))
+    write(2, "\n", 1)
+    write(2, "note: static data is emitted as literal bytes with no relocation and one 8-byte slot per\n", 89)
+    write(2, "note: static, so only an integer, character or float literal can initialise one. Assign the\n", 92)
+    write(2, "note: value in code instead -- a function returning it works for a string.\n", 75)
+    exit(1)
+}
+
 fn expect(uint32 kind) -> uint64 {
     if cur_kind() != kind {
         if parse_err_should_report() != 0 {
@@ -2300,11 +2335,10 @@ fn parse_module() -> uint64 {
                 if wstk == 96 { static_set_fkind_last(1) }
                 else if wstk == 95 { static_set_fkind_last(2) }
                 else if wstk == 94 { static_set_fkind_last(3) }
-                // Optional initializer — skip for now (zero-initialized by BSS)
+                // An initialiser here USED TO BE SKIPPED, leaving the array
+                // zero-filled with no diagnostic. See static_init_unsupported.
                 if eat(34) != 0 {
-                    while cur_kind() != 60 && cur_kind() != 71 && cur_kind() != 72 && cur_kind() != 73 && cur_kind() != 21 && cur_kind() != 89 && cur_kind() != 0 {
-                        advance_tok()
-                    }
+                    static_init_unsupported("static array initialisers are not implemented (the array would be silently zero-filled)")
                 }
             } else {
                 // Name token
@@ -2439,10 +2473,12 @@ fn parse_module() -> uint64 {
                             unsafe { *(fbits_buf as uint64) -> fbits }
                         }
                         static_set_init_last(fbits)
+                    } else if sinit_kind == 3 {
+                        // The case that segfaulted: the static kept its 0 and
+                        // the first use dereferenced address 0.
+                        static_init_unsupported("a static cannot be initialised with a string literal")
                     } else {
-                        while cur_kind() != 60 && cur_kind() != 71 && cur_kind() != 72 && cur_kind() != 73 && cur_kind() != 21 && cur_kind() != 89 && cur_kind() != 0 {
-                            advance_tok()
-                        }
+                        static_init_unsupported("a static initialiser must be an integer, character or float literal")
                     }
                 }
                 // See wzm_check_launcher_const: GPU launcher grid / slot-stride
