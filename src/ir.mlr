@@ -2724,12 +2724,23 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             ir_emit(IR_ARG, 0, two_v, 0, 2, ir_current_bb)
             uint64 size_v = ir_new_vreg()
             ir_emit(IR_SYSCALL, size_v, 0, 0, 8, ir_current_bb)
-            // lseek(fd, 0, SEEK_SET=0) -> rewind
-            ir_emit(IR_ARG, 0, fd_v, 0, 0, ir_current_bb)
-            ir_emit(IR_ARG, 0, zero_v, 0, 1, ir_current_bb)
-            ir_emit(IR_ARG, 0, zero_v, 0, 2, ir_current_bb)
-            uint64 dummy = ir_new_vreg()
-            ir_emit(IR_SYSCALL, dummy, 0, 0, 8, ir_current_bb)
+            // lseek(fd, 0, SEEK_SET=0) -> rewind.
+            //
+            // NOT ON WINDOWS. There, abstract syscall 8 is GetFileSizeEx, which
+            // reports the size and does not move the file pointer -- so the
+            // SEEK_END above never moved it and there is nothing to restore.
+            // Emitting the rewind anyway called GetFileSizeEx a second time and
+            // threw the answer away: one wasted call per file_size, and code
+            // that read as if the rewind did something. On every other target
+            // the SEEK_END really does move the pointer and the rewind is
+            // required, so it stays.
+            if target_os != 2 {
+                ir_emit(IR_ARG, 0, fd_v, 0, 0, ir_current_bb)
+                ir_emit(IR_ARG, 0, zero_v, 0, 1, ir_current_bb)
+                ir_emit(IR_ARG, 0, zero_v, 0, 2, ir_current_bb)
+                uint64 dummy = ir_new_vreg()
+                ir_emit(IR_SYSCALL, dummy, 0, 0, 8, ir_current_bb)
+            }
             return size_v
         }
 
@@ -8187,6 +8198,13 @@ fn ir_emit_x86_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         // Windows: GetFileSizeEx(handle, &size) — used by file_size() builtin
         // This returns the file size regardless of whence. For the SEEK_SET rewind
         // call, the return value is unused so this is safe.
+        //
+        // file_size() lowers to TWO abstract-8 calls -- a SEEK_END to get the
+        // size and a SEEK_SET to rewind -- and both land here, so the Windows
+        // path used to call GetFileSizeEx twice and throw the second answer
+        // away. Harmless but wasteful, and it made the emitted code read as if
+        // the rewind did something. The second call is elided at the file_size
+        // lowering instead of here, where `whence` is still known.
         ir_emit_mov_r64_r64(1, 7)    // rcx = handle
         // sub rsp, 0x30 (shadow + space for output)
         emit_win_alloc_stack(0x30)
@@ -8203,14 +8221,48 @@ fn ir_emit_x86_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         emit_win_call_iat(8)          // GetFileSizeEx (IAT slot 8)
         // rax = BOOL. Zeroing alone would turn a failure into "0 bytes", which
         // is a legitimate size for an empty file, so the BOOL picks between the
-        // size and -EBADF — the errno Linux fstat(2) gives for the same cause,
-        // and the shape std/io.mlr's is_errno() already tests for.
+        // size and an errno.
+        //
+        // -EIO, THE SAME CODE THE READ AND WRITE ARMS USE. It was -EBADF here
+        // at first, on the reasoning that Linux fstat(2) answers EBADF for a
+        // bad descriptor -- but these three primitives cannot tell WHY the
+        // Win32 call failed (that needs GetLastError, which is not among the
+        // PE emitter's kernel32 imports), so any specific errno is a guess
+        // dressed as information. Worse, it was an INCONSISTENT guess: on one
+        // closed handle file_size answered -9 and file_read answered -5, so a
+        // caller testing get_errno(n) == 9 got different answers for the same
+        // defect. One code for "the Win32 call failed and we cannot say why",
+        // in all three arms and both backends.
         emit_byte(0x48); emit_byte(0x8B); emit_byte(0x54); emit_byte(0x24); emit_byte(0x20)  // mov rdx, [rsp+0x20]
-        ir_emit_mov_r64_imm64(1, 0xFFFFFFFFFFFFFFF7)                        // mov rcx, -EBADF
+        ir_emit_mov_r64_imm64(1, 0xFFFFFFFFFFFFFFFB)                        // mov rcx, -EIO
         emit_byte(0x85); emit_byte(0xC0)                                    // test eax, eax
         emit_byte(0x48); emit_byte(0x0F); emit_byte(0x45); emit_byte(0xCA)  // cmovnz rcx, rdx
         ir_emit_mov_r64_r64(0, 1)                                           // mov rax, rcx
         emit_win_free_stack(0x30)
+    }
+
+    // ANY OTHER ABSTRACT SYSCALL: -ENOSYS, not whatever is in rax.
+    //
+    // This shim implements exactly six -- 0 read, 1 write, 2 open, 3 close,
+    // 8 lseek/GetFileSizeEx, 231 exit. Every other number used to match no arm,
+    // emit NO INSTRUCTIONS AT ALL, and then move the leftover contents of rax
+    // to the destination. That value is not errno-shaped, so is_errno() called
+    // it a success: the same silent-corruption shape as the syscall_raw bug in
+    // std/io.mlr, where an unimplemented "mapping" returned a garbage pointer
+    // that every caller believed. Latent today only because the builtins that
+    // reach here use just those six numbers; a seventh added upstream would
+    // reintroduce it with no diagnostic anywhere.
+    //
+    // A compile-time refusal would be wrong: a fat binary compiles one source
+    // into every slice, so a Linux-only syscall reached on a dead path would
+    // make the whole build fail. -ENOSYS is what the kernel itself answers for
+    // an unimplemented call, and it is errno-shaped, so the caller's existing
+    // is_errno() test catches it at the point of use.
+    uint64 wsc_known = 0
+    if abstract_nr == 0 || abstract_nr == 1 || abstract_nr == 2 { wsc_known = 1 }
+    if abstract_nr == 3 || abstract_nr == 8 || abstract_nr == 231 { wsc_known = 1 }
+    if wsc_known == 0 {
+        ir_emit_mov_r64_imm64(0, 0xFFFFFFFFFFFFFFDD)   // mov rax, -ENOSYS (38)
     }
 
     // Move result to dest
