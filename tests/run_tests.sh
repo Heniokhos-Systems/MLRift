@@ -9052,17 +9052,23 @@ for SRP_CFG in "x86 $MLRC --emit=pe" "x86leg $MLRC --legacy --emit=pe" \
     if [ $? -ne 0 ] || [ ! -s "$SRP_BIN" ]; then
         SRP_OK=0; SRP_WHY="$SRP_WHY $SRP_NAME(build)"; rm -f "$SRP_BIN"; continue
     fi
-    SRP_HEX=$(od -An -tx1 -v < "$SRP_BIN" | tr -d ' \n')
-    # -ENOSYS: x86 REX.W C7 /0 (48c7c0daffffff) or movabs (48b8daffffffffffffff);
-    # arm64 MOVN x0,#37 (a0048092 little-endian).
+    # SPACE-SEPARATED, deliberately. A stripped hex string lets a short pattern
+    # match across a byte boundary at an odd nibble -- bytes `x0 f0 5x` contain
+    # the substring `0f05`. That direction produces a FALSE FAIL on an
+    # unrelated layout change, never a false pass, but the absence checks below
+    # are exactly the short patterns where it could bite. Keeping the byte
+    # separators makes every pattern byte-aligned by construction.
+    SRP_HEX=" $(od -An -tx1 -v < "$SRP_BIN" | tr '\n' ' ' | tr -s ' ')"
+    # -ENOSYS: x86 REX.W C7 /0 (48 c7 c0 da ff ff ff) or movabs
+    # (48 b8 da ff ff ff ff ff ff ff); arm64 MOVN x0,#37 (a0 04 80 92 LE).
     SRP_E=0
-    if echo "$SRP_HEX" | grep -q '48c7c0daffffff'; then SRP_E=1; fi
-    if echo "$SRP_HEX" | grep -q '48b8daffffffffffffff'; then SRP_E=1; fi
-    if echo "$SRP_HEX" | grep -q 'a0048092'; then SRP_E=1; fi
+    case "$SRP_HEX" in *" 48 c7 c0 da ff ff ff "*) SRP_E=1 ;; esac
+    case "$SRP_HEX" in *" 48 b8 da ff ff ff ff ff ff ff "*) SRP_E=1 ;; esac
+    case "$SRP_HEX" in *" a0 04 80 92 "*) SRP_E=1 ;; esac
     if [ "$SRP_E" = "0" ]; then SRP_OK=0; SRP_WHY="$SRP_WHY $SRP_NAME(no-enosys)"; fi
-    # and the trap instruction must be absent: x86 `syscall` 0f05, arm64 `svc #0`
-    if echo "$SRP_HEX" | grep -q '0f05'; then SRP_OK=0; SRP_WHY="$SRP_WHY $SRP_NAME(syscall)"; fi
-    if echo "$SRP_HEX" | grep -q '010000d4'; then SRP_OK=0; SRP_WHY="$SRP_WHY $SRP_NAME(svc)"; fi
+    # and the trap instruction must be absent: x86 `syscall` 0f 05, arm64 `svc #0`
+    case "$SRP_HEX" in *" 0f 05 "*) SRP_OK=0; SRP_WHY="$SRP_WHY $SRP_NAME(syscall)" ;; esac
+    case "$SRP_HEX" in *" 01 00 00 d4 "*) SRP_OK=0; SRP_WHY="$SRP_WHY $SRP_NAME(svc)" ;; esac
     rm -f "$SRP_BIN"
 done
 if [ "$SRP_OK" = "1" ]; then
