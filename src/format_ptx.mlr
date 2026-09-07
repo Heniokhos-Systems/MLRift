@@ -22,6 +22,9 @@
 //   - `if <u64 compare> { ... }` (no `else`)
 //   - `block_idx_x()`, `tid_local_x()`, `block_dim_x()`
 //
+// The `block_idx_x() * N + tid_local_x()` index form fuses to mad.lo.u32 with
+// N as a LITERAL operand, never `%ntid.x` -- see ptx_emit_index_form().
+//
 // EVERYTHING ELSE IS REFUSED, LOUDLY, NAMING THE CONSTRUCT. A silently
 // skipped statement would yield PTX that JITs cleanly and computes the wrong
 // thing — the worst possible failure mode, and the exact defect class
@@ -185,38 +188,55 @@ fn ptx_write_kernel_name() {
     write(2, ptx_src + ptx_tok_start(ptx_kernel_tok), ptx_tok_len(ptx_kernel_tok))
 }
 
-// The one refusal path. Prints the offending construct and the supported
-// subset, then exits non-zero. Never returns.
-fn ptx_refuse(uint64 what) {
+// EVERY refusal goes through this pair, so the two-line contract -- line 1
+// names the kernel and the construct, line 2 restates the supported subset --
+// cannot drift between call sites. An earlier revision hand-assembled the
+// message at three sites and two of them printed only one line.
+fn ptx_refuse_begin(uint64 what) {
     uint64 m1 = "error: --target=nvptx: unsupported construct in @kernel '"
     write(2, m1, str_len(m1))
     ptx_write_kernel_name()
     uint64 m2 = "': "
     write(2, m2, str_len(m2))
     write(2, what, str_len(what))
+}
+
+fn ptx_refuse_end() {
     uint64 m3 = "\nerror: --target=nvptx: slice 0 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, one `if` guard, and the block_idx_x() * N + tid_local_x() index form\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
 }
 
+// Refuse, naming the construct. Never returns.
+fn ptx_refuse(uint64 what) {
+    ptx_refuse_begin(what)
+    ptx_refuse_end()
+}
+
+// Refuse, naming the construct and its AST kind. Never returns.
 fn ptx_refuse_kind(uint64 what, uint64 kind) {
-    uint64 m1 = "error: --target=nvptx: unsupported construct in @kernel '"
-    write(2, m1, str_len(m1))
-    ptx_write_kernel_name()
-    uint64 m2 = "': "
-    write(2, m2, str_len(m2))
-    write(2, what, str_len(what))
+    ptx_refuse_begin(what)
     uint64 m4 = " (AST kind "
     write(2, m4, str_len(m4))
     uint8[24] kbuf
     uint64 kn = fmt_uint(kbuf, kind)
     write(2, kbuf, kn)
     write(2, ")", 1)
-    uint64 m3 = "\nerror: --target=nvptx: slice 0 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, one `if` guard, and the block_idx_x() * N + tid_local_x() index form\n"
-    write(2, m3, str_len(m3))
-    ptx_drop_stale_sidecar()
-    exit(1)
+    ptx_refuse_end()
+}
+
+// Refuse, quoting a token's SPELLING between `pre` and `post` -- the type
+// name of an unsupported local/parameter, or the operator of an unsupported
+// binary expression. Without this the diagnostics said "binary operator on
+// uint64 operands" and left the reader to guess which operator. Never returns.
+fn ptx_refuse_tok(uint64 pre, uint64 tok, uint64 post) {
+    ptx_refuse_begin(pre)
+    write(2, "`", 1)
+    write(2, ptx_src + ptx_tok_start(tok), ptx_tok_len(tok))
+    write(2, "`", 1)
+    write(2, post, str_len(post))
+    ptx_refuse_end()
 }
 
 // which: 0 = the caller's module buffer, 1 = the per-kernel body scratch.
@@ -597,12 +617,17 @@ fn ptx_is_index_form(uint64 node) -> uint64 {
 
 // `block_idx_x() * N + tid_local_x()` -> the mad.lo.u32 prologue.
 //
-// For the canonical N = 256 the block-size operand is read from `%ntid.x`,
-// which is exact iff the launch uses blockDim.x == 256 — the block size the
-// launcher pins and the same assumption the AMD native emitter documents
-// ("The 'block_dim = 256' assumption is hardcoded", format_amdgpu.mlr).
-// Any OTHER multiplier is emitted as its literal instead, so no non-256
-// block size can silently disagree with the MLRift source.
+// THE MULTIPLIER IS EMITTED AS ITS LITERAL, ALWAYS. Reading `%ntid.x`
+// instead would substitute the runtime block dimension for the number the
+// source actually wrote: identical when the launch uses blockDim.x == N, and
+// a silent wrong answer for every other launch geometry. That also made the
+// lowering of one source form depend on the constant's value, so `* 256` and
+// `* 128` disagreed about what the same expression means. The literal is
+// exact for every N and every launch geometry, costs the same instruction,
+// and removes any requirement on the launcher's block size.
+//
+// A kernel that genuinely wants the runtime block dimension asks for it by
+// name: `block_dim_x()` lowers to `%ntid.x`.
 fn ptx_emit_index_form(uint64 node) -> uint64 {
     uint32 l = ast_child(node)
     uint64 wl = l
@@ -612,17 +637,12 @@ fn ptx_emit_index_form(uint64 node) -> uint64 {
     uint64 mult = ptx_int_lit_value(mt)
 
     uint64 rc = ptx_read_special(1)                // %ctaid.x
-    uint64 rn = 0
-    if mult == 256 {
-        rn = ptx_read_special(3)                   // %ntid.x
-    } else {
-        rn = ptx_new_r32()
-        ptx_s("    mov.u32 %r")
-        ptx_dec(rn)
-        ptx_s(", ")
-        ptx_dec(mult)
-        ptx_s(";\n")
-    }
+    uint64 rn = ptx_new_r32()
+    ptx_s("    mov.u32 %r")
+    ptx_dec(rn)
+    ptx_s(", ")
+    ptx_dec(mult)
+    ptx_s(";\n")
     uint64 rt = ptx_read_special(2)                // %tid.x
     uint64 rm = ptx_new_r32()
     ptx_s("    mad.lo.u32 %r")
@@ -733,7 +753,7 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
         else if ok == 25 { mn = "xor.b64" }
         else if ok == 43 { mn = "shl.b64" }
         else if ok == 44 { mn = "shr.u64" }
-        else { ptx_refuse("binary operator on uint64 operands") }
+        else { ptx_refuse_tok("binary operator ", wopt, " on uint64 operands") }
 
         uint32 rk = ast_kind(wr)
         uint64 wrk = rk
@@ -885,7 +905,7 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
         else if ok == 31 { mn = "sub.f32" }
         else if ok == 22 { mn = "mul.f32" }
         else if ok == 32 { mn = "div.rn.f32" }
-        else { ptx_refuse("binary operator on f32 operands") }
+        else { ptx_refuse_tok("binary operator ", wopt2, " on f32 operands") }
         uint64 av = ptx_eval_f32(wl)
         uint64 bv = ptx_eval_f32(wr)
         uint64 d3 = ptx_new_f32()
@@ -916,16 +936,7 @@ fn ptx_class_of_type_tok(uint64 type_tok) -> uint64 {
     uint64 tk = ptx_tok_kind(type_tok)
     if tk == 83 { return 0 }
     if tk == 95 { return 1 }
-    uint64 m1 = "error: --target=nvptx: unsupported construct in @kernel '"
-    write(2, m1, str_len(m1))
-    ptx_write_kernel_name()
-    uint64 m2 = "': local of type `"
-    write(2, m2, str_len(m2))
-    write(2, ptx_src + ptx_tok_start(type_tok), ptx_tok_len(type_tok))
-    uint64 m3 = "` (slice 0 models uint64 and f32 only)\n"
-    write(2, m3, str_len(m3))
-    ptx_drop_stale_sidecar()
-    exit(1)
+    ptx_refuse_tok("local of type ", type_tok, " (slice 0 models uint64 and f32 only)")
     return 0
 }
 
@@ -941,19 +952,32 @@ fn ptx_inverted_setp(uint64 op_kind) -> uint64 {
     return 0
 }
 
-fn ptx_stmt(uint64 node) {
+// `tail_join` is the label number that will be placed IMMEDIATELY after this
+// statement, or 0 when nothing is pending there.
+//
+// It exists so that two `if` guards whose join points coincide -- an inner
+// guard that is the last statement of an outer guard's body -- branch to ONE
+// shared label instead of stacking two label lines with no instruction
+// between them. PTX allows at most one label prefix per statement, so
+// `$L2:` immediately followed by `$L1:` is not something to rely on a JIT
+// accepting; sharing the label removes the question and emits less code.
+fn ptx_stmt(uint64 node, uint64 tail_join) {
     uint32 k = ast_kind(node)
     uint64 wk = k
 
-    // Block — new scope, so inner declarations do not leak out.
+    // Block — new scope, so inner declarations do not leak out. Only the
+    // LAST statement inherits the block's own tail join.
     if wk == 15 {
         uint64 saved = ptx_var_count
         uint32 c = ast_child(node)
         uint64 wc = c
         while wc != 0 {
-            ptx_stmt(wc)
             uint32 nx = ast_next(wc)
-            wc = nx
+            uint64 wnx = nx
+            uint64 child_tail = 0
+            if wnx == 0 { child_tail = tail_join }
+            ptx_stmt(wc, child_tail)
+            wc = wnx
         }
         ptx_var_count = saved
         return
@@ -1010,10 +1034,13 @@ fn ptx_stmt(uint64 node) {
 
     // Assign to an existing local — writes into that local's register, in
     // place, which is the whole point of the one-register-per-local model.
+    //
+    // A plain Assign is always a bare-name assignment. `p.field = v` is NOT
+    // an Assign carrying a flag: the parser (parser.mlr:1713-1726) keeps the
+    // FieldAccess node (kind 36) and marks IT with data4 = 1, so field
+    // assignment arrives here as a kind-36 statement and is refused by name
+    // in the statement-refusal list below.
     if wk == 11 {
-        if ast_data4(node) != 0 {
-            ptx_refuse("struct field assignment")
-        }
         uint32 nt2 = ast_data1(node)
         uint64 wnt2 = nt2
         uint64 slot = ptx_var_find(wnt2)
@@ -1133,8 +1160,14 @@ fn ptx_stmt(uint64 node) {
         uint64 lv = ptx_eval_u64(wcl)
         uint64 rv = ptx_eval_u64(wcr)
         uint64 p = ptx_new_pred()
-        ptx_label_seq = ptx_label_seq + 1
-        uint64 lbl = ptx_label_seq
+        // Reuse the enclosing join label when it lands at the same place.
+        uint64 lbl = tail_join
+        uint64 place_here = 0
+        if lbl == 0 {
+            ptx_label_seq = ptx_label_seq + 1
+            lbl = ptx_label_seq
+            place_here = 1
+        }
         ptx_s("    ")
         ptx_s(setp)
         ptx_s(" %p")
@@ -1151,13 +1184,16 @@ fn ptx_stmt(uint64 node) {
         ptx_s(";\n")
         uint32 tb = ast_data1(node)
         uint64 wtb = tb
-        if wtb != 0 { ptx_stmt(wtb) }
-        ptx_s("$L")
-        ptx_dec(lbl)
-        ptx_s(":\n")
+        if wtb != 0 { ptx_stmt(wtb, lbl) }
+        if place_here != 0 {
+            ptx_s("$L")
+            ptx_dec(lbl)
+            ptx_s(":\n")
+        }
         return
     }
 
+    if wk == 36 { ptx_refuse_kind("struct field assignment", wk) }
     if wk == 14 { ptx_refuse_kind("while loop", wk) }
     if wk == 12 { ptx_refuse_kind("return statement", wk) }
     if wk == 16 { ptx_refuse_kind("expression statement", wk) }
@@ -1220,16 +1256,7 @@ fn ptx_emit_kernel(uint64 fn_node) {
         uint32 ptt = ast_data1(wp)
         uint64 wptt = ptt
         if ptx_tok_kind(wptt) != 83 {
-            uint64 m1 = "error: --target=nvptx: unsupported construct in @kernel '"
-            write(2, m1, str_len(m1))
-            ptx_write_kernel_name()
-            uint64 m2 = "': parameter of type `"
-            write(2, m2, str_len(m2))
-            write(2, ptx_src + ptx_tok_start(wptt), ptx_tok_len(wptt))
-            uint64 m3 = "` (slice 0 takes uint64 parameters only)\n"
-            write(2, m3, str_len(m3))
-            ptx_drop_stale_sidecar()
-            exit(1)
+            ptx_refuse_tok("parameter of type ", wptt, " (slice 0 takes uint64 parameters only)")
         }
         if np != 0 { ptx_s(",\n") }
         ptx_s("    .param .u64 ")
@@ -1263,7 +1290,7 @@ fn ptx_emit_kernel(uint64 fn_node) {
     uint32 body = ast_data3(fn_node)
     uint64 wb = body
     if wb == 0 { ptx_refuse("kernel with no body") }
-    ptx_stmt(wb)
+    ptx_stmt(wb, 0)
     ptx_s("    ret;\n")
     ptx_to_body = 0
 

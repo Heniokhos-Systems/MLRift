@@ -8418,6 +8418,85 @@ else
     head -20 /tmp/golden_diff_$$ | sed 's/^/    /'
 fi
 rm -f /tmp/golden_chk_$$ /tmp/golden_chk_$$.ptx /tmp/golden_diff_$$
+
+# The same Tier-1 compare for the fixtures that pin the constructs the
+# emitter implements BEYOND the brief's stated slice-0 subset -- the u64
+# arithmetic/bitwise/shift mnemonics, the f32 mnemonics and hex literal
+# encoding, and multi-kernel emission plus block_dim_x(). Those paths exist
+# because slice 1 (noesis_60m) needs rem.u64 and the f32 arithmetic, so
+# deleting and rewriting them later is waste -- but an emitter path with no
+# gate on it is exactly how silent wrongness lands, and these mnemonics are
+# so far "valid by inspection" only. Same limitation as the row above: this
+# detects CHANGE, not correctness, until slice 1 validates them on hardware.
+# $1 = short fixture name; files are tests/golden/nvptx_<short>.{mlr,ptx}
+# and the row reports as nvptx_golden_<short>.
+nvptx_golden_row() {
+    local SHORT="$1"; local NAME="nvptx_$1"
+    TOTAL=$((TOTAL + 1))
+    rm -f "/tmp/gr_$$" "/tmp/gr_$$.ptx"
+    (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+        "tests/golden/$NAME.mlr" -o "/tmp/gr_$$" >/dev/null 2>&1)
+    if diff -u "$DIR/golden/$NAME.ptx" "/tmp/gr_$$.ptx" > "/tmp/gr_diff_$$" 2>&1; then
+        if [ -f "$DIR/golden/$NAME.PROVISIONAL" ]; then
+            PASS=$((PASS + 1)); echo "  nvptx_golden_$SHORT: PASS (golden still PROVISIONAL — not hardware-validated)"
+        else
+            PASS=$((PASS + 1)); echo "  nvptx_golden_$SHORT: PASS"
+        fi
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: nvptx_golden_$SHORT — emitted PTX differs from golden"
+        head -20 "/tmp/gr_diff_$$" | sed 's/^/    /'
+    fi
+    rm -f "/tmp/gr_$$" "/tmp/gr_$$.ptx" "/tmp/gr_diff_$$"
+}
+nvptx_golden_row int_ops_u64
+nvptx_golden_row f32_ops
+nvptx_golden_row multi_kernel
+
+# The emitter's REFUSAL path had no suite coverage: it was verified by hand,
+# which does not survive the next refactor. A construct slice 0 cannot lower
+# must exit non-zero, write no .ptx, and print BOTH lines of the diagnostic
+# contract -- line 1 naming the kernel and the construct, line 2 restating
+# the supported subset. Asserting both lines is what stops a future edit from
+# collapsing the diagnostic back to a bare "unsupported" with no locus.
+TOTAL=$((TOTAL + 1))
+NVU="$DIR/../test_tmp_nvptxuns_$$.mlr"
+printf '@kernel\nfn loopy(uint64 p, uint64 n) { uint64 i = 0 while i < n { i = i + 1 } }\nfn main() { exit(0) }\n' > "$NVU"
+rm -f /tmp/nvptx_uns_$$ /tmp/nvptx_uns_$$.ptx
+NVUERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVU" -o /tmp/nvptx_uns_$$ 2>&1 >/dev/null) )
+NVURC=$?
+if [ $NVURC -ne 0 ] && [ ! -e /tmp/nvptx_uns_$$.ptx ] \
+   && printf '%s' "$NVUERR" | grep -qF "unsupported construct in @kernel 'loopy': while loop (AST kind 14)" \
+   && printf '%s' "$NVUERR" | grep -qF "slice 0 emits uint64/f32 locals"; then
+    PASS=$((PASS + 1)); echo "  nvptx_refuses_unsupported: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_refuses_unsupported (want rc!=0, no .ptx, both diagnostic lines; got rc=$NVURC stderr='$NVUERR')"
+fi
+rm -f "$NVU" /tmp/nvptx_uns_$$ /tmp/nvptx_uns_$$.ptx
+
+# A refusal happens AFTER the host binary has been written, so a .ptx left by
+# an earlier SUCCESSFUL build at the same -o would survive the failure and the
+# launcher would load a stale module. The emitter therefore truncates an
+# already-existing sidecar on refusal (and never creates one -- the row above
+# pins that half). Sequence matters: good build first, then the refused build
+# at the SAME output path.
+TOTAL=$((TOTAL + 1))
+NVT="$DIR/../test_tmp_nvptxstale_$$.mlr"
+printf '@kernel\nfn loopy(uint64 p, uint64 n) { uint64 i = 0 while i < n { i = i + 1 } }\nfn main() { exit(0) }\n' > "$NVT"
+rm -f /tmp/nvptx_stale_$$ /tmp/nvptx_stale_$$.ptx
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+    tests/golden/nvptx_add_f32.mlr -o /tmp/nvptx_stale_$$ >/dev/null 2>&1)
+NVT_FIRST=$(wc -c < /tmp/nvptx_stale_$$.ptx 2>/dev/null || echo 0)
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVT" -o /tmp/nvptx_stale_$$ >/dev/null 2>&1)
+NVTRC=$?
+NVT_AFTER=$(wc -c < /tmp/nvptx_stale_$$.ptx 2>/dev/null || echo missing)
+if [ "$NVT_FIRST" -gt 0 ] && [ $NVTRC -ne 0 ] && [ "$NVT_AFTER" = "0" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_truncates_stale_sidecar: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_truncates_stale_sidecar (want first=>0 bytes, refused rc!=0, then 0 bytes; got first=$NVT_FIRST rc=$NVTRC after=$NVT_AFTER)"
+fi
+rm -f "$NVT" /tmp/nvptx_stale_$$ /tmp/nvptx_stale_$$.ptx
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer rows above.
 #
