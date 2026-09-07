@@ -8005,8 +8005,18 @@ fn ir_emit_x86_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         // lea r9, [rsp+0x28] (&bytesWritten, in our own scratch)
         emit_byte(0x4C); emit_byte(0x8D); emit_byte(0x4C); emit_byte(0x24); emit_byte(0x28)
         emit_win_call_iat(2)          // call WriteFile
-        // rax = BOOL, the count is at [rsp+0x28]. Load it, zero-extended.
-        emit_byte(0x8B); emit_byte(0x44); emit_byte(0x24); emit_byte(0x28)  // mov eax, [rsp+0x28]
+        // rax = BOOL, the count is at [rsp+0x28].
+        //
+        // Same treatment as ReadFile below: a WriteFile that fails reports a
+        // count of 0, and 0 is also what a legitimate 0-length write reports,
+        // so `is_errno(write(...))` could never be true on this target while
+        // it is the normal failure test everywhere else. The BOOL picks
+        // between the count and -EIO.
+        emit_byte(0x8B); emit_byte(0x54); emit_byte(0x24); emit_byte(0x28)  // mov edx, [rsp+0x28]
+        ir_emit_mov_r64_imm64(1, 0xFFFFFFFFFFFFFFFB)                        // mov rcx, -EIO
+        emit_byte(0x85); emit_byte(0xC0)                                    // test eax, eax
+        emit_byte(0x48); emit_byte(0x0F); emit_byte(0x45); emit_byte(0xCA)  // cmovnz rcx, rdx
+        ir_emit_mov_r64_r64(0, 1)                                           // mov rax, rcx
         emit_win_free_stack(0x30)
     }
 
@@ -8039,12 +8049,29 @@ fn ir_emit_x86_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         // [rsp+0x20] = NULL (lpOverlapped, 5th arg on stack)
         emit_byte(0x48); emit_byte(0xC7); emit_byte(0x44); emit_byte(0x24); emit_byte(0x20)
         emit_u32_le(0)
+        // THE COUNT SLOT USED TO BE LEFT UNINITIALISED HERE. WriteFile's arm
+        // above zeroes its own (and says why); this one did not, so a ReadFile
+        // that failed WITHOUT touching lpNumberOfBytesRead handed back
+        // whatever this stack byte happened to hold. mov dword [rsp+0x28], 0.
+        emit_byte(0xC7); emit_byte(0x44); emit_byte(0x24); emit_byte(0x28)
+        emit_u32_le(0)
         // lea r9, [rsp+0x28] (&bytesRead, in our scratch area)
         emit_byte(0x4C); emit_byte(0x8D); emit_byte(0x4C); emit_byte(0x24); emit_byte(0x28)
         emit_win_call_iat(4)          // ReadFile (IAT slot 4)
-        // rax = BOOL, actual bytes read (DWORD) at [rsp+0x28]
-        // Load bytes read into eax (zero-extends to rax)
-        emit_byte(0x8B); emit_byte(0x44); emit_byte(0x24); emit_byte(0x28)  // mov eax, [rsp+0x28]
+        // rax = BOOL, actual bytes read (DWORD) at [rsp+0x28].
+        //
+        // ZEROING THE SLOT IS NOT ENOUGH ON ITS OWN. A failed read would then
+        // report 0 bytes, which is EXACTLY what a clean end-of-file reports —
+        // ReadFile returns TRUE with a count of 0 there — so an I/O error was
+        // indistinguishable from EOF and every caller's error branch was
+        // unreachable. read(2) answers -errno on failure on every other
+        // target, so this one does too: the BOOL picks between the count and
+        // -EIO. rcx/rdx are volatile and this arm already clobbers both.
+        emit_byte(0x8B); emit_byte(0x54); emit_byte(0x24); emit_byte(0x28)  // mov edx, [rsp+0x28]
+        ir_emit_mov_r64_imm64(1, 0xFFFFFFFFFFFFFFFB)                        // mov rcx, -EIO
+        emit_byte(0x85); emit_byte(0xC0)                                    // test eax, eax
+        emit_byte(0x48); emit_byte(0x0F); emit_byte(0x45); emit_byte(0xCA)  // cmovnz rcx, rdx
+        ir_emit_mov_r64_r64(0, 1)                                           // mov rax, rcx
         emit_win_free_stack(0x30)
     }
 
@@ -8112,11 +8139,26 @@ fn ir_emit_x86_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         ir_emit_mov_r64_r64(1, 7)    // rcx = handle
         // sub rsp, 0x30 (shadow + space for output)
         emit_win_alloc_stack(0x30)
+        // THE OUTPUT SLOT USED TO BE LEFT UNINITIALISED, and the size was
+        // loaded back UNCONDITIONALLY. A GetFileSizeEx that failed — a closed
+        // handle, a handle to something that is not a file — therefore made
+        // file_size() return whatever this stack qword happened to hold: an
+        // arbitrary value, frequently enormous, which callers then passed
+        // straight to alloc(). mov qword [rsp+0x20], 0.
+        emit_byte(0x48); emit_byte(0xC7); emit_byte(0x44); emit_byte(0x24); emit_byte(0x20)
+        emit_u32_le(0)
         // lea rdx, [rsp+32] (&size output)
         emit_byte(0x48); emit_byte(0x8D); emit_byte(0x54); emit_byte(0x24); emit_byte(0x20)
         emit_win_call_iat(8)          // GetFileSizeEx (IAT slot 8)
-        // Load the size from [rsp+32]
-        emit_byte(0x48); emit_byte(0x8B); emit_byte(0x44); emit_byte(0x24); emit_byte(0x20)
+        // rax = BOOL. Zeroing alone would turn a failure into "0 bytes", which
+        // is a legitimate size for an empty file, so the BOOL picks between the
+        // size and -EBADF — the errno Linux fstat(2) gives for the same cause,
+        // and the shape std/io.mlr's is_errno() already tests for.
+        emit_byte(0x48); emit_byte(0x8B); emit_byte(0x54); emit_byte(0x24); emit_byte(0x20)  // mov rdx, [rsp+0x20]
+        ir_emit_mov_r64_imm64(1, 0xFFFFFFFFFFFFFFF7)                        // mov rcx, -EBADF
+        emit_byte(0x85); emit_byte(0xC0)                                    // test eax, eax
+        emit_byte(0x48); emit_byte(0x0F); emit_byte(0x45); emit_byte(0xCA)  // cmovnz rcx, rdx
+        ir_emit_mov_r64_r64(0, 1)                                           // mov rax, rcx
         emit_win_free_stack(0x30)
     }
 
