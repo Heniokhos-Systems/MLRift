@@ -1,0 +1,181 @@
+// examples/nvptx_launch_exercise.mlr — the second Tier-2 artifact.
+//
+// examples/nvptx_jit_probe.mlr stops at the module: it proves the driver
+// ACCEPTS our PTX. This one goes the rest of the way and proves the shim can
+// actually RUN it — cuda_get_function, cuda_malloc, cuda_memcpy_h2d/d2h,
+// cuda_params_new/set/free, cuda_launch, cuda_sync — and checks the answer
+// BITWISE, never with a tolerance.
+//
+// WHY IT EXISTS SEPARATELY FROM THE PROBE. cuLaunchKernel is an ELEVEN-argument
+// Microsoft-x64 call. Four of its arguments go in rcx/rdx/r8/r9 and the other
+// seven are spilled to [rsp + 32 + i*8] above the shadow space by op 87's
+// Win64 path (src/ir.mlr). That is the only place in std/cuda.mlr that drives
+// the overflow-argument path at all, and an ABI mistake there does not fail
+// loudly — it launches with the wrong grid, or the wrong parameter block, and
+// returns CUDA_SUCCESS. A bitwise result comparison is the only thing that
+// catches it, so it is here rather than in a comment.
+//
+// It also exercises the init / shutdown / init cycle, because cuda_init's
+// load-and-resolve is guarded to run once per process and only a second init
+// proves the guard leaves the module usable.
+//
+// WINDOWS / x86-64 ONLY, like the probe, and the PTX path is a hardcoded
+// constant for the same reason. Build and run:
+//
+//   ./build/mlrc --arch=x86_64 --emit=pe examples/nvptx_launch_exercise.mlr -o xr.exe
+//   scp xr.exe pante@10.55.0.2:C:/Users/pante/xr.exe
+//   ssh pante@10.55.0.2 'powershell -NoProfile -Command "& C:\Users\pante\xr.exe; Write-Output \"EXITCODE=$LASTEXITCODE\""'
+//
+// It expects C:\Users\pante\nvptx_probe.ptx to be the PTX built from
+// tests/golden/nvptx_add_f32.mlr, i.e. the same file the probe uses.
+
+import "../std/cuda.mlr"
+import "../std/io.mlr"
+
+fn main() {
+    u64 path = "C:\\Users\\pante\\nvptx_probe.ptx"
+
+    u64 ir = cuda_init()
+    if ir != 0 {
+        print("[xr] cuda_init returned ")
+        print(ir)
+        print("\n")
+        exit(1)
+    }
+
+    u64 lenslot = alloc(8)
+    if lenslot == 0 {
+        print("[xr] out of memory\n")
+        exit(1)
+    }
+    u64 ptx = mlr_map_file(path, lenslot)
+    if ptx == 0 {
+        print("[xr] no usable PTX at that path\n")
+        exit(1)
+    }
+    u64 plen = load64(lenslot)
+    dealloc(lenslot)
+
+    u64 mod = cuda_module_load_ptx(ptx, plen)
+    mlr_unmap_file(ptx, plen)
+    u64 kf = cuda_get_function(mod, "add_f32")
+
+    // 1024 elements = four blocks of 256. The emitted PTX carries the index
+    // stride as a LITERAL (Task 2 dropped %ntid.x), so the launch block size
+    // must match the literal the kernel was compiled with, which is 256.
+    u64 n = 1024
+    u64 nb = n * 4
+
+    u64 ha = alloc(nb)
+    u64 hb = alloc(nb)
+    u64 ho = alloc(nb)
+    u64 hr = alloc(nb)
+    if ha == 0 || hb == 0 || ho == 0 || hr == 0 {
+        print("[xr] out of memory allocating host buffers\n")
+        exit(1)
+    }
+    // Poison the host output buffer and upload the poison too. out[0] must
+    // come back as 0.0f, which it cannot do unless the GPU actually wrote it —
+    // without this, a launch that silently did nothing would still "match" if
+    // the buffer happened to start zeroed.
+    memset(ho, 0xAB, nb)
+
+    u64 i = 0
+    while i < n {
+        f32 av = int_to_f32(i)
+        f32 bv = int_to_f32(i * 2)
+        f32 rv = av + bv
+        u64 pa = ha + i * 4
+        u64 pb = hb + i * 4
+        u64 pr = hr + i * 4
+        unsafe { *(pa as f32) = av }
+        unsafe { *(pb as f32) = bv }
+        unsafe { *(pr as f32) = rv }
+        i = i + 1
+    }
+
+    u64 da = cuda_malloc(nb)
+    u64 db = cuda_malloc(nb)
+    u64 dout = cuda_malloc(nb)
+    cuda_memcpy_h2d(da, ha, nb)
+    cuda_memcpy_h2d(db, hb, nb)
+    cuda_memcpy_h2d(dout, ho, nb)
+
+    // One alloc(8) slot per kernel parameter holding that parameter's VALUE;
+    // kernelParams holds the slots' addresses. MLRift has no scalar
+    // address-of, which is precisely why the slots have to exist.
+    u64 s0 = alloc(8)
+    u64 s1 = alloc(8)
+    u64 s2 = alloc(8)
+    u64 s3 = alloc(8)
+    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 {
+        print("[xr] out of memory allocating parameter slots\n")
+        exit(1)
+    }
+    store64(s0, da)
+    store64(s1, db)
+    store64(s2, dout)
+    store64(s3, n)
+
+    u64 pp = cuda_params_new(4)
+    cuda_params_set(pp, 0, s0)
+    cuda_params_set(pp, 1, s1)
+    cuda_params_set(pp, 2, s2)
+    cuda_params_set(pp, 3, s3)
+
+    u64 grid = (n + 255) / 256
+    cuda_launch(kf, grid, 1, 1, 256, 1, 1, 0, pp)
+    cuda_sync()
+    cuda_memcpy_d2h(ho, dout, nb)
+
+    // BITWISE, never a tolerance. Precedent: perturbing residual_add_f32 to
+    // `a + b + 0.0` produced one wrong value in 65536 — a signed zero — while
+    // max_abs and max_rel both stayed exactly 0.
+    u64 bad = 0
+    i = 0
+    while i < n {
+        if load32(ho + i * 4) != load32(hr + i * 4) { bad = bad + 1 }
+        i = i + 1
+    }
+
+    print("mismatches=")
+    print(bad)
+    print(" of ")
+    print(n)
+    print("\n")
+    print("out[0]=")
+    print(load32(ho))
+    print(" out[1023]=")
+    print(load32(ho + 4092))
+    print(" ref[1023]=")
+    print(load32(hr + 4092))
+    print("\n")
+
+    // Free device memory BEFORE the shutdown that would invalidate it.
+    cuda_params_free(pp)
+    cuda_free(da)
+    cuda_free(db)
+    cuda_free(dout)
+    cuda_sync()
+
+    // The init / shutdown / init cycle. The second init must skip
+    // LoadLibrary+resolve and re-retain the primary context; a non-zero return
+    // or a failed sync afterwards would mean the once-per-process guard left
+    // the module unusable.
+    cuda_shutdown()
+    u64 ir2 = cuda_init()
+    print("reinit=")
+    print(ir2)
+    print("\n")
+    cuda_sync()
+    cuda_shutdown()
+
+    // The verdict prints LAST, after every call that can still fail, so it can
+    // never disagree with the exit code.
+    if bad != 0 {
+        print("XR FAIL\n")
+        exit(1)
+    }
+    print("XR OK\n")
+    exit(0)
+}
