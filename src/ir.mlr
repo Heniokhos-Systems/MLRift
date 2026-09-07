@@ -7980,9 +7980,28 @@ fn ir_emit_x86_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         // WriteFile(handle=rcx, buf=rdx, len=r8, lpBytesWritten=r9=0, lpOverlapped=[rsp+32]=0)
         // Save len from rdx into r8 BEFORE overwriting rdx
         emit_byte(0x49); emit_byte(0x89); emit_byte(0xD0)  // mov r8, rdx (len)
+        // CLAMP THE LENGTH. r8 carries a full 64-bit value but the callee's
+        // count parameter is a DWORD, so a request of 2^32 or more was
+        // truncated mod 2^32 -- an exact multiple of 4 GiB asked for ZERO
+        // bytes and the call "succeeded". std/io.mlr's read fallback is now
+        // THE route for PE model loading (gguf, safetensors) and 7B-class
+        // files are well past this. Capping at 0x7fffffff -- the same cap
+        // Linux read(2)/write(2) apply -- keeps the returned count honest, so
+        // the caller's fill loop does the rest instead of seeing a wrong
+        // answer.
+        //
+        // rcx IS THE SCRATCH, and that choice is load-bearing. It is dead here
+        // by construction -- the two lines below assign it the handle -- so no
+        // reasoning about what rax happens to hold is needed. In the legacy
+        // backend the same clamp must use a DIFFERENT register, because there
+        // rcx already holds the handle by this point; getting that wrong made
+        // every ReadFile fail, which is how it was caught.
+        emit_byte(0xB9); emit_u32_le(0x7FFFFFFF)              // mov ecx, 0x7fffffff
+        emit_byte(0x49); emit_byte(0x39); emit_byte(0xC8)     // cmp r8, rcx
+        emit_byte(0x4C); emit_byte(0x0F); emit_byte(0x47); emit_byte(0xC1)  // cmova r8, rcx
         ir_emit_mov_r64_r64(1, 7)    // mov rcx, rdi (handle — either GetStdHandle result or original fd)
         ir_emit_mov_r64_r64(2, 6)    // mov rdx, rsi (buf)
-        // r8 already has len
+        // r8 already has the clamped len
 
         // sub rsp, 48 (32 shadow + 8 for the 5th arg + 8 of scratch, 16-aligned)
         emit_win_alloc_stack(0x30)
@@ -8043,6 +8062,25 @@ fn ir_emit_x86_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         emit_byte(0x5A)              // pop rdx -> len
         emit_byte(0x5E)              // pop rsi -> buf
         emit_byte(0x49); emit_byte(0x89); emit_byte(0xD0)  // mov r8, rdx (len)
+        // CLAMP THE LENGTH. r8 carries a full 64-bit value but the callee's
+        // count parameter is a DWORD, so a request of 2^32 or more was
+        // truncated mod 2^32 -- an exact multiple of 4 GiB asked for ZERO
+        // bytes and the call "succeeded". std/io.mlr's read fallback is now
+        // THE route for PE model loading (gguf, safetensors) and 7B-class
+        // files are well past this. Capping at 0x7fffffff -- the same cap
+        // Linux read(2)/write(2) apply -- keeps the returned count honest, so
+        // the caller's fill loop does the rest instead of seeing a wrong
+        // answer.
+        //
+        // rcx IS THE SCRATCH, and that choice is load-bearing. It is dead here
+        // by construction -- the two lines below assign it the handle -- so no
+        // reasoning about what rax happens to hold is needed. In the legacy
+        // backend the same clamp must use a DIFFERENT register, because there
+        // rcx already holds the handle by this point; getting that wrong made
+        // every ReadFile fail, which is how it was caught.
+        emit_byte(0xB9); emit_u32_le(0x7FFFFFFF)              // mov ecx, 0x7fffffff
+        emit_byte(0x49); emit_byte(0x39); emit_byte(0xC8)     // cmp r8, rcx
+        emit_byte(0x4C); emit_byte(0x0F); emit_byte(0x47); emit_byte(0xC1)  // cmova r8, rcx
         ir_emit_mov_r64_r64(1, 7)    // rcx = handle
         ir_emit_mov_r64_r64(2, 6)    // rdx = buf
         emit_win_alloc_stack(0x30)
@@ -8067,6 +8105,19 @@ fn ir_emit_x86_win_syscall(uint64 abstract_nr, uint64 dest_v, uint64 dst_r) {
         // unreachable. read(2) answers -errno on failure on every other
         // target, so this one does too: the BOOL picks between the count and
         // -EIO. rcx/rdx are volatile and this arm already clobbers both.
+        //
+        // ONE CASE WHERE THIS STILL DISAGREES WITH POSIX, stated rather than
+        // papered over: an ANONYMOUS PIPE whose write end has closed. ReadFile
+        // answers FALSE with ERROR_BROKEN_PIPE (109) there, where Linux
+        // read(2) reports a clean 0-byte EOF, so `prog.exe` on the right of a
+        // `type x | ...` sees -EIO at the end of its input instead of 0.
+        // Distinguishing it needs GetLastError, which is not among the
+        // eighteen kernel32 imports the PE emitter wires up, and the import
+        // table has room for exactly one more entry (see pe_idata_size in
+        // src/format_pe.mlr) -- too tight to spend on a case no caller in this
+        // tree has: every file_read caller here reads a regular file opened by
+        // file_open. Whoever gives MLRift a pipe-reading program on Windows
+        // owns this, and should add the import rather than assume EOF.
         emit_byte(0x8B); emit_byte(0x54); emit_byte(0x24); emit_byte(0x28)  // mov edx, [rsp+0x28]
         ir_emit_mov_r64_imm64(1, 0xFFFFFFFFFFFFFFFB)                        // mov rcx, -EIO
         emit_byte(0x85); emit_byte(0xC0)                                    // test eax, eax

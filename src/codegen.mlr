@@ -2571,6 +2571,33 @@ fn emit_x86_dealloc_null_jz(uint64 ptr_reg) -> uint64 {
     return jz_off
 }
 
+// ModRM + SIB + displacement for an [rsp + off] operand, with `reg3` already
+// holding the low three bits of the register field. Callers emit the REX and
+// opcode bytes themselves.
+//
+// THE disp8 FORM IS SIGNED, and forgetting that is not theoretical here. The
+// Windows file_read arm hand-emitted `lea r9, [rsp+br_slot]` with a truncated
+// byte, so in any function with sixteen or more locals -- br_slot 0xe0, say --
+// it assembled as `lea r9, [rsp-0x20]`. ReadFile then wrote its byte count
+// THIRTY-TWO BYTES BELOW rsp, over whatever lived there, and the count was
+// read back from the untouched slot: every legacy --emit=pe file_read returned
+// 0, indistinguishable from end-of-file, while corrupting memory. Found by
+// disassembling the emitted binary while validating the BOOL fix, 2026-09-07.
+fn emit_rsp_mem_operand(uint64 reg3, uint64 off) {
+    if off < 128 {
+        uint8 m8 = 0x44 | (reg3 << 3)
+        emit_byte(m8)
+        emit_byte(0x24)
+        uint8 o8 = off
+        emit_byte(o8)
+        return
+    }
+    uint8 m32 = 0x84 | (reg3 << 3)
+    emit_byte(m32)
+    emit_byte(0x24)
+    emit_u32_le(off)
+}
+
 fn emit_store_rax_to_stack(uint64 offset) {
     emit_byte(0x48)
     emit_byte(0x89)
@@ -5893,19 +5920,55 @@ fn gen_expr(uint64 node) {
                 emit_load_rax_from_stack(temp_slot_1)
                 emit_mov_rdx_rax()                      // rdx = buf
                 emit_load_rax_from_stack(extra_tmp)
+                // CLAMP THE LENGTH FIRST. The truncation below is not free:
+                // nNumberOfBytesToRead is a DWORD, so a request of 2^32 or more
+                // was truncated mod 2^32 and an exact multiple of 4 GiB asked
+                // for ZERO bytes, which ReadFile answers TRUE/0 -- reported as a
+                // short read. std/io.mlr's read fallback is now THE route for
+                // PE model loading (gguf, safetensors), and 7B-class files are
+                // past this. Capping at 0x7fffffff keeps every request honest
+                // and the caller's loop does the rest.
+                // r8 IS THE SCRATCH, NOT rcx. By this point rcx holds the
+                // handle and rdx the buffer -- both set above -- so clamping
+                // through rcx destroys the handle and every call fails. r8 is
+                // free until the very next instruction assigns it the clamped
+                // length.
+                emit_byte(0x41); emit_byte(0xB8); emit_u32_le(0x7FFFFFFF)           // mov r8d, 0x7fffffff
+                emit_byte(0x4C); emit_byte(0x39); emit_byte(0xC0)                   // cmp rax, r8
+                emit_byte(0x49); emit_byte(0x0F); emit_byte(0x47); emit_byte(0xC0)  // cmova rax, r8
+                rax_invalidate()
                 // r8d = nNumberOfBytesToRead (truncate to 32-bit)
                 // mov r8d, eax
                 emit_byte(0x41); emit_byte(0x89); emit_byte(0xC0)
-                // lea r9, [rsp + br_slot]
-                emit_byte(0x4C); emit_byte(0x8D); emit_byte(0x4C); emit_byte(0x24)
-                uint8 br8 = br_slot
-                emit_byte(br8)
+                // lea r9, [rsp + br_slot] -- disp8 or disp32, see
+                // emit_rsp_mem_operand. This used to truncate to a byte.
+                emit_byte(0x4C); emit_byte(0x8D)
+                emit_rsp_mem_operand(1, br_slot)
                 emit_win_alloc_stack(0x30)
                 emit_win_stack_arg5(0)                  // lpOverlapped = NULL
                 emit_win_call_iat(4)                    // call ReadFile
                 emit_win_free_stack(0x30)
-                // Return bytesRead (not the BOOL)
-                emit_load_rax_from_stack(br_slot)
+                // Return bytesRead, OR -EIO when the BOOL says the call failed.
+                // One case where this disagrees with POSIX, stated rather than
+                // papered over: an ANONYMOUS PIPE whose write end has closed
+                // gives FALSE + ERROR_BROKEN_PIPE, where Linux read(2) gives a
+                // clean 0-byte EOF. Telling them apart needs GetLastError,
+                // which is not among the PE emitter's kernel32 imports; no
+                // caller in this tree reads a pipe. Same note as the IR
+                // backend's arm in src/ir.mlr.
+                // The slot is zeroed above, which is necessary but not
+                // sufficient: ReadFile returns TRUE with a count of 0 at a
+                // clean end-of-file, so a failed read reporting 0 was
+                // indistinguishable from EOF and every caller's error branch
+                // was unreachable. read(2) answers -errno on failure on every
+                // other target; so does this one now.
+                emit_byte(0x48); emit_byte(0x8B)                                    // mov rdx, [rsp+br_slot]
+                emit_rsp_mem_operand(2, br_slot)
+                emit_byte(0x48); emit_byte(0xC7); emit_byte(0xC1); emit_u32_le(0xFFFFFFFB)  // mov rcx, -EIO
+                emit_byte(0x85); emit_byte(0xC0)                                    // test eax, eax
+                emit_byte(0x48); emit_byte(0x0F); emit_byte(0x45); emit_byte(0xCA)  // cmovnz rcx, rdx
+                emit_byte(0x48); emit_byte(0x89); emit_byte(0xC8)                   // mov rax, rcx
+                rax_invalidate()
             } else {
                 emit_mov_rdx_rax()
                 emit_load_rax_from_stack(temp_slot_1)
@@ -5945,6 +6008,22 @@ fn gen_expr(uint64 node) {
                 emit_load_rax_from_stack(temp_slot_1)
                 emit_mov_rdx_rax()
                 emit_load_rax_from_stack(extra_tmp)
+                // CLAMP THE LENGTH. r8 carries a full 64-bit value but
+                // WriteFile's nNumberOfBytesToWrite is a DWORD, so a request of
+                // 2^32 or more was truncated mod 2^32 -- an exact multiple of
+                // 4 GiB asked for ZERO bytes and "succeeded". Capping at
+                // 0x7fffffff makes the returned count honest, so a caller's
+                // `!= len` test sees the short write instead of a wrong answer.
+                // Same cap read(2)/write(2) use on Linux.
+                // r8 IS THE SCRATCH, NOT rcx. By this point rcx holds the
+                // handle and rdx the buffer -- both set above -- so clamping
+                // through rcx destroys the handle and every call fails. r8 is
+                // free until the very next instruction assigns it the clamped
+                // length.
+                emit_byte(0x41); emit_byte(0xB8); emit_u32_le(0x7FFFFFFF)           // mov r8d, 0x7fffffff
+                emit_byte(0x4C); emit_byte(0x39); emit_byte(0xC0)                   // cmp rax, r8
+                emit_byte(0x49); emit_byte(0x0F); emit_byte(0x47); emit_byte(0xC0)  // cmova rax, r8
+                rax_invalidate()
                 emit_mov_r8_rax()
                 emit_win_alloc_stack(0x30)
                 // zero [rsp+0x28] for bytesWritten output
@@ -5958,8 +6037,20 @@ fn gen_expr(uint64 node) {
                 // along -- it just returned rax, WriteFile's BOOL, and threw
                 // the count away, so file_write reported 1 for every
                 // successful write. Ported from KernRift.
-                emit_byte(0x8B); emit_byte(0x44); emit_byte(0x24); emit_byte(0x28)  // mov eax, [rsp+0x28]
+                // AND LOOK AT THE BOOL. Reading the count back is not enough
+                // on its own: a WriteFile that fails reports 0, which is also
+                // what a legitimate 0-length write reports, so
+                // `is_errno(file_write(...))` could never be true on this
+                // target while it is the normal failure test everywhere else.
+                // The BOOL picks between the count and -EIO. rcx/rdx are
+                // volatile and this arm already clobbers both.
+                emit_byte(0x8B); emit_byte(0x54); emit_byte(0x24); emit_byte(0x28)  // mov edx, [rsp+0x28]
+                emit_byte(0x48); emit_byte(0xC7); emit_byte(0xC1); emit_u32_le(0xFFFFFFFB)  // mov rcx, -EIO
+                emit_byte(0x85); emit_byte(0xC0)                                    // test eax, eax
+                emit_byte(0x48); emit_byte(0x0F); emit_byte(0x45); emit_byte(0xCA)  // cmovnz rcx, rdx
+                emit_byte(0x48); emit_byte(0x89); emit_byte(0xC8)                   // mov rax, rcx
                 emit_win_free_stack(0x30)
+                rax_invalidate()
             } else {
                 emit_mov_rdx_rax()
                 emit_load_rax_from_stack(temp_slot_1)
@@ -6005,16 +6096,32 @@ fn gen_expr(uint64 node) {
                 // rcx = handle, rdx = pointer to output uint64
                 emit_store_rax_to_stack(temp_slot_0)
                 emit_mov_rcx_rax()
+                // ZERO THE OUTPUT SLOT. It was never written before the call
+                // and was loaded back unconditionally afterwards, so a
+                // GetFileSizeEx that failed -- a stale handle, a handle to
+                // something that is not a file -- made file_size() return
+                // whatever this frame slot happened to hold. Callers pass that
+                // straight to alloc(). mov qword [rsp+ts1], 0.
+                emit_byte(0x48); emit_byte(0xC7)
+                emit_rsp_mem_operand(0, temp_slot_1); emit_u32_le(0)
                 // Use stack for output: lea rdx, [rsp + temp_slot_1]
-                emit_byte(0x48); emit_byte(0x8D); emit_byte(0x54)
-                emit_byte(0x24)
-                uint8 ts1 = temp_slot_1
-                emit_byte(ts1)
+                emit_byte(0x48); emit_byte(0x8D)
+                emit_rsp_mem_operand(2, temp_slot_1)
                 emit_win_alloc_stack(0x20)
                 emit_win_call_iat(8)  // GetFileSizeEx
                 emit_win_free_stack(0x20)
-                // Load size from temp_slot_1
-                emit_load_rax_from_stack(temp_slot_1)
+                // rax = BOOL. Zeroing alone would turn a failure into "0
+                // bytes", a legitimate size for an empty file, so the BOOL
+                // picks between the size and -EBADF -- the errno Linux
+                // fstat(2) gives for the same cause, and the shape
+                // std/io.mlr's is_errno() already tests for.
+                emit_byte(0x48); emit_byte(0x8B)                                    // mov rdx, [rsp+ts1]
+                emit_rsp_mem_operand(2, temp_slot_1)
+                emit_byte(0x48); emit_byte(0xC7); emit_byte(0xC1); emit_u32_le(0xFFFFFFF7)  // mov rcx, -EBADF
+                emit_byte(0x85); emit_byte(0xC0)                                    // test eax, eax
+                emit_byte(0x48); emit_byte(0x0F); emit_byte(0x45); emit_byte(0xCA)  // cmovnz rcx, rdx
+                emit_byte(0x48); emit_byte(0x89); emit_byte(0xC8)                   // mov rax, rcx
+                rax_invalidate()
             } else {
                 emit_mov_rdi_rax()
                 // lseek(fd, 0, SEEK_END=2) -> rax = size
