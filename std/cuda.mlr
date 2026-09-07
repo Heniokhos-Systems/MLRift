@@ -80,14 +80,19 @@ fn _cu_slot() -> u64 {
     return s
 }
 
-// Refuse to touch the driver before cuda_init() has run. Without this the
-// first call goes through a null function pointer and dies at address 0, far
-// from the missing initialisation that caused it.
+// Refuse to touch the driver while there is no current context. Without this
+// the first call goes through a null function pointer and dies at address 0,
+// far from the missing initialisation that caused it.
+//
+// _cu_ready is 0 in TWO situations, not one -- before cuda_init() and after
+// cuda_shutdown() -- and an earlier version of this named only the first, so a
+// use-after-shutdown was reported as a use-before-init and sent the reader
+// looking for a missing call that was in fact right there.
 fn _cu_require_ready(u64 who) {
     if _cu_ready != 0 { return }
     print("[cuda] ")
     print_str(who)
-    print(" called before cuda_init() succeeded\n")
+    print(" called before cuda_init() or after cuda_shutdown()\n")
     exit(1)
 }
 
@@ -256,12 +261,25 @@ fn cuda_init() -> u64 {
 // THIS INVALIDATES EVERYTHING THE CONTEXT OWNED. When the release drops the
 // primary context's refcount to zero the driver tears it down, taking every
 // CUdeviceptr from cuda_malloc and every CUmodule from cuda_module_load_ptx
-// with it. A cuda_free after a cuda_shutdown is therefore a real error, and it
-// is reported as one (cuMemFree_v2 -> CUDA_ERROR_INVALID_VALUE) rather than
-// swallowed -- observed on the live driver while validating this module. Free
-// device memory BEFORE shutting down.
+// with it. Free device memory BEFORE shutting down.
+//
+// Two different diagnostics cover the two ways of getting that wrong, and it
+// is worth knowing which one to expect. A plain cuda_free() straight after a
+// cuda_shutdown() never reaches the driver at all: _cu_ready is 0, so
+// _cu_require_ready stops it first. The driver-level failure -- cuMemFree_v2
+// answering CUDA_ERROR_INVALID_VALUE, observed on the live driver while
+// validating this module -- needs an init / shutdown / init cycle, where
+// _cu_ready is 1 again but the pointer belongs to a context that no longer
+// exists. Both are loud; neither is swallowed.
 fn cuda_shutdown() {
     if _cu_ready == 0 { return }
+    // cuDevicePrimaryCtxRelease, NOT cuDevicePrimaryCtxRelease_v2. The
+    // unversioned symbol is the pre-CUDA-11 export; the current one is _v2,
+    // with the same argument ABI and different error reporting. The
+    // unversioned name is what this task's brief pinned, and it is still
+    // exported by driver 610.62, so this is a deliberate choice rather than an
+    // oversight -- but it IS the older entry point, and anyone widening this
+    // module should revisit it together with the rest of the _v2 set.
     u64 rc = call_ptr_win64(_cu_p_ctx_release, _cu_dev)
     cu_check(rc, "cuDevicePrimaryCtxRelease")
     _cu_ready = 0
@@ -464,7 +482,11 @@ fn cuda_launch(u64 f, u64 gx, u64 gy, u64 gz, u64 bx, u64 by, u64 bz, u64 shmem,
 // which is why every launcher must call it before reading results back.
 fn cuda_sync() {
     _cu_require_ready("cuda_sync")
-    u64 rc = call_ptr_win64(_cu_p_sync, 0)
+    // cuCtxSynchronize takes NO arguments. call_ptr_win64 with the function
+    // pointer alone is the correct spelling; a trailing 0 used to sit here and
+    // was harmless (rcx is scratch to a callee that never reads it) but it
+    // misdocumented the signature at the one place a reader checks it.
+    u64 rc = call_ptr_win64(_cu_p_sync)
     cu_check(rc, "cuCtxSynchronize")
 }
 
@@ -502,7 +524,17 @@ fn _cu_params_table_init() {
 }
 
 // Index of `params` in the registry, or CU_PARAMS_MAX if it is not there.
+//
+// NULL IS REJECTED HERE, not merely reported as "not found". A free slot holds
+// 0, so a null `params` would MATCH the first empty slot and every caller
+// would then read that slot's capacity -- 0 -- and blame the index: a null
+// array died with "index 2 is past the end of a 0-parameter array", which
+// names the wrong argument entirely.
 fn _cu_params_find(u64 params) -> u64 {
+    if params == 0 {
+        print("[cuda] null kernelParams array\n")
+        exit(1)
+    }
     _cu_params_table_init()
     u64 i = 0
     while i < CU_PARAMS_MAX {
@@ -515,6 +547,15 @@ fn _cu_params_find(u64 params) -> u64 {
 // A zeroed array of `n` kernel-parameter pointers. Every slot starts null, so
 // a parameter the caller forgot to set is a null pointer the driver rejects,
 // not a stale address it happily dereferences.
+//
+// RELEASE IT WITH cuda_params_free, NEVER WITH dealloc. The registry that
+// gives cuda_params_set its bounds is keyed by the array's ADDRESS, so a bare
+// dealloc frees the memory while leaving the entry behind -- and the moment
+// alloc() hands that same address back for something unrelated,
+// cuda_params_set will "find" it, believe the old capacity, and write kernel
+// parameter pointers into the middle of whatever now lives there. That is a
+// silent heap corruption whose cause is arbitrarily far from its effect.
+// cuda_params_free clears the entry and the memory together.
 fn cuda_params_new(u64 n) -> u64 {
     if n == 0 {
         print("[cuda] cuda_params_new(0): a kernel with no parameters takes a null kernelParams\n")
@@ -554,6 +595,10 @@ fn cuda_params_new(u64 n) -> u64 {
 // Point parameter `i` at `slot_addr`, the address of the storage holding that
 // parameter's value. `slot_addr` must outlive the launch.
 fn cuda_params_set(u64 params, u64 i, u64 slot_addr) {
+    if params == 0 {
+        print("[cuda] cuda_params_set: null kernelParams array\n")
+        exit(1)
+    }
     u64 k = _cu_params_find(params)
     if k == CU_PARAMS_MAX {
         print("[cuda] cuda_params_set: ")
@@ -581,8 +626,19 @@ fn cuda_params_set(u64 params, u64 i, u64 slot_addr) {
 
 // Release an array from cuda_params_new. The value slots it points at are the
 // caller's and are not touched.
+//
+// A NULL ARGUMENT IS AN ERROR HERE, and that is deliberately NOT the rule
+// cuda_free follows one section up. The difference is whose convention each
+// wraps: cuMemFree(0) is a documented CUDA no-op, so cuda_free(0) returning
+// quietly matches the API underneath it. cuda_params_new is ours, it never
+// returns 0 (it exits on OOM), so a 0 arriving here is a bug in the caller and
+// swallowing it would be exactly the silent fallback this module refuses
+// everywhere else. Same rule in cuda_params_set and _cu_params_find.
 fn cuda_params_free(u64 params) {
-    if params == 0 { return }
+    if params == 0 {
+        print("[cuda] cuda_params_free: null kernelParams array\n")
+        exit(1)
+    }
     u64 k = _cu_params_find(params)
     if k == CU_PARAMS_MAX {
         print("[cuda] cuda_params_free: ")
