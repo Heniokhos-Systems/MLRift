@@ -8295,6 +8295,21 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -f "$CPWPE_SRC" "$CPWPE_BIN"
+
+# --target=nvptx must compose with --emit=pe in EITHER order and leave the
+# host a PE binary. Cheap contract pin; see the plan's Task 1 rationale.
+for ORDER in "--emit=pe --target=nvptx" "--target=nvptx --emit=pe"; do
+    printf 'fn main() { exit(0) }\n' > "$DIR/../test_tmp_nvptx_$$.mlr"
+    TOTAL=$((TOTAL + 1))
+    rm -f /tmp/nvptx_order_$$ /tmp/nvptx_order_$$.ptx
+    (cd "$DIR/.." && $MLRC --arch=x86_64 $ORDER "test_tmp_nvptx_$$.mlr" -o /tmp/nvptx_order_$$ >/dev/null 2>&1)
+    if head -c 2 /tmp/nvptx_order_$$ 2>/dev/null | grep -q "MZ" && [ -s /tmp/nvptx_order_$$.ptx ]; then
+        PASS=$((PASS + 1)); echo "  nvptx_pe_order [$ORDER]: PASS (PE host + .ptx sidecar)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: nvptx_pe_order [$ORDER] — need MZ host AND non-empty .ptx"
+    fi
+    rm -f "$DIR/../test_tmp_nvptx_$$.mlr" /tmp/nvptx_order_$$ /tmp/nvptx_order_$$.ptx
+done
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer rows above.
 #
