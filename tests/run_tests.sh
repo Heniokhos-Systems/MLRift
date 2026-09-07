@@ -8687,7 +8687,14 @@ CUEL_BIN=/tmp/cuda_shim_elf_$$
 rm -f "$CUEL_BIN"
 (cd "$DIR/.." && $MLRC examples/nvptx_jit_probe.mlr -o "$CUEL_BIN" >/dev/null 2>&1)
 CUEL_BRC=$?
-CUEL_OUT=$("$CUEL_BIN" 2>&1); CUEL_RC=$?
+# Only run it if it was actually built. Without this a build failure reports
+# the shell's "No such file or directory" as the diagnostic and buries the
+# real cause.
+CUEL_OUT=""
+CUEL_RC=0
+if [ $CUEL_BRC -eq 0 ]; then
+    CUEL_OUT=$("$CUEL_BIN" 2>&1); CUEL_RC=$?
+fi
 if [ $CUEL_BRC -eq 0 ] && [ $CUEL_RC -ne 0 ] \
    && echo "$CUEL_OUT" | grep -q "Windows / x86-64 only"; then
     PASS=$((PASS + 1)); echo "  cuda_shim_refuses_non_windows: PASS (rc=$CUEL_RC)"
@@ -8696,6 +8703,58 @@ else
     echo "FAIL: cuda_shim_refuses_non_windows (build rc=$CUEL_BRC run rc=$CUEL_RC out='$(echo "$CUEL_OUT" | head -1)')"
 fi
 rm -f "$CUEL_BIN"
+
+# The same two checks for examples/nvptx_launch_exercise.mlr. It is the ONLY
+# artifact in the tree that exercises cuda_launch -- an eleven-argument
+# Microsoft-x64 call, the one place op 87's Win64 stack-overflow argument block
+# is driven at all -- and nothing else here compiled it. A std/cuda.mlr
+# signature change would have broken it silently and stayed broken until
+# somebody next visited the Windows box.
+TOTAL=$((TOTAL + 1))
+XRPE_BIN=/tmp/cuda_xr_pe_$$.exe
+rm -f "$XRPE_BIN"
+(cd "$DIR/.." && $MLRC --emit=pe examples/nvptx_launch_exercise.mlr -o "$XRPE_BIN" >/dev/null 2>&1)
+XRPE_RC=$?
+XRPE_MZ=$(head -c 2 "$XRPE_BIN" 2>/dev/null)
+# add_f32 is the .entry name in tests/golden/nvptx_add_f32.ptx that this
+# launcher looks up by string; if the two ever drift, cuModuleGetFunction fails
+# on the Windows box and nothing here would have noticed.
+XRPE_SYM=0
+XRPE_TXT=/tmp/cuda_xr_pe_$$.txt
+tr '\0' '\001' < "$XRPE_BIN" > "$XRPE_TXT" 2>/dev/null
+if grep -qa "$(printf 'add_f32\001')" "$XRPE_TXT" 2>/dev/null; then XRPE_SYM=1; fi
+rm -f "$XRPE_TXT"
+XRPE_GOLD=0
+if grep -q '^\.visible \.entry add_f32(' "$DIR/golden/nvptx_add_f32.ptx"; then XRPE_GOLD=1; fi
+if [ $XRPE_RC -eq 0 ] && [ "$XRPE_MZ" = "MZ" ] && [ "$XRPE_SYM" = "1" ] && [ "$XRPE_GOLD" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  cuda_launch_exercise_pe_builds: PASS (kernel name agrees with the golden PTX)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_launch_exercise_pe_builds (rc=$XRPE_RC magic='$XRPE_MZ' name_in_exe=$XRPE_SYM name_in_golden=$XRPE_GOLD)"
+fi
+rm -f "$XRPE_BIN"
+
+TOTAL=$((TOTAL + 1))
+XREL_BIN=/tmp/cuda_xr_elf_$$
+rm -f "$XREL_BIN"
+(cd "$DIR/.." && $MLRC examples/nvptx_launch_exercise.mlr -o "$XREL_BIN" >/dev/null 2>&1)
+XREL_BRC=$?
+# Only run it if it was actually built. Without this a build failure reports
+# the shell's "No such file or directory" as the diagnostic and buries the
+# real cause.
+XREL_OUT=""
+XREL_RC=0
+if [ $XREL_BRC -eq 0 ]; then
+    XREL_OUT=$("$XREL_BIN" 2>&1); XREL_RC=$?
+fi
+if [ $XREL_BRC -eq 0 ] && [ $XREL_RC -ne 0 ] \
+   && echo "$XREL_OUT" | grep -q "Windows / x86-64 only"; then
+    PASS=$((PASS + 1)); echo "  cuda_launch_exercise_refuses_non_windows: PASS (rc=$XREL_RC)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_launch_exercise_refuses_non_windows (build rc=$XREL_BRC run rc=$XREL_RC out='$(echo "$XREL_OUT" | head -1)')"
+fi
+rm -f "$XREL_BIN"
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer `many_args_*` rows earlier in this file.
 #
