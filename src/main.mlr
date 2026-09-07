@@ -2497,10 +2497,14 @@ fn unit_front_end_errors(uint64 path) -> uint64 {
 // the Task-3 launcher loads whatever .ptx it finds, so a failed build
 // followed by a run would silently test the stale artifact. Writing after
 // compile() returns makes "a .ptx exists" imply "the host binary exists".
-// The pre-dispatch guards in main() are what make this position sound: they
-// refuse every configuration in which compile() exit(0)s early (xtensa /
-// riscv images) or never writes output_path at all (--emit=asm / --emit=ir),
-// so for every configuration that reaches here compile() returns normally.
+// The pre-dispatch guards in main() are what make this position sound. They
+// refuse every configuration in which compile() would not return normally
+// with a runnable host binary at output_path: the xtensa / riscv image paths,
+// which exit(0) from inside compile() before it returns; --emit=ir, which
+// dumps to stdout and leaves output_path nonexistent; and --emit=asm, which
+// does write output_path but writes an assembly listing there rather than a
+// runnable binary. So for every configuration that reaches here, compile()
+// returned and output_path is a host binary.
 //
 // Slice-0 Task 1 writes only the pinned three-directive header; the real
 // module emitter lands in Task 2. `.target sm_120` (never sm_120a/sm_120f)
@@ -7510,11 +7514,22 @@ fn main() {
             exit(1)
         }
         if emit_mode == 5 || emit_mode == 6 {
-            // --emit=asm and --emit=ir write their listing to stdout and leave
-            // output_path nonexistent, so `-o t_ir` produced a t_ir.ptx with no
-            // t_ir beside it. Refuse rather than emit a sidecar for a host
-            // binary that was never built.
-            uint64 nvemit = "error: --target=nvptx needs a host binary; --emit=asm and --emit=ir produce no file at -o, so there is nothing for the .ptx to accompany\n"
+            // Two DIFFERENT reasons, not one:
+            //
+            //   --emit=ir  (6) dumps the IR to stdout and leaves output_path
+            //              nonexistent entirely, so `-o t_ir` produced a
+            //              t_ir.ptx with no t_ir beside it at all.
+            //   --emit=asm (5) DOES write output_path -- emit_asm_listing()
+            //              puts an assembly listing there (809 bytes for a
+            //              one-line main) -- but a listing is not a runnable
+            //              host binary, so there is still nothing for a
+            //              device module to be loaded by.
+            //
+            // Both are refused, for those two distinct reasons. An earlier
+            // revision of this guard justified both with "produce no file at
+            // -o", which is simply false for --emit=asm; the diagnostic below
+            // is worth only as much as its accuracy.
+            uint64 nvemit = "error: --target=nvptx needs a host binary at -o to load the module: --emit=ir writes no file there, and --emit=asm writes an assembly listing rather than a runnable binary\n"
             write(2, nvemit, str_len(nvemit))
             exit(1)
         }

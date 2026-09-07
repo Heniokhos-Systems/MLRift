@@ -8342,8 +8342,12 @@ nvptx_refuse_row() {
 # compile() and so never wrote a .ptx -- it emitted an 8-slice MLRB at rc=0.
 nvptx_refuse_row nvptx_refuses_fat "cannot produce a fat binary" --target=nvptx
 
-# NIT 5: --emit=ir/asm write their listing to stdout and leave -o nonexistent,
-# so a .ptx there accompanied no host binary at all.
+# NIT 5, refused for two DISTINCT reasons -- do not collapse them. --emit=ir
+# dumps to stdout and leaves -o nonexistent, so a .ptx there accompanied
+# nothing at all. --emit=asm DOES write -o (emit_asm_listing puts an 809-byte
+# listing there for a one-line main), but a listing is not a runnable host
+# binary, so there is still nothing to load the module. An earlier revision
+# justified both rows with "produces no file at -o", which is false for asm.
 nvptx_refuse_row nvptx_refuses_emit_ir  "needs a host binary" --arch=x86_64 --emit=ir  --target=nvptx
 nvptx_refuse_row nvptx_refuses_emit_asm "needs a host binary" --arch=x86_64 --emit=asm --target=nvptx
 
