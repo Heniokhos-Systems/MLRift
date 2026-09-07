@@ -1325,6 +1325,216 @@ fn main() {
     exit(r)
 }' 42
 
+# --- call_ptr multi-argument ABI (regression gates) ---
+#
+# call_ptr used to drop every argument past the register file, on BOTH x86-64
+# backends and on both ABIs, with no diagnostic:
+#   * IR path (default): the lowering stopped collecting at six arguments and
+#     IR_CALL_IND emitted no outgoing stack-argument block at all.
+#   * legacy path (--legacy), Win64: args 5+ were evaluated and then discarded
+#     (the float arm was `if wi < 4` with no else; the int arm loaded rax and
+#     assigned it to no register), and no 32-byte shadow space was reserved.
+#   * legacy path, SysV: a 7th integer argument had the same fate, and float
+#     args stopped at xmm5 while the callee reads xmm0-7.
+# Every callee below CHECKS each parameter and returns the 1-based index of
+# the first wrong one, so a dropped argument shows up as a distinct non-42
+# exit code rather than as a test that merely ran. Measured against the
+# pre-fix compiler: 11-int returned 7, mixed returned 7 (IR) / 42 (legacy,
+# nothing overflowed), 8-float returned 7 (IR) / 7 (legacy), 17-arg returned
+# 7 (IR) / 13 (legacy). The <=4 case is here to prove shadow space did not
+# break the path that already worked.
+
+run_test "callptr_11_int_args" 'fn chk11(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
+    if a != 11 { return 1 }
+    if b != 22 { return 2 }
+    if c != 33 { return 3 }
+    if d != 44 { return 4 }
+    if e != 55 { return 5 }
+    if f != 66 { return 6 }
+    if g != 77 { return 7 }
+    if h != 88 { return 8 }
+    if i != 99 { return 9 }
+    if j != 110 { return 10 }
+    if k != 121 { return 11 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk11")
+    uint64 r = call_ptr(fp, 11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121)
+    exit(r)
+}' 42
+
+run_test_legacy "callptr_11_int_args_legacy" 'fn chk11(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
+    if a != 11 { return 1 }
+    if b != 22 { return 2 }
+    if c != 33 { return 3 }
+    if d != 44 { return 4 }
+    if e != 55 { return 5 }
+    if f != 66 { return 6 }
+    if g != 77 { return 7 }
+    if h != 88 { return 8 }
+    if i != 99 { return 9 }
+    if j != 110 { return 10 }
+    if k != 121 { return 11 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk11")
+    uint64 r = call_ptr(fp, 11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121)
+    exit(r)
+}' 42
+
+run_test "callptr_mixed_int_float" 'fn chkmix(uint64 a, f64 b, uint64 c, f64 d, uint64 e, f64 f, uint64 g, f64 h, uint64 i, f64 j) -> uint64 {
+    if a != 1 { return 1 }
+    if b != 2.5 { return 2 }
+    if c != 3 { return 3 }
+    if d != 4.5 { return 4 }
+    if e != 5 { return 5 }
+    if f != 6.5 { return 6 }
+    if g != 7 { return 7 }
+    if h != 8.5 { return 8 }
+    if i != 9 { return 9 }
+    if j != 10.5 { return 10 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkmix")
+    uint64 r = call_ptr(fp, 1, 2.5, 3, 4.5, 5, 6.5, 7, 8.5, 9, 10.5)
+    exit(r)
+}' 42
+
+run_test_legacy "callptr_mixed_int_float_legacy" 'fn chkmix(uint64 a, f64 b, uint64 c, f64 d, uint64 e, f64 f, uint64 g, f64 h, uint64 i, f64 j) -> uint64 {
+    if a != 1 { return 1 }
+    if b != 2.5 { return 2 }
+    if c != 3 { return 3 }
+    if d != 4.5 { return 4 }
+    if e != 5 { return 5 }
+    if f != 6.5 { return 6 }
+    if g != 7 { return 7 }
+    if h != 8.5 { return 8 }
+    if i != 9 { return 9 }
+    if j != 10.5 { return 10 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkmix")
+    uint64 r = call_ptr(fp, 1, 2.5, 3, 4.5, 5, 6.5, 7, 8.5, 9, 10.5)
+    exit(r)
+}' 42
+
+run_test "callptr_8_float_args" 'fn chkf8(f64 a, f64 b, f64 c, f64 d, f64 e, f64 f, f64 g, f64 h) -> uint64 {
+    if a != 1.5 { return 1 }
+    if b != 2.5 { return 2 }
+    if c != 3.5 { return 3 }
+    if d != 4.5 { return 4 }
+    if e != 5.5 { return 5 }
+    if f != 6.5 { return 6 }
+    if g != 7.5 { return 7 }
+    if h != 8.5 { return 8 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkf8")
+    uint64 r = call_ptr(fp, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5)
+    exit(r)
+}' 42
+
+run_test_legacy "callptr_8_float_args_legacy" 'fn chkf8(f64 a, f64 b, f64 c, f64 d, f64 e, f64 f, f64 g, f64 h) -> uint64 {
+    if a != 1.5 { return 1 }
+    if b != 2.5 { return 2 }
+    if c != 3.5 { return 3 }
+    if d != 4.5 { return 4 }
+    if e != 5.5 { return 5 }
+    if f != 6.5 { return 6 }
+    if g != 7.5 { return 7 }
+    if h != 8.5 { return 8 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkf8")
+    uint64 r = call_ptr(fp, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5)
+    exit(r)
+}' 42
+
+run_test "callptr_4_args_shadow" 'fn chk4(uint64 a, uint64 b, f64 c, uint64 d) -> uint64 {
+    if a != 7 { return 1 }
+    if b != 8 { return 2 }
+    if c != 9.25 { return 3 }
+    if d != 10 { return 4 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk4")
+    uint64 r = call_ptr(fp, 7, 8, 9.25, 10)
+    exit(r)
+}' 42
+
+run_test_legacy "callptr_4_args_shadow_legacy" 'fn chk4(uint64 a, uint64 b, f64 c, uint64 d) -> uint64 {
+    if a != 7 { return 1 }
+    if b != 8 { return 2 }
+    if c != 9.25 { return 3 }
+    if d != 10 { return 4 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk4")
+    uint64 r = call_ptr(fp, 7, 8, 9.25, 10)
+    exit(r)
+}' 42
+
+run_test "callptr_17_args_interleaved" 'fn chkbig(uint64 a, f64 b, uint64 c, f64 d, uint64 e, f64 f, uint64 g, f64 h, uint64 i, f64 j, uint64 k, f64 l, uint64 m, f64 n, uint64 o, f64 p, uint64 q) -> uint64 {
+    if a != 1 { return 1 }
+    if b != 2.5 { return 2 }
+    if c != 3 { return 3 }
+    if d != 4.5 { return 4 }
+    if e != 5 { return 5 }
+    if f != 6.5 { return 6 }
+    if g != 7 { return 7 }
+    if h != 8.5 { return 8 }
+    if i != 9 { return 9 }
+    if j != 10.5 { return 10 }
+    if k != 11 { return 11 }
+    if l != 12.5 { return 12 }
+    if m != 13 { return 13 }
+    if n != 14.5 { return 14 }
+    if o != 15 { return 15 }
+    if p != 16.5 { return 16 }
+    if q != 17 { return 17 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkbig")
+    uint64 r = call_ptr(fp, 1, 2.5, 3, 4.5, 5, 6.5, 7, 8.5, 9, 10.5, 11, 12.5, 13, 14.5, 15, 16.5, 17)
+    exit(r)
+}' 42
+
+run_test_legacy "callptr_17_args_interleaved_legacy" 'fn chkbig(uint64 a, f64 b, uint64 c, f64 d, uint64 e, f64 f, uint64 g, f64 h, uint64 i, f64 j, uint64 k, f64 l, uint64 m, f64 n, uint64 o, f64 p, uint64 q) -> uint64 {
+    if a != 1 { return 1 }
+    if b != 2.5 { return 2 }
+    if c != 3 { return 3 }
+    if d != 4.5 { return 4 }
+    if e != 5 { return 5 }
+    if f != 6.5 { return 6 }
+    if g != 7 { return 7 }
+    if h != 8.5 { return 8 }
+    if i != 9 { return 9 }
+    if j != 10.5 { return 10 }
+    if k != 11 { return 11 }
+    if l != 12.5 { return 12 }
+    if m != 13 { return 13 }
+    if n != 14.5 { return 14 }
+    if o != 15 { return 15 }
+    if p != 16.5 { return 16 }
+    if q != 17 { return 17 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkbig")
+    uint64 r = call_ptr(fp, 1, 2.5, 3, 4.5, 5, 6.5, 7, 8.5, 9, 10.5, 11, 12.5, 13, 14.5, 15, 16.5, 17)
+    exit(r)
+}' 42
+
+
 # --- uint16 pointer operations ---
 run_test "uint16_store_load" 'fn main() {
     uint64 buf = alloc(64)
@@ -2229,6 +2439,142 @@ if [ -n "$QEMU_A64" ] && [ "$ARCH" = "x86_64" ]; then
     }
 
     run_test_a64 "a64_exit" 'fn main() { exit(42) }' 42
+
+    # Same as run_test_a64 but forces the legacy direct-codegen path.
+    run_test_a64_legacy() {
+        local name="$1"
+        local input="$2"
+        local expected="$3"
+        TOTAL=$((TOTAL + 1))
+
+        printf '%s\n' "$input" > /tmp/mlrc_a64l_$$.mlr
+        if $MLRC --arch=arm64 --legacy /tmp/mlrc_a64l_$$.mlr -o /tmp/mlrc_a64l_$$ > /dev/null 2>&1; then
+            chmod +x /tmp/mlrc_a64l_$$
+            local got=0
+            $QEMU_A64 /tmp/mlrc_a64l_$$ > /dev/null 2>&1 && got=0 || got=$?
+            if [ "$got" = "$expected" ]; then
+                PASS=$((PASS + 1))
+            else
+                echo "FAIL: $name (expected $expected, got $got)"
+                FAIL=$((FAIL + 1))
+            fi
+        else
+            echo "FAIL: $name (cross-compilation failed)"
+            FAIL=$((FAIL + 1))
+        fi
+        rm -f /tmp/mlrc_a64l_$$.mlr /tmp/mlrc_a64l_$$
+    }
+
+    # call_ptr argument ABI on AAPCS64. The legacy arm64 call_ptr pushed EVERY
+    # argument through x0-x7 positionally, so an f64 argument went into the
+    # wrong register file and shifted every later integer argument's register.
+    # Measured pre-fix under qemu: the 4-arg mixed call returned 4, the 8-float
+    # call returned 1, the 10-arg mixed call returned 2. The IR path dropped
+    # everything past six arguments (11-int returned 7).
+    run_test_a64 "a64_callptr_11_int_args" 'fn chk11(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
+    if a != 11 { return 1 }
+    if b != 22 { return 2 }
+    if c != 33 { return 3 }
+    if d != 44 { return 4 }
+    if e != 55 { return 5 }
+    if f != 66 { return 6 }
+    if g != 77 { return 7 }
+    if h != 88 { return 8 }
+    if i != 99 { return 9 }
+    if j != 110 { return 10 }
+    if k != 121 { return 11 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk11")
+    uint64 r = call_ptr(fp, 11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121)
+    exit(r)
+}' 42
+
+    run_test_a64_legacy "a64_callptr_11_int_args_legacy" 'fn chk11(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
+    if a != 11 { return 1 }
+    if b != 22 { return 2 }
+    if c != 33 { return 3 }
+    if d != 44 { return 4 }
+    if e != 55 { return 5 }
+    if f != 66 { return 6 }
+    if g != 77 { return 7 }
+    if h != 88 { return 8 }
+    if i != 99 { return 9 }
+    if j != 110 { return 10 }
+    if k != 121 { return 11 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk11")
+    uint64 r = call_ptr(fp, 11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121)
+    exit(r)
+}' 42
+
+    run_test_a64 "a64_callptr_mixed_int_float" 'fn chkmix(uint64 a, f64 b, uint64 c, f64 d, uint64 e, f64 f, uint64 g, f64 h, uint64 i, f64 j) -> uint64 {
+    if a != 1 { return 1 }
+    if b != 2.5 { return 2 }
+    if c != 3 { return 3 }
+    if d != 4.5 { return 4 }
+    if e != 5 { return 5 }
+    if f != 6.5 { return 6 }
+    if g != 7 { return 7 }
+    if h != 8.5 { return 8 }
+    if i != 9 { return 9 }
+    if j != 10.5 { return 10 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkmix")
+    uint64 r = call_ptr(fp, 1, 2.5, 3, 4.5, 5, 6.5, 7, 8.5, 9, 10.5)
+    exit(r)
+}' 42
+
+    run_test_a64_legacy "a64_callptr_mixed_int_float_legacy" 'fn chkmix(uint64 a, f64 b, uint64 c, f64 d, uint64 e, f64 f, uint64 g, f64 h, uint64 i, f64 j) -> uint64 {
+    if a != 1 { return 1 }
+    if b != 2.5 { return 2 }
+    if c != 3 { return 3 }
+    if d != 4.5 { return 4 }
+    if e != 5 { return 5 }
+    if f != 6.5 { return 6 }
+    if g != 7 { return 7 }
+    if h != 8.5 { return 8 }
+    if i != 9 { return 9 }
+    if j != 10.5 { return 10 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkmix")
+    uint64 r = call_ptr(fp, 1, 2.5, 3, 4.5, 5, 6.5, 7, 8.5, 9, 10.5)
+    exit(r)
+}' 42
+
+    run_test_a64 "a64_callptr_4_args_shadow" 'fn chk4(uint64 a, uint64 b, f64 c, uint64 d) -> uint64 {
+    if a != 7 { return 1 }
+    if b != 8 { return 2 }
+    if c != 9.25 { return 3 }
+    if d != 10 { return 4 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk4")
+    uint64 r = call_ptr(fp, 7, 8, 9.25, 10)
+    exit(r)
+}' 42
+
+    run_test_a64_legacy "a64_callptr_4_args_shadow_legacy" 'fn chk4(uint64 a, uint64 b, f64 c, uint64 d) -> uint64 {
+    if a != 7 { return 1 }
+    if b != 8 { return 2 }
+    if c != 9.25 { return 3 }
+    if d != 10 { return 4 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk4")
+    uint64 r = call_ptr(fp, 7, 8, 9.25, 10)
+    exit(r)
+}' 42
+
     run_test_a64 "a64_add" 'fn add(uint64 a, uint64 b) -> uint64 { return a + b }
 fn main() { exit(add(10, 32)) }' 42
     run_test_a64 "a64_atomic" 'fn main() { uint64 buf = alloc(64); atomic_store(buf, 42); exit(atomic_load(buf)) }' 42

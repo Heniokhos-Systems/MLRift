@@ -6843,6 +6843,15 @@ fn gen_expr(uint64 node) {
                 uint32 nt2 = ast_next(wtmp)
                 wtmp = nt2
             }
+            // Cap matches the direct-call guard above (arg_float_flags and
+            // friends are 64-entry frames, and `sub rsp, N` is imm32-widened
+            // for anything past 15 stack args). Refuse rather than silently
+            // running a call with arguments the callee never receives.
+            // Ported from KernRift (src/codegen.kr).
+            if arg_count > 64 {
+                write(2, "error: too many call_ptr arguments (max 64)\n", 44)
+                exit(1)
+            }
 
             // Allocate temp slots: 1 for fn_ptr + arg_count for args
             uint64 ptr_slot = var_count * 8
@@ -6889,26 +6898,96 @@ fn gen_expr(uint64 node) {
             }
 
             // Load args into registers.
+            uint64 cp_stack_bytes = 0
             if target_os == 2 {
-                // Windows x64: positional — the Nth arg uses gpr[N] OR xmm[N]
-                // (rcx/xmm0, rdx/xmm1, r8/xmm2, r9/xmm3). Load high→low so a
-                // float arg never clobbers a not-yet-loaded slot via xmm0.
+                // Windows x64: 32 bytes of shadow space are ALWAYS reserved
+                // (even for <=4 args, as the ABI mandates), plus one 8-byte
+                // slot per overflow argument (5th onward), 16-aligned. This
+                // mirrors the named-call Win64 path above. cp_stack_bytes
+                // carries the reservation to the shared tail below, which uses
+                // it for both the fn-ptr slot load and the `add rsp` cleanup.
+                //
+                // What was broken before: no shadow space at all, and every
+                // argument past the fourth was evaluated and then dropped on
+                // the floor -- the float path was guarded by `if wi < 4` with
+                // no else, and the integer path loaded rax and assigned it to
+                // nothing. An 11-argument call_ptr (cuLaunchKernel) compiled
+                // clean and passed garbage. Ported from KernRift.
+                uint64 win_overflow = 0
+                if arg_count > 4 { win_overflow = arg_count - 4 }
+                uint64 win_stack = 32 + win_overflow * 8
+                uint64 win_rem = win_stack & 15
+                if win_rem != 0 { win_stack = win_stack + 16 - win_rem }
+                cp_stack_bytes = win_stack
+
+                // sub rsp, win_stack
+                if win_stack < 128 {
+                    emit_byte(0x48); emit_byte(0x83); emit_byte(0xEC)
+                    uint8 cpws8 = win_stack; emit_byte(cpws8)
+                } else {
+                    emit_byte(0x48); emit_byte(0x81); emit_byte(0xEC)
+                    emit_u32_le(win_stack)
+                }
+
+                // Store overflow args (5th onward) at [rsp + 32 + (i-4)*8], in
+                // argument order. Frame slots moved up by cp_stack_bytes after
+                // the sub, so load from arg_slots_base + i*8 + cp_stack_bytes.
+                // Uses rax as scratch; the register loads below run after this,
+                // so nothing they need is clobbered. Overflow floats spill via
+                // the same integer slot they were stored into (bit pattern),
+                // exactly like an overflow int -- Win64 puts stack floats in
+                // memory, not a register.
+                uint64 woi = 4
+                while woi < arg_count {
+                    emit_load_rax_from_stack(arg_slots_base + woi * 8 + cp_stack_bytes)
+                    uint64 wsofs = 32 + (woi - 4) * 8
+                    if wsofs < 128 {
+                        // mov [rsp + wsofs], rax (48 89 44 24 imm8)
+                        emit_byte(0x48); emit_byte(0x89); emit_byte(0x44)
+                        emit_byte(0x24); uint8 wso8 = wsofs; emit_byte(wso8)
+                    } else {
+                        // mov [rsp + wsofs], rax (48 89 84 24 imm32)
+                        emit_byte(0x48); emit_byte(0x89); emit_byte(0x84)
+                        emit_byte(0x24); emit_u32_le(wsofs)
+                    }
+                    woi = woi + 1
+                }
+
+                // Load the first four args positionally — the Nth arg uses
+                // gpr[N] OR xmm[N] (rcx/xmm0, rdx/xmm1, r8/xmm2, r9/xmm3),
+                // never both. Load high→low so a float arg never clobbers a
+                // not-yet-loaded slot via xmm0. Frame slots are +cp_stack_bytes
+                // because they were written before the sub rsp above.
                 uint64 wi = arg_count
+                if wi > 4 { wi = 4 }
                 while wi > 0 {
                     wi = wi - 1
                     uint64 wfkp = cp_fkinds + wi * 8
                     uint64 wfk2 = 0
                     unsafe { *(wfkp as uint64) -> wfk2 }
-                    uint64 wsoff = arg_slots_base + wi * 8
+                    uint64 wsoff = arg_slots_base + wi * 8 + cp_stack_bytes
                     if wfk2 != 0 {
-                        // float arg → xmm[wi] (only first 4 are register args)
-                        if wi < 4 {
-                            if wfk2 == 2 {
-                                emit_load_xmmN_f32(wi, wsoff)
-                            } else {
-                                emit_load_xmmN_f64(wi, wsoff)
-                            }
+                        // float arg → xmm[wi] AND the matching GPR. The Win64
+                        // ABI wants both for a variadic callee, and MLRift's
+                        // own Win64 callee prologue is reached through the GPR
+                        // -- the named-call Win64 path above does exactly this
+                        // ("also load float bits into r9/r8/..."). KernRift's
+                        // call_ptr loads xmm only, which is right for UEFI
+                        // firmware entry points but wrong for an MLRift callee:
+                        // a 4-argument call_ptr with an f64 in slot 2 came back
+                        // with garbage in that parameter on Windows. Verified
+                        // on-box: direct call passed, call_ptr failed, same
+                        // callee.
+                        if wfk2 == 2 {
+                            emit_load_xmmN_f32(wi, wsoff)
+                        } else {
+                            emit_load_xmmN_f64(wi, wsoff)
                         }
+                        emit_load_rax_from_stack(wsoff)
+                        if wi == 0 { emit_mov_rcx_rax() }
+                        if wi == 1 { emit_mov_rdx_rax() }
+                        if wi == 2 { emit_mov_r8_rax() }
+                        if wi == 3 { emit_byte(0x49); emit_byte(0x89); emit_byte(0xC1) } // mov r9, rax
                     } else {
                         emit_load_rax_from_stack(wsoff)
                         if wi == 0 { emit_mov_rcx_rax() }
@@ -6957,7 +7036,14 @@ fn gen_expr(uint64 node) {
                         uint64 sfip = cp_fidx + si * 8
                         uint64 sfi = 0
                         unsafe { *(sfip as uint64) -> sfi }
-                        if sfi < 6 {
+                        // 8 xmm registers, not 6. SysV gives float arguments
+                        // xmm0-xmm7, and BOTH the direct-call path above
+                        // (call_float_idx < 8) and the callee prologue read
+                        // that many -- a 7th float argument stopped here at 6,
+                        // so the callee read xmm6 while the caller had put the
+                        // value nowhere. Diverges from KernRift's call_ptr,
+                        // which caps at 6; MLRift's other two ends say 8.
+                        if sfi < 8 {
                             if sfk == 2 {
                                 emit_load_xmmN_f32(sfi, ssoff)
                             } else {
@@ -6977,13 +7063,86 @@ fn gen_expr(uint64 node) {
                         if sii == 5 { emit_byte(0x49); emit_byte(0x89); emit_byte(0xC1) } // mov r9, rax
                     }
                 }
+                // Arguments that found no register go on the stack, in ARGUMENT
+                // order -- the same rule the direct-call path uses. cp_iidx and
+                // cp_fidx above already carry each argument's per-class index,
+                // so an argument overflows exactly when its own class ran out:
+                // 6 GPRs and 8 xmm, matching the loader above, the direct-call
+                // path and the callee prologue. Before this, a 7th integer
+                // argument was loaded
+                // into rax and assigned to nothing -- silently dropped, same as
+                // the Win64 path. Ported from KernRift.
+                uint64 cpo = alloc(arg_count * 8 + 8)
+                uint64 cpo_n = 0
+                uint64 cq = 0
+                while cq < arg_count {
+                    uint64 qfp = cp_fkinds + cq * 8
+                    uint64 qfk = 0
+                    unsafe { *(qfp as uint64) -> qfk }
+                    uint64 q_stack = 0
+                    if qfk != 0 {
+                        uint64 qfip = cp_fidx + cq * 8
+                        uint64 qfi = 0
+                        unsafe { *(qfip as uint64) -> qfi }
+                        if qfi >= 8 { q_stack = 1 }
+                    } else {
+                        uint64 qiip = cp_iidx + cq * 8
+                        uint64 qii = 0
+                        unsafe { *(qiip as uint64) -> qii }
+                        if qii >= 6 { q_stack = 1 }
+                    }
+                    if q_stack != 0 {
+                        uint64 qop = cpo + cpo_n * 8
+                        unsafe { *(qop as uint64) = cq }
+                        cpo_n = cpo_n + 1
+                    }
+                    cq = cq + 1
+                }
+                if cpo_n > 0 {
+                    uint64 cps = cpo_n
+                    if (cps & 1) != 0 { cps = cps + 1 }
+                    cp_stack_bytes = cps * 8
+                    // sub rsp, cp_stack_bytes -- imm8 stops at 15 stack args
+                    // (120 bytes); the 16th makes 128, which is -128 signed.
+                    if cp_stack_bytes < 128 {
+                        emit_byte(0x48); emit_byte(0x83); emit_byte(0xEC)
+                        uint8 cpsb = cp_stack_bytes
+                        emit_byte(cpsb)
+                    } else {
+                        emit_byte(0x48); emit_byte(0x81); emit_byte(0xEC)
+                        emit_u32_le(cp_stack_bytes)
+                    }
+                    uint64 cpi2 = 0
+                    while cpi2 < cpo_n {
+                        uint64 cgp = cpo + cpi2 * 8
+                        uint64 csrc = 0
+                        unsafe { *(cgp as uint64) -> csrc }
+                        emit_load_rax_from_stack(arg_slots_base + csrc * 8 + cp_stack_bytes)
+                        emit_store_rax_to_stack(cpi2 * 8)
+                        cpi2 = cpi2 + 1
+                    }
+                }
             }
 
-            // Load fn_ptr into rax, then call rax
-            emit_load_rax_from_stack(ptr_slot)
+            // Load fn_ptr into rax, then call rax. The pointer lives in a
+            // frame slot, so if outgoing args just moved rsp its slot is
+            // cp_stack_bytes further up -- exactly the adjustment the arg
+            // copies above make.
+            emit_load_rax_from_stack(ptr_slot + cp_stack_bytes)
             // call rax: FF D0
             emit_byte(0xFF)
             emit_byte(0xD0)
+            if cp_stack_bytes > 0 {
+                // add rsp, cp_stack_bytes
+                if cp_stack_bytes < 128 {
+                    emit_byte(0x48); emit_byte(0x83); emit_byte(0xC4)
+                    uint8 cpcl = cp_stack_bytes
+                    emit_byte(cpcl)
+                } else {
+                    emit_byte(0x48); emit_byte(0x81); emit_byte(0xC4)
+                    emit_u32_le(cp_stack_bytes)
+                }
+            }
             return
         }
 

@@ -2957,41 +2957,137 @@ fn gen_expr_a64(uint64 node) {
             gen_expr_a64(wfa)
             emit_a64_store_x0(ptr_slot)
 
-            // Evaluate call args
+            // Evaluate call args. Record each arg's float-ness: AAPCS64 fills
+            // x0-x7 and d0-d7 from SEPARATE counters, so an f64 argument must
+            // land in a d register, and a float that sits among the arguments
+            // shifts every later integer argument's x-register DOWN. This
+            // block used to push every argument -- floats included -- through
+            // x0..x7 positionally, so any call_ptr with an f64 argument passed
+            // it in the wrong register file and mis-numbered everything after
+            // it. Measured before the fix (qemu-aarch64, --legacy): a 4-arg
+            // call with one f64 returned 4, an 8-float call returned 1.
+            uint64 cp_fkinds_a = alloc(arg_count * 8 + 8)
             uint64 weval = wca
             uint64 ai = 0
             while weval != 0 {
                 gen_expr_a64(weval)
-                emit_a64_store_x0(arg_slots_base + ai * 8)
+                uint64 cpfk_p = cp_fkinds_a + ai * 8
+                uint64 cpfk_v = expr_is_float_a64
+                unsafe { *(cpfk_p as uint64) = cpfk_v }
+                if expr_is_float_a64 != 0 {
+                    emit_a64_store_d0(arg_slots_base + ai * 8)
+                } else {
+                    emit_a64_store_x0(arg_slots_base + ai * 8)
+                }
                 ai = ai + 1
                 uint32 anxt = ast_next(weval)
                 weval = anxt
             }
 
-            // Load args into x0-x7
-            if arg_count >= 8 { emit_a64_load_x0(arg_slots_base + 56); emit_a64_mov(7, 0) }
-            if arg_count >= 7 { emit_a64_load_x0(arg_slots_base + 48); emit_a64_mov(6, 0) }
-            if arg_count >= 6 { emit_a64_load_x0(arg_slots_base + 40); emit_a64_mov(5, 0) }
-            if arg_count >= 5 { emit_a64_load_x0(arg_slots_base + 32); emit_a64_mov(4, 0) }
-            if arg_count >= 4 { emit_a64_load_x0(arg_slots_base + 24); emit_a64_mov(3, 0) }
-            if arg_count >= 3 { emit_a64_load_x0(arg_slots_base + 16); emit_a64_mov(2, 0) }
-            if arg_count >= 2 { emit_a64_load_x0(arg_slots_base + 8); emit_a64_mov(1, 0) }
-            if arg_count >= 1 { emit_a64_load_x0(arg_slots_base) }
+            // Per-argument register index within its own class (source order).
+            uint64 cp_iidx_a = alloc(arg_count * 8 + 8)
+            uint64 cp_fidx_a = alloc(arg_count * 8 + 8)
+            uint64 cp_nint_a = 0
+            uint64 cp_nflt_a = 0
+            uint64 cci = 0
+            while cci < arg_count {
+                uint64 ccfp = cp_fkinds_a + cci * 8
+                uint64 ccfk = 0
+                unsafe { *(ccfp as uint64) -> ccfk }
+                uint64 ccip = cp_iidx_a + cci * 8
+                uint64 ccfip = cp_fidx_a + cci * 8
+                if ccfk != 0 {
+                    unsafe { *(ccfip as uint64) = cp_nflt_a }
+                    uint64 cc_none = 0xFFFFFFFFFFFFFFFF
+                    unsafe { *(ccip as uint64) = cc_none }
+                    cp_nflt_a = cp_nflt_a + 1
+                } else {
+                    unsafe { *(ccip as uint64) = cp_nint_a }
+                    uint64 cc_none2 = 0xFFFFFFFFFFFFFFFF
+                    unsafe { *(ccfip as uint64) = cc_none2 }
+                    cp_nint_a = cp_nint_a + 1
+                }
+                cci = cci + 1
+            }
 
-            // Push overflow args (9+) onto stack (AAPCS64: x0-x7 = first 8 args)
+            // Load register args, walking arguments in REVERSE so the lowest
+            // integer index (x0) is written last -- emit_a64_load_x0 stages
+            // through x0 and would otherwise clobber an already-loaded x0.
+            // Float loads go straight to dN and never touch x0.
+            uint64 csi = arg_count
+            while csi > 0 {
+                csi = csi - 1
+                uint64 csfp = cp_fkinds_a + csi * 8
+                uint64 csfk = 0
+                unsafe { *(csfp as uint64) -> csfk }
+                uint64 cssoff = arg_slots_base + csi * 8
+                if csfk != 0 {
+                    uint64 csfip = cp_fidx_a + csi * 8
+                    uint64 csfi = 0
+                    unsafe { *(csfip as uint64) -> csfi }
+                    if csfi < 8 {
+                        if csfk == 2 {
+                            emit_a64_load_sN(csfi, cssoff)
+                        } else {
+                            emit_a64_load_dN(csfi, cssoff)
+                        }
+                    }
+                } else {
+                    uint64 csiip = cp_iidx_a + csi * 8
+                    uint64 csii = 0
+                    unsafe { *(csiip as uint64) -> csii }
+                    if csii < 8 {
+                        emit_a64_load_x0(cssoff)
+                        if csii != 0 { emit_a64_mov(csii, 0) }
+                    }
+                }
+            }
+
+            // Outgoing stack arguments. Which args overflow is NOT positional:
+            // an argument goes on the stack exactly when its own class ran out
+            // (8 x registers, 8 d registers), in ARGUMENT order -- the same
+            // rule the direct-call path above replays.
+            uint64 cp_ovf_a = alloc(arg_count * 8 + 8)
+            uint64 cp_ovf_n = 0
+            uint64 ccq = 0
+            while ccq < arg_count {
+                uint64 cqfp = cp_fkinds_a + ccq * 8
+                uint64 cqfk = 0
+                unsafe { *(cqfp as uint64) -> cqfk }
+                uint64 cq_stack = 0
+                if cqfk != 0 {
+                    uint64 cqfip = cp_fidx_a + ccq * 8
+                    uint64 cqfi = 0
+                    unsafe { *(cqfip as uint64) -> cqfi }
+                    if cqfi >= 8 { cq_stack = 1 }
+                } else {
+                    uint64 cqiip = cp_iidx_a + ccq * 8
+                    uint64 cqii = 0
+                    unsafe { *(cqiip as uint64) -> cqii }
+                    if cqii >= 8 { cq_stack = 1 }
+                }
+                if cq_stack != 0 {
+                    uint64 cqop = cp_ovf_a + cp_ovf_n * 8
+                    unsafe { *(cqop as uint64) = ccq }
+                    cp_ovf_n = cp_ovf_n + 1
+                }
+                ccq = ccq + 1
+            }
             uint64 cp_stack_args = 0
-            if arg_count > 8 {
-                cp_stack_args = arg_count - 8
+            if cp_ovf_n > 0 {
+                cp_stack_args = cp_ovf_n
                 if (cp_stack_args & 1) != 0 { cp_stack_args = cp_stack_args + 1 }
             }
             if cp_stack_args > 0 {
                 uint64 cp_stack_bytes = cp_stack_args * 8
                 uint64 cp_sub_insn = 0xD1000000 | (cp_stack_bytes << 10) | (31 << 5) | 31
                 emit_a64(cp_sub_insn)
-                uint64 cp_real_overflow = arg_count - 8
                 uint64 cp_oi = 0
-                while cp_oi < cp_real_overflow {
-                    emit_a64_ldr(10, 31, a64_var_base + arg_slots_base + (8 + cp_oi) * 8 + cp_stack_bytes)
+                while cp_oi < cp_ovf_n {
+                    uint64 cpog = cp_ovf_a + cp_oi * 8
+                    uint64 cpsrc = 0
+                    unsafe { *(cpog as uint64) -> cpsrc }
+                    emit_a64_ldr(10, 31, a64_var_base + arg_slots_base + cpsrc * 8 + cp_stack_bytes)
                     emit_a64_str(10, 31, cp_oi * 8)
                     cp_oi = cp_oi + 1
                 }
