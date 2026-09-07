@@ -8628,7 +8628,19 @@ rm -f "$NVT" /tmp/nvptx_stale_$$ /tmp/nvptx_stale_$$.ptx
 # export names must survive into the image. win_get_proc_address takes each
 # name as a string constant, so a name that is misspelled, dead-code-eliminated
 # or never emitted becomes a GetProcAddress miss on a machine this suite cannot
-# reach. Falsifiable by editing any one export string in std/cuda.mlr.
+# reach.
+#
+# THIS ROW WAS PARTLY VACUOUS WHEN IT LANDED, and the fix is in std/cuda.mlr
+# rather than here. The resolve and the cu_check failure message used to hold
+# SEPARATE copies of each name, so for the six entry points whose wrapper the
+# probe keeps live -- cuInit, cuDeviceGet, cuDevicePrimaryCtxRetain,
+# cuDevicePrimaryCtxRelease, cuCtxSetCurrent, cuModuleLoadDataEx -- misspelling
+# the resolve literal still left the correct spelling in the image via the
+# message, and this row reported 15/15. It saw the defect on nine of fifteen
+# subjects, and only because those nine wrappers are dead code in the probe and
+# get DCE'd. std/cuda.mlr's _cu_name() now gives each export ONE literal used
+# by both, so a misspelling propagates. Re-falsified afterwards by misspelling
+# each of the fifteen names in turn: 15/15 caught.
 TOTAL=$((TOTAL + 1))
 CUPE_BIN=/tmp/cuda_shim_pe_$$.exe
 rm -f "$CUPE_BIN"
@@ -8637,17 +8649,24 @@ CUPE_RC=$?
 CUPE_MZ=$(head -c 2 "$CUPE_BIN" 2>/dev/null)
 CUPE_MISS=""
 CUPE_N=0
+# NUL is mapped to \001 so the pattern can require the name to be followed by
+# its terminator. A bare substring search is not enough: misspelling cuInit as
+# cuInitZZ leaves "cuInit" in the image as a prefix and the row would pass.
+# 001 cannot occur inside any of these ASCII identifiers.
+CUPE_TXT=/tmp/cuda_shim_pe_$$.txt
+tr '\0' '\001' < "$CUPE_BIN" > "$CUPE_TXT" 2>/dev/null
 for CUPE_SYM in cuInit cuDeviceGet cuDevicePrimaryCtxRetain \
                 cuDevicePrimaryCtxRelease cuCtxSetCurrent cuModuleLoadDataEx \
                 cuModuleGetFunction cuMemAlloc_v2 cuMemFree_v2 \
                 cuMemcpyHtoD_v2 cuMemcpyDtoH_v2 cuLaunchKernel \
                 cuCtxSynchronize cuGetErrorName cuGetErrorString; do
-    if grep -qa "$CUPE_SYM" "$CUPE_BIN" 2>/dev/null; then
+    if grep -qa "$(printf '%s\001' "$CUPE_SYM")" "$CUPE_TXT" 2>/dev/null; then
         CUPE_N=$((CUPE_N + 1))
     else
         CUPE_MISS="$CUPE_MISS $CUPE_SYM"
     fi
 done
+rm -f "$CUPE_TXT"
 if [ $CUPE_RC -eq 0 ] && [ "$CUPE_MZ" = "MZ" ] && [ "$CUPE_N" = "15" ]; then
     PASS=$((PASS + 1)); echo "  cuda_shim_pe_exports_resolved: PASS (15/15 entry points in the image)"
 else
