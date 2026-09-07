@@ -8880,6 +8880,132 @@ else
     echo "FAIL: pe_legacy_read_clamp_and_disp32 (the clamp+disp32 sequence is not in the legacy PE; a disp8 lea r9 has come back, or the clamp is gone)"
 fi
 rm -f "$PEF_IR" "$PEF_LG"
+
+# --- differential corpus ---------------------------------------------------
+#
+# tests/diff/run.sh compiles every corpus program with BOTH backends and diffs
+# stdout and exit code. It has existed for a long time and NOTHING INVOKED IT:
+# no reference in the Makefile, none here. That is why a corpus row could sit
+# vacuous indefinitely -- static_arr.mlr summed zeros because its static array
+# initialiser was silently ignored, both backends agreed on the wrong answer,
+# and nobody ran the file to notice. Folded in as ONE row: the differential
+# harness keeps its own pass/fail accounting and its own SKIP rule (a program
+# the legacy backend cannot compile is a feature gap, not a miscompile), so
+# duplicating its bookkeeping here would only let the two drift.
+TOTAL=$((TOTAL + 1))
+DIFF_LOG=/tmp/diffcorpus_$$.log
+(cd "$RR" && MLRC="$RR/build/mlrc" bash tests/diff/run.sh > "$DIFF_LOG" 2>&1)
+DIFF_RC=$?
+DIFF_SUM=$(grep -o '=== diff (backend):.*===' "$DIFF_LOG" | head -1)
+if [ $DIFF_RC -eq 0 ] && [ -n "$DIFF_SUM" ]; then
+    PASS=$((PASS + 1)); echo "  diff_corpus_backend: PASS ($DIFF_SUM)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: diff_corpus_backend (rc=$DIFF_RC)"
+    grep -E "^(MISMATCH|FAIL|diff:)" "$DIFF_LOG" | head -5
+fi
+rm -f "$DIFF_LOG"
+
+# --- arm64 PE freeze -------------------------------------------------------
+#
+# The arm64 Windows shim carried EVERY defect the x86 one did -- no -ENOSYS
+# fallthrough, three ignored BOOLs, no length clamp -- and `make dist` ships
+# mlrc-windows-arm64.exe, so it was shipped rather than hypothetical. It now
+# has the same treatment and needs the same guard: nothing here can run an
+# arm64 PE either.
+TOTAL=$((TOTAL + 1))
+PEA_SRC="$DIR/pe/win_io_freeze.mlr"
+PEA_IR=/tmp/pe_freeze_a64_$$.exe
+PEA_LG=/tmp/pe_freeze_a64lg_$$.exe
+PEA_IR_WANT=179c8d01864d0adb71b96faa55447559
+PEA_LG_WANT=380bf18acfd36851c47740041ec6fc65
+rm -f "$PEA_IR" "$PEA_LG"
+(cd "$RR" && ./build/mlrc --arch=arm64 --emit=pe "$PEA_SRC" -o "$PEA_IR" >/dev/null 2>&1)
+PEA_IR_RC=$?
+(cd "$RR" && ./build/mlrc --arch=arm64 --legacy --emit=pe "$PEA_SRC" -o "$PEA_LG" >/dev/null 2>&1)
+PEA_LG_RC=$?
+PEA_IR_MZ=$(head -c 2 "$PEA_IR" 2>/dev/null)
+PEA_LG_MZ=$(head -c 2 "$PEA_LG" 2>/dev/null)
+PEA_IR_MD5=$(md5sum < "$PEA_IR" 2>/dev/null | cut -d' ' -f1)
+PEA_LG_MD5=$(md5sum < "$PEA_LG" 2>/dev/null | cut -d' ' -f1)
+if [ $PEA_IR_RC -eq 0 ] && [ $PEA_LG_RC -eq 0 ] \
+   && [ "$PEA_IR_MZ" = "MZ" ] && [ "$PEA_LG_MZ" = "MZ" ] \
+   && [ "$PEA_IR_MD5" = "$PEA_IR_WANT" ] && [ "$PEA_LG_MD5" = "$PEA_LG_WANT" ]; then
+    PASS=$((PASS + 1)); echo "  pe_arm64_win_io_byte_freeze: PASS (ir+legacy)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: pe_arm64_win_io_byte_freeze (ir rc=$PEA_IR_RC magic='$PEA_IR_MZ' md5=$PEA_IR_MD5 want=$PEA_IR_WANT;"
+    echo "      legacy rc=$PEA_LG_RC magic='$PEA_LG_MZ' md5=$PEA_LG_MD5 want=$PEA_LG_WANT)"
+fi
+
+# Names the invariant, like its x86 twin. The arm64 clamp + BOOL select:
+#   d29fffe9 f2afffe9  movz x9,#0xffff ; movk x9,#0x7fff,lsl 16
+#   eb09005f           cmp  x2, x9
+#   9a899042           csel x2, x2, x9, ls      (unsigned <=, so a "negative"
+#                                                u64 length clamps too)
+# and after the call:
+#   b94003e9           ldr  w9, [sp]            (the count)
+#   9280008a           movn x10, #4             (-5, EIO)
+#   eb1f001f           cmp  x0, xzr             (the BOOL)
+#   9a8a1120           csel x0, x9, x10, ne
+TOTAL=$((TOTAL + 1))
+PEA_PAT1='e9ff9fd2e9ffaff25f0009eb4290899a'
+PEA_PAT2='e90340b98a008092' # ldr w9,[sp] ; movn x10,#4   (little-endian bytes)
+PEA_HEX=$(od -An -tx1 -v < "$PEA_IR" 2>/dev/null | tr -d ' \n')
+PEA_H1=$(echo "$PEA_HEX" | grep -c "$PEA_PAT1")
+PEA_H2=$(echo "$PEA_HEX" | grep -c "$PEA_PAT2")
+if [ "$PEA_H1" != "0" ] && [ "$PEA_H2" != "0" ]; then
+    PASS=$((PASS + 1)); echo "  pe_arm64_read_clamp_and_bool: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: pe_arm64_read_clamp_and_bool (clamp=$PEA_H1 boolsel=$PEA_H2; the length clamp or the BOOL select is gone from the arm64 PE shim)"
+fi
+rm -f "$PEA_IR" "$PEA_LG"
+
+# --- the stale-sidecar clear must prove provenance -------------------------
+#
+# clear_stale_ptx_sidecar truncates. Truncating a file requires proving we
+# wrote it, or `mlrc x.mlr -o some/path` zeroes whatever some/path.ptx happened
+# to be. The emitter's first line is the marker; the clear path requires it.
+TOTAL=$((TOTAL + 1))
+NVP_OUT=/tmp/nvptx_prov_$$
+rm -f "$NVP_OUT" "$NVP_OUT.ptx"
+printf 'hand written, not ours\n' > "$NVP_OUT.ptx"
+NVP_BEFORE=$(wc -c < "$NVP_OUT.ptx")
+(cd "$RR" && $MLRC --emit=pe tests/golden/nvptx_add_f32.mlr -o "$NVP_OUT" >/dev/null 2>&1)
+NVP_AFTER=$(wc -c < "$NVP_OUT.ptx" 2>/dev/null || echo missing)
+# ... and one WE wrote is still cleared, so this is provenance, not paralysis.
+rm -f "$NVP_OUT" "$NVP_OUT.ptx"
+(cd "$RR" && $MLRC --emit=pe --target=nvptx tests/golden/nvptx_add_f32.mlr -o "$NVP_OUT" >/dev/null 2>&1)
+NVP_MARK=$(head -c 24 "$NVP_OUT.ptx" 2>/dev/null)
+(cd "$RR" && $MLRC --emit=pe tests/golden/nvptx_add_f32.mlr -o "$NVP_OUT" >/dev/null 2>&1)
+NVP_OURS=$(wc -c < "$NVP_OUT.ptx" 2>/dev/null || echo missing)
+if [ "$NVP_AFTER" = "$NVP_BEFORE" ] && [ "$NVP_OURS" = "0" ] \
+   && [ "$NVP_MARK" = "// mlrc-nvptx-sidecar v1" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_clear_requires_provenance: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_clear_requires_provenance (foreign $NVP_BEFORE->$NVP_AFTER, ours->$NVP_OURS, mark='$NVP_MARK')"
+fi
+rm -f "$NVP_OUT" "$NVP_OUT.ptx"
+
+# --targets= with amdgpu-native emitted a fat binary and NO .co, at rc 0.
+TOTAL=$((TOTAL + 1))
+ANF_OUT=/tmp/amdfat_$$
+rm -f "$ANF_OUT" "$ANF_OUT.co"
+ANF_ERR=$( (cd "$RR" && $MLRC --targets=linux-x64,linux-arm64 --target=amdgpu-native \
+    tests/golden/nvptx_add_f32.mlr -o "$ANF_OUT" 2>&1 >/dev/null) )
+ANF_RC=$?
+ANF_CO=0
+if [ -e "$ANF_OUT.co" ]; then ANF_CO=1; fi
+if [ $ANF_RC -ne 0 ] && [ "$ANF_CO" = "0" ] \
+   && echo "$ANF_ERR" | grep -q "cannot produce a fat binary"; then
+    PASS=$((PASS + 1)); echo "  amdgpu_native_refuses_fat: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: amdgpu_native_refuses_fat (rc=$ANF_RC co_left=$ANF_CO err='$(echo "$ANF_ERR" | head -1)')"
+fi
+rm -f "$ANF_OUT" "$ANF_OUT.co"
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer `many_args_*` rows earlier in this file.
 #
