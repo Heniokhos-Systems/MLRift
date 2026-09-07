@@ -8614,6 +8614,69 @@ else
     echo "FAIL: nvptx_truncates_stale_sidecar (want first=>0 bytes, refused rc!=0, then 0 bytes; got first=$NVT_FIRST rc=$NVTRC after=$NVT_AFTER)"
 fi
 rm -f "$NVT" /tmp/nvptx_stale_$$ /tmp/nvptx_stale_$$.ptx
+
+# --- std/cuda.mlr, the CUDA Driver API shim -------------------------------
+#
+# Neither row can call the driver -- there is no NVIDIA GPU on this host, and
+# the shim is a PE-only unit. What they CAN pin is the two things that go wrong
+# silently and are invisible to the Windows-side Tier-2 run: an export name
+# that no longer reaches the binary, and the arch guard that is the only thing
+# standing between a non-Windows build and fifteen calls through null
+# function pointers.
+
+# The PE build of the Tier-2 probe must succeed, and all fifteen Driver API
+# export names must survive into the image. win_get_proc_address takes each
+# name as a string constant, so a name that is misspelled, dead-code-eliminated
+# or never emitted becomes a GetProcAddress miss on a machine this suite cannot
+# reach. Falsifiable by editing any one export string in std/cuda.mlr.
+TOTAL=$((TOTAL + 1))
+CUPE_BIN=/tmp/cuda_shim_pe_$$.exe
+rm -f "$CUPE_BIN"
+(cd "$DIR/.." && $MLRC --emit=pe examples/nvptx_jit_probe.mlr -o "$CUPE_BIN" >/dev/null 2>&1)
+CUPE_RC=$?
+CUPE_MZ=$(head -c 2 "$CUPE_BIN" 2>/dev/null)
+CUPE_MISS=""
+CUPE_N=0
+for CUPE_SYM in cuInit cuDeviceGet cuDevicePrimaryCtxRetain \
+                cuDevicePrimaryCtxRelease cuCtxSetCurrent cuModuleLoadDataEx \
+                cuModuleGetFunction cuMemAlloc_v2 cuMemFree_v2 \
+                cuMemcpyHtoD_v2 cuMemcpyDtoH_v2 cuLaunchKernel \
+                cuCtxSynchronize cuGetErrorName cuGetErrorString; do
+    if grep -qa "$CUPE_SYM" "$CUPE_BIN" 2>/dev/null; then
+        CUPE_N=$((CUPE_N + 1))
+    else
+        CUPE_MISS="$CUPE_MISS $CUPE_SYM"
+    fi
+done
+if [ $CUPE_RC -eq 0 ] && [ "$CUPE_MZ" = "MZ" ] && [ "$CUPE_N" = "15" ]; then
+    PASS=$((PASS + 1)); echo "  cuda_shim_pe_exports_resolved: PASS (15/15 entry points in the image)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_shim_pe_exports_resolved (rc=$CUPE_RC magic='$CUPE_MZ' found=$CUPE_N/15 missing:$CUPE_MISS)"
+fi
+rm -f "$CUPE_BIN"
+
+# The arch guard, executed rather than inspected. std/cuda.mlr builds fine for
+# any target -- win_load_library and win_get_proc_address lower to constant 0
+# off the x86-64/PE slice rather than refusing -- so without a runtime guard a
+# Linux build would sail into fifteen calls through null pointers. cuda_init()
+# checks get_arch_id() FIRST and refuses; this row runs the ELF and requires
+# both the non-zero exit and the reason. Falsifiable by changing the arch
+# constant the guard compares against.
+TOTAL=$((TOTAL + 1))
+CUEL_BIN=/tmp/cuda_shim_elf_$$
+rm -f "$CUEL_BIN"
+(cd "$DIR/.." && $MLRC examples/nvptx_jit_probe.mlr -o "$CUEL_BIN" >/dev/null 2>&1)
+CUEL_BRC=$?
+CUEL_OUT=$("$CUEL_BIN" 2>&1); CUEL_RC=$?
+if [ $CUEL_BRC -eq 0 ] && [ $CUEL_RC -ne 0 ] \
+   && echo "$CUEL_OUT" | grep -q "Windows / x86-64 only"; then
+    PASS=$((PASS + 1)); echo "  cuda_shim_refuses_non_windows: PASS (rc=$CUEL_RC)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_shim_refuses_non_windows (build rc=$CUEL_BRC run rc=$CUEL_RC out='$(echo "$CUEL_OUT" | head -1)')"
+fi
+rm -f "$CUEL_BIN"
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer `many_args_*` rows earlier in this file.
 #
