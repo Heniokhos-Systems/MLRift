@@ -8310,6 +8310,92 @@ for ORDER in "--emit=pe --target=nvptx" "--target=nvptx --emit=pe"; do
     fi
     rm -f "$DIR/../test_tmp_nvptx_$$.mlr" /tmp/nvptx_order_$$ /tmp/nvptx_order_$$.ptx
 done
+
+# --target=nvptx refusals. Each of these silently produced the WRONG thing at
+# rc=0 in the first cut of Task 1, so every row asserts a non-zero exit, the
+# ABSENCE of the artifact that used to appear, AND the specific diagnostic.
+# The message match is load-bearing: without it a compiler that does not know
+# --target=nvptx at all also exits non-zero with no .ptx, and every row would
+# pass vacuously. Fix round 1: MAJOR 1 / MINOR 3 / MINOR 4 / NIT 5.
+NVR_SRC="$DIR/../test_tmp_nvptxr_$$.mlr"
+printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
+
+# $1 = row name, $2 = expected stderr substring, $3.. = mlrc flags.
+# Artifact paths are fixed: /tmp/nvptx_r_$$ and its .ptx sidecar.
+nvptx_refuse_row() {
+    local NAME="$1"; local WANT="$2"; shift 2
+    TOTAL=$((TOTAL + 1))
+    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+    local ERR
+    ERR=$( (cd "$DIR/.." && $MLRC "$@" "$NVR_SRC" -o /tmp/nvptx_r_$$ 2>&1 >/dev/null) )
+    local RC=$?
+    if [ $RC -ne 0 ] && [ ! -e /tmp/nvptx_r_$$.ptx ] && printf '%s' "$ERR" | grep -qF "$WANT"; then
+        PASS=$((PASS + 1)); echo "  $NAME: PASS"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $NAME (want rc!=0, no .ptx, stderr containing '$WANT'; got rc=$RC stderr='$ERR')"
+    fi
+    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+}
+
+# MAJOR 1: no --arch/--emit takes the fat-binary path, which never calls
+# compile() and so never wrote a .ptx -- it emitted an 8-slice MLRB at rc=0.
+nvptx_refuse_row nvptx_refuses_fat "cannot produce a fat binary" --target=nvptx
+
+# NIT 5: --emit=ir/asm write their listing to stdout and leave -o nonexistent,
+# so a .ptx there accompanied no host binary at all.
+nvptx_refuse_row nvptx_refuses_emit_ir  "needs a host binary" --arch=x86_64 --emit=ir  --target=nvptx
+nvptx_refuse_row nvptx_refuses_emit_asm "needs a host binary" --arch=x86_64 --emit=asm --target=nvptx
+
+# arch guard: riscv32/xtensa images exit(0) from inside compile() before it
+# returns, which would silently skip the sidecar.
+nvptx_refuse_row nvptx_refuses_nonhost_arch "requires --arch=x86_64 or --arch=arm64" --arch=riscv32 --target=nvptx
+
+# MINOR 3: ptx_path_buf is 1024 bytes. A >1019-char -o overflowed the stack
+# buffer and mlrc still returned 0. Own row: the -o path is the thing under
+# test, so it cannot go through nvptx_refuse_row's fixed output path.
+#
+# The path is built from many SHORT nested components, not one long basename.
+# A 1100-character single filename is rejected by the OS for exceeding
+# NAME_MAX (255) before the buffer ever matters, so that shape would test the
+# kernel rather than the guard; nested directories keep every component legal
+# while pushing the total well past 1019, which is the case that actually
+# returned 0 while writing past the end of the buffer.
+TOTAL=$((TOTAL + 1))
+NVDEEP="/tmp/nvptx_deep_$$"
+NVLONG="$NVDEEP/$(printf 'd/%.0s' $(seq 1 520))out"
+rm -rf "$NVDEEP"
+mkdir -p "$(dirname "$NVLONG")"
+NVLERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVR_SRC" -o "$NVLONG" 2>&1 >/dev/null) )
+NVLRC=$?
+if [ $NVLRC -ne 0 ] && [ ! -e "$NVLONG.ptx" ] && printf '%s' "$NVLERR" | grep -qF "too long for the .ptx sidecar"; then
+    PASS=$((PASS + 1)); echo "  nvptx_refuses_long_output_path: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_refuses_long_output_path (>1019-char -o must be refused, not overflow ptx_path_buf; rc=$NVLRC stderr='$NVLERR')"
+fi
+rm -rf "$NVDEEP"
+
+# MINOR 4: the sidecar used to be written before semantic analysis, so a source
+# whose HOST compile fails left a fresh .ptx on disk beside no host binary --
+# and the Task-3 launcher loads whatever .ptx it finds. `kp` is host-referenced
+# from main, so the undefined device builtin is a hard host error. The expected
+# message is the HOST error, which also pins that the failure is the host
+# compile rather than an nvptx guard firing early.
+TOTAL=$((TOTAL + 1))
+NVBAD="$DIR/../test_tmp_nvptxbad_$$.mlr"
+printf '@kernel\nfn kp(uint64 p) { uint64 _g = block_idx_x() }\nfn main() { kp(0) exit(0) }\n' > "$NVBAD"
+rm -f /tmp/nvptx_bad_$$ /tmp/nvptx_bad_$$.ptx
+NVBERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVBAD" -o /tmp/nvptx_bad_$$ 2>&1 >/dev/null) )
+NVBRC=$?
+if [ $NVBRC -ne 0 ] && [ ! -e /tmp/nvptx_bad_$$.ptx ] && printf '%s' "$NVBERR" | grep -qF "undefined function 'block_idx_x'"; then
+    PASS=$((PASS + 1)); echo "  nvptx_no_sidecar_on_failed_host_compile: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_no_sidecar_on_failed_host_compile (failed host build must leave no fresh .ptx; rc=$NVBRC stderr='$NVBERR')"
+fi
+rm -f "$NVBAD" /tmp/nvptx_bad_$$ /tmp/nvptx_bad_$$.ptx
+rm -f "$NVR_SRC"
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer rows above.
 #

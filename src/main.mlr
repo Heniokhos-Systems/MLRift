@@ -2485,6 +2485,77 @@ fn unit_front_end_errors(uint64 path) -> uint64 {
     return errs
 }
 
+// NVPTX sidecar (--target=nvptx): write <output_path>.ptx alongside the
+// host binary. Naming is APPEND, matching the way --target=amdgpu-native
+// appends ".co" to the output path: `-o x.exe` produces `x.exe.ptx`, never
+// `x.ptx`. Emitter, tests and the Task-3 launcher all agree on that shape.
+//
+// CALLED FROM main() AFTER compile() RETURNS, deliberately, not from inside
+// compile() beside the .co block. compile() exits non-zero from deep inside
+// semantic analysis and codegen, so a sidecar written before those ran left
+// a FRESH .ptx on disk next to a host binary that was never produced -- and
+// the Task-3 launcher loads whatever .ptx it finds, so a failed build
+// followed by a run would silently test the stale artifact. Writing after
+// compile() returns makes "a .ptx exists" imply "the host binary exists".
+// The pre-dispatch guards in main() are what make this position sound: they
+// refuse every configuration in which compile() exit(0)s early (xtensa /
+// riscv images) or never writes output_path at all (--emit=asm / --emit=ir),
+// so for every configuration that reaches here compile() returns normally.
+//
+// Slice-0 Task 1 writes only the pinned three-directive header; the real
+// module emitter lands in Task 2. `.target sm_120` (never sm_120a/sm_120f)
+// per the slice's global constraints.
+fn emit_nvptx_sidecar(uint64 output_path) {
+    uint64 opl_nv = str_len(output_path)
+    // ptx_path_buf is 1024 bytes and holds output_path + ".ptx" + NUL.
+    // Without this guard a long -o path (nested directories reach ~1100
+    // characters easily) overflowed the stack buffer and mlrc still
+    // returned 0 -- undefined behaviour reported as success.
+    if opl_nv + 5 > 1024 {
+        uint64 nvlong = "mlrc: -o path too long for the .ptx sidecar (max 1019 bytes)\n"
+        write(2, nvlong, str_len(nvlong))
+        exit(1)
+    }
+    uint8[1024] ptx_path_buf
+    uint64 ai_px = 0
+    while ai_px < opl_nv {
+        uint64 sp_px = output_path + ai_px
+        uint64 b_px = 0
+        unsafe { *(sp_px as uint8) -> b_px }
+        uint64 dp_px = ptx_path_buf + ai_px
+        uint8 b8_px = b_px
+        unsafe { *(dp_px as uint8) = b8_px }
+        ai_px = ai_px + 1
+    }
+    // Append ".ptx\0"
+    uint64 pxa = ptx_path_buf + opl_nv
+    uint8 px_dot = 46;  unsafe { *(pxa as uint8) = px_dot }
+    uint64 pxb = ptx_path_buf + opl_nv + 1
+    uint8 px_p  = 112; unsafe { *(pxb as uint8) = px_p }
+    uint64 pxc = ptx_path_buf + opl_nv + 2
+    uint8 px_t  = 116; unsafe { *(pxc as uint8) = px_t }
+    uint64 pxd = ptx_path_buf + opl_nv + 3
+    uint8 px_x  = 120; unsafe { *(pxd as uint8) = px_x }
+    uint64 pxe = ptx_path_buf + opl_nv + 4
+    uint8 px_z  = 0;   unsafe { *(pxe as uint8) = px_z }
+
+    uint64 ptx_hdr = ".version 8.7\n.target sm_120\n.address_size 64\n"
+    uint64 pfd = file_open(ptx_path_buf, 1)
+    if pfd > 0xFFFFFFFFFFFFF000 {
+        write(2, "mlrc: cannot open .ptx sidecar for writing\n", 43)
+        exit(1)
+    }
+    uint64 pwr = file_write(pfd, ptx_hdr, 45)
+    file_close(pfd)
+    if pwr != 45 {
+        write(2, "mlrc: short write on .ptx sidecar\n", 34)
+        exit(1)
+    }
+    write(1, "wrote ", 6)
+    write(1, ptx_path_buf, opl_nv + 4)
+    write(1, " (nvptx module)\n", 16)
+}
+
 // arch: 0=x86_64, 1=arm64
 // emit: 0=elfexe, 1=machoexe, 2=peexe, 3=obj (ELF relocatable), 5=asm listing, 6=ir dump
 fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode) {
@@ -2632,58 +2703,6 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             write(1, co_path_buf, opl_an + 3)
             write(1, " (native amdgpu code object)\n", 29)
         }
-    }
-
-    // NVPTX sidecar (--target=nvptx): write <output_path>.ptx alongside
-    // whatever host binary --emit/--arch selected. Same APPEND naming as
-    // the .co block above (`-o x.exe` -> `x.exe.ptx`), and the same
-    // hand-rolled byte-copy shape — deliberately NOT factored with the
-    // .co code, because sharing a helper would move existing codegen and
-    // break bootstrap byte-identity for the amdgpu path.
-    //
-    // Slice-0 Task 1 writes only the pinned three-directive header; the
-    // real module emitter lands in Task 2. `.target sm_120` (never
-    // sm_120a/sm_120f) per the slice's global constraints.
-    if target_nvptx != 0 {
-        uint64 opl_nv = str_len(output_path)
-        uint8[1024] ptx_path_buf
-        uint64 ai_px = 0
-        while ai_px < opl_nv {
-            uint64 sp_px = output_path + ai_px
-            uint64 b_px = 0
-            unsafe { *(sp_px as uint8) -> b_px }
-            uint64 dp_px = ptx_path_buf + ai_px
-            uint8 b8_px = b_px
-            unsafe { *(dp_px as uint8) = b8_px }
-            ai_px = ai_px + 1
-        }
-        // Append ".ptx\0"
-        uint64 pxa = ptx_path_buf + opl_nv
-        uint8 px_dot = 46;  unsafe { *(pxa as uint8) = px_dot }
-        uint64 pxb = ptx_path_buf + opl_nv + 1
-        uint8 px_p  = 112; unsafe { *(pxb as uint8) = px_p }
-        uint64 pxc = ptx_path_buf + opl_nv + 2
-        uint8 px_t  = 116; unsafe { *(pxc as uint8) = px_t }
-        uint64 pxd = ptx_path_buf + opl_nv + 3
-        uint8 px_x  = 120; unsafe { *(pxd as uint8) = px_x }
-        uint64 pxe = ptx_path_buf + opl_nv + 4
-        uint8 px_z  = 0;   unsafe { *(pxe as uint8) = px_z }
-
-        uint64 ptx_hdr = ".version 8.7\n.target sm_120\n.address_size 64\n"
-        uint64 pfd = file_open(ptx_path_buf, 1)
-        if pfd > 0xFFFFFFFFFFFFF000 {
-            write(2, "mlrc: cannot open .ptx sidecar for writing\n", 43)
-            exit(1)
-        }
-        uint64 pwr = file_write(pfd, ptx_hdr, 45)
-        file_close(pfd)
-        if pwr != 45 {
-            write(2, "mlrc: short write on .ptx sidecar\n", 34)
-            exit(1)
-        }
-        write(1, "wrote ", 6)
-        write(1, ptx_path_buf, opl_nv + 4)
-        write(1, " (nvptx module)\n", 16)
     }
 
     // Inliner: fold pure single-expression callees into their call
@@ -5509,10 +5528,10 @@ static uint64 freestanding = 0
 
 // Machine target (--target=esp32): 0 = none, 1 = ESP32 (Xtensa LX6 esp-image
 // at ESP32 load addresses). Orthogonal to target_os — --target= is overloaded:
-// OS names set target_os, GPU names set target_gpu/target_amdgpu_native/
-// target_nvptx, and
-// machine names set this. Only meaningful with --arch=xtensa --freestanding
-// (validated after arg parsing, so flag order doesn't matter).
+// OS names set target_os, GPU names set target_gpu / target_amdgpu_native /
+// target_nvptx, and machine names set this. Only meaningful with
+// --arch=xtensa --freestanding (validated after arg parsing, so flag order
+// doesn't matter).
 static uint64 machine_target = 0
 
 // GPU device target (--target=nvptx): 0 = off, 1 = emit an NVIDIA PTX
@@ -7456,10 +7475,70 @@ fn main() {
         write(2, xtmsg, str_len(xtmsg))
         exit(1)
     }
+    uint64 want_fat = 0
     if target_mask != 0 || (arch_set == 0 && emit_set == 0 && cli_argc > 0) {
+        want_fat = 1
+    }
+
+    // --target=nvptx validity gate. The .ptx sidecar is written by
+    // emit_nvptx_sidecar() after compile() returns, so every configuration in
+    // which compile() would NOT return -- or would not write output_path at
+    // all -- has to be refused here rather than silently producing a host
+    // artifact with no sidecar. "No silent fallback, anywhere" is a hard rule
+    // on this slice, so all three arms exit non-zero with a diagnostic.
+    //
+    // Why not just set arch_set=1 the way --target=amdgpu-native does? Because
+    // nvptx must stay orthogonal to the host format: `--emit=pe --target=nvptx`
+    // has to keep producing a PE host, in either flag order, and forcing
+    // arch_set/target_os is exactly what would break that.
+    if target_nvptx != 0 {
+        if want_fat != 0 {
+            // compile_fat's per-slice pipeline never calls compile(), so the
+            // fat path used to emit an 8-slice MLRB, write NO .ptx, and still
+            // return 0. A fat binary has no single host arch to pair a PTX
+            // module with anyway.
+            uint64 nvfat = "error: --target=nvptx cannot produce a fat binary; pass --arch=x86_64 or --arch=arm64 (optionally with --emit=) to select one host, or drop --targets=\n"
+            write(2, nvfat, str_len(nvfat))
+            exit(1)
+        }
+        if arch != 0 && arch != 1 {
+            // riscv32 (arch 2) and xtensa (arch 3) images exit(0) from inside
+            // compile() before it returns, which would silently skip the
+            // sidecar. There is also no NVIDIA driver on either host.
+            uint64 nvarch = "error: --target=nvptx requires --arch=x86_64 or --arch=arm64 (no NVIDIA host on riscv32/xtensa)\n"
+            write(2, nvarch, str_len(nvarch))
+            exit(1)
+        }
+        if emit_mode == 5 || emit_mode == 6 {
+            // --emit=asm and --emit=ir write their listing to stdout and leave
+            // output_path nonexistent, so `-o t_ir` produced a t_ir.ptx with no
+            // t_ir beside it. Refuse rather than emit a sidecar for a host
+            // binary that was never built.
+            uint64 nvemit = "error: --target=nvptx needs a host binary; --emit=asm and --emit=ir produce no file at -o, so there is nothing for the .ptx to accompany\n"
+            write(2, nvemit, str_len(nvemit))
+            exit(1)
+        }
+        // Length check up front as well as inside emit_nvptx_sidecar(): the
+        // helper's copy is the buffer invariant, this one is the user-facing
+        // refusal, and having it here means an over-long -o fails before the
+        // host binary is built rather than after (no half-finished artifact).
+        if str_len(output_path) + 5 > 1024 {
+            uint64 nvlen = "error: --target=nvptx: -o path too long for the .ptx sidecar (max 1019 bytes)\n"
+            write(2, nvlen, str_len(nvlen))
+            exit(1)
+        }
+    }
+
+    if want_fat != 0 {
         compile_fat(input_path, output_path)
     } else {
         compile(input_path, output_path, arch, emit_mode)
+        // Only reached when compile() returned, i.e. the host binary at
+        // output_path exists. compile() exit(1)s on any semantic or codegen
+        // error, so a .ptx on disk always implies a successful host build.
+        if target_nvptx != 0 {
+            emit_nvptx_sidecar(output_path)
+        }
     }
     exit(0)
 }
