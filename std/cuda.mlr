@@ -487,6 +487,10 @@ fn cuda_malloc(u64 nbytes) -> u64 {
 
 fn cuda_free(u64 dptr) {
     _cu_require_ready("cuda_free")
+    // free(NULL)-style no-op, decided HERE rather than delegated: the driver
+    // API's cuMemFree makes no documented promise about a null pointer (that
+    // is the runtime API's cudaFree). See the note on cuda_params_free for why
+    // the kernelParams calls take the opposite rule.
     if dptr == 0 { return }
     u64 rc = call_ptr_win64(_cu_p_mem_free, dptr)
     cu_check(rc, _cu_name(CU_N_MEM_FREE))
@@ -696,12 +700,15 @@ fn cuda_params_set(u64 params, u64 i, u64 slot_addr) {
 // caller's and are not touched.
 //
 // A NULL ARGUMENT IS AN ERROR HERE, and that is deliberately NOT the rule
-// cuda_free follows one section up. The difference is whose convention each
-// wraps: cuMemFree(0) is a documented CUDA no-op, so cuda_free(0) returning
-// quietly matches the API underneath it. cuda_params_new is ours, it never
-// returns 0 (it exits on OOM), so a 0 arriving here is a bug in the caller and
-// swallowing it would be exactly the silent fallback this module refuses
-// everywhere else. Same rule in cuda_params_set and _cu_params_find.
+// cuda_free follows one section up. The difference is which convention a
+// caller will expect. cuda_free wraps a deallocator, and free(NULL) being a
+// no-op is the near-universal convention for one -- CUDA's own runtime API
+// spells it out for cudaFree(NULL); the DRIVER API's cuMemFree documents no
+// such promise, which is exactly why cuda_free short-circuits on 0 itself
+// rather than finding out. cuda_params_new is ours, and it never returns 0 (it
+// exits on OOM), so a 0 arriving here is a bug in the caller and swallowing it
+// would be the silent fallback this module refuses everywhere else. Same rule
+// in cuda_params_set and _cu_params_find.
 fn cuda_params_free(u64 params) {
     if params == 0 {
         print("[cuda] cuda_params_free: null kernelParams array\n")
