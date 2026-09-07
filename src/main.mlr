@@ -2517,7 +2517,9 @@ fn unit_front_end_errors(uint64 path) -> uint64 {
 // so by the time compile() returns, the kernel's index prologue has become
 // `0 * 256 + 0` — the emitter would either refuse a source it fully
 // supports or, worse, lower a constant. The AMD native path sidesteps this
-// by emitting its .co BEFORE inline_pass; this path cannot, because the
+// by emitting its .co BEFORE inline_pass; that is no longer true -- it takes
+// the same snapshot now, for the same reason -- and this path never could,
+// because the
 // sidecar must not be written until the host binary is known to exist. So
 // compile() copies the AST arena just before inline_pass and the emitter
 // walks the copy. ast_buf is swapped for the duration and restored after.
@@ -2525,12 +2527,166 @@ static uint64 nvptx_snap_buf = 0
 static uint64 nvptx_snap_root = 0
 static uint64 nvptx_snap_src = 0
 
+// ---------------------------------------------------------------------------
+// amdgpu-native .co sidecar
+// ---------------------------------------------------------------------------
+//
+// Same shape as the .ptx sidecar next door, and for the same two reasons: it
+// runs AFTER compile() returns, so a failed host build cannot leave a fresh
+// code object behind; and it walks a snapshot of the AST taken before
+// inline_pass, so @kernel bodies still contain the calls the source wrote.
+static uint64 amd_snap_buf  = 0
+static uint64 amd_snap_root = 0
+static uint64 amd_snap_src  = 0
+
+fn amdgpu_snapshot_ast(uint64 root, uint64 source) {
+    uint64 abytes = ast_count * 32
+    amd_snap_buf = alloc(abytes)
+    memcpy(amd_snap_buf, ast_buf, abytes)
+    amd_snap_root = root
+    amd_snap_src = source
+}
+
+fn emit_amdgpu_sidecar(uint64 output_path) {
+    uint64 opl_an = str_len(output_path)
+    // co_path_buf is 1024 bytes and holds output_path + ".co" + NUL. THERE WAS
+    // NO GUARD HERE AT ALL: a ~1021-character -o overflowed a stack buffer
+    // while mlrc still returned 0 -- undefined behaviour reported as success.
+    // The .ptx path already refused at 1019; this is the same rule for a
+    // three-character suffix.
+    if opl_an + 4 > 1024 {
+        uint64 anlong = "mlrc: -o path too long for the .co sidecar (max 1020 bytes)\n"
+        write(2, anlong, str_len(anlong))
+        exit(1)
+    }
+    uint8[1024] co_path_buf
+    uint64 ai_cp = 0
+    while ai_cp < opl_an {
+        uint64 sp = output_path + ai_cp
+        uint64 b = 0
+        unsafe { *(sp as uint8) -> b }
+        uint64 dp = co_path_buf + ai_cp
+        uint8 b8 = b
+        unsafe { *(dp as uint8) = b8 }
+        ai_cp = ai_cp + 1
+    }
+    // Append ".co\0"
+    uint64 dpa = co_path_buf + opl_an
+    uint8 dot = 46;  unsafe { *(dpa as uint8) = dot }
+    uint64 dpb = co_path_buf + opl_an + 1
+    uint8 cc1 = 99;  unsafe { *(dpb as uint8) = cc1 }
+    uint64 dpc = co_path_buf + opl_an + 2
+    uint8 co1 = 111; unsafe { *(dpc as uint8) = co1 }
+    uint64 dpd = co_path_buf + opl_an + 3
+    uint8 z   = 0;   unsafe { *(dpd as uint8) = z }
+
+    if amd_snap_buf == 0 {
+        // Unreachable: compile() takes the snapshot unconditionally when
+        // target_amdgpu_native is set, and that target forces a single
+        // non-fat host slice.
+        write(2, "mlrc: internal: no AST snapshot for the .co sidecar\n", 52)
+        exit(1)
+    }
+    uint64 saved_ast_buf_an = ast_buf
+    ast_buf = amd_snap_buf
+    uint64 anrc = emit_amdgpu_from_module(amd_snap_root, amd_snap_src, co_path_buf)
+    ast_buf = saved_ast_buf_an
+
+    if anrc == 3 {
+        // No @kernel functions: this is a launcher-only source (kernel .co is
+        // being emitted separately via --emit-amdgpu-<flag>=). Don't error --
+        // the import_resolve hook has already routed std/hip.mlr through the
+        // KFD shim, so the launcher we just compiled dispatches via raw KFD
+        // ioctls regardless.
+        return
+    }
+    if anrc == 1 {
+        // emit_amdgpu_from_module already printed a pointed-at-shape
+        // diagnostic naming the offending kernel.
+        exit(1)
+    }
+    if anrc == 2 {
+        write(2, "mlrc: failed to write .co for --target=amdgpu-native\n", 53)
+        exit(1)
+    }
+    if anrc == 4 {
+        write(2, "mlrc: amdgpu-native: found @kernel fns but lowered none; no .co written\n", 72)
+        exit(1)
+    }
+    write(1, "wrote ", 6)
+    write(1, co_path_buf, opl_an + 3)
+    write(1, " (native amdgpu code object)\n", 29)
+}
+
 fn nvptx_snapshot_ast(uint64 root, uint64 source) {
     uint64 bytes = ast_count * 32
     nvptx_snap_buf = alloc(bytes)
     memcpy(nvptx_snap_buf, ast_buf, bytes)
     nvptx_snap_root = root
     nvptx_snap_src = source
+}
+
+// A build WITHOUT --target=nvptx must not leave a sidecar from an EARLIER
+// build beside the new host binary.
+//
+// THE HAZARD, stated plainly: `mlrc --emit=pe --target=nvptx x.mlr -o x.exe`
+// then `mlrc --emit=pe x.mlr -o x.exe` leaves x.exe newer than an x.exe.ptx
+// that describes the previous source. It is well-formed PTX, so the driver JIT
+// accepts it and the launcher runs a kernel that no longer matches its host.
+// Nothing else in the toolchain notices; the probe's missing/empty checks do
+// not fire because the file is neither.
+//
+// TRUNCATED, NOT DELETED, and only if it already exists. There is no portable
+// delete builtin, and file_open(path, 1) is CREATE_ALWAYS -- opening
+// unconditionally would manufacture an empty .ptx beside every ordinary build
+// in the tree. The read-open probe first is what keeps this a no-op for the
+// 99% case. Zero bytes is the same "refused" state emit_nvptx_sidecar leaves
+// behind, and std/cuda.mlr's loaders reject an empty image by name.
+//
+// DELIBERATELY NOT DONE FOR .co. amdgpu-native has a documented workflow where
+// a launcher-only source is compiled while its kernel .co is produced by a
+// SEPARATE --emit-amdgpu-<flag>= invocation at the same output path (see the
+// anrc == 3 arm in emit_amdgpu_sidecar). Clearing there would destroy a code
+// object somebody deliberately built. nvptx has no such split, so it has no
+// such exception.
+fn clear_stale_ptx_sidecar(uint64 output_path) {
+    uint64 opl_cs = str_len(output_path)
+    if opl_cs + 5 > 1024 { return }
+    uint8[1024] cs_path_buf
+    uint64 ai_cs = 0
+    while ai_cs < opl_cs {
+        uint64 sp_cs = output_path + ai_cs
+        uint64 b_cs = 0
+        unsafe { *(sp_cs as uint8) -> b_cs }
+        uint64 dp_cs = cs_path_buf + ai_cs
+        uint8 b8_cs = b_cs
+        unsafe { *(dp_cs as uint8) = b8_cs }
+        ai_cs = ai_cs + 1
+    }
+    uint64 csa = cs_path_buf + opl_cs
+    uint8 cs_dot = 46;  unsafe { *(csa as uint8) = cs_dot }
+    uint64 csb = cs_path_buf + opl_cs + 1
+    uint8 cs_p  = 112; unsafe { *(csb as uint8) = cs_p }
+    uint64 csc = cs_path_buf + opl_cs + 2
+    uint8 cs_t  = 116; unsafe { *(csc as uint8) = cs_t }
+    uint64 csd = cs_path_buf + opl_cs + 3
+    uint8 cs_x  = 120; unsafe { *(csd as uint8) = cs_x }
+    uint64 cse = cs_path_buf + opl_cs + 4
+    uint8 cs_z  = 0;   unsafe { *(cse as uint8) = cs_z }
+
+    uint64 probe_fd = file_open(cs_path_buf, 0)
+    if probe_fd > 0xFFFFFFFFFFFFF000 { return }
+    file_close(probe_fd)
+
+    uint64 tfd = file_open(cs_path_buf, 1)
+    if tfd > 0xFFFFFFFFFFFFF000 {
+        write(2, "mlrc: cannot truncate the stale .ptx sidecar beside this output\n", 64)
+        exit(1)
+    }
+    file_close(tfd)
+    write(1, "truncated stale ", 16)
+    write(1, cs_path_buf, opl_cs + 4)
+    write(1, " (built without --target=nvptx)\n", 32)
 }
 
 fn emit_nvptx_sidecar(uint64 output_path) {
@@ -2717,58 +2873,25 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     }
 
     // Stage-1 native AMDGPU path (M1d): same slot as --target=hip-amd
-    // but driven by our own emitter. Produces <output_path>.co. Current
-    // lowering only recognises the narrow sentinel-kernel shape (one
-    // uint64 arg, body = one u32 PtrStore of an IntLit); every other
-    // shape prints a diagnostic and exits.
+    // but driven by our own emitter. Produces <output_path>.co.
+    //
+    // ONLY THE SNAPSHOT HAPPENS HERE. The .co used to be WRITTEN at this
+    // point, which is inside compile() and therefore BEFORE host codegen: a
+    // source whose host compile then failed printed "wrote ....co", exited
+    // rc=1, and left a FRESH .co on disk for the next launcher run to load
+    // happily. Exactly the hazard the .ptx path was moved out of compile() to
+    // avoid. The emission is now emit_amdgpu_sidecar(), called from main()
+    // only after compile() returns.
+    //
+    // The snapshot is what makes moving it possible. The comment on
+    // nvptx_snapshot_ast() used to say amdgpu-native "side-steps this by
+    // emitting its .co BEFORE inline_pass"; it no longer does, so it needs the
+    // same copy of the AST arena — inline_pass folds pure single-expression
+    // callees like block_idx_x() into constants inside @kernel bodies, and an
+    // emitter walking the post-inline tree sees `0` where the source said
+    // `block_idx_x()`.
     if target_amdgpu_native != 0 {
-        uint64 co_suffix = ".co"
-        uint64 opl_an = str_len(output_path)
-        uint8[1024] co_path_buf
-        uint64 ai_cp = 0
-        while ai_cp < opl_an {
-            uint64 sp = output_path + ai_cp
-            uint64 b = 0
-            unsafe { *(sp as uint8) -> b }
-            uint64 dp = co_path_buf + ai_cp
-            uint8 b8 = b
-            unsafe { *(dp as uint8) = b8 }
-            ai_cp = ai_cp + 1
-        }
-        // Append ".co\0"
-        uint64 dpa = co_path_buf + opl_an
-        uint8 dot = 46;  unsafe { *(dpa as uint8) = dot }
-        uint64 dpb = co_path_buf + opl_an + 1
-        uint8 cc1 = 99;  unsafe { *(dpb as uint8) = cc1 }
-        uint64 dpc = co_path_buf + opl_an + 2
-        uint8 co1 = 111; unsafe { *(dpc as uint8) = co1 }
-        uint64 dpd = co_path_buf + opl_an + 3
-        uint8 z   = 0;   unsafe { *(dpd as uint8) = z }
-
-        uint64 anrc = emit_amdgpu_from_module(root, source, co_path_buf)
-        if anrc == 3 {
-            // No @kernel functions: this is a launcher-only source
-            // (kernel .co is being emitted separately via
-            // --emit-amdgpu-<flag>=). Don't error — the import_resolve
-            // hook has already routed std/hip.mlr through the KFD
-            // shim, so the launcher we are about to compile will
-            // dispatch via raw KFD ioctls regardless.
-        } else if anrc == 1 {
-            // emit_amdgpu_from_module already printed a pointed-at-shape
-            // diagnostic pointing at the offending kernel.
-            exit(1)
-        } else if anrc == 2 {
-            write(2, "mlrc: failed to write .co for --target=amdgpu-native\n", 53)
-            exit(1)
-        } else if anrc == 4 {
-            write(2, "mlrc: amdgpu-native: found @kernel fns but lowered none; no .co written\n", 72)
-            exit(1)
-        }
-        if anrc == 0 {
-            write(1, "wrote ", 6)
-            write(1, co_path_buf, opl_an + 3)
-            write(1, " (native amdgpu code object)\n", 29)
-        }
+        amdgpu_snapshot_ast(root, source)
     }
 
     // Snapshot the AST for the nvptx sidecar BEFORE the inliner rewrites
@@ -7565,6 +7688,25 @@ fn main() {
     // nvptx must stay orthogonal to the host format: `--emit=pe --target=nvptx`
     // has to keep producing a PE host, in either flag order, and forcing
     // arch_set/target_os is exactly what would break that.
+    // THE THREE DEVICE TARGETS ARE MUTUALLY EXCLUSIVE, and until now that was
+    // only ASSERTED in a comment beside --target=amdgpu-native ("peer of
+    // hip-amd -- the two target paths are mutually exclusive on a
+    // per-invocation basis because both would write <output>.co"). Nothing
+    // enforced it. `--target=hip-amd --target=amdgpu-native` had two emitters
+    // racing for the same .co, and `--target=amdgpu-native --target=nvptx` was
+    // accepted and wrote BOTH sidecars from one host binary -- a launcher then
+    // finds an .so-shaped .co and a .ptx beside the same executable with
+    // nothing saying which is live. One device target per invocation.
+    uint64 tgt_n = 0
+    if target_gpu != 0 { tgt_n = tgt_n + 1 }
+    if target_amdgpu_native != 0 { tgt_n = tgt_n + 1 }
+    if target_nvptx != 0 { tgt_n = tgt_n + 1 }
+    if tgt_n > 1 {
+        uint64 tgtx = "error: --target=hip-amd, --target=amdgpu-native and --target=nvptx are mutually exclusive; pass exactly one device target per invocation\n"
+        write(2, tgtx, str_len(tgtx))
+        exit(1)
+    }
+
     if target_nvptx != 0 {
         if want_fat != 0 {
             // compile_fat's per-slice pipeline never calls compile(), so the
@@ -7620,9 +7762,14 @@ fn main() {
         compile(input_path, output_path, arch, emit_mode)
         // Only reached when compile() returned, i.e. the host binary at
         // output_path exists. compile() exit(1)s on any semantic or codegen
-        // error, so a .ptx on disk always implies a successful host build.
+        // error, so a sidecar on disk always implies a successful host build.
         if target_nvptx != 0 {
             emit_nvptx_sidecar(output_path)
+        } else {
+            clear_stale_ptx_sidecar(output_path)
+        }
+        if target_amdgpu_native != 0 {
+            emit_amdgpu_sidecar(output_path)
         }
     }
     exit(0)
