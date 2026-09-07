@@ -8615,6 +8615,63 @@ else
 fi
 rm -f "$NVT" /tmp/nvptx_stale_$$ /tmp/nvptx_stale_$$.ptx
 
+# The OTHER half of the stale-sidecar rule, and the one that bit in practice.
+# nvptx_truncates_stale_sidecar above covers a REFUSED nvptx build; this covers
+# a SUCCESSFUL build that simply did not ask for nvptx. A good --target=nvptx
+# build followed by a plain one left the host binary newer than a .ptx
+# describing the previous source -- well-formed, so the driver JIT accepts it
+# and the launcher runs a kernel that no longer matches its host. The probe's
+# missing/empty checks cannot fire, because the file is neither.
+#
+# The second clause is the one that keeps the fix from being worse than the
+# problem: file_open(path, 1) is CREATE_ALWAYS, so a careless implementation
+# would manufacture an empty .ptx beside every ordinary build in the tree.
+TOTAL=$((TOTAL + 1))
+NVC_OUT=/tmp/nvptx_clear_$$
+rm -f "$NVC_OUT" "$NVC_OUT.ptx"
+(cd "$DIR/.." && $MLRC --emit=pe --target=nvptx tests/golden/nvptx_add_f32.mlr -o "$NVC_OUT" >/dev/null 2>&1)
+NVC_FIRST=$(wc -c < "$NVC_OUT.ptx" 2>/dev/null || echo 0)
+(cd "$DIR/.." && $MLRC --emit=pe tests/golden/nvptx_add_f32.mlr -o "$NVC_OUT" >/dev/null 2>&1)
+NVC_RC=$?
+NVC_AFTER=$(wc -c < "$NVC_OUT.ptx" 2>/dev/null || echo missing)
+# ... and a plain build must NOT create one where none existed.
+NVC_FRESH=/tmp/nvptx_clear_fresh_$$
+rm -f "$NVC_FRESH" "$NVC_FRESH.ptx"
+(cd "$DIR/.." && $MLRC --emit=pe tests/golden/nvptx_add_f32.mlr -o "$NVC_FRESH" >/dev/null 2>&1)
+NVC_MADE=0
+if [ -e "$NVC_FRESH.ptx" ]; then NVC_MADE=1; fi
+if [ "$NVC_FIRST" -gt 0 ] && [ $NVC_RC -eq 0 ] && [ "$NVC_AFTER" = "0" ] && [ "$NVC_MADE" = "0" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_clears_stale_sidecar_on_plain_build: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_clears_stale_sidecar_on_plain_build (first=$NVC_FIRST rc=$NVC_RC after=$NVC_AFTER created_from_nothing=$NVC_MADE)"
+fi
+rm -f "$NVC_OUT" "$NVC_OUT.ptx" "$NVC_FRESH" "$NVC_FRESH.ptx"
+
+# The three device targets are mutually exclusive. This was only ASSERTED in a
+# comment beside --target=amdgpu-native until now; both accepted combinations
+# wrote artifacts that contradicted each other.
+TOTAL=$((TOTAL + 1))
+NVX_OUT=/tmp/nvptx_excl_$$
+rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
+NVX_A=$( (cd "$DIR/.." && $MLRC --emit=pe --target=amdgpu-native --target=nvptx \
+    tests/golden/nvptx_add_f32.mlr -o "$NVX_OUT" 2>&1 >/dev/null) )
+NVX_ARC=$?
+NVX_B=$( (cd "$DIR/.." && $MLRC --target=hip-amd --target=amdgpu-native \
+    tests/golden/nvptx_add_f32.mlr -o "$NVX_OUT" 2>&1 >/dev/null) )
+NVX_BRC=$?
+NVX_SIDE=0
+if [ -e "$NVX_OUT.ptx" ] || [ -e "$NVX_OUT.co" ]; then NVX_SIDE=1; fi
+if [ $NVX_ARC -ne 0 ] && [ $NVX_BRC -ne 0 ] && [ "$NVX_SIDE" = "0" ] \
+   && echo "$NVX_A" | grep -q "mutually exclusive" \
+   && echo "$NVX_B" | grep -q "mutually exclusive"; then
+    PASS=$((PASS + 1)); echo "  device_targets_mutually_exclusive: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: device_targets_mutually_exclusive (rcA=$NVX_ARC rcB=$NVX_BRC sidecar_left=$NVX_SIDE a='$(echo "$NVX_A" | head -1)')"
+fi
+rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
+
 # --- std/cuda.mlr, the CUDA Driver API shim -------------------------------
 #
 # Neither row can call the driver -- there is no NVIDIA GPU on this host, and
@@ -8660,7 +8717,16 @@ for CUPE_SYM in cuInit cuDeviceGet cuDevicePrimaryCtxRetain \
                 cuModuleGetFunction cuMemAlloc_v2 cuMemFree_v2 \
                 cuMemcpyHtoD_v2 cuMemcpyDtoH_v2 cuLaunchKernel \
                 cuCtxSynchronize cuGetErrorName cuGetErrorString; do
-    if grep -qa "$(printf '%s\001' "$CUPE_SYM")" "$CUPE_TXT" 2>/dev/null; then
+    # LEFT-ANCHORED as well as NUL-terminated. A bare "cuInit\001" match also
+    # succeeds inside "XcuInit\001", so a PREPENDED typo left the row blind the
+    # same way an appended one did before the terminator was required. The
+    # class excludes identifier characters, so the name must start a token.
+    #
+    # LC_ALL=C IS REQUIRED, not decoration. Under a UTF-8 locale grep -P works
+    # on CHARACTERS, so a preceding byte like 0xc3 (a `ret` opcode, and also a
+    # UTF-8 lead byte) makes the negated class fail to match and the row
+    # reported cuInit missing from an image that contained it. C forces bytes.
+    if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$CUPE_SYM")" "$CUPE_TXT" 2>/dev/null; then
         CUPE_N=$((CUPE_N + 1))
     else
         CUPE_MISS="$CUPE_MISS $CUPE_SYM"
@@ -8722,7 +8788,8 @@ XRPE_MZ=$(head -c 2 "$XRPE_BIN" 2>/dev/null)
 XRPE_SYM=0
 XRPE_TXT=/tmp/cuda_xr_pe_$$.txt
 tr '\0' '\001' < "$XRPE_BIN" > "$XRPE_TXT" 2>/dev/null
-if grep -qa "$(printf 'add_f32\001')" "$XRPE_TXT" 2>/dev/null; then XRPE_SYM=1; fi
+# Left-anchored and NUL-terminated, same reasoning as the export row above.
+if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])add_f32\x01" "$XRPE_TXT" 2>/dev/null; then XRPE_SYM=1; fi
 rm -f "$XRPE_TXT"
 XRPE_GOLD=0
 if grep -q '^\.visible \.entry add_f32(' "$DIR/golden/nvptx_add_f32.ptx"; then XRPE_GOLD=1; fi
@@ -8755,6 +8822,64 @@ else
     echo "FAIL: cuda_launch_exercise_refuses_non_windows (build rc=$XREL_BRC run rc=$XREL_RC out='$(echo "$XREL_OUT" | head -1)')"
 fi
 rm -f "$XREL_BIN"
+
+# --- PE byte-freeze for the Windows file-I/O shim --------------------------
+#
+# THE LEGACY PE EMITTER HAS NO OTHER COVERAGE. Nothing in this suite can RUN a
+# PE, and the only other `--legacy … --emit=pe` row is a rejection test, so the
+# Windows shim was verified by hardware runs and by reading. Every defect fixed
+# there was invisible to `make test` while being wrong on the machine:
+# an uninitialised GetFileSizeEx slot, an ignored ReadFile BOOL, a length
+# truncated mod 2^32, and `lea r9,[rsp+0xe0]` assembled as `lea r9,[rsp-0x20]`.
+# A future edit reintroducing any of them would leave this suite green.
+#
+# So: freeze the bytes, which is what byte-identity already does for ELF. The
+# compiler is deterministic -- the bootstrap fixed point is exactly that claim
+# -- so a stable md5 is a real invariant, not a flake. WHEN A SHIM CHANGE IS
+# INTENDED, these constants move in the same commit as the change.
+TOTAL=$((TOTAL + 1))
+PEF_SRC="$DIR/pe/win_io_freeze.mlr"
+PEF_IR=/tmp/pe_freeze_ir_$$.exe
+PEF_LG=/tmp/pe_freeze_lg_$$.exe
+PEF_IR_WANT=a65926a5168f360e2e3084ca3d121c00
+PEF_LG_WANT=24d3200bfe6e1c4ea15bca1d53a94ba3
+rm -f "$PEF_IR" "$PEF_LG"
+(cd "$DIR/.." && $MLRC --emit=pe "$PEF_SRC" -o "$PEF_IR" >/dev/null 2>&1)
+PEF_IR_RC=$?
+(cd "$DIR/.." && $MLRC --legacy --emit=pe "$PEF_SRC" -o "$PEF_LG" >/dev/null 2>&1)
+PEF_LG_RC=$?
+PEF_IR_MZ=$(head -c 2 "$PEF_IR" 2>/dev/null)
+PEF_LG_MZ=$(head -c 2 "$PEF_LG" 2>/dev/null)
+PEF_IR_MD5=$(md5sum < "$PEF_IR" 2>/dev/null | cut -d' ' -f1)
+PEF_LG_MD5=$(md5sum < "$PEF_LG" 2>/dev/null | cut -d' ' -f1)
+if [ $PEF_IR_RC -eq 0 ] && [ $PEF_LG_RC -eq 0 ] \
+   && [ "$PEF_IR_MZ" = "MZ" ] && [ "$PEF_LG_MZ" = "MZ" ] \
+   && [ "$PEF_IR_MD5" = "$PEF_IR_WANT" ] && [ "$PEF_LG_MD5" = "$PEF_LG_WANT" ]; then
+    PASS=$((PASS + 1)); echo "  pe_win_io_byte_freeze: PASS (ir+legacy)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: pe_win_io_byte_freeze (ir rc=$PEF_IR_RC magic='$PEF_IR_MZ' md5=$PEF_IR_MD5 want=$PEF_IR_WANT;"
+    echo "      legacy rc=$PEF_LG_RC magic='$PEF_LG_MZ' md5=$PEF_LG_MD5 want=$PEF_LG_WANT)"
+fi
+
+# The md5 row above says "something moved"; this one says WHICH invariant, so a
+# reintroduced defect is named rather than merely detected. The bytes are the
+# legacy ReadFile length clamp followed by the disp32 lea:
+#   41 b8 ff ff ff 7f   mov  r8d, 0x7fffffff
+#   4c 39 c0            cmp  rax, r8
+#   49 0f 47 c0         cmova rax, r8        (unsigned: a "negative" u64 clamps)
+#   41 89 c0            mov  r8d, eax        (the clamped count)
+#   4c 8d 8c 24         lea  r9, [rsp+disp32]  <- NOT 4c 8d 4c 24 (disp8)
+TOTAL=$((TOTAL + 1))
+PEF_PAT='41b8ffffff7f4c39c0490f47c04189c04c8d8c24'
+PEF_HAVE=$(od -An -tx1 -v < "$PEF_LG" 2>/dev/null | tr -d ' \n' | grep -c "$PEF_PAT")
+if [ "$PEF_HAVE" != "0" ]; then
+    PASS=$((PASS + 1)); echo "  pe_legacy_read_clamp_and_disp32: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: pe_legacy_read_clamp_and_disp32 (the clamp+disp32 sequence is not in the legacy PE; a disp8 lea r9 has come back, or the clamp is gone)"
+fi
+rm -f "$PEF_IR" "$PEF_LG"
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer `many_args_*` rows earlier in this file.
 #
