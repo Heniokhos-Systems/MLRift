@@ -1,0 +1,596 @@
+// std/cuda.mlr — the NVIDIA CUDA Driver API, reached directly through
+// nvcuda.dll. No CUDA toolkit, no cudart, no nvcc, no ptxas: the display
+// driver alone is the whole dependency, and the PTX our own emitter produces
+// is compiled by the driver's built-in JIT.
+//
+// PLATFORM: Windows / x86-64 ONLY, and only on the default IR backend.
+// This module is built on three builtins that exist nowhere else —
+// win_load_library and win_get_proc_address lower to constant 0 off the
+// x86-64/PE slice (src/ir.mlr), and call_ptr_win64 is refused outright by the
+// AArch64 lowering (src/ir_aarch64.mlr) and by --legacy's win_* arms
+// (src/codegen*.mlr). cuda_init() therefore checks the target FIRST and says
+// so plainly, rather than letting a Linux build fall through to a
+// "LoadLibraryA failed" message that would send the reader hunting for a DLL
+// on a machine that has no DLLs. Nothing on a non-Windows build path should
+// import this file.
+//
+// ABI: every entry point below is foreign Microsoft-x64 code, so every call
+// goes through call_ptr_win64 — NEVER plain call_ptr, which would place the
+// arguments in the SysV registers (MLRift's own internal convention, used even
+// on PE) and reserve no shadow space. Both directions of getting this wrong
+// are silent; see the long note at src/ir.mlr's call_ptr lowering.
+//
+// OUT-PARAMETERS: the real API writes results through pointers, and MLRift has
+// no scalar address-of. Every such result goes through an alloc(8) slot whose
+// address is passed to the driver and whose contents are read back — the same
+// pattern the KFD/HIP launchers use for hipMalloc.
+//
+// NO SILENT FALLBACK, ANYWHERE. A missing DLL, a missing export, a non-zero
+// CUresult and a rejected PTX image each print what happened and exit
+// non-zero. There is no path through this module that keeps going after the
+// driver said no.
+
+// ---------------------------------------------------------------------------
+// Resolved state
+// ---------------------------------------------------------------------------
+
+static u64 _cu_lib   = 0    // HMODULE for nvcuda.dll
+static u64 _cu_ready = 0    // 1 once cuda_init has completed successfully
+static u64 _cu_dev   = 0    // CUdevice (an ordinal, 4 bytes wide)
+static u64 _cu_ctx   = 0    // CUcontext, the retained primary context
+
+static u64 _cu_p_init            = 0
+static u64 _cu_p_device_get      = 0
+static u64 _cu_p_ctx_retain      = 0
+static u64 _cu_p_ctx_release     = 0
+static u64 _cu_p_ctx_set_current = 0
+static u64 _cu_p_mod_load        = 0
+static u64 _cu_p_mod_get_fn      = 0
+static u64 _cu_p_mem_alloc       = 0
+static u64 _cu_p_mem_free        = 0
+static u64 _cu_p_memcpy_h2d      = 0
+static u64 _cu_p_memcpy_d2h      = 0
+static u64 _cu_p_launch          = 0
+static u64 _cu_p_sync            = 0
+static u64 _cu_p_err_name        = 0
+static u64 _cu_p_err_string      = 0
+
+// CUjit_option values used below. From cuda.h; these two numbers are ABI, not
+// a header convenience, so they are spelled out rather than assumed.
+static u64 CU_JIT_ERROR_LOG_BUFFER            = 5
+static u64 CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6
+
+// Capacity of the driver's JIT error log, in bytes. One buffer is allocated
+// per cuda_module_load_ptx call and freed before it returns.
+static u64 CU_JIT_LOG_CAP = 8192
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+// A zeroed 8-byte out-parameter slot. Dies rather than hand the driver a null
+// pointer to write through.
+fn _cu_slot() -> u64 {
+    u64 s = alloc(8)
+    if s == 0 {
+        print("[cuda] out of memory allocating an 8-byte out-parameter slot\n")
+        exit(1)
+    }
+    store64(s, 0)
+    return s
+}
+
+// Refuse to touch the driver before cuda_init() has run. Without this the
+// first call goes through a null function pointer and dies at address 0, far
+// from the missing initialisation that caused it.
+fn _cu_require_ready(u64 who) {
+    if _cu_ready != 0 { return }
+    print("[cuda] ")
+    print_str(who)
+    print(" called before cuda_init() succeeded\n")
+    exit(1)
+}
+
+// Resolve one export, or die naming it. A typo'd export name otherwise becomes
+// a call through 0 somewhere much later, with nothing pointing back here.
+fn _cu_resolve(u64 name) -> u64 {
+    u64 p = win_get_proc_address(_cu_lib, name)
+    if p == 0 {
+        print("[cuda] nvcuda.dll has no export named ")
+        println_str(name)
+        print("[cuda] the library loaded but does not provide the Driver API entry points this build needs;\n")
+        print("[cuda] that means a driver far older than the one this was written against (610.62 / CUDA 13.3)\n")
+        exit(1)
+    }
+    return p
+}
+
+// ---------------------------------------------------------------------------
+// cu_check — the single place a CUresult is turned into a diagnosis
+// ---------------------------------------------------------------------------
+
+// On rc == 0 (CUDA_SUCCESS) this returns and nothing is printed. On anything
+// else it names the call, prints the numeric CUresult and both of the driver's
+// own decodings of it, and exits non-zero. It never returns on failure — no
+// caller needs an error path, and none has one.
+fn cu_check(u64 rc, u64 fname) {
+    if rc == 0 { return }
+
+    print("[cuda] ")
+    print_str(fname)
+    print(" failed: CUresult ")
+    print(rc)
+
+    // cuGetErrorName / cuGetErrorString write a pointer to a static string
+    // owned by the driver; the out-parameter is a `const char**`, so the slot
+    // holds the char pointer itself. Both are skipped if the failure happened
+    // before resolution got that far, which is the only way they can be 0.
+    if _cu_p_err_name != 0 {
+        u64 nslot = _cu_slot()
+        u64 nrc = call_ptr_win64(_cu_p_err_name, rc, nslot)
+        u64 np = load64(nslot)
+        dealloc(nslot)
+        if nrc == 0 && np != 0 {
+            print(" (")
+            print_str(np)
+            print(")")
+        }
+    }
+    print("\n")
+
+    if _cu_p_err_string != 0 {
+        u64 sslot = _cu_slot()
+        u64 src = call_ptr_win64(_cu_p_err_string, rc, sslot)
+        u64 sp = load64(sslot)
+        dealloc(sslot)
+        if src == 0 && sp != 0 {
+            print("[cuda] ")
+            println_str(sp)
+        }
+    }
+
+    exit(1)
+}
+
+// ---------------------------------------------------------------------------
+// cuda_init
+// ---------------------------------------------------------------------------
+
+// Load nvcuda.dll, resolve every entry point, cuInit(0), retain the primary
+// context on device 0 and make it current. Returns 0; every failure exits
+// non-zero instead of returning one. Idempotent: a second call is a no-op.
+fn cuda_init() -> u64 {
+    if _cu_ready != 0 { return 0 }
+
+    // get_arch_id() is a compile-time constant: 3 is x86_64 + Windows. Off
+    // that slice the win_* builtins are constant 0 and every call below would
+    // be a null call, so refuse here where the reason is still nameable.
+    if get_arch_id() != 3 {
+        print("[cuda] std/cuda.mlr is Windows / x86-64 only.\n")
+        print("[cuda] It is built on win_load_library, win_get_proc_address and call_ptr_win64, which lower to\n")
+        print("[cuda] constant 0 (or are refused outright) on every other target. Build this unit with\n")
+        print("[cuda]   --arch=x86_64 --emit=pe\n")
+        exit(1)
+    }
+
+    // Load and resolve ONCE per process, even across an init / shutdown /
+    // init cycle. LoadLibraryA bumps a refcount on every call and this module
+    // deliberately never calls FreeLibrary (see cuda_shutdown), so repeating
+    // it would leak one reference per cycle for no benefit -- the handle and
+    // the fifteen entry points stay valid the whole time. What DOES have to
+    // repeat is the context retain below, which is refcounted against
+    // cuDevicePrimaryCtxRelease.
+    if _cu_lib == 0 {
+        // One source of truth for the library name: the diagnostic below
+        // prints the name that was actually attempted, so it cannot drift
+        // from the call.
+        u64 dll = "nvcuda.dll"
+        _cu_lib = win_load_library(dll)
+        if _cu_lib == 0 {
+            print("[cuda] LoadLibraryA(\"")
+            print_str(dll)
+            print("\") failed -- the NVIDIA Driver API is not reachable.\n")
+            print("[cuda] Two files have to be present, and only the second one does any work:\n")
+            print("[cuda]   C:\\Windows\\System32\\nvcuda.dll\n")
+            print("[cuda]     -- installed by the display driver, but only a FORWARDER; it exports the API\n")
+            print("[cuda]        names and hands every one of them to the real implementation below.\n")
+            print("[cuda]   C:\\Windows\\System32\\DriverStore\\FileRepository\\<nv_dispi.inf_amd64_*>\\nvcuda64.dll\n")
+            print("[cuda]     -- the actual Driver API. If the System32 forwarder exists and this still fails,\n")
+            print("[cuda]        this is the file that is missing or mismatched.\n")
+            print("[cuda] Fix: reinstall the NVIDIA display driver. NO CUDA TOOLKIT IS REQUIRED -- this module\n")
+            print("[cuda] deliberately uses no cudart, nvcc or ptxas.\n")
+            exit(1)
+        }
+
+        _cu_p_init            = _cu_resolve("cuInit")
+        _cu_p_device_get      = _cu_resolve("cuDeviceGet")
+        _cu_p_ctx_retain      = _cu_resolve("cuDevicePrimaryCtxRetain")
+        _cu_p_ctx_release     = _cu_resolve("cuDevicePrimaryCtxRelease")
+        _cu_p_ctx_set_current = _cu_resolve("cuCtxSetCurrent")
+        _cu_p_mod_load        = _cu_resolve("cuModuleLoadDataEx")
+        _cu_p_mod_get_fn      = _cu_resolve("cuModuleGetFunction")
+        _cu_p_mem_alloc       = _cu_resolve("cuMemAlloc_v2")
+        _cu_p_mem_free        = _cu_resolve("cuMemFree_v2")
+        _cu_p_memcpy_h2d      = _cu_resolve("cuMemcpyHtoD_v2")
+        _cu_p_memcpy_d2h      = _cu_resolve("cuMemcpyDtoH_v2")
+        _cu_p_launch          = _cu_resolve("cuLaunchKernel")
+        _cu_p_sync            = _cu_resolve("cuCtxSynchronize")
+        _cu_p_err_name        = _cu_resolve("cuGetErrorName")
+        _cu_p_err_string      = _cu_resolve("cuGetErrorString")
+    }
+
+    // Resolution is complete, so cu_check can decode from here on.
+    u64 rc = call_ptr_win64(_cu_p_init, 0)
+    cu_check(rc, "cuInit")
+
+    // CUdevice is a 4-byte int and cuDeviceGet writes exactly 4 bytes. The
+    // slot is zeroed first, or the upper half is whatever alloc() handed back.
+    u64 dslot = _cu_slot()
+    u64 drc = call_ptr_win64(_cu_p_device_get, dslot, 0)
+    cu_check(drc, "cuDeviceGet")
+    _cu_dev = load64(dslot)
+    dealloc(dslot)
+
+    // The PRIMARY context, not a context of our own: it is the one the driver
+    // shares with every other client of this device, so retaining it here
+    // cannot fight with anything else on the box. Balanced by
+    // cuDevicePrimaryCtxRelease in cuda_shutdown.
+    u64 cslot = _cu_slot()
+    u64 crc = call_ptr_win64(_cu_p_ctx_retain, cslot, _cu_dev)
+    cu_check(crc, "cuDevicePrimaryCtxRetain")
+    _cu_ctx = load64(cslot)
+    dealloc(cslot)
+
+    u64 src = call_ptr_win64(_cu_p_ctx_set_current, _cu_ctx)
+    cu_check(src, "cuCtxSetCurrent")
+
+    _cu_ready = 1
+    return 0
+}
+
+// Release the primary context, for symmetry with cuda_init. The library
+// handle is deliberately NOT freed: FreeLibrary on nvcuda while the driver
+// still has per-process state alive buys nothing at exit and is a known way to
+// crash on the way out.
+//
+// THIS INVALIDATES EVERYTHING THE CONTEXT OWNED. When the release drops the
+// primary context's refcount to zero the driver tears it down, taking every
+// CUdeviceptr from cuda_malloc and every CUmodule from cuda_module_load_ptx
+// with it. A cuda_free after a cuda_shutdown is therefore a real error, and it
+// is reported as one (cuMemFree_v2 -> CUDA_ERROR_INVALID_VALUE) rather than
+// swallowed -- observed on the live driver while validating this module. Free
+// device memory BEFORE shutting down.
+fn cuda_shutdown() {
+    if _cu_ready == 0 { return }
+    u64 rc = call_ptr_win64(_cu_p_ctx_release, _cu_dev)
+    cu_check(rc, "cuDevicePrimaryCtxRelease")
+    _cu_ready = 0
+    _cu_ctx = 0
+}
+
+// ---------------------------------------------------------------------------
+// Modules
+// ---------------------------------------------------------------------------
+
+// JIT-compile a PTX image and return the CUmodule. `ptx_buf` need not be
+// NUL-terminated — a copy is made that is. On rejection the driver's own
+// compile log is printed before the process exits, which is what makes a PTX
+// bug diagnosable instead of an opaque CUresult.
+fn cuda_module_load_ptx(u64 ptx_buf, u64 ptx_len) -> u64 {
+    _cu_require_ready("cuda_module_load_ptx")
+
+    if ptx_buf == 0 || ptx_len == 0 {
+        print("[cuda] cuda_module_load_ptx: empty PTX image (buf ")
+        print(ptx_buf)
+        print(", len ")
+        print(ptx_len)
+        print(")\n")
+        exit(1)
+    }
+
+    // cuModuleLoadDataEx takes `const void* image` with NO length, so the
+    // image MUST be NUL-terminated: a raw file read is not, and the JIT would
+    // run off the end of the buffer into whatever follows it.
+    u64 img = alloc(ptx_len + 1)
+    if img == 0 {
+        print("[cuda] out of memory copying a ")
+        print(ptx_len)
+        print("-byte PTX image\n")
+        exit(1)
+    }
+    memcpy(img, ptx_buf, ptx_len)
+    store8(img + ptx_len, 0)
+
+    // One extra byte past the capacity we declare to the driver, kept at 0, so
+    // the log is NUL-terminated even if the driver fills the buffer exactly.
+    u64 log = alloc(CU_JIT_LOG_CAP + 1)
+    if log == 0 {
+        print("[cuda] out of memory allocating the JIT error log\n")
+        exit(1)
+    }
+    memset(log, 0, CU_JIT_LOG_CAP + 1)
+
+    // `options` is an array of 4-BYTE CUjit_option enum values; `optionValues`
+    // is an array of void*, and the SIZE goes in it BY VALUE, not as a pointer
+    // to the size. Getting either of those wrong makes the driver read a
+    // garbage capacity and the log comes back empty.
+    u64 opts = alloc(8)
+    u64 vals = alloc(16)
+    if opts == 0 || vals == 0 {
+        print("[cuda] out of memory allocating the JIT option arrays\n")
+        exit(1)
+    }
+    store32(opts + 0, CU_JIT_ERROR_LOG_BUFFER)
+    store32(opts + 4, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES)
+    store64(vals + 0, log)
+    store64(vals + 8, CU_JIT_LOG_CAP)
+
+    u64 mslot = _cu_slot()
+    u64 rc = call_ptr_win64(_cu_p_mod_load, mslot, img, 2, opts, vals)
+
+    if rc != 0 {
+        print("[cuda] the driver's JIT REJECTED this PTX image.\n")
+        print("[cuda] --- begin driver JIT error log ---\n")
+        print_str(log)
+        print("\n[cuda] --- end driver JIT error log ---\n")
+        // Exits non-zero, after decoding rc. Everything above it is context.
+        cu_check(rc, "cuModuleLoadDataEx")
+    }
+
+    u64 mod = load64(mslot)
+    dealloc(mslot)
+    dealloc(vals)
+    dealloc(opts)
+    dealloc(log)
+    dealloc(img)
+
+    if mod == 0 {
+        print("[cuda] cuModuleLoadDataEx returned CUDA_SUCCESS with a null CUmodule\n")
+        exit(1)
+    }
+    return mod
+}
+
+// Look up a kernel by its PTX .entry name (a NUL-terminated string).
+fn cuda_get_function(u64 module, u64 name) -> u64 {
+    _cu_require_ready("cuda_get_function")
+    if module == 0 {
+        print("[cuda] cuda_get_function: null CUmodule\n")
+        exit(1)
+    }
+    u64 fslot = _cu_slot()
+    u64 rc = call_ptr_win64(_cu_p_mod_get_fn, fslot, module, name)
+    if rc != 0 {
+        print("[cuda] no kernel named '")
+        print_str(name)
+        print("' in this module\n")
+        cu_check(rc, "cuModuleGetFunction")
+    }
+    u64 f = load64(fslot)
+    dealloc(fslot)
+    if f == 0 {
+        print("[cuda] cuModuleGetFunction returned CUDA_SUCCESS with a null CUfunction\n")
+        exit(1)
+    }
+    return f
+}
+
+// ---------------------------------------------------------------------------
+// Device memory
+// ---------------------------------------------------------------------------
+
+fn cuda_malloc(u64 nbytes) -> u64 {
+    _cu_require_ready("cuda_malloc")
+    // cuMemAlloc_v2 with 0 bytes is CUDA_ERROR_INVALID_VALUE; catching it here
+    // names the caller's mistake instead of the driver's reaction to it.
+    if nbytes == 0 {
+        print("[cuda] cuda_malloc(0): the Driver API has no zero-byte allocation\n")
+        exit(1)
+    }
+    u64 pslot = _cu_slot()
+    u64 rc = call_ptr_win64(_cu_p_mem_alloc, pslot, nbytes)
+    cu_check(rc, "cuMemAlloc_v2")
+    u64 dptr = load64(pslot)
+    dealloc(pslot)
+    if dptr == 0 {
+        print("[cuda] cuMemAlloc_v2 returned CUDA_SUCCESS with a null device pointer\n")
+        exit(1)
+    }
+    return dptr
+}
+
+fn cuda_free(u64 dptr) {
+    _cu_require_ready("cuda_free")
+    if dptr == 0 { return }
+    u64 rc = call_ptr_win64(_cu_p_mem_free, dptr)
+    cu_check(rc, "cuMemFree_v2")
+}
+
+fn cuda_memcpy_h2d(u64 dst_dev, u64 src_host, u64 nbytes) {
+    _cu_require_ready("cuda_memcpy_h2d")
+    if nbytes == 0 { return }
+    u64 rc = call_ptr_win64(_cu_p_memcpy_h2d, dst_dev, src_host, nbytes)
+    cu_check(rc, "cuMemcpyHtoD_v2")
+}
+
+fn cuda_memcpy_d2h(u64 dst_host, u64 src_dev, u64 nbytes) {
+    _cu_require_ready("cuda_memcpy_d2h")
+    if nbytes == 0 { return }
+    u64 rc = call_ptr_win64(_cu_p_memcpy_d2h, dst_host, src_dev, nbytes)
+    cu_check(rc, "cuMemcpyDtoH_v2")
+}
+
+// ---------------------------------------------------------------------------
+// Launch
+// ---------------------------------------------------------------------------
+
+// Guard one of cuLaunchKernel's `unsigned int` arguments. Win64 passes it in a
+// 64-bit register and the callee reads the low 32 bits, so a value that does
+// not fit is TRUNCATED SILENTLY -- a grid of 2^32 would launch as a grid of 0.
+fn _cu_u32_or_die(u64 v, u64 what) {
+    if v <= 0xFFFFFFFF { return }
+    print("[cuda] cuda_launch: ")
+    print_str(what)
+    print(" = ")
+    print(v)
+    print(" does not fit in the 32-bit field cuLaunchKernel has for it\n")
+    exit(1)
+}
+
+// cuLaunchKernel(f, gx,gy,gz, bx,by,bz, shmem, hStream, kernelParams, extra).
+// hStream = 0 is the legacy default stream and `extra` = 0 says the arguments
+// come from `params`, which is what cuda_params_new builds. Returns 0 —
+// cu_check exits on anything else, so there is no other value to return.
+fn cuda_launch(u64 f, u64 gx, u64 gy, u64 gz, u64 bx, u64 by, u64 bz, u64 shmem, u64 params) -> u64 {
+    _cu_require_ready("cuda_launch")
+    if f == 0 {
+        print("[cuda] cuda_launch: null CUfunction\n")
+        exit(1)
+    }
+    _cu_u32_or_die(gx, "gridDimX")
+    _cu_u32_or_die(gy, "gridDimY")
+    _cu_u32_or_die(gz, "gridDimZ")
+    _cu_u32_or_die(bx, "blockDimX")
+    _cu_u32_or_die(by, "blockDimY")
+    _cu_u32_or_die(bz, "blockDimZ")
+    _cu_u32_or_die(shmem, "sharedMemBytes")
+    u64 rc = call_ptr_win64(_cu_p_launch, f, gx, gy, gz, bx, by, bz, shmem, 0, params, 0)
+    cu_check(rc, "cuLaunchKernel")
+    return 0
+}
+
+// Block until every previously issued command in this context has finished.
+// A launch error that the driver only notices asynchronously surfaces HERE,
+// which is why every launcher must call it before reading results back.
+fn cuda_sync() {
+    _cu_require_ready("cuda_sync")
+    u64 rc = call_ptr_win64(_cu_p_sync, 0)
+    cu_check(rc, "cuCtxSynchronize")
+}
+
+// ---------------------------------------------------------------------------
+// Kernel-parameter arrays
+// ---------------------------------------------------------------------------
+//
+// cuLaunchKernel's `kernelParams` is a `void**`: one pointer per kernel
+// parameter, each pointing at the storage holding that parameter's VALUE. So a
+// u64 kernel argument needs an alloc(8) slot holding the value, and the array
+// holds the slot's address — MLRift has no scalar address-of, which is exactly
+// why the slot has to exist.
+//
+// cuda_params_set takes an index, and the signature carries no capacity with
+// it, so an out-of-range index would be a silent heap write past the array.
+// The capacity is therefore recorded here, keyed by the array's base, and
+// checked on every set. The table is a fixed 32 slots: a launcher needs one or
+// two live param arrays, so a program that exceeds this is doing something
+// unintended and gets told so rather than growing without bound.
+
+static u64 _cu_pr_base = 0    // 32 x u64 — base pointer of each live array
+static u64 _cu_pr_cap  = 0    // 32 x u64 — element count of each live array
+static u64 CU_PARAMS_MAX = 32
+
+fn _cu_params_table_init() {
+    if _cu_pr_base != 0 { return }
+    _cu_pr_base = alloc(CU_PARAMS_MAX * 8)
+    _cu_pr_cap  = alloc(CU_PARAMS_MAX * 8)
+    if _cu_pr_base == 0 || _cu_pr_cap == 0 {
+        print("[cuda] out of memory allocating the kernel-parameter registry\n")
+        exit(1)
+    }
+    memset(_cu_pr_base, 0, CU_PARAMS_MAX * 8)
+    memset(_cu_pr_cap, 0, CU_PARAMS_MAX * 8)
+}
+
+// Index of `params` in the registry, or CU_PARAMS_MAX if it is not there.
+fn _cu_params_find(u64 params) -> u64 {
+    _cu_params_table_init()
+    u64 i = 0
+    while i < CU_PARAMS_MAX {
+        if load64(_cu_pr_base + i * 8) == params { return i }
+        i = i + 1
+    }
+    return CU_PARAMS_MAX
+}
+
+// A zeroed array of `n` kernel-parameter pointers. Every slot starts null, so
+// a parameter the caller forgot to set is a null pointer the driver rejects,
+// not a stale address it happily dereferences.
+fn cuda_params_new(u64 n) -> u64 {
+    if n == 0 {
+        print("[cuda] cuda_params_new(0): a kernel with no parameters takes a null kernelParams\n")
+        exit(1)
+    }
+    _cu_params_table_init()
+
+    u64 slot = CU_PARAMS_MAX
+    u64 i = 0
+    while i < CU_PARAMS_MAX {
+        if load64(_cu_pr_base + i * 8) == 0 {
+            slot = i
+            break
+        }
+        i = i + 1
+    }
+    if slot == CU_PARAMS_MAX {
+        print("[cuda] more than ")
+        print(CU_PARAMS_MAX)
+        print(" live kernel-parameter arrays; call cuda_params_free when one is done\n")
+        exit(1)
+    }
+
+    u64 p = alloc(n * 8)
+    if p == 0 {
+        print("[cuda] out of memory allocating a ")
+        print(n)
+        print("-parameter kernelParams array\n")
+        exit(1)
+    }
+    memset(p, 0, n * 8)
+    store64(_cu_pr_base + slot * 8, p)
+    store64(_cu_pr_cap + slot * 8, n)
+    return p
+}
+
+// Point parameter `i` at `slot_addr`, the address of the storage holding that
+// parameter's value. `slot_addr` must outlive the launch.
+fn cuda_params_set(u64 params, u64 i, u64 slot_addr) {
+    u64 k = _cu_params_find(params)
+    if k == CU_PARAMS_MAX {
+        print("[cuda] cuda_params_set: ")
+        print(params)
+        print(" did not come from cuda_params_new (or was already freed)\n")
+        exit(1)
+    }
+    u64 n = load64(_cu_pr_cap + k * 8)
+    if i >= n {
+        print("[cuda] cuda_params_set: index ")
+        print(i)
+        print(" is past the end of a ")
+        print(n)
+        print("-parameter array\n")
+        exit(1)
+    }
+    if slot_addr == 0 {
+        print("[cuda] cuda_params_set: null slot address for parameter ")
+        print(i)
+        print("; cuLaunchKernel would dereference it\n")
+        exit(1)
+    }
+    store64(params + i * 8, slot_addr)
+}
+
+// Release an array from cuda_params_new. The value slots it points at are the
+// caller's and are not touched.
+fn cuda_params_free(u64 params) {
+    if params == 0 { return }
+    u64 k = _cu_params_find(params)
+    if k == CU_PARAMS_MAX {
+        print("[cuda] cuda_params_free: ")
+        print(params)
+        print(" did not come from cuda_params_new (double free?)\n")
+        exit(1)
+    }
+    store64(_cu_pr_base + k * 8, 0)
+    store64(_cu_pr_cap + k * 8, 0)
+    dealloc(params)
+}

@@ -1,0 +1,165 @@
+// examples/nvptx_jit_probe.mlr — Tier-2 artifact for the NVPTX slice.
+//
+// WHAT THIS PROVES, and why it is kept rather than thrown away: that
+// std/cuda.mlr can reach the NVIDIA Driver API on a real Blackwell box with no
+// CUDA toolkit installed — load nvcuda.dll, resolve its entry points, retain
+// the primary context on device 0 — and that the driver's JIT ACCEPTS the PTX
+// our emitter produces. A PTX file that ptxas would reject is rejected here,
+// with the driver's own compile log, instead of surfacing as an opaque
+// CUresult from a launch three layers later. Nothing else in the tree can run
+// that check, so deleting this file would leave the JIT-syntax gate with
+// nothing to execute.
+//
+// WINDOWS / x86-64 ONLY, by construction. std/cuda.mlr is built on
+// win_load_library / win_get_proc_address / call_ptr_win64, which only do
+// anything on the x86-64/PE slice. Build and run:
+//
+//   ./build/mlrc --arch=x86_64 --emit=pe examples/nvptx_jit_probe.mlr -o probe.exe
+//   scp probe.exe pante@10.55.0.2:C:/Users/pante/probe.exe
+//   ssh pante@10.55.0.2 'powershell -NoProfile -Command "& C:\Users\pante\probe.exe; Write-Output \"EXITCODE=$LASTEXITCODE\""'
+//
+// THE PTX PATH IS A HARDCODED CONSTANT ON PURPOSE. Deciding where a real
+// launcher finds its `.ptx` sidecar (next to argv[0]? next to the source?) is
+// a separate problem with its own answer; this probe only has to be
+// reproducible, and a constant is the most reproducible thing there is.
+
+import "../std/cuda.mlr"
+
+// Read `path` whole into an alloc()'d buffer. Returns the base and writes the
+// byte count through `out_len`; returns 0, having printed exactly why, on any
+// failure.
+//
+// DELIBERATELY NOT std/io.mlr's mlr_map_file. That helper tries
+// syscall_raw(9, ...) — Linux x86-64 mmap — before its portable fallback, and
+// abstract syscall 9 has NO Windows shim: ir_emit_x86_win_syscall
+// (src/ir.mlr) handles only 0/1/2/3/8/231 and falls through emitting no call
+// at all, leaving whatever happened to be in rax as the "result". That value
+// is not errno-shaped, so is_errno() says the mapping succeeded and
+// mlr_map_file returns a garbage pointer on this target. file_open /
+// file_size / file_read / file_close are each shimmed to a real Win32 call
+// and are exactly what mlr_map_file's own fallback path uses.
+fn probe_read_file(u64 path, u64 out_len) -> u64 {
+    store64(out_len, 0)
+
+    u64 fd = file_open(path, 0)
+    // Kernel error codes come back as small negatives in unsigned form. On the
+    // Windows shim a failed CreateFileA yields INVALID_HANDLE_VALUE, which is
+    // 0xFFFFFFFFFFFFFFFF and lands in the same window.
+    if fd > 0xFFFFFFFFFFFFF000 {
+        print("[probe] cannot open the PTX file: ")
+        println_str(path)
+        print("[probe] a --target=nvptx build writes the sidecar by APPENDING .ptx to -o; copy it here first\n")
+        return 0
+    }
+
+    u64 sz = file_size(fd)
+    if sz > 0xFFFFFFFFFFFFF000 {
+        print("[probe] cannot size the PTX file: ")
+        println_str(path)
+        file_close(fd)
+        return 0
+    }
+    // A ZERO-BYTE FILE IS A FAILURE, NOT AN EMPTY IMAGE. This is the shape of
+    // the stale-sidecar hazard: rebuilding WITHOUT --target=nvptx leaves the
+    // host binary newer than the .ptx on disk, and nothing in the toolchain
+    // notices. Handing the JIT a truncated or absent image and letting it
+    // report its own confusion would bury the real cause.
+    if sz == 0 {
+        print("[probe] the PTX file is empty (0 bytes): ")
+        println_str(path)
+        print("[probe] this is what a stale or half-written sidecar looks like -- rebuild with --target=nvptx\n")
+        file_close(fd)
+        return 0
+    }
+
+    u64 buf = alloc(sz)
+    if buf == 0 {
+        print("[probe] out of memory reserving ")
+        print(sz)
+        print(" bytes for the PTX image\n")
+        file_close(fd)
+        return 0
+    }
+
+    // file_read lowers to ONE read(2) (ReadFile on Windows) with no fill loop
+    // of its own, so a large file short-reads. This loop is what makes the
+    // buffer complete; without it the tail would be uninitialized bytes handed
+    // to the JIT.
+    u64 got = 0
+    u64 failed = 0
+    while got < sz {
+        u64 n = file_read(fd, buf + got, sz - got)
+        if n > 0xFFFFFFFFFFFFF000 {
+            print("[probe] read failed after ")
+            print(got)
+            print(" of ")
+            print(sz)
+            print(" bytes on ")
+            println_str(path)
+            failed = 1
+            break
+        }
+        if n == 0 { break }
+        got = got + n
+    }
+    file_close(fd)
+
+    if failed != 0 {
+        dealloc(buf)
+        return 0
+    }
+    if got != sz {
+        print("[probe] short read on ")
+        print_str(path)
+        print(" (got ")
+        print(got)
+        print(" of ")
+        print(sz)
+        print(" bytes)\n")
+        dealloc(buf)
+        return 0
+    }
+
+    store64(out_len, sz)
+    return buf
+}
+
+fn main() {
+    u64 path = "C:\\Users\\pante\\nvptx_probe.ptx"
+
+    u64 ir = cuda_init()
+    if ir != 0 {
+        print("[probe] cuda_init returned ")
+        print(ir)
+        print("\n")
+        exit(1)
+    }
+
+    u64 lenslot = alloc(8)
+    if lenslot == 0 {
+        print("[probe] out of memory\n")
+        exit(1)
+    }
+    u64 ptx = probe_read_file(path, lenslot)
+    if ptx == 0 {
+        // probe_read_file already said which of missing / empty / unreadable
+        // it was. Exit non-zero rather than pass a garbage image to the JIT
+        // and report a confusing CUresult instead of the real cause.
+        exit(1)
+    }
+    u64 ptx_len = load64(lenslot)
+    dealloc(lenslot)
+
+    // Dies loudly, with the driver's own JIT log, if the image does not
+    // compile. There is no success path through a bad module.
+    u64 mod = cuda_module_load_ptx(ptx, ptx_len)
+    if mod == 0 {
+        print("[probe] cuModuleLoadDataEx reported success but handed back a null CUmodule\n")
+        exit(1)
+    }
+    dealloc(ptx)
+
+    print("PROBE OK\n")
+    cuda_shutdown()
+    exit(0)
+}
