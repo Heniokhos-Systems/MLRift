@@ -8480,6 +8480,95 @@ nvptx_golden_row multi_kernel
 # placed before the following statement, rather than sharing the parent's.
 nvptx_golden_row nested_nontail
 
+# The fused index form must be recognised in all FOUR spellings. Addition and
+# multiplication both commute, so `blk * N + tid`, `tid + blk * N`,
+# `N * blk + tid` and `tid + N * blk` are ONE index and must produce ONE
+# lowering. Detection originally matched only the first; the other three fell
+# through to the generic path as shl.b64 + add.u64 -- the same answer by a
+# worse route, so a kernel's instruction selection depended on how its author
+# happened to order the operands. Comparing the four emissions byte-for-byte
+# (rather than grepping for mad.lo.u32) also catches a future edit that fuses
+# them to DIFFERENT-but-valid code.
+TOTAL=$((TOTAL + 1))
+NVIX_SRC="$DIR/../test_tmp_nvptxix_$$.mlr"
+NVIX_MD5=""
+NVIX_OK=1
+for NVIX_SPELL in "block_idx_x() * 256 + tid_local_x()" \
+                  "tid_local_x() + block_idx_x() * 256" \
+                  "256 * block_idx_x() + tid_local_x()" \
+                  "tid_local_x() + 256 * block_idx_x()"; do
+    {
+      printf 'fn block_idx_x() -> uint64 { return 0 }\n'
+      printf 'fn tid_local_x() -> uint64 { return 0 }\n'
+      printf '@kernel\nfn k(uint64 out_ptr, uint64 n) {\n'
+      printf '    uint64 gid = %s\n' "$NVIX_SPELL"
+      printf '    if gid < n {\n        uint64 p = out_ptr + gid * 4\n'
+      printf '        f32 v = 0.0\n        unsafe { *(p as f32) -> v }\n'
+      printf '        unsafe { *(p as f32) = v }\n    }\n}\n'
+      printf 'fn main() { exit(0) }\n'
+    } > "$NVIX_SRC"
+    rm -f /tmp/nvptx_ix_$$ /tmp/nvptx_ix_$$.ptx
+    (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+        "test_tmp_nvptxix_$$.mlr" -o /tmp/nvptx_ix_$$ >/dev/null 2>&1)
+    if [ ! -s /tmp/nvptx_ix_$$.ptx ]; then
+        NVIX_OK=0; echo "FAIL: nvptx_index_form_commutes (no .ptx for spelling '$NVIX_SPELL')"
+        break
+    fi
+    # every spelling must fuse, and to the SAME instruction sequence
+    if ! grep -q "mad.lo.u32" /tmp/nvptx_ix_$$.ptx; then
+        NVIX_OK=0; echo "FAIL: nvptx_index_form_commutes (spelling '$NVIX_SPELL' did not fuse to mad.lo.u32)"
+        break
+    fi
+    NVIX_THIS=$(md5sum < /tmp/nvptx_ix_$$.ptx | cut -d' ' -f1)
+    if [ -z "$NVIX_MD5" ]; then
+        NVIX_MD5="$NVIX_THIS"
+    elif [ "$NVIX_THIS" != "$NVIX_MD5" ]; then
+        NVIX_OK=0
+        echo "FAIL: nvptx_index_form_commutes (spelling '$NVIX_SPELL' emitted $NVIX_THIS, want $NVIX_MD5)"
+        break
+    fi
+done
+if [ $NVIX_OK -eq 1 ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_index_form_commutes: PASS (4 spellings -> $NVIX_MD5)"
+else
+    FAIL=$((FAIL + 1))
+fi
+rm -f "$NVIX_SRC" /tmp/nvptx_ix_$$ /tmp/nvptx_ix_$$.ptx
+
+# A refusal from a GENERIC position must name the construct, not just its
+# number. "expression (AST kind 38)" makes the reader open src/ast.mlr to
+# discover that their `==` is the problem; the kind stays because it is what
+# you grep for in the emitter. Sites that already name their construct must
+# NOT gain a second copy of the name -- this row pins both halves, since the
+# first attempt printed "while loop (AST kind 14: while loop)".
+TOTAL=$((TOTAL + 1))
+NVKN_SRC="$DIR/../test_tmp_nvptxkn_$$.mlr"
+{
+  printf 'fn block_idx_x() -> uint64 { return 0 }\n'
+  printf 'fn tid_local_x() -> uint64 { return 0 }\n'
+  printf '@kernel\nfn k(uint64 out_ptr, uint64 n) {\n'
+  printf '    uint64 gid = block_idx_x() * 256 + tid_local_x()\n'
+  printf '    uint64 x = gid == n\n'
+  printf '    if x < n { unsafe { *(out_ptr as f32) = 0.0 } }\n}\n'
+  printf 'fn main() { exit(0) }\n'
+} > "$NVKN_SRC"
+NVKNERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+    "test_tmp_nvptxkn_$$.mlr" -o /tmp/nvptx_kn_$$ 2>&1 >/dev/null) )
+NVKNRC=$?
+printf '@kernel\nfn loopy(uint64 p, uint64 n) { uint64 i = 0 while i < n { i = i + 1 } }\nfn main() { exit(0) }\n' > "$NVKN_SRC"
+NVKNERR2=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+    "test_tmp_nvptxkn_$$.mlr" -o /tmp/nvptx_kn_$$ 2>&1 >/dev/null) )
+if [ $NVKNRC -ne 0 ] \
+   && printf '%s' "$NVKNERR"  | grep -qF "AST kind 38: comparison" \
+   && printf '%s' "$NVKNERR2" | grep -qF "while loop (AST kind 14)" \
+   && ! printf '%s' "$NVKNERR2" | grep -qF "14: while loop"; then
+    PASS=$((PASS + 1)); echo "  nvptx_refusal_names_kind: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_refusal_names_kind (generic site must name the kind, already-named site must not double it; rc=$NVKNRC a='$NVKNERR' b='$NVKNERR2')"
+fi
+rm -f "$NVKN_SRC" /tmp/nvptx_kn_$$ /tmp/nvptx_kn_$$.ptx
+
 # The emitter's REFUSAL path had no suite coverage: it was verified by hand,
 # which does not survive the next refactor. A construct slice 0 cannot lower
 # must exit non-zero, write no .ptx, and print BOTH lines of the diagnostic
