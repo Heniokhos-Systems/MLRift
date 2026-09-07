@@ -8167,29 +8167,97 @@ for WL_ARCH in "x86_64" "arm64"; do
 done
 rm -f "$WINLEG_SRC"
 
-# A float argument to call_ptr_win64 must be refused on the slice where the
-# marker path is live (x86-64 + PE). Nothing here is arch-neutral: on ELF the
-# builtin is a call_ptr alias and floats are fine, which is why this row
-# compiles with --emit=pe.
+# A float argument to call_ptr_win64 is refused on EVERY backend and EVERY
+# target, not only the x86-64/PE slice where the marker path is live. Two
+# reasons this is uniform rather than slice-gated: a fat binary compiles one
+# source into all eight slices (so a PE-only rule means the same program
+# builds as an ELF and aborts the fat build), and --legacy takes the builtin
+# as an alias of its own call_ptr, which DOES place floats in xmm -- so a
+# slice-gated rule left `--legacy --emit=pe` accepting what the default
+# backend refused. Six rows: {x86_64, arm64} x {default, --legacy} plus the
+# two PE emissions. Plain call_ptr with the same float argument must still
+# build and run, which is the seventh row.
 CPWF_SRC="/tmp/mlr_cpwf_$$.mlr"
 printf 'fn chkf(uint64 a, f64 b) -> uint64 { return 42 }\nfn main() {\n    uint64 fp = fn_addr("chkf")\n    f64 x = 1.5\n    exit(call_ptr_win64(fp, 7, x))\n}\n' > "$CPWF_SRC"
-TOTAL=$((TOTAL + 1))
-CPWF_ERR=$($MLRC --arch=x86_64 --emit=pe "$CPWF_SRC" -o "$MA_BIN" 2>&1); CPWF_ST=$?
-if [ "$CPWF_ST" != "0" ] && echo "$CPWF_ERR" | grep -q "call_ptr_win64 takes integer/pointer arguments only"; then
-    PASS=$((PASS + 1)); echo "  callptr_win64_float_rejected_pe: PASS (clean diagnostic, exit $CPWF_ST)"
-else
-    echo "FAIL: callptr_win64_float_rejected_pe (expected a float refusal, got exit $CPWF_ST: '$CPWF_ERR')"
-    FAIL=$((FAIL + 1))
-fi
-# ... and the SAME source, on ELF, is a plain call_ptr and must build and run.
-TOTAL=$((TOTAL + 1))
-if $MLRC --arch=x86_64 "$CPWF_SRC" -o "$MA_BIN" >/dev/null 2>&1 && chmod +x "$MA_BIN" && ("$MA_BIN"; [ $? -eq 42 ]); then
-    PASS=$((PASS + 1)); echo "  callptr_win64_float_ok_on_elf: PASS"
-else
-    echo "FAIL: callptr_win64_float_ok_on_elf (expected build + exit 42)"
-    FAIL=$((FAIL + 1))
-fi
+for CPWF_CFG in "x86_64::pe" "x86_64:--legacy:pe" "x86_64::elf" "x86_64:--legacy:elf" "arm64::elf" "arm64:--legacy:elf"; do
+    CPWF_A=$(echo "$CPWF_CFG" | cut -d: -f1)
+    CPWF_L=$(echo "$CPWF_CFG" | cut -d: -f2)
+    CPWF_E=$(echo "$CPWF_CFG" | cut -d: -f3)
+    if [ "$CPWF_E" = "pe" ]; then CPWF_EF="--emit=pe"; else CPWF_EF=""; fi
+    TOTAL=$((TOTAL + 1))
+    CPWF_ERR=$($MLRC --arch=$CPWF_A $CPWF_L $CPWF_EF "$CPWF_SRC" -o "$MA_BIN" 2>&1); CPWF_ST=$?
+    CPWF_NAME="callptr_win64_float_rejected_${CPWF_A}_${CPWF_E}"
+    if [ -n "$CPWF_L" ]; then CPWF_NAME="${CPWF_NAME}_legacy"; fi
+    if [ "$CPWF_ST" != "0" ] && echo "$CPWF_ERR" | grep -q "call_ptr_win64 takes integer/pointer arguments only"; then
+        PASS=$((PASS + 1)); echo "  $CPWF_NAME: PASS (clean diagnostic, exit $CPWF_ST)"
+    else
+        echo "FAIL: $CPWF_NAME (expected a float refusal, got exit $CPWF_ST: '$CPWF_ERR')"
+        FAIL=$((FAIL + 1))
+    fi
+done
 rm -f "$CPWF_SRC"
+# The same call through plain call_ptr must still build and run: the narrower
+# contract belongs to call_ptr_win64 alone.
+run_test "callptr_float_still_ok" 'fn chkf(uint64 a, f64 b) -> uint64 {
+    if a != 7 { return 1 }
+    if b != 1.5 { return 2 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkf")
+    f64 x = 1.5
+    exit(call_ptr(fp, 7, x))
+}' 42
+
+# The libm float ABI tags IR_ARG with `200 + i` and i was bounded only by the
+# 64-argument cap, so a libm-named callee declared with 9+ parameters emitted
+# imm 208+ -- and NO consumer decodes past 207. On x86 op 51 the float arm is
+# `imm >= 200 && imm < 208`, so 208 fell through to the open-ended
+# asm-constraint arm as `mov r<108+>`; on aarch64 there is no 200-arm at all,
+# so EVERY libm-tagged argument became `mov x<100+>`. SysV has only xmm0-xmm7,
+# so there is no legitimate 9th-float encoding to lose. The flag is set by
+# NAME in parser.mlr regardless of declared arity, which is how a mis-declared
+# extern reaches it.
+LIBM9_SRC="/tmp/mlr_libm9_$$.mlr"
+cat > "$LIBM9_SRC" <<'LIBM9EOF'
+@dynamic extern fn powf(f32 a, f32 b, f32 c, f32 d, f32 e, f32 f, f32 g, f32 h, f32 i) -> f32
+fn main() {
+    f32 v = 1.0f
+    f32 z = powf(v, v, v, v, v, v, v, v, v)
+    if z != z { exit(1) }
+    exit(42)
+}
+LIBM9EOF
+for LIBM9_ARCH in "x86_64" "arm64"; do
+    TOTAL=$((TOTAL + 1))
+    LIBM9_ERR=$($MLRC --arch=$LIBM9_ARCH "$LIBM9_SRC" -o "$MA_BIN" 2>&1); LIBM9_ST=$?
+    if [ "$LIBM9_ST" != "0" ] && echo "$LIBM9_ERR" | grep -q "at most 8 float arguments"; then
+        PASS=$((PASS + 1)); echo "  libm_9_float_args_rejected_$LIBM9_ARCH: PASS (clean diagnostic, exit $LIBM9_ST)"
+    else
+        echo "FAIL: libm_9_float_args_rejected_$LIBM9_ARCH (expected a refusal naming 8 float arguments, got exit $LIBM9_ST: '$LIBM9_ERR')"
+        FAIL=$((FAIL + 1))
+    fi
+done
+rm -f "$LIBM9_SRC"
+# ...and 8 float arguments, the ABI's real ceiling, must still compile.
+LIBM8_SRC="/tmp/mlr_libm8_$$.mlr"
+cat > "$LIBM8_SRC" <<'LIBM8EOF'
+@dynamic extern fn powf(f32 a, f32 b, f32 c, f32 d, f32 e, f32 f, f32 g, f32 h) -> f32
+fn main() {
+    f32 v = 1.0f
+    f32 z = powf(v, v, v, v, v, v, v, v)
+    if z != z { exit(1) }
+    exit(42)
+}
+LIBM8EOF
+TOTAL=$((TOTAL + 1))
+if $MLRC --arch=x86_64 "$LIBM8_SRC" -o "$MA_BIN" >/dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "  libm_8_float_args_accepted: PASS"
+else
+    echo "FAIL: libm_8_float_args_accepted (8 is the ABI ceiling and must still build)"
+    FAIL=$((FAIL + 1))
+fi
+rm -f "$LIBM8_SRC"
 
 # The PE import table must carry LoadLibraryA and GetProcAddress. This is the
 # gate on the recomputed .idata offsets: emit them at the wrong place and the

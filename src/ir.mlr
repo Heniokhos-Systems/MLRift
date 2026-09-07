@@ -91,7 +91,12 @@ static uint64 IR_SYSCALL = 52
 //               `imm >= 100` on both x86 and aarch64 -- which is exactly why
 //               a new marker must be checked BEFORE that branch.
 //   200 .. 207  SysV float argument register xmm0..xmm7 (libm float ABI,
-//               emitted by the Call lowering as 200 + i).
+//               emitted by the Call lowering as 200 + i). i was bounded only
+//               by the 64-argument cap, so the PRODUCER could reach 263 while
+//               no consumer decoded past 207 -- 208+ fell through to the
+//               `imm >= 100` arm above as `mov r<108+>`. The Call lowering now
+//               refuses a libm-ABI call with more than 8 float arguments, so
+//               207 is the enforced ceiling and not merely the intended one.
 //   208 .. 299  RESERVED, unassigned. Left as headroom so the float range
 //               above can grow (float overflow slots, a wider register file)
 //               without colliding with what follows.
@@ -3041,8 +3046,16 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             // rather than run the call with arguments missing. Same number as
             // the direct-call guard: f(...65 args) and call_ptr(p, ...65 args)
             // must fail identically.
+            //
+            // The message names the builtin the programmer actually wrote --
+            // one shared lowering serves both, and reporting "call_ptr" for a
+            // call_ptr_win64 site sends the reader to the wrong line.
             if wca != 0 {
-                write(2, "error: too many call_ptr arguments (max 64)\n", 44)
+                if cp_is_win64 != 0 {
+                    write(2, "error: too many call_ptr_win64 arguments (max 64)\n", 50)
+                } else {
+                    write(2, "error: too many call_ptr arguments (max 64)\n", 44)
+                }
                 exit(1)
             }
             // Does THIS call site get the Microsoft x64 ABI? Only when the
@@ -3060,7 +3073,30 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             // The check is on the vreg float kind, which the float builtins and
             // f32/f64-returning calls set; it is deliberately at LOWERING time,
             // where the source construct is still nameable in the diagnostic.
-            if cp_win64 != 0 {
+            //
+            // GATED ON cp_is_win64, NOT cp_win64: the refusal applies on EVERY
+            // target and EVERY backend, not only the x86-64/PE slice where the
+            // marker path is live. Two reasons. (1) A fat binary compiles one
+            // source into all eight slices, so a contract that only bites on
+            // the PE slice means the same program builds as an ELF and aborts
+            // the fat build. (2) --legacy takes call_ptr_win64 as an alias of
+            // its own call_ptr, which DOES place floats in xmm -- so gating on
+            // the slice left `--legacy --emit=pe` accepting a float argument
+            // that the default backend refused, a silent per-backend
+            // difference in ABI handling. The same refusal is now in
+            // codegen.mlr and codegen_aarch64.mlr. One rule everywhere:
+            // call_ptr_win64 is integer/pointer only; use call_ptr for floats.
+            //
+            // NOT COVERED, AND NOT CLAIMED: the RETURN value. op 87 reads the
+            // result out of rax on both paths, so a float returned in xmm0 is
+            // never read and `f64 r = call_ptr_win64(fp, 7)` yields garbage.
+            // That is identical to plain call_ptr (which has always behaved
+            // this way -- see the op-87 comment), and it is NOT refused here:
+            // the result's declared type lives in the enclosing VarDecl/Assign,
+            // not in this expression, so there is nothing to test at this
+            // point. Anyone calling a Win64 function that returns float or
+            // double must add xmm0 handling to op 87 first.
+            if cp_is_win64 != 0 {
                 uint64 cfi = 0
                 while cfi < cp_count {
                     uint64 cfp = cp_arg_vregs + cfi * 8
@@ -3140,12 +3176,18 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         }
         if tok_matches(wct, "win_get_proc_address", 20) != 0 {
             uint32 wgp_a0 = ast_child(node)
-            uint64 wgp_h = ir_lower_expr(wgp_a0)
-            uint32 wgp_a1 = ast_next(wgp_a0)
+            // Arity FIRST. This guard used to sit after the lowering of the
+            // first argument, which made it dead as ordered: ir_lower_expr(0)
+            // ran before the `wgp_a0 == 0` test could fire. Unreachable today
+            // (sema's builtin_arg_count refuses the wrong arity earlier) but a
+            // guard that cannot run is not a guard.
+            uint32 wgp_a1 = 0
+            if wgp_a0 != 0 { wgp_a1 = ast_next(wgp_a0) }
             if wgp_a0 == 0 || wgp_a1 == 0 {
                 write(2, "error: win_get_proc_address takes 2 arguments (module handle, symbol name pointer)\n", 83)
                 exit(1)
             }
+            uint64 wgp_h = ir_lower_expr(wgp_a0)
             uint64 wgp_n = ir_lower_expr(wgp_a1)
             uint64 wgp_dest = ir_new_vreg()
             if ir_win64_abi_active() == 0 {
@@ -3392,12 +3434,36 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         // (1-arg-1-return) and 2 (2-arg-1-return) take this path —
         // arg_count plus the same imm=200+i scheme handles either
         // shape since IR_ARG already supports xmm0..xmm7 (slots
-        // 200..207). Mixed integer + float args would need separate
-        // tracking and should branch on abi_kind explicitly.
+        // 200..207 -- and the guard below now makes 207 the real
+        // ceiling, which it was not). Mixed integer + float args
+        // would need separate tracking and should branch on
+        // abi_kind explicitly.
         uint64 libm_dyn_idx_call = dyn_sym_lookup(callee_tok)
         uint64 use_libm_abi_call = 0
         if libm_dyn_idx_call != 0xFFFFFFFF {
             if dyn_sym_abi_at(libm_dyn_idx_call) != 0 { use_libm_abi_call = 1 }
+        }
+        // EIGHT FLOAT ARGUMENTS IS THE HARD CEILING, and it was not enforced.
+        //
+        // The tag below is `200 + ai` with ai bounded only by the 64-argument
+        // cap, so a libm-tagged callee declared with 9+ parameters emitted
+        // IR_ARG imm 208+. There is no 208+ arm anywhere: on x86 op 51 the
+        // float arm is `imm >= 200 && imm < 208`, so 208 fell through to the
+        // OPEN-ENDED asm-constraint arm and became `mov r<imm-100>, src` --
+        // physical register 108 and up, silently. On aarch64 it is worse:
+        // ir_aarch64.mlr op 51 has no 200-arm at all, so EVERY libm-tagged
+        // argument there takes `imm >= 100` and becomes `mov x<imm-100>`.
+        //
+        // The ABI itself has no 9th slot -- SysV passes floats in xmm0..xmm7
+        // and nothing else -- so there is no legitimate encoding being lost.
+        // The flag is set by NAME match in parser.mlr (powf, expf, ...)
+        // independently of the declared arity, which is how a mis-declared
+        // `@dynamic extern fn powf` with nine parameters reaches this point.
+        // Refuse. Implementing a real >8-float-arg ABI (stack-passed floats
+        // plus a matching callee prologue) is a separate piece of work.
+        if use_libm_abi_call != 0 && arg_count > 8 {
+            write(2, "error: libm float-ABI call takes at most 8 float arguments (SysV passes floats in xmm0-xmm7)\n", 93)
+            exit(1)
         }
         // Now emit ARG instructions
         uint64 ai = 0
@@ -5100,8 +5166,6 @@ fn ir_opcode_name(uint64 op) -> uint64 {
     if op == 115 { return "set_exec" }
     if op == 118 { return "fsqrt32" }
     if op == 119 { return "time_ns" }
-    if op == 151 { return "win_loadlib" }
-    if op == 152 { return "win_procaddr" }
     if op == 126 { return "isb" }
     if op == 127 { return "dcache_flush" }
     if op == 128 { return "icache_invalidate" }
@@ -5115,6 +5179,8 @@ fn ir_opcode_name(uint64 op) -> uint64 {
     if op == 132 { return "sdiv" }
     if op == 133 { return "smod" }
     if op == 134 { return "sar" }
+    if op == 151 { return "win_loadlib" }
+    if op == 152 { return "win_procaddr" }
     return "???"
 }
 

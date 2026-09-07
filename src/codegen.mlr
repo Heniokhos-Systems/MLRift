@@ -6849,7 +6849,18 @@ fn gen_expr(uint64 node) {
         // separate lowering to write. The divergence from the IR backend is
         // that --legacy has no MLRift-internal-SysV-on-PE convention to
         // preserve, so plain call_ptr means the same thing here.
-        if is_extern_call == 0 && (tok_matches(wct, "call_ptr", 8) != 0 || tok_matches(wct, "call_ptr_win64", 14) != 0) {
+        //
+        // The ONE thing the alias does change is the argument contract:
+        // call_ptr_win64 is integer/pointer only on every backend and every
+        // target (see src/ir.mlr's call_ptr lowering for why the refusal is
+        // not slice-gated). Without the check below, `--legacy --emit=pe`
+        // ACCEPTED a float argument here -- this backend does place floats in
+        // xmm -- while the default backend refused it: a silent per-backend
+        // difference in ABI handling. Plain call_ptr is untouched and still
+        // takes floats.
+        uint64 cp_leg_win64 = 0
+        if tok_matches(wct, "call_ptr_win64", 14) != 0 { cp_leg_win64 = 1 }
+        if is_extern_call == 0 && (tok_matches(wct, "call_ptr", 8) != 0 || cp_leg_win64 != 0) {
             rax_invalidate()
             uint32 first_arg = ast_child(node)
             uint64 wfa = first_arg
@@ -6871,7 +6882,11 @@ fn gen_expr(uint64 node) {
             // running a call with arguments the callee never receives.
             // Ported from KernRift (src/codegen.kr).
             if arg_count > 64 {
-                write(2, "error: too many call_ptr arguments (max 64)\n", 44)
+                if cp_leg_win64 != 0 {
+                    write(2, "error: too many call_ptr_win64 arguments (max 64)\n", 50)
+                } else {
+                    write(2, "error: too many call_ptr arguments (max 64)\n", 44)
+                }
                 exit(1)
             }
 
@@ -6902,6 +6917,10 @@ fn gen_expr(uint64 node) {
             while weval != 0 {
                 gen_expr(weval)
                 uint64 wfk = expr_is_float
+                if cp_leg_win64 != 0 && wfk != 0 {
+                    write(2, "error: call_ptr_win64 takes integer/pointer arguments only (float argument found); use call_ptr for floats\n", 107)
+                    exit(1)
+                }
                 uint64 fkp = cp_fkinds + ai * 8
                 unsafe { *(fkp as uint64) = wfk }
                 if expr_is_float != 0 {

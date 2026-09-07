@@ -1181,7 +1181,29 @@ signed_le(a, b)    signed_ge(a, b)
 | Function | Description |
 |---|---|
 | `fn_addr(name)` | Get the address of a named function. The name is a string literal, resolved at link time. |
-| `call_ptr(addr, ...)` | Call a function by address with any number of arguments. The caller's signature must match the target's or the result is undefined. |
+| `call_ptr(addr, ...)` | Call a function by address with any number of arguments (max 64). The caller's signature must match the target's or the result is undefined. |
+| `call_ptr_win64(addr, ...)` | Same, but places arguments per the **Microsoft x64 ABI** (rcx/rdx/r8/r9, then `[rsp+32+n*8]`, with the mandatory 32-byte shadow space). For **foreign** Win64 code only — a DLL entry point from `win_get_proc_address`. Integer and pointer arguments only (max 64); a float argument is refused at compile time on every backend. |
+| `win_load_library(name)` | `LoadLibraryA(name)`. `name` is a pointer to a NUL-terminated string. Returns the module handle, or `0`. |
+| `win_get_proc_address(hmod, name)` | `GetProcAddress(hmod, name)`. Returns the export's address, or `0` when it is not exported. |
+
+**ABI caveat — read before using `call_ptr_win64`.** Which builtin you write
+*is* the ABI selection, and both ways of getting it wrong are silent:
+
+* MLRift's own functions use the SysV convention **internally, on Windows
+  too**, so `call_ptr_win64(fn_addr("f"), …)` under `--emit=pe` passes
+  arguments in the wrong registers. Use plain `call_ptr` for MLRift targets.
+* Plain `call_ptr` through a foreign Win64 pointer is wrong the other way.
+
+`call_ptr_win64` reads its **result out of the integer return register**, like
+`call_ptr` does. A callee that returns `float`/`double` in xmm0 is therefore
+not supported by either builtin — the value read back is garbage.
+
+`win_load_library` / `win_get_proc_address` are implemented for **x86-64
+Windows (`--emit=pe`) on the default backend only**. Everywhere else — ELF,
+Mach-O, ARM64 Windows — they evaluate their arguments and return `0`, so a
+fat binary containing them still builds and the null check a caller must write
+anyway is the portable guard. Under `--legacy` they are refused at compile
+time. Off `--emit=pe` on x86-64, `call_ptr_win64` is exactly `call_ptr`.
 
 Example — passing a comparator to a generic sort-ish loop:
 
