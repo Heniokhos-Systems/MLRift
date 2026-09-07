@@ -1,0 +1,38 @@
+// tests/golden/nvptx_nested_nontail.mlr — golden fixture pinning join-label
+// placement when an inner `if` is NOT the last statement of its parent body.
+//
+// Why this exists: the emitter shares one join label when an inner `if` sits at
+// tail position (see nvptx_int_ops_u64.ptx, which emits a single `$L1`). That
+// sharing is only correct when nothing follows the inner block. Here two
+// sibling inner guards are each followed by more work, so each MUST get its own
+// label placed immediately before the statement that follows it, and the outer
+// guard's label MUST land last. A regression that over-shared would skip the
+// trailing store, or emit two labels on one statement (illegal PTX).
+//
+// It also pins cross-branch write-back: `v` is declared in the outer body and
+// reassigned inside both inner blocks, so the value live at each join has to be
+// moved back into `v`'s own register rather than left in the branch's temp.
+//
+// COMPILED, NEVER EXECUTED. The shape is a legal kernel: the only dereference
+// is `out_ptr + gid * 4`, guarded by `gid < n`.
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+
+@kernel
+fn nested_nontail(uint64 out_ptr, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 p = out_ptr + gid * 4
+        f32 v = 0.0
+        unsafe { *(p as f32) -> v }
+        if gid < 8 {
+            v = v + v
+        }
+        if gid < 4 {
+            v = v + v
+        }
+        unsafe { *(p as f32) = v }
+    }
+}
+
+fn main() { exit(0) }

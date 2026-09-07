@@ -8340,7 +8340,31 @@ nvptx_refuse_row() {
 
 # MAJOR 1: no --arch/--emit takes the fat-binary path, which never calls
 # compile() and so never wrote a .ptx -- it emitted an 8-slice MLRB at rc=0.
-nvptx_refuse_row nvptx_refuses_fat "cannot produce a fat binary" --target=nvptx
+#
+# This row CANNOT go through $MLRC. `make test` sets MLRC to a wrapper that
+# injects --arch=x86_64, and an injected arch means the fat path is never
+# entered, so the refusal never fires and the row reported rc=0 -- it passed
+# only when the suite was run with the default MLRC. The fat path is reachable
+# only from a compiler invoked with NO arch and NO emit, so this row invokes
+# build/mlrc directly and fails loudly when it is absent (never skips: a row
+# that vanishes with its binary is a green light for an untested refusal).
+NVFAT_MLRC="$DIR/../build/mlrc"
+TOTAL=$((TOTAL + 1))
+rm -f /tmp/nvptx_fat_$$ /tmp/nvptx_fat_$$.ptx
+if [ ! -x "$NVFAT_MLRC" ]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_refuses_fat (needs an arch-free compiler at build/mlrc; not found)"
+else
+    NVFERR=$( (cd "$DIR/.." && "$NVFAT_MLRC" --target=nvptx "$NVR_SRC" -o /tmp/nvptx_fat_$$ 2>&1 >/dev/null) )
+    NVFRC=$?
+    if [ $NVFRC -ne 0 ] && [ ! -e /tmp/nvptx_fat_$$.ptx ]        && printf '%s' "$NVFERR" | grep -qF "cannot produce a fat binary"; then
+        PASS=$((PASS + 1)); echo "  nvptx_refuses_fat: PASS"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: nvptx_refuses_fat (want rc!=0, no .ptx, stderr containing 'cannot produce a fat binary'; got rc=$NVFRC stderr='$NVFERR')"
+    fi
+fi
+rm -f /tmp/nvptx_fat_$$ /tmp/nvptx_fat_$$.ptx
 
 # NIT 5, refused for two DISTINCT reasons -- do not collapse them. --emit=ir
 # dumps to stdout and leaves -o nonexistent, so a .ptx there accompanied
@@ -8451,6 +8475,10 @@ nvptx_golden_row() {
 nvptx_golden_row int_ops_u64
 nvptx_golden_row f32_ops
 nvptx_golden_row multi_kernel
+# nested_nontail is the counterpart to int_ops_u64's nested-TAIL guard: it
+# pins that an inner `if` followed by more work gets its OWN join label,
+# placed before the following statement, rather than sharing the parent's.
+nvptx_golden_row nested_nontail
 
 # The emitter's REFUSAL path had no suite coverage: it was verified by hand,
 # which does not survive the next refactor. A construct slice 0 cannot lower
@@ -8498,7 +8526,7 @@ else
 fi
 rm -f "$NVT" /tmp/nvptx_stale_$$ /tmp/nvptx_stale_$$.ptx
 # Two more defects in the same family, and NEITHER is visible to the
-# all-integer rows above.
+# all-integer `many_args_*` rows earlier in this file.
 #
 # 5. The overflow set was POSITIONAL on aarch64 -- arguments 8.. -- which is
 #    only right when every register argument precedes every stack one. AAPCS64
