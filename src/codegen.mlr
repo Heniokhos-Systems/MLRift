@@ -6967,17 +6967,24 @@ fn gen_expr(uint64 node) {
                     unsafe { *(wfkp as uint64) -> wfk2 }
                     uint64 wsoff = arg_slots_base + wi * 8 + cp_stack_bytes
                     if wfk2 != 0 {
-                        // float arg → xmm[wi] AND the matching GPR. The Win64
-                        // ABI wants both for a variadic callee, and MLRift's
-                        // own Win64 callee prologue is reached through the GPR
-                        // -- the named-call Win64 path above does exactly this
-                        // ("also load float bits into r9/r8/..."). KernRift's
-                        // call_ptr loads xmm only, which is right for UEFI
-                        // firmware entry points but wrong for an MLRift callee:
-                        // a 4-argument call_ptr with an f64 in slot 2 came back
-                        // with garbage in that parameter on Windows. Verified
-                        // on-box: direct call passed, call_ptr failed, same
-                        // callee.
+                        // float arg → xmm[wi] AND the matching GPR.
+                        //
+                        // NOT a variadic concession -- it is what MLRift's own
+                        // Win64 callee requires. The callee prologue spills a
+                        // float parameter from an xmm register only under
+                        // `param_is_float && target_os != 2`; that condition
+                        // EXCLUDES Windows, so on Win64 an MLRift callee reads
+                        // every float parameter out of the GPR. xmm-only
+                        // therefore breaks every MLRift callee on Windows,
+                        // variadic or not. The named-call Win64 path above has
+                        // always loaded both for this reason ("also load float
+                        // bits into r9/r8/..."), and this now matches it.
+                        //
+                        // KernRift's call_ptr loads xmm only, which is correct
+                        // for a UEFI firmware entry point and wrong here.
+                        // Verified on-box: a 4-argument call_ptr with an f64 in
+                        // slot 2 returned a mismatch while the identical direct
+                        // call to the same callee returned correctly.
                         if wfk2 == 2 {
                             emit_load_xmmN_f32(wi, wsoff)
                         } else {
@@ -7054,13 +7061,19 @@ fn gen_expr(uint64 node) {
                         uint64 siip = cp_iidx + si * 8
                         uint64 sii = 0
                         unsafe { *(siip as uint64) -> sii }
-                        emit_load_rax_from_stack(ssoff)
-                        if sii == 0 { emit_mov_rdi_rax() }
-                        if sii == 1 { emit_mov_rsi_rax() }
-                        if sii == 2 { emit_mov_rdx_rax() }
-                        if sii == 3 { emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1) } // mov rcx, rax
-                        if sii == 4 { emit_byte(0x49); emit_byte(0x89); emit_byte(0xC0) } // mov r8, rax
-                        if sii == 5 { emit_byte(0x49); emit_byte(0x89); emit_byte(0xC1) } // mov r9, rax
+                        // Guarded: an int arg with sii >= 6 has no GPR and is
+                        // copied to an outgoing stack slot by the overflow
+                        // block below, so loading it into rax here assigns
+                        // nothing and only costs a dead instruction.
+                        if sii < 6 {
+                            emit_load_rax_from_stack(ssoff)
+                            if sii == 0 { emit_mov_rdi_rax() }
+                            if sii == 1 { emit_mov_rsi_rax() }
+                            if sii == 2 { emit_mov_rdx_rax() }
+                            if sii == 3 { emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1) } // mov rcx, rax
+                            if sii == 4 { emit_byte(0x49); emit_byte(0x89); emit_byte(0xC0) } // mov r8, rax
+                            if sii == 5 { emit_byte(0x49); emit_byte(0x89); emit_byte(0xC1) } // mov r9, rax
+                        }
                     }
                 }
                 // Arguments that found no register go on the stack, in ARGUMENT
@@ -7132,6 +7145,14 @@ fn gen_expr(uint64 node) {
             // call rax: FF D0
             emit_byte(0xFF)
             emit_byte(0xD0)
+            // The callee owns rax now, and the cache key left behind is
+            // `ptr_slot + cp_stack_bytes` -- which on Win64 with 0-2 args, or
+            // an odd count of 5 or more, is the offset of the NEXT slot this
+            // frame will hand out, not a dead one. Nothing reaches that today,
+            // but a stale key naming a live slot is the shape that turns into
+            // an expensive silent miscompile later. The direct-call path
+            // invalidates here for the same reason.
+            rax_invalidate()
             if cp_stack_bytes > 0 {
                 // add rsp, cp_stack_bytes
                 if cp_stack_bytes < 128 {

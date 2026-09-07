@@ -9858,6 +9858,36 @@ fn ir_emit_x86_insn(uint64 ii) {
         // handling at all -- combined with the lowering's silent six-argument
         // truncation, a 7-argument call_ptr compiled clean and passed garbage.
         // Ported from KernRift (src/ir.kr).
+        //
+        // LIMITATION -- WINDOWS: this emitter places arguments per the SysV
+        // ABI on EVERY target_os, Windows included. That is deliberate and
+        // self-consistent: the IR backend uses SysV as MLRift's own internal
+        // convention on PE too (IR_ARG imm 0..5 is rdi/rsi/rdx/rcx/r8/r9
+        // unconditionally, and the IR function prologue reads parameters from
+        // the same registers), so an MLRift-to-MLRift call_ptr under
+        // --emit=pe is correct and is covered by tests. What is NOT supported
+        // is a call_ptr through a pointer to a function that uses the
+        // MICROSOFT x64 ABI -- a foreign DLL entry point reached via
+        // GetProcAddress, e.g. nvcuda.dll's cuLaunchKernel for the NVIDIA
+        // backend. Such a call would pass its arguments in the wrong
+        // registers and reserve no shadow space.
+        //
+        // It is not diagnosed here, and cannot cheaply be: by op 87 the
+        // pointer is an anonymous vreg with no provenance, and at lowering
+        // time an fn_addr result legitimately travels through variables and
+        // memory (std/vec_f64_dispatch.mlr does exactly that), so any
+        // conservative "is this pointer foreign?" test would reject working
+        // dispatch tables. It is also unreachable today: fn_addr resolves
+        // only through fn_lookup, i.e. MLRift functions, and PE builds import
+        // kernel32 solely through the fixed IAT slots that compiler-emitted
+        // builtins use -- there is no construct in the language that yields a
+        // foreign function pointer on Windows. WHOEVER ADDS ONE (a
+        // GetProcAddress builtin, an address-of for @dynamic extern under
+        // --emit=pe) OWNS THIS GATE: either give call_ptr a Win64 lowering on
+        // PE, or refuse the combination at that construct, where the
+        // provenance is still known. Do not let it arrive here silently.
+        // The legacy backend (--legacy, src/codegen.mlr) does implement the
+        // full Win64 call_ptr ABI and is the working path for that case today.
         uint64 ci_argc = imm
         uint64 ci_stack = ir_x86_emit_call_stack_args(ci_argc)
         if ci_stack == 0 {

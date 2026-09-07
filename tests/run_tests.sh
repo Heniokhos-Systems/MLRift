@@ -1534,6 +1534,161 @@ fn main() {
     exit(r)
 }' 42
 
+# 24 integer arguments: 18 of them overflow on SysV, so `sub rsp, 144` cannot
+# use the imm8 form. This is the only gate on the imm32 widening in the
+# outgoing-args block -- 17 arguments still fit in imm8. Pre-fix: 7 on x86
+# (both backends) and on the arm64 IR path.
+run_test "callptr_24_int_args_imm32_stack" 'fn chk24(uint64 p0, uint64 p1, uint64 p2, uint64 p3, uint64 p4, uint64 p5, uint64 p6, uint64 p7, uint64 p8, uint64 p9, uint64 p10, uint64 p11, uint64 p12, uint64 p13, uint64 p14, uint64 p15, uint64 p16, uint64 p17, uint64 p18, uint64 p19, uint64 p20, uint64 p21, uint64 p22, uint64 p23) -> uint64 {
+    if p0 != 3 { return 1 }
+    if p1 != 6 { return 2 }
+    if p2 != 9 { return 3 }
+    if p3 != 12 { return 4 }
+    if p4 != 15 { return 5 }
+    if p5 != 18 { return 6 }
+    if p6 != 21 { return 7 }
+    if p7 != 24 { return 8 }
+    if p8 != 27 { return 9 }
+    if p9 != 30 { return 10 }
+    if p10 != 33 { return 11 }
+    if p11 != 36 { return 12 }
+    if p12 != 39 { return 13 }
+    if p13 != 42 { return 14 }
+    if p14 != 45 { return 15 }
+    if p15 != 48 { return 16 }
+    if p16 != 51 { return 17 }
+    if p17 != 54 { return 18 }
+    if p18 != 57 { return 19 }
+    if p19 != 60 { return 20 }
+    if p20 != 63 { return 21 }
+    if p21 != 66 { return 22 }
+    if p22 != 69 { return 23 }
+    if p23 != 72 { return 24 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk24")
+    uint64 r = call_ptr(fp, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 72)
+    exit(r)
+}' 42
+
+run_test_legacy "callptr_24_int_args_imm32_stack_legacy" 'fn chk24(uint64 p0, uint64 p1, uint64 p2, uint64 p3, uint64 p4, uint64 p5, uint64 p6, uint64 p7, uint64 p8, uint64 p9, uint64 p10, uint64 p11, uint64 p12, uint64 p13, uint64 p14, uint64 p15, uint64 p16, uint64 p17, uint64 p18, uint64 p19, uint64 p20, uint64 p21, uint64 p22, uint64 p23) -> uint64 {
+    if p0 != 3 { return 1 }
+    if p1 != 6 { return 2 }
+    if p2 != 9 { return 3 }
+    if p3 != 12 { return 4 }
+    if p4 != 15 { return 5 }
+    if p5 != 18 { return 6 }
+    if p6 != 21 { return 7 }
+    if p7 != 24 { return 8 }
+    if p8 != 27 { return 9 }
+    if p9 != 30 { return 10 }
+    if p10 != 33 { return 11 }
+    if p11 != 36 { return 12 }
+    if p12 != 39 { return 13 }
+    if p13 != 42 { return 14 }
+    if p14 != 45 { return 15 }
+    if p15 != 48 { return 16 }
+    if p16 != 51 { return 17 }
+    if p17 != 54 { return 18 }
+    if p18 != 57 { return 19 }
+    if p19 != 60 { return 20 }
+    if p20 != 63 { return 21 }
+    if p21 != 66 { return 22 }
+    if p22 != 69 { return 23 }
+    if p23 != 72 { return 24 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk24")
+    uint64 r = call_ptr(fp, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 72)
+    exit(r)
+}' 42
+
+# ARGUMENT SIDE EFFECTS. The original ir.mlr defect was not "the callee reads a
+# wrong value" but "the argument is never lowered at all", so its side effects
+# vanish. Nothing else in this file gates that: every other callee only checks
+# the values it received. Here each argument is a call that accumulates into a
+# static, and the FIRST check is the accumulator, so a vanished argument reports
+# exit 2 rather than hiding behind a wrong sum. Pre-fix: exit 1 on x86 (both
+# backends) and the arm64 IR path -- bump(7..10) were never called.
+run_test "callptr_arg_side_effects" 'static uint64 ctr = 0
+fn bump(uint64 v) -> uint64 { ctr = ctr + v; return v }
+fn sink(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j) -> uint64 {
+    return a + b + c + d + e + f + g + h + i + j
+}
+fn main() {
+    uint64 fp = fn_addr("sink")
+    uint64 s = call_ptr(fp, bump(1), bump(2), bump(3), bump(4), bump(5), bump(6), bump(7), bump(8), bump(9), bump(10))
+    if ctr != 55 { exit(2) }
+    if s != 55 { exit(1) }
+    exit(42)
+}' 42
+
+run_test_legacy "callptr_arg_side_effects_legacy" 'static uint64 ctr = 0
+fn bump(uint64 v) -> uint64 { ctr = ctr + v; return v }
+fn sink(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j) -> uint64 {
+    return a + b + c + d + e + f + g + h + i + j
+}
+fn main() {
+    uint64 fp = fn_addr("sink")
+    uint64 s = call_ptr(fp, bump(1), bump(2), bump(3), bump(4), bump(5), bump(6), bump(7), bump(8), bump(9), bump(10))
+    if ctr != 55 { exit(2) }
+    if s != 55 { exit(1) }
+    exit(42)
+}' 42
+
+# f32 arguments interleaved with integers. f32 takes the movss/ldr-s path
+# rather than movsd/ldr-d, and it is a separate arm of every float branch in
+# all three call_ptr emitters. Pre-fix: 7 on the x86 IR path, 2 on arm64
+# legacy (f32 args were pushed through x-registers).
+run_test "callptr_f32_mixed_args" 'fn chkf32(f32 a, uint64 b, f32 c, uint64 d, f32 e, uint64 f, f32 g, uint64 h, f32 i, uint64 j) -> uint64 {
+    if a != 1.5 { return 1 }
+    if b != 2 { return 2 }
+    if c != 3.5 { return 3 }
+    if d != 4 { return 4 }
+    if e != 5.5 { return 5 }
+    if f != 6 { return 6 }
+    if g != 7.5 { return 7 }
+    if h != 8 { return 8 }
+    if i != 9.5 { return 9 }
+    if j != 10 { return 10 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkf32")
+    f32 a = 1.5
+    f32 c = 3.5
+    f32 e = 5.5
+    f32 g = 7.5
+    f32 i = 9.5
+    uint64 r = call_ptr(fp, a, 2, c, 4, e, 6, g, 8, i, 10)
+    exit(r)
+}' 42
+
+run_test_legacy "callptr_f32_mixed_args_legacy" 'fn chkf32(f32 a, uint64 b, f32 c, uint64 d, f32 e, uint64 f, f32 g, uint64 h, f32 i, uint64 j) -> uint64 {
+    if a != 1.5 { return 1 }
+    if b != 2 { return 2 }
+    if c != 3.5 { return 3 }
+    if d != 4 { return 4 }
+    if e != 5.5 { return 5 }
+    if f != 6 { return 6 }
+    if g != 7.5 { return 7 }
+    if h != 8 { return 8 }
+    if i != 9.5 { return 9 }
+    if j != 10 { return 10 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkf32")
+    f32 a = 1.5
+    f32 c = 3.5
+    f32 e = 5.5
+    f32 g = 7.5
+    f32 i = 9.5
+    uint64 r = call_ptr(fp, a, 2, c, 4, e, 6, g, 8, i, 10)
+    exit(r)
+}' 42
+
 
 # --- uint16 pointer operations ---
 run_test "uint16_store_load" 'fn main() {
@@ -2572,6 +2727,146 @@ fn main() {
 fn main() {
     uint64 fp = fn_addr("chk4")
     uint64 r = call_ptr(fp, 7, 8, 9.25, 10)
+    exit(r)
+}' 42
+
+    run_test_a64 "a64_callptr_24_int_args" 'fn chk24(uint64 p0, uint64 p1, uint64 p2, uint64 p3, uint64 p4, uint64 p5, uint64 p6, uint64 p7, uint64 p8, uint64 p9, uint64 p10, uint64 p11, uint64 p12, uint64 p13, uint64 p14, uint64 p15, uint64 p16, uint64 p17, uint64 p18, uint64 p19, uint64 p20, uint64 p21, uint64 p22, uint64 p23) -> uint64 {
+    if p0 != 3 { return 1 }
+    if p1 != 6 { return 2 }
+    if p2 != 9 { return 3 }
+    if p3 != 12 { return 4 }
+    if p4 != 15 { return 5 }
+    if p5 != 18 { return 6 }
+    if p6 != 21 { return 7 }
+    if p7 != 24 { return 8 }
+    if p8 != 27 { return 9 }
+    if p9 != 30 { return 10 }
+    if p10 != 33 { return 11 }
+    if p11 != 36 { return 12 }
+    if p12 != 39 { return 13 }
+    if p13 != 42 { return 14 }
+    if p14 != 45 { return 15 }
+    if p15 != 48 { return 16 }
+    if p16 != 51 { return 17 }
+    if p17 != 54 { return 18 }
+    if p18 != 57 { return 19 }
+    if p19 != 60 { return 20 }
+    if p20 != 63 { return 21 }
+    if p21 != 66 { return 22 }
+    if p22 != 69 { return 23 }
+    if p23 != 72 { return 24 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk24")
+    uint64 r = call_ptr(fp, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 72)
+    exit(r)
+}' 42
+
+    run_test_a64_legacy "a64_callptr_24_int_args_legacy" 'fn chk24(uint64 p0, uint64 p1, uint64 p2, uint64 p3, uint64 p4, uint64 p5, uint64 p6, uint64 p7, uint64 p8, uint64 p9, uint64 p10, uint64 p11, uint64 p12, uint64 p13, uint64 p14, uint64 p15, uint64 p16, uint64 p17, uint64 p18, uint64 p19, uint64 p20, uint64 p21, uint64 p22, uint64 p23) -> uint64 {
+    if p0 != 3 { return 1 }
+    if p1 != 6 { return 2 }
+    if p2 != 9 { return 3 }
+    if p3 != 12 { return 4 }
+    if p4 != 15 { return 5 }
+    if p5 != 18 { return 6 }
+    if p6 != 21 { return 7 }
+    if p7 != 24 { return 8 }
+    if p8 != 27 { return 9 }
+    if p9 != 30 { return 10 }
+    if p10 != 33 { return 11 }
+    if p11 != 36 { return 12 }
+    if p12 != 39 { return 13 }
+    if p13 != 42 { return 14 }
+    if p14 != 45 { return 15 }
+    if p15 != 48 { return 16 }
+    if p16 != 51 { return 17 }
+    if p17 != 54 { return 18 }
+    if p18 != 57 { return 19 }
+    if p19 != 60 { return 20 }
+    if p20 != 63 { return 21 }
+    if p21 != 66 { return 22 }
+    if p22 != 69 { return 23 }
+    if p23 != 72 { return 24 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chk24")
+    uint64 r = call_ptr(fp, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57, 60, 63, 66, 69, 72)
+    exit(r)
+}' 42
+
+    run_test_a64 "a64_callptr_arg_side_effects" 'static uint64 ctr = 0
+fn bump(uint64 v) -> uint64 { ctr = ctr + v; return v }
+fn sink(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j) -> uint64 {
+    return a + b + c + d + e + f + g + h + i + j
+}
+fn main() {
+    uint64 fp = fn_addr("sink")
+    uint64 s = call_ptr(fp, bump(1), bump(2), bump(3), bump(4), bump(5), bump(6), bump(7), bump(8), bump(9), bump(10))
+    if ctr != 55 { exit(2) }
+    if s != 55 { exit(1) }
+    exit(42)
+}' 42
+
+    run_test_a64_legacy "a64_callptr_arg_side_effects_legacy" 'static uint64 ctr = 0
+fn bump(uint64 v) -> uint64 { ctr = ctr + v; return v }
+fn sink(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j) -> uint64 {
+    return a + b + c + d + e + f + g + h + i + j
+}
+fn main() {
+    uint64 fp = fn_addr("sink")
+    uint64 s = call_ptr(fp, bump(1), bump(2), bump(3), bump(4), bump(5), bump(6), bump(7), bump(8), bump(9), bump(10))
+    if ctr != 55 { exit(2) }
+    if s != 55 { exit(1) }
+    exit(42)
+}' 42
+
+    run_test_a64 "a64_callptr_f32_mixed_args" 'fn chkf32(f32 a, uint64 b, f32 c, uint64 d, f32 e, uint64 f, f32 g, uint64 h, f32 i, uint64 j) -> uint64 {
+    if a != 1.5 { return 1 }
+    if b != 2 { return 2 }
+    if c != 3.5 { return 3 }
+    if d != 4 { return 4 }
+    if e != 5.5 { return 5 }
+    if f != 6 { return 6 }
+    if g != 7.5 { return 7 }
+    if h != 8 { return 8 }
+    if i != 9.5 { return 9 }
+    if j != 10 { return 10 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkf32")
+    f32 a = 1.5
+    f32 c = 3.5
+    f32 e = 5.5
+    f32 g = 7.5
+    f32 i = 9.5
+    uint64 r = call_ptr(fp, a, 2, c, 4, e, 6, g, 8, i, 10)
+    exit(r)
+}' 42
+
+    run_test_a64_legacy "a64_callptr_f32_mixed_args_legacy" 'fn chkf32(f32 a, uint64 b, f32 c, uint64 d, f32 e, uint64 f, f32 g, uint64 h, f32 i, uint64 j) -> uint64 {
+    if a != 1.5 { return 1 }
+    if b != 2 { return 2 }
+    if c != 3.5 { return 3 }
+    if d != 4 { return 4 }
+    if e != 5.5 { return 5 }
+    if f != 6 { return 6 }
+    if g != 7.5 { return 7 }
+    if h != 8 { return 8 }
+    if i != 9.5 { return 9 }
+    if j != 10 { return 10 }
+    return 42
+}
+fn main() {
+    uint64 fp = fn_addr("chkf32")
+    f32 a = 1.5
+    f32 c = 3.5
+    f32 e = 5.5
+    f32 g = 7.5
+    f32 i = 9.5
+    uint64 r = call_ptr(fp, a, 2, c, 4, e, 6, g, 8, i, 10)
     exit(r)
 }' 42
 
@@ -7744,6 +8039,33 @@ for MA33_MODE in "ir" "legacy"; do
     fi
 done
 rm -f "$MA33_SRC"
+# The same cap on call_ptr, on both backends and both architectures. The
+# legacy aarch64 arm had NO guard at all: a 65-argument call_ptr compiled and
+# ran there while the identical direct call, and the identical call_ptr on
+# x86, were refused. A cap that one backend quietly opts out of is not a cap.
+CP65_SRC="/tmp/mlr_callptr65_$$.mlr"
+{
+  printf 'fn cp65('
+  i=1; while [ $i -le 65 ]; do [ $i -gt 1 ] && printf ', '; printf 'uint64 a%d' $i; i=$((i+1)); done
+  printf ') -> uint64 { return a1 }\n'
+  printf 'fn main() {\n    uint64 fp = fn_addr("cp65")\n    exit(call_ptr(fp'
+  i=1; while [ $i -le 65 ]; do printf ', %d' $i; i=$((i+1)); done
+  printf ') & 255)\n}\n'
+} > "$CP65_SRC"
+for CP65_ARCH in "x86_64" "arm64"; do
+    for CP65_MODE in "ir" "legacy"; do
+        if [ "$CP65_MODE" = "legacy" ]; then CP65_FLAG="--legacy"; else CP65_FLAG=""; fi
+        TOTAL=$((TOTAL + 1))
+        CP65_ERR=$($MLRC --arch=$CP65_ARCH $CP65_FLAG "$CP65_SRC" -o "$MA_BIN" 2>&1); CP65_ST=$?
+        if [ "$CP65_ST" != "0" ] && echo "$CP65_ERR" | grep -q "call_ptr arguments (max 64)"; then
+            PASS=$((PASS + 1)); echo "  callptr_65_rejected_${CP65_ARCH}_$CP65_MODE: PASS (clean diagnostic, exit $CP65_ST)"
+        else
+            echo "FAIL: callptr_65_rejected_${CP65_ARCH}_$CP65_MODE (expected a refusal naming max 64, got exit $CP65_ST: '$CP65_ERR')"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f "$CP65_SRC"
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer rows above.
 #
