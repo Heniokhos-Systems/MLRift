@@ -643,22 +643,41 @@ between the compiler's two conventions (the struct table stores type *kinds*
 **Chosen landing: fix.** The earlier report called this "the genuine type-flow
 feature" and recommended a refusal if it stayed large. That assessment rested on
 a wrong measurement: I assumed call arguments and returns would need new
-plumbing. They do not — **the type checker already refuses a float-kind mismatch
-there in every backend**:
+plumbing. For **scalar** float locals they do not — the type checker rejects a
+float-kind mismatch there:
 
 ```
-error: argument float kind does not match parameter type
-error: return value float kind does not match declared type
+error: argument float kind does not match parameter type      (analysis.mlr:2379-2383)
+error: return value float kind does not match declared type   (analysis.mlr:2693-2697)
 ```
 
-With those two positions already guarded, everything left was (a) a store into a
-slot whose declared kind is known at the site, and (b) the two operand-pair
-sites — and the conversion helpers already existed from round 2. A refusal was
-also the wrong shape here: it would have made `--legacy` reject programs the
-default backend compiles, which is a *new* divergence in what compiles, worse
-than the value bug it would close. (The `println(float)` refusal is different:
-there the default backend's behaviour cannot be reproduced at all without a
-second hand-emitted `IR_FMT_F64`.)
+> **CORRECTION (round 4).** The sentence this section originally carried —
+> "the type checker already refuses a float-kind mismatch there in every
+> backend" — is **FALSE as a general claim**, and it was load-bearing for the
+> scoping argument. It holds only for scalar operands. `analysis.mlr:2323` types
+> **every Index expression as uint64** (`if wkind == 37 { return 83 }`), so
+> `tc_is_float_kind(actual)` is false for `a[0]` and neither check above ever
+> fires. `call_ptr` is unchecked by design. See defect **#16** in the register:
+> it is a **DEFAULT-backend silent wrong value** that this section's reasoning
+> caused me to overlook. So "everything left was stores plus two operand sites"
+> was wrong — one more position was left, in all four backends.
+
+With the scalar positions guarded, what this round then fixed was (a) a store
+into a slot whose declared kind is known at the site, and (b) the two
+operand-pair sites — the conversion helpers already existed from round 2.
+
+**Why fix rather than refuse, correctly stated.** The original wording said a
+refusal would be "the wrong shape" because it makes `--legacy` reject programs
+the default backend compiles. That argument is wrong, or rather it proves too
+much: it applies *equally* to the `println(float)` refusal I kept, which creates
+exactly the same class of divergence. The real distinction is **implementation
+cost**. Narrowing and unification are a handful of calls to conversion helpers
+that already existed. A float formatter is a second hand-emitted `IR_FMT_F64` —
+today an IR op only (`ir.mlr:243/2790/2796/3950`), refused outright by the
+legacy backends (`codegen.mlr:6528`, `codegen_aarch64.mlr:2754`) — reimplemented
+in x86-64 and again in AArch64 machine code and kept bit-compatible down to
+rounding and the `1e18` case. Cost, not shape, is what separates the two
+decisions.
 
 **Stores.** Every legacy store position now converts to the destination's
 declared kind: local declaration, local assignment, static assignment, plain
@@ -741,9 +760,10 @@ was the round where a moved hash was most likely; it did not move.
 
 # CLOSING REGISTER — every float type-flow defect this branch found
 
-Read this instead of re-deriving the branch. Fifteen defects, in four groups.
-Every one is a *silent wrong value*; the ones marked **DEFAULT** were wrong in
-the shipped IR backend too, so no differential harness could have found them.
+Read this instead of re-deriving the branch. **Eighteen** defects: fifteen
+fixed here, three found and queued. Every one is a *silent wrong value*; the
+ones marked **DEFAULT** were wrong in the shipped IR backend too, so no
+differential harness could have found them.
 
 ### Fixed — the two originally assigned
 
@@ -773,12 +793,30 @@ the shipped IR backend too, so no differential harness could have found them.
 
 | # | defect | backends | commit |
 | --- | --- | --- | --- |
-| 10 | Struct **literal** fields never coerced: `S32 { v: 1.5 }` stored 0 | **DEFAULT** + legacy, all four | `bece0c2` |
+| 10 | Struct **literal** fields never coerced: `S32 { v: 1.5 }` stored 0 | **DEFAULT** + legacy, all four — *but see the arm64 caveat below* | `bece0c2` |
 | 11 | No narrowing on a legacy scalar declaration or assignment (`f32 a = 1.5` → 0) | legacy x86 + arm64 | `b41c99e` |
 | 12 | No narrowing on a legacy field write — plain, nested, and struct-array (the last had no float crossing at all) | legacy x86 + arm64 | `b41c99e` |
 | 13 | No narrowing on a legacy static assignment | legacy x86 + arm64 | `b41c99e` |
 | 14 | Mixed-kind float **arithmetic** taken at the LHS's width (`f32 a; a + 2.5` → 1.5) | legacy x86 + arm64 | `b41c99e` |
 | 15 | Mixed-kind float **comparison** taken at the LHS's width (`f32 a = 1.5f; a == 1.5` FALSE) | legacy x86 + arm64 | `b41c99e` |
+
+### Found and QUEUED — not fixed on this branch (3)
+
+| # | defect | backends | where |
+| --- | --- | --- | --- |
+| 16 | An Index expression is typed uint64, so a float argument or return read from an array element is neither checked nor coerced: `take(a[0])` passes the f32 bits as an f64 denormal | **DEFAULT** + legacy, all four | `analysis.mlr:2323`, checks at `:2379-2383` / `:2693-2697`; or coerce at `IR_ARG` in `ir.mlr` |
+| 17 | An integer initialiser or assignment for a float local stores a stale float register under legacy: `f64 l = 3` → IR `3`, legacy `0` | legacy x86 + arm64 | `codegen.mlr:10036-10046`, `codegen_aarch64.mlr:~5176-5186` |
+| 18 | Float-vs-integer comparison copies the LHS into `xmm1`, so `f64 x = 1.5; x == 1` is TRUE under legacy | legacy x86 + arm64 | `codegen.mlr:5643/5693/5746`, arm64 `~2088-2100` |
+
+All three are pre-existing (each reproduces on `9a005a2`) and all three are
+detailed with reproducers and fix shapes under **Still open** below. #16 is the
+one that matters most: it is a default-backend wrong value, and the reasoning in
+§S2 that made me overlook it is corrected there.
+
+Separately, and not float-specific: **arm64 legacy packs struct literals**
+(misaligned fields are stored at a truncated scaled offset), which is why the
+struct-literal rows pass on that backend only because their float fields are
+aligned. Detailed below. Also queued.
 
 ### Refused rather than implemented (1)
 
@@ -796,9 +834,42 @@ opt-out, and nothing shipped is built with it. Checked from both directions by
 `legacy_refuses_float_print`, which also guards that integer and string printing
 are byte-for-byte unchanged.
 
+### An arm64-legacy caveat on #10, #7 and every struct-literal row
+
+**arm64 legacy packs struct literals**, and it is not float-specific.
+`codegen_aarch64.mlr:1072-1078` hands a **byte** offset to
+`emit_a64_str` / `emit_a64_str32` / `emit_a64_strh`, which encode
+`offset/8`, `offset/4`, `offset/2` into a scaled imm12 (`:146-152`, `:209`,
+`:195`) — integer division that **silently truncates** a misaligned offset:
+
+```
+struct T2 { u8 a; u64 y }   T2 { 1, 2 }
+    x86 ir / x86 legacy / arm64 ir : a=1  y=2
+    arm64 legacy                   : a=2  y=0
+
+struct T { u8 a; f32 v; u64 y }   T { 1, 1.5, 2 }
+    arm64 legacy : a=0  bits32(v)=4177920  y=0
+                        (= 1069547520 >> 8, the f32 shifted one byte)
+```
+
+Field *assignment* is unaffected — those stores are register-addressed
+(`w.a = 1; w.y = 2` is correct in all four). And a struct whose float field is
+naturally aligned is correct: `struct Al { f32 v; u64 y }; Al { 1.5, 2 }` reads
+back right on arm64 legacy.
+
+**That last sentence is the caveat.** Register rows 36-39 and 62-64, and the
+corpus rows for #10, put their float field at an aligned offset — so they pass
+on arm64 legacy *because of the alignment*, not because that backend stores
+struct literals correctly. #10 is genuinely fixed in all four backends for the
+coercion it is about; a struct literal with a **misaligned** field is still
+wrong on arm64 legacy for an unrelated reason. Pre-existing, not float-specific,
+not a regression from this branch. Code is QUEUED, not fixed here.
+
 ### Still open — recorded, with locations
 
-None of these is a regression from this branch; all were found by it.
+None of these is a regression from this branch; all were found by it. Numbers
+16-18 are *defects* and belong to the register above as much as to this list;
+they are here because their code is queued rather than landed.
 
 1. **`println(-iv)` diverges.** IR prints `18446744073709551609`, legacy `-7`.
    `ir.mlr` never calls `ir_vreg_signed_set` on the `IR_NEG` dest; `codegen.mlr`
@@ -810,18 +881,71 @@ None of these is a regression from this branch; all were found by it.
    result is an integer. A refusal, not a wrong value.
 3. **The checker types a mixed float binop as the LHS's kind**, so
    `bits64(f32expr + f64expr)` is refused even though all four backends now
-   produce an f64. The gates bind through an `f64` local, which is what real code
-   writes. A refusal, not a wrong value — but the checker and the backends now
-   disagree about the type of a mixed binop, and the checker is the narrower of
-   the two. *Location: `analysis.mlr` binop type rule.*
-4. **Runtime `fd = 3` / `fa[0] = 3` / `f64 l = 3`** store the raw bits `3`, a
-   denormal, in all four backends. Not a divergence, and consistent across
-   backends, but the parser refuses `static f64 x = 5` while the same thing at
-   runtime is silently accepted — an inconsistency in one language, not a
-   miscompile.
+   produce an f64. The gates bind through an `f64` local, which is what real
+   code writes. A refusal, not a wrong value — but the checker and the backends
+   now disagree about the type of a mixed binop, and the checker is the narrower
+   of the two. *Location: `analysis.mlr` binop type rule.*
+4. **#16 — an Index expression is typed uint64, so float args and returns from
+   an array element are never checked OR coerced. DEFAULT-backend silent wrong
+   value.** `analysis.mlr:2323` returns kind 83 for every Index node, so the
+   float-kind checks at `:2379-2383` (argument) and `:2693-2697` (return) cannot
+   fire, and nothing coerces afterwards:
 
-Items 1-3 were put on the queue by review and are listed here so they are not
-lost; item 4 is a language-design inconsistency rather than a codegen defect.
+   ```
+   fn take(f64 v) …    f32[2] a    a[0] = 1.5f    take(a[0])
+       all four backends : callee sees 1069547520   want 4609434218613702656
+   fn getf() -> f64 { f32[2] a; …; return a[0] }   same, all four
+   call_ptr(fp, a) with an f32 into an f64 parameter — unchecked by design
+   ```
+
+   `1069547520` is the f32 bit pattern read as an f64: a denormal ≈ 5.3e-315.
+   Both backends agree on it, so no differential harness can see it. Pre-existing
+   and not a regression. *Fix shape: either give `analysis.mlr` a type rule for
+   AST kind 37 — the exported `arr_elem_fkind_lookup` and `static_fkind_of` are
+   exactly the lookups it needs — or coerce at the argument site in `ir.mlr`,
+   where `IR_ARG` emits the vreg raw.* **Code QUEUED.**
+
+5. **#17 — an integer initialiser for a float local or a float assignment is a
+   DIVERGENCE, not merely a language wart.** This entry previously said the raw
+   bits are stored "consistently across backends". **That was wrong**:
+
+   ```
+   f64 l = 3   bits64(l)   IR: 3    legacy: 0   (both arches, and on base)
+   f64 m; m = 3            IR: 3    legacy: 0
+   fa[0] = 3  /  fs = 3    IR: 3    legacy: 3   (these two do agree)
+   ```
+
+   `codegen.mlr:10036-10046` and the arm64 twin at
+   `codegen_aarch64.mlr:~5176-5186` store `xmm0`/`d0` for a float-declared slot,
+   while an integer initialiser only ever wrote `rax`/`x0` — so the slot gets a
+   stale float register. **This is the same class as defect #1**, a value read
+   from the register the other class lives in. Both behaviours are questionable
+   (IR stores the integer's bits, a denormal, rather than converting; the parser
+   refuses `static f64 x = 5` while accepting the same thing at runtime) — but
+   the divergence is the defect, and it is real. Pre-existing. **Code QUEUED.**
+
+6. **#18 — legacy float-vs-integer comparison compares the LHS to itself.**
+
+   ```
+   f64 x = 1.5     if x == 1   IR: false   legacy: TRUE    (both arches, and on base)
+                   if x == 2   IR: false   legacy: TRUE
+                   if x > 1    IR: true    legacy: false
+   ```
+
+   When the LHS is a float and the RHS lands in `rax`/`x0` as an integer, the
+   compare arms still do `movsd xmm1, xmm0` (`codegen.mlr:5643/5693/5746`; arm64
+   twin `~2088-2100`), so `xmm1` gets a copy of the LHS and every `==` is a
+   comparison of the LHS with itself. `b41c99e` edited exactly these arms to
+   unify f32 against f64 and **left `rhs_fk == 0` unhandled** — the fix is
+   almost certainly one more branch in `emit_unify_float_pair`'s callers, either
+   converting the integer in `rax` to a float or refusing the mixed compare the
+   way the checker refuses a mixed call argument. Pre-existing (it reproduces on
+   `9a005a2`), but adjacent enough to `b41c99e` that it is called out rather than
+   buried. **Code QUEUED.**
+
+Items 1-3 are checker/backend disagreements that produce *refusals*, not wrong
+values. Items 4-6 (#16, #17, #18) are silent wrong values, #16 in the default
+backend; all three are queued for a follow-up branch rather than taken here.
 
 ### What guards all of this now
 
@@ -834,5 +958,132 @@ lost; item 4 is a language-design inconsistency rather than a codegen defect.
   `backend` mode and x86 vs arm64 in `crossarch` mode.
 * `tests/run_tests.sh` — `legacy_refuses_float_print`, checked from both
   directions.
+* `tests/perturb_float_static_bits.py` — the falsification sweep, now **in the
+  tree and wired into `make test`** as `float_static_bits_perturb`. It perturbs
+  every expected value in the bit-pattern gate across all four backends (256
+  perturbations, about a second) and fails if any row does not go red. It
+  previously lived only in a review session's scratch directory, which made its
+  result a claim rather than a check. Demonstrated blind spot it covers: with one
+  row made structurally unable to fail, both `float_static_bits_*` rows still
+  report PASS and only this row catches it.
 * The frozen four-config byte-identity baseline — a blast-radius check on the
   compiler's own code generation, and **not** evidence any of these fixes work.
+
+---
+
+# Review round 4 — correcting the register
+
+Review returned **spec compliance PASS, code quality GOOD, DO NOT MERGE as-is**,
+with the block being the closing register rather than the code. The register is
+the artefact a future session reads *instead of* re-deriving this branch, so a
+false premise in it is worse than a false premise in a commit message: it
+propagates. Two code items, five register corrections.
+
+| commit | what |
+| --- | --- |
+| `f4e4f85` | fix(legacy): `emit_rax_float_convert` left `rax_cache` claiming a stale value |
+| `b47218c` | test: commit the falsification sweep, and run it on every `make test` |
+| *(this)* | docs: the four register corrections |
+
+Gates: `make test` **773/773** (772 + the new `float_static_bits_perturb` row) ·
+`make bootstrap` PASS (fixed point, 1873629 bytes) · byte identity **4/4
+unchanged** · `tests/diff/run.sh` 12/0/1 backend, 15/0 crossarch.
+
+## R4.1 — every claim re-verified before being written down
+
+I did not take the review's four findings on trust; each was reproduced here, at
+a forced fixed point, before a word of the register changed. All four hold
+exactly as reported:
+
+| claim | verified |
+| --- | --- |
+| Index expressions bypass the arg/return float-kind check | `take(a[0])` and `return a[0]` yield `1069547520` in **all four** backends (want `4609434218613702656`); `analysis.mlr:2323` is `if wkind == 37 { return 83 }` |
+| `f64 l = 3` diverges | IR `3 3 3 3`, legacy `0 0 3 3` on **both** arches — the declaration and the assignment diverge, the array-element and static forms agree |
+| arm64 legacy packs struct literals | `T2 { 1, 2 }` → `a=2 y=0`; `T { 1, 1.5, 2 }` → `bits32(v) = 4177920` = `1069547520 >> 8`; aligned `Al { 1.5, 2 }` correct; field *assignment* correct in all four |
+| float-vs-integer compare | `f64 x = 1.5`: `x == 1` and `x == 2` both TRUE under legacy, FALSE under IR; `x > 1` FALSE under legacy, TRUE under IR — both arches |
+
+## R4.2 — the five corrections
+
+1. **§S2's premise was false and load-bearing.** "The type checker already
+   refuses a float-kind mismatch there in every backend" holds only for *scalar*
+   operands. It does not hold for array elements or `call_ptr`, and that gap is a
+   **default-backend silent wrong value** the register did not list. It is now
+   defect **#16**, marked DEFAULT, with both candidate fix shapes. The scoping
+   sentence it supported ("everything left was stores plus two operand sites") is
+   struck and replaced.
+2. **Open item 4 said "consistent across backends". It is a divergence** —
+   `f64 l = 3` gives IR `3`, legacy `0` — and it is the same stale-register class
+   as defect #1. Now **#17**, with the two emitter locations.
+3. **A caveat now sits on #10.** arm64 legacy truncates a misaligned struct
+   field's scaled imm12 offset, so the struct-literal rows pass on that backend
+   *because their float fields happen to be aligned*. #10 is genuinely fixed for
+   the coercion it is about; the packing defect is separate, pre-existing, not
+   float-specific, and queued.
+4. **A defect was missing entirely:** float-vs-integer comparison compares the
+   LHS to itself under legacy. Now **#18**. Worth being blunt about the
+   provenance — `b41c99e` edited exactly those compare arms to unify f32 against
+   f64 and left `rhs_fk == 0` unhandled. It reproduces on `9a005a2`, so it is not
+   a regression, but "I was in this function and did not notice" is the honest
+   description.
+5. **The fix-versus-refuse argument was wrong.** "A refusal would be the wrong
+   shape because it makes `--legacy` reject what the default backend compiles"
+   proves too much: it applies identically to the `println(float)` refusal I
+   kept. The real distinction is **implementation cost** — conversion helpers
+   that already existed, versus a second hand-emitted `IR_FMT_F64` in two
+   instruction sets kept bit-compatible down to rounding and the `1e18` case.
+   Reworded to say that.
+
+## R4.3 — the sweep is in the tree now
+
+The perturbation sweep existed only in a session scratch directory. Its result
+was true — the reviewer rewrote the tool independently and also got 256/0 — but
+a falsification tool nobody else can run is a claim, not a check, and it is
+self-defeating in a report whose whole purpose is "read this instead of
+re-deriving it".
+
+`tests/perturb_float_static_bits.py` is committed, and at ~1s it is a **suite
+row** rather than a manual tool: `float_static_bits_perturb` runs on every
+`make test`. Each perturbation asserts three things — non-zero exit, the FAIL
+marker, **and the perturbed row's own id in the output** — the third being what
+catches an edit that did not land, which is the exact failure mode of the `sed`
+sweep that silently matched nothing and reported PASS.
+
+Proven able to fail in three shapes, each in a git-free scratch copy:
+
+* an **unparsable** check row → exit 2, rather than silently skipping it;
+* a row made **structurally unable to fail** (an early `return` in `check()` for
+  one id) → reported INERT in all four configs, exit 1 — **while both
+  `float_static_bits_*` rows still report PASS.** That is the blind spot this
+  row exists to cover, demonstrated rather than asserted;
+* a **broken baseline** → exit 2 with "fix the gate before trusting this sweep",
+  rather than reporting success against an already-red gate.
+
+## R4.4 — the one code change, and the hashes
+
+`emit_rax_float_convert` rewrote `rax` without `rax_invalidate()`, leaving
+`rax_cache` claiming `rax == [rsp+slot]`. Harmless with today's callers — their
+scratch slots are never reused and `temp_slot_0` is always stored before it is
+loaded — but a cache that lies is a defect whether or not anything currently
+reads the lie. One call (`f4e4f85`).
+
+That touches `codegen.mlr`, so the four hashes were re-confirmed after it:
+
+```
+x86_64 ir        13c70804a997f908ca4016a7db327c6f   OK
+x86_64 --legacy  bd3d15f665a13f8a3b28de1c96ded224   OK
+arm64  ir        7507b0321fec3b5540641f64ccd3e30c   OK
+arm64  --legacy  15aa10aefa681b5eeb3cd062f38e9fbf   OK
+```
+
+Unchanged — **expected, and still not evidence any fix works**: the frozen source
+never reaches that helper. The byte-identity harness itself was re-proven able to
+fail this round (one unused local added to the frozen source moves all four rows
+and exits 1), because the scratch copy of it had not survived the session and a
+re-created gate is an unproven gate.
+
+**Process, confirmed from outside.** The reviewer needed `rm build/mlrc.mlr;
+make build` three times to reach md5 `6c259055…` before it could trust a
+measurement — independently reproducing the note from round 3. Every probe in
+this section was taken after `md5sum build/mlrc` stopped changing, with build
+output visible rather than sent to `/dev/null`, where a failed `mv` leaves the
+previous binary in place and silently invalidates the next measurement.
