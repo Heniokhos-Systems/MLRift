@@ -3748,6 +3748,15 @@ fn gen_expr(uint64 node) {
         uint32 operand_idx = ast_child(node)
         uint64 wop = operand_idx
         gen_expr(wop)
+        // A float operand is in xmm0 and rax holds junk. Every arm below used
+        // to run the integer instruction on that junk unconditionally, so the
+        // xmm0 the caller actually reads came back UNCHANGED: unary minus on
+        // an f64 was silently dropped -- on a literal (`f64 c = -2.5` stored
+        // +2.5), on a variable (`-b` a no-op), and in every sign-sensitive
+        // use (`b < 0.0` false, `b * 2.0` = +5.0). `b == -2.5` was true only
+        // because the right-hand literal lost its sign too, which is exactly
+        // why it hid.
+        uint64 un_fk = expr_is_float
         // Determine op from token kind
         uint32 op_tok = ast_data1(node)
         uint64 wot = op_tok
@@ -3756,15 +3765,42 @@ fn gen_expr(uint64 node) {
         unsafe { *(p as uint32) -> op_kind }
         uint64 wok = op_kind
         if wok == 27 {
-            // ! logical NOT: test rax, rax; sete al; movzbl al, eax
+            // ! logical NOT. On a float this tests the RAW BITS, matching the
+            // IR backend, which lowers `!x` to IR_CMP_EQ against an integer
+            // zero whatever the operand's class -- so `!0.0` is 1 and
+            // `!2.5` is 0 in both. The result is an integer either way.
+            if un_fk != 0 { emit_float_bits_to_rax(un_fk); expr_is_float = 0 }
+            // test rax, rax; sete al; movzbl al, eax
             emit_byte(0x48); emit_byte(0x85); emit_byte(0xC0)
             emit_byte(0x0F); emit_byte(0x94); emit_byte(0xC0)
             emit_byte(0x0F); emit_byte(0xB6); emit_byte(0xC0)
         } else if wok == 31 {
+            if un_fk != 0 {
+                // - on a float: 0.0 - x, the SAME lowering ir.mlr uses
+                // (IR_FSUB against a float zero). A sign-bit flip would be
+                // cheaper but would disagree with the IR backend on -0.0
+                // (0.0 - 0.0 is +0.0, a flip gives -0.0) and on NaN, and
+                // backend agreement is the property under test.
+                if un_fk == 2 {
+                    emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x10); emit_byte(0xC8)  // movss xmm1, xmm0
+                    emit_byte(0x0F); emit_byte(0x57); emit_byte(0xC0)                   // xorps xmm0, xmm0
+                    emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x5C); emit_byte(0xC1)  // subss xmm0, xmm1
+                } else {
+                    emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x10); emit_byte(0xC8)  // movsd xmm1, xmm0
+                    emit_byte(0x66); emit_byte(0x0F); emit_byte(0x57); emit_byte(0xC0)  // xorpd xmm0, xmm0
+                    emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5C); emit_byte(0xC1)  // subsd xmm0, xmm1
+                }
+                expr_is_float = un_fk
+                return
+            }
             // - negate: neg rax
             emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)
         } else if wok == 26 {
-            // ~ bitwise NOT: not rax
+            // ~ bitwise NOT. On a float this complements the RAW BITS, which
+            // is what the IR backend's IR_NOT does to the float vreg's
+            // payload, and the result is an integer.
+            if un_fk != 0 { emit_float_bits_to_rax(un_fk); expr_is_float = 0 }
+            // not rax
             emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD0)
         }
         return

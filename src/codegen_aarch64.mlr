@@ -900,6 +900,12 @@ fn gen_expr_a64(uint64 node) {
         uint32 operand_idx = ast_child(node)
         uint64 wop = operand_idx
         gen_expr_a64(wop)
+        // Same defect the x86 legacy backend had, byte for byte: a float
+        // operand lives in d0/s0 and x0 holds junk, so `neg x0` negated
+        // something nothing reads and unary minus on an f64 was silently
+        // dropped. See the comment in gen_expr (codegen.mlr) for the full
+        // symptom list.
+        uint64 un_fk_a = expr_is_float_a64
         uint32 op_tok = ast_data1(node)
         uint64 wot = op_tok
         uint64 p = cg_tokens + wot * 16
@@ -907,14 +913,32 @@ fn gen_expr_a64(uint64 node) {
         unsafe { *(p as uint32) -> op_kind }
         uint64 wok = op_kind
         if wok == 27 {
-            // ! logical NOT: cmp x0, #0; cset x0, eq
+            // ! on a float tests the RAW BITS, matching the IR backend.
+            if un_fk_a != 0 { emit_a64_float_bits_to_x0(un_fk_a); expr_is_float_a64 = 0 }
+            // cmp x0, #0; cset x0, eq
             emit_a64_cmp(0, 31)
             emit_a64_cset(0, 0)
         } else if wok == 31 {
+            if un_fk_a != 0 {
+                // - on a float: 0.0 - x, the same lowering ir.mlr uses.
+                if un_fk_a == 2 {
+                    emit_a64(0x1E204001)   // fmov s1, s0
+                    emit_a64(0x1E2703E0)   // fmov s0, wzr
+                    emit_a64(0x1E213800)   // fsub s0, s0, s1
+                } else {
+                    emit_a64(0x1E604001)   // fmov d1, d0
+                    emit_a64(0x9E6703E0)   // fmov d0, xzr
+                    emit_a64(0x1E613800)   // fsub d0, d0, d1
+                }
+                expr_is_float_a64 = un_fk_a
+                return
+            }
             // - negate: neg x0, x0
             emit_a64_neg(0, 0)
         } else if wok == 26 {
-            // ~ bitwise NOT: mvn x0, x0
+            // ~ on a float complements the RAW BITS, matching the IR backend.
+            if un_fk_a != 0 { emit_a64_float_bits_to_x0(un_fk_a); expr_is_float_a64 = 0 }
+            // mvn x0, x0
             emit_a64_mvn(0, 0)
         }
         return
