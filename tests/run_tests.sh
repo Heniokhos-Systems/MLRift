@@ -9888,6 +9888,137 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: static_init_refusals$SIU_WHY"
 fi
 rm -rf "$SIU_DIR"
+# --- legacy float statics + unary minus, ABSOLUTE values -------------------
+#
+# tests/diff/corpus/static_init.mlr covers the same ground DIFFERENTIALLY, and
+# a differential row passes whenever the two backends agree -- including when
+# they agree on the same wrong answer, which is how the float-static defect
+# survived being "covered". This row pins the IEEE-754 bit patterns
+# themselves, so a wrong value fails even if every backend produces it.
+#
+# Two defects, both silent wrong values with backend divergence, both fixed:
+#   * a float static was loaded with the INTEGER instruction while consumers
+#     read the float register, so `static f64 fd = 5.0` read back as 0 alone
+#     in a file and CORRECTLY when other float work had left the right value
+#     in that register -- and a store to one float static was what the next
+#     read of a different one returned.
+#   * unary minus on a float ran the integer `neg` on a register nothing
+#     reads, so the sign was dropped on literals, on variables and in every
+#     sign-sensitive comparison.
+# Run under BOTH backends: the defects were legacy-only, and the IR arm is
+# what makes the row a comparison rather than a self-fulfilling one.
+FSB_SRC="$DIR/float_static_bits.mlr"
+FSB_BIN="/tmp/mlr_fsbits_$$.bin"
+for FSB_MODE in "ir" "legacy"; do
+    if [ "$FSB_MODE" = "legacy" ]; then FSB_FLAG="--legacy"; else FSB_FLAG=""; fi
+    TOTAL=$((TOTAL + 1))
+    rm -f "$FSB_BIN"
+    if $MLRC --arch=$RUN_ARCH $FSB_FLAG "$FSB_SRC" -o "$FSB_BIN" >/dev/null 2>&1 && [ -s "$FSB_BIN" ]; then
+        chmod +x "$FSB_BIN"
+        FSB_OUT=$("$FSB_BIN" 2>&1); FSB_RC=$?
+        # Verdict AND exit code, and they have to agree: the program exits
+        # with the number of mismatches and prints the marker only at zero.
+        if [ $FSB_RC -eq 0 ] && echo "$FSB_OUT" | grep -q "FLOAT_STATIC_BITS OK"; then
+            PASS=$((PASS + 1)); echo "  float_static_bits_$FSB_MODE: PASS (64 bit patterns)"
+        else
+            FAIL=$((FAIL + 1))
+            echo "FAIL: float_static_bits_$FSB_MODE (rc=$FSB_RC)"
+            echo "$FSB_OUT" | head -8 | sed 's/^/    /'
+        fi
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: float_static_bits_$FSB_MODE (must compile)"
+    fi
+done
+rm -f "$FSB_BIN"
+# --- the float_static_bits gate must be able to FAIL ------------------------
+#
+# A gate you have not seen fail is not known to work. This row perturbs EVERY
+# expected value in float_static_bits.mlr, one at a time, in all four backend
+# configurations, and requires each perturbation to turn the gate red -- so a
+# row that has quietly stopped checking anything is a FAILURE here rather than
+# a silent pass over there.
+#
+# It runs in about a second, which is the only reason it is a suite row rather
+# than a manual tool. Wiring it in matters: the sweep previously existed only
+# in a review session's scratch directory, so its "zero inert" result was a
+# claim nobody could re-check. Requires python3 and, for the arm64 half,
+# qemu-aarch64-static; the script says so rather than quietly halving its
+# coverage, and SKIPs here if python3 is absent.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "  float_static_bits_perturb: SKIP (no python3)"
+else
+    PB_LOG=/tmp/mlr_perturb_$$.log
+    (cd "$RR" && python3 tests/perturb_float_static_bits.py "$MLRCBIN" > "$PB_LOG" 2>&1)
+    PB_RC=$?
+    PB_SUM=$(grep -E "^perturbations:" "$PB_LOG" | head -1)
+    if [ $PB_RC -eq 0 ] && grep -q "^INERT ROWS: 0$" "$PB_LOG"; then
+        PASS=$((PASS + 1)); echo "  float_static_bits_perturb: PASS ($PB_SUM, 0 inert)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: float_static_bits_perturb (rc=$PB_RC)"
+        grep -E "^(perturb:|INERT|  row |WARNING)" "$PB_LOG" | head -6 | sed 's/^/    /'
+    fi
+    rm -f "$PB_LOG"
+fi
+# --- --legacy refuses print/println of a float -----------------------------
+#
+# Neither legacy backend has a float formatter; the variadic print path has a
+# string arm and an integer arm, and the integer arm formatted whatever was in
+# rax/x0. So `println(1.5)`, `println(-10.5)` and `println(0.0 - 0.5)` all
+# printed 10 -- three different values, one wrong number, silently. Writing the
+# formatter means hand-emitting a second IR_FMT_F64 in two instruction sets;
+# refusing costs ten lines and cannot be mistaken for a number.
+#
+# This CANNOT be a corpus row: a program the legacy backend refuses is SKIPped
+# by tests/diff/run.sh, so the corpus would go quiet instead of failing. It has
+# to be checked here, from both directions -- refused under --legacy, and still
+# CORRECT under the default backend, or the refusal could be hiding a
+# regression in the arm that does work.
+PFR_DIR=$(mktemp -d)
+PFR_OK=1
+PFR_WHY=""
+pf_refuse() {
+    printf '%s\n' "$1" > "$PFR_DIR/r.mlr"
+    PFR_OUT=$( (cd "$RR" && $MLRC --arch=$RUN_ARCH --legacy "$PFR_DIR/r.mlr" -o "$PFR_DIR/r.bin" 2>&1 >/dev/null) )
+    PFR_RC=$?
+    if [ $PFR_RC -eq 0 ] || ! echo "$PFR_OUT" | grep -q "float is not supported by the --legacy backend"; then
+        PFR_OK=0; PFR_WHY="$PFR_WHY [legacy accepted: $2]"
+    fi
+    # The same program under the default backend must build AND print the float.
+    if ! (cd "$RR" && $MLRC --arch=$RUN_ARCH "$PFR_DIR/r.mlr" -o "$PFR_DIR/i.bin" >/dev/null 2>&1); then
+        PFR_OK=0; PFR_WHY="$PFR_WHY [ir refused: $2]"
+    else
+        chmod +x "$PFR_DIR/i.bin"
+        PFR_IROUT=$("$PFR_DIR/i.bin" 2>&1)
+        if ! echo "$PFR_IROUT" | grep -q "$3"; then
+            PFR_OK=0; PFR_WHY="$PFR_WHY [ir printed '$PFR_IROUT' want '$3': $2]"
+        fi
+    fi
+}
+pf_refuse 'fn main() { println(1.5) exit(0) }'                    'literal'   '1.500000'
+pf_refuse 'fn main() { f64 v = 0.0 - 10.5 println(v) exit(0) }'   'variable'  '\-10.500000'
+pf_refuse 'fn main() { f32 v = 1.5f print(v) exit(0) }'           'f32/print' '1.500000'
+pf_refuse 'fn main() { f64 v = 2.5 println("x=", v) exit(0) }'    'variadic'  'x= 2.500000'
+# The neighbouring forms must STILL build under --legacy, or the refusal is
+# too wide and has quietly broken integer and string printing.
+printf 'fn main() { u64 a = 7 i64 b = 0 - 3 println(a) println(b) println("s", a) print("t") exit(0) }\n' > "$PFR_DIR/ok.mlr"
+if (cd "$RR" && $MLRC --arch=$RUN_ARCH --legacy "$PFR_DIR/ok.mlr" -o "$PFR_DIR/ok.bin" >/dev/null 2>&1); then
+    chmod +x "$PFR_DIR/ok.bin"
+    PFR_OKOUT=$("$PFR_DIR/ok.bin" 2>&1 | tr '\n' '|')
+    if [ "$PFR_OKOUT" != "7|-3|s 7|t" ]; then
+        PFR_OK=0; PFR_WHY="$PFR_WHY [non-float print changed: '$PFR_OKOUT']"
+    fi
+else
+    PFR_OK=0; PFR_WHY="$PFR_WHY [refusal too wide: integer/string print rejected]"
+fi
+TOTAL=$((TOTAL + 1))
+if [ "$PFR_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  legacy_refuses_float_print: PASS (4 refused, ir prints, non-float print intact)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: legacy_refuses_float_print$PFR_WHY"
+fi
+rm -rf "$PFR_DIR"
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer `many_args_*` rows earlier in this file.
 #

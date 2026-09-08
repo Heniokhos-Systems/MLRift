@@ -1,0 +1,269 @@
+// ABSOLUTE-VALUE gate for the two legacy float defects. The differential
+// corpus (tests/diff/corpus/static_init.mlr) proves the two backends AGREE;
+// it cannot prove they agree on the RIGHT answer, and "both backends agree on
+// the same wrong value" is exactly the shape that hid the float-static defect
+// for as long as it hid. So this file pins the IEEE-754 bit patterns
+// themselves.
+//
+// Every `want` below was derived from the IEEE-754 encoding, NOT by running
+// either backend:
+//   5.0  = 0x4014000000000000    2.5  = 0x4004000000000000
+//   7.5  = 0x401E000000000000    10.0 = 0x4024000000000000
+//   7.25 = 0x401D000000000000    1.25 = 0x3FF4000000000000
+//   2.75 = 0x4006000000000000    4.0  = 0x4010000000000000
+//   -2.5 = 0xC004000000000000    -5.0 = 0xC014000000000000
+//   1.5f = 0x3FC00000           -1.5f = 0xBFC00000
+//
+// Run under BOTH backends. Exits with the number of mismatches, and prints
+// the OK marker only when there are none, so the verdict and the exit code
+// cannot disagree.
+static f64 fd = 5.0
+static f64 fe = 2.5
+static f32 fs = 1.5
+static f64 fstore = 0.0
+static f64[3] farr
+static f32[3] fsarr
+static f64 acc = 1.0
+// f32 static array with an UNSUFFIXED literal -- the store has to narrow.
+static f32[3] gsarr
+static f32 nstat = 0.0f
+static u64 bad = 0
+static u64 seven = 7
+
+struct StaleProbe { f64 x; u64 y }
+struct F32Field { f32 v; u64 y }
+struct NestOuter { F32Field a; u64 z }
+struct FloatLast { u64 y; f64 x }
+
+fn bits64(f64 v) -> u64 {
+    u64 p = alloc(8)
+    u64 b = 0
+    unsafe { *(p as f64) = v }
+    unsafe { *(p as uint64) -> b }
+    return b
+}
+
+fn bits32(f32 v) -> u64 {
+    u64 p = alloc(8)
+    u64 b = 0
+    unsafe { *(p as uint64) = 0 }
+    unsafe { *(p as f32) = v }
+    unsafe { *(p as uint32) -> b }
+    return b
+}
+
+fn check(u64 id, u64 got, u64 want) {
+    if got != want {
+        bad = bad + 1
+        print("  row ")
+        print(id)
+        print(" got ")
+        print(got)
+        print(" want ")
+        println(want)
+    }
+}
+
+fn main() {
+    // --- float statics -----------------------------------------------------
+    // Read before any other float work: nothing has left a plausible value in
+    // the float register, so a backend that never loads the slot reads 0.
+    check(1, bits64(fd), 4617315517961601024)
+    check(2, bits64(fe), 4612811918334230528)
+    check(3, bits32(fs), 1069547520)
+    // Read again, now that float work HAS happened. This shape used to look
+    // correct while the defect was wide open, so both shapes are pinned.
+    check(4, bits64(fd), 4617315517961601024)
+    check(5, bits64(fe), 4612811918334230528)
+
+    u64 eq1 = 0
+    if fd == 5.0 { eq1 = 1 }
+    check(6, eq1, 1)
+    u64 gt1 = 0
+    if fd > fe { gt1 = 1 }
+    check(7, gt1, 1)
+    check(8, bits64(fd + fe), 4620130267728707584)
+    check(9, bits64(fd * 2.0), 4621819117588971520)
+    f64 lifted = fe
+    check(10, bits64(lifted), 4612811918334230528)
+
+    // A store to one float static must land, and must not become what the
+    // next read of a DIFFERENT one returns.
+    fstore = 7.25
+    check(11, bits64(fstore), 4619848792751996928)
+    check(12, bits64(fd), 4617315517961601024)
+    check(13, bits64(fe), 4612811918334230528)
+
+    // Static float arrays.
+    farr[0] = 1.25
+    farr[1] = 2.75
+    check(14, bits64(farr[0]), 4608308318706860032)
+    check(15, bits64(farr[1]), 4613374868287651840)
+    f64 e0 = farr[0]
+    f64 e1 = farr[1]
+    check(16, bits64(e0 + e1), 4616189618054758400)
+
+    // f32 static array, and compound assignment to a float static.
+    fsarr[0] = 1.5f
+    fsarr[1] = -0.5f
+    check(32, bits32(fsarr[0]), 1069547520)
+    check(33, bits32(fsarr[1]), 3204448256)
+    acc += 1.5
+    check(34, bits64(acc), 4612811918334230528)
+    acc = -acc
+    check(35, bits64(acc), 13836183955189006336)
+
+    // A float expression must not leave the static read after it announced as
+    // a float. This shape read y as the bits of x on x86 legacy.
+    // x MUST be a float LOCAL and y an integer STATIC. The float field left
+    // the flag set; the static read that follows it never cleared the flag,
+    // so the struct-literal path moved the float register over the value it
+    // had just loaded and y came back as the BITS OF X.
+    f64 probe_x = 2.5
+    StaleProbe sp = StaleProbe { x: probe_x, y: seven }
+    check(17, sp.y, 7)
+
+    // --- unary minus on floats ---------------------------------------------
+    f64 nl = -2.5
+    check(18, bits64(nl), 13836183955189006336)
+    f64 pb = 2.5
+    check(19, bits64(-pb), 13836183955189006336)
+    u64 lt0 = 0
+    if nl < 0.0 { lt0 = 1 }
+    check(20, lt0, 1)
+    check(21, bits64(nl * 2.0), 13840687554816376832)
+    check(22, bits64(-fd), 13840687554816376832)
+    check(23, bits64(-(-2.5)), 4612811918334230528)
+    // `-x` lowers as 0.0 - x in every backend, so -0.0 comes out as +0.0.
+    f64 zf = 0.0
+    check(24, bits64(-zf), 0)
+    // f32, `f`-suffixed: an unsuffixed f32 literal is a separate, still-open
+    // legacy gap (no f64 -> f32 narrowing on a declaration).
+    f32 gf = -1.5f
+    check(25, bits32(gf), 3217031168)
+    f32 hf = 1.5f
+    check(26, bits32(-hf), 3217031168)
+    // The two mirrors at the same code site.
+    check(27, !fe, 0)
+    check(28, !zf, 1)
+    check(29, ~fe, 13833932155375321087)
+    check(30, ~hf, 18446744072640004095)
+    // Integer negation is unaffected.
+    i64 iv = 7
+    i64 nv = -iv
+    check(31, 0 - nv, 7)
+
+    // --- struct literals with float fields ------------------------------
+    // The aarch64 legacy backend stored x0 for EVERY field, so a float field
+    // got whatever x0 last held: p.x came back as 1, 10 or 100. Row 17 above
+    // only ever read sp.y, which is why this survived that row.
+    check(36, bits64(sp.x), 4612811918334230528)
+    F32Field ff = F32Field { v: 1.5f, y: 1 }
+    check(37, bits32(ff.v), 1069547520)
+    FloatLast fl = FloatLast { y: 2, x: 1.25 }
+    check(38, bits64(fl.x), 4608308318706860032)
+    check(39, fl.y, 2)
+
+    // --- LOCAL float arrays ----------------------------------------------
+    // Local arrays recorded their element SIZE and nothing about their class,
+    // so `la[i]` was integer-typed in every backend: `la[0] + la[1]` added two
+    // IEEE bit patterns and landed on a NaN, with all four backends agreeing.
+    f64[4] la
+    la[0] = 1.25
+    la[1] = 2.75
+    check(40, bits64(la[0]), 4608308318706860032)
+    check(41, bits64(la[1]), 4613374868287651840)
+    check(42, bits64(la[0] * 2.0), 4612811918334230528)
+    check(43, bits64(-la[0]), 13831680355561635840)
+    la[2] = la[0] + la[1]
+    check(44, bits64(la[2]), 4616189618054758400)
+    la[3] = 0.5
+    la[3] += 1.0
+    check(45, bits64(la[3]), 4609434218613702656)
+
+    // f32 element stores must NARROW. An unsuffixed literal is an f64, and
+    // writing 4 bytes of one stores the low half of its mantissa: zero. This
+    // was wrong in the IR backends too, not just the legacy ones.
+    f32[3] ls
+    ls[0] = 1.5
+    check(46, bits32(ls[0]), 1069547520)
+    ls[1] = 1.5f
+    check(47, bits32(ls[1]), 1069547520)
+    gsarr[0] = 1.5
+    check(48, bits32(gsarr[0]), 1069547520)
+    // ... and an f64 element store must WIDEN an f32 value.
+    f32 wid = 1.5f
+    la[0] = wid
+    check(49, bits64(la[0]), 4609434218613702656)
+
+    // --- f32 narrowing / widening in EVERY store position -----------------
+    // An unsuffixed literal is an f64; storing four bytes of one writes the
+    // low half of its mantissa, i.e. zero. Every literal below is UNSUFFIXED
+    // on purpose -- the suffixed form was never the broken case.
+    f32 nd = 1.5                       // declaration
+    check(50, bits32(nd), 1069547520)
+    f32 na = 0.0f
+    na = 1.5                           // assignment
+    check(51, bits32(na), 1069547520)
+    nstat = 1.5                        // static assignment
+    check(52, bits32(nstat), 1069547520)
+    F32Field nf = F32Field { v: 0.0f, y: 1 }
+    nf.v = 1.5                         // plain field write
+    check(53, bits32(nf.v), 1069547520)
+    NestOuter no
+    no.a.v = 1.5                       // nested field write
+    check(54, bits32(no.a.v), 1069547520)
+    F32Field[3] nfa
+    nfa[0].v = 1.5                     // struct-array field write (had NO
+    check(55, bits32(nfa[0].v), 1069547520)   // float crossing at all)
+    // ... and the widening direction: an f32 value into an f64 slot.
+    f32 wsrc = 2.5f
+    f64 wdst = wsrc
+    check(56, bits64(wdst), 4612811918334230528)
+
+    // --- mixed f32/f64 operands -------------------------------------------
+    // Both sides used to be taken at the LHS's width. `f32 a = 1.5f; a == 1.5`
+    // was FALSE, and a mixed add read one operand's bits at the wrong width.
+    // This is the pair that made callptr_f32_mixed_args_legacy pass BEFORE the
+    // fixes: the store wrote 0 and the compare read the literal wrong too, so
+    // the two cancelled.
+    f32 mx = 1.5f
+    f64 my = 2.5
+    // Bound through an f64 local: the CHECKER types a mixed binop as the
+    // LHS's kind, so `bits64(mx + my)` is refused outright (a refusal, not a
+    // silent wrong value -- recorded in docs/FLOAT_TYPE_FLOW_DEFECTS.md). The declaration form is
+    // what real code writes and what both backends must agree on.
+    f64 mixa = mx + my
+    check(57, bits64(mixa), 4616189618054758400)
+    f64 mixb = my + mx
+    check(58, bits64(mixb), 4616189618054758400)
+    u64 mcmp = 0
+    if mx == 1.5 { mcmp = 1 }
+    check(59, mcmp, 1)
+    u64 mcmp2 = 0
+    if mx < 2.0 { mcmp2 = 1 }
+    check(60, mcmp2, 1)
+    u64 mcmp3 = 0
+    f64 mz = 1.5
+    if mz == mx { mcmp3 = 1 }
+    check(61, mcmp3, 1)
+
+    // The struct LITERAL field, UNSUFFIXED. This is the one position that was
+    // wrong in ALL FOUR backends -- the literal loop never consulted the
+    // field's declared type, so an f64 literal was stored four bytes wide into
+    // an f32 field. Rows 36-39 above use suffixed literals and so pass even
+    // against the pre-fix emitters; without these two the default-backend half
+    // of that defect would have no row at all.
+    F32Field sln = F32Field { v: 1.5, y: 4 }
+    check(62, bits32(sln.v), 1069547520)
+    F32Field slp = F32Field { 1.5, 5 }
+    check(63, bits32(slp.v), 1069547520)
+    check(64, slp.y, 5)
+
+    if bad == 0 {
+        println("FLOAT_STATIC_BITS OK")
+    } else {
+        println("FLOAT_STATIC_BITS FAIL")
+    }
+    exit(bad)
+}

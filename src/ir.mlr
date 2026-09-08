@@ -3799,9 +3799,12 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         // Load element
         uint64 dest = ir_new_vreg()
         ir_emit(IR_LOAD, dest, addr_v, 0, elem_sz, ir_current_bb)
-        // Propagate f64/f32 type-flow from the declared array element
-        // type so `arr[i] + x` lowers as float arithmetic.
-        uint64 afk = ir_fkind_from_decl(static_fkind_of(warrt))
+        // Propagate f64/f32 type-flow from the declared array element type so
+        // `arr[i] + x` lowers as float arithmetic. arr_elem_fkind_lookup covers
+        // LOCAL arrays too; reading only static_fkinds here is what made
+        // `f64[4] la; la[0] + la[1]` an integer add of two IEEE bit patterns,
+        // i.e. a NaN, in this the default backend.
+        uint64 afk = ir_fkind_from_decl(arr_elem_fkind_lookup(warrt))
         if afk != 0 { ir_vreg_fkind_set(dest, afk) }
         return dest
     }
@@ -3850,6 +3853,22 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                 unsafe { *(fs_addr as uint32) -> fs32 }
                 fsize = fs32
             }
+            // Coerce to the FIELD's declared float kind. Direct field writes
+            // already call ir_coerce_float_store (three sites: nested field,
+            // struct-array field, plain field); the struct LITERAL was the one
+            // field-write position that never consulted the field type, so
+            // `S { v: 1.5 }` with an f32 v stored the low 32 bits of the f64
+            // literal -- zero, in THIS the default backend as well as the
+            // legacy ones.
+            uint64 slit_ftk_i = 0
+            if wnamed != 0 {
+                uint32 slit_fname_i = ast_tok(wfchild)
+                uint64 wslit_fn_i = slit_fname_i
+                slit_ftk_i = struct_field_type_kind_by_tok(si, wslit_fn_i)
+            } else {
+                slit_ftk_i = struct_field_type_kind(si, fidx)
+            }
+            fval_v = ir_coerce_float_store(fval_v, slit_ftk_i)
             // Store field value at base + offset
             uint64 field_addr_v = buf_v
             if foff != 0 {
@@ -4049,8 +4068,10 @@ fn ir_lower_stmt(uint64 node) {
             ir_emit(IR_CONST, sz_v, 0, 0, total_bytes, ir_current_bb)
             ir_emit(IR_MEMSET, 0, buf_v, zero_v, sz_v, ir_current_bb)
             ir_var_set(name_tok, buf_v)
-            // Register element size so array indexing can scale correctly
-            arr_elem_register(name_tok, elem_size_v)
+            // Register element size AND float-kind so array indexing can
+            // scale correctly and so `la[i] * 2.0` lowers as float arithmetic.
+            uint64 arr_fk_i = type_tok_fkind(type_tok_v)
+            arr_elem_register(name_tok, elem_size_v, arr_fk_i)
             arr_count_set_last(arr_size)
             return
         }
@@ -4095,7 +4116,8 @@ fn ir_lower_stmt(uint64 node) {
             struct_var_register(name_tok, struct_idx)
             // Register element size for struct array indexing
             if arr_count > 1 {
-                arr_elem_register(name_tok, struct_size)
+                // Struct elements have no float kind of their own.
+                arr_elem_register(name_tok, struct_size, 0)
                 arr_count_set_last(arr_count)
             }
             return
@@ -4851,6 +4873,15 @@ fn ir_lower_stmt(uint64 node) {
                 addr_v = ir_new_vreg()
                 ir_emit(IR_ADD, addr_v, base_v, idx_v, 0, ir_current_bb)
             }
+            // Coerce the value to the element's float kind. IR_STORE writes
+            // the vreg payload at the given width, so an f64 value going into
+            // an f32 element stored the low 32 bits of the f64 -- zero for any
+            // ordinary value, which is why `f32[N] a; a[0] = 1.5` read back 0
+            // in THIS backend as well as the legacy ones. 96/95 are the f64/f32
+            // type-token kinds ir_coerce_float_store expects.
+            uint64 st_efk = arr_elem_fkind_lookup(warrt)
+            if st_efk == 1 { val_v = ir_coerce_float_store(val_v, 96) }
+            if st_efk == 2 { val_v = ir_coerce_float_store(val_v, 95) }
             // Store element with correct width
             ir_emit(IR_STORE, elem_sz, addr_v, val_v, 0, ir_current_bb)
             return
