@@ -2778,6 +2778,33 @@ fn emit_float_bits_to_rax(uint64 fk) {
     }
 }
 
+// Bring the two sides of a float binary op or comparison to a COMMON kind,
+// returning the kind the op should then use. Call with the LHS in xmm0 and the
+// RHS in xmm1, having loaded each with its OWN kind.
+//
+// The legacy backends used to pick addsd/ucomisd (or the ss forms) from the
+// LHS alone and load the RHS with the LHS's width, so any mixed-kind float
+// expression read one operand's bits at the wrong width: `f32 a; a + 2.5`
+// produced 1.5 instead of 4.0, and `f32 a = 1.5f; a == 1.5` was FALSE. That
+// last one is why the pre-existing callptr_f32_mixed_args_legacy row passed
+// before this branch: `f32 a = 1.5` stored zero AND `a != 1.5` compared
+// against the same mis-narrowed literal, so both sides were wrong together.
+// The IR backend promotes the f32 side to f64 (ir.mlr, IR_F32TOF64 before a
+// mixed compare); this matches it exactly.
+fn emit_unify_float_pair(uint64 lhs_fk, uint64 rhs_fk) -> uint64 {
+    if lhs_fk == 2 && rhs_fk == 1 {
+        // cvtss2sd xmm0, xmm0: F3 0F 5A C0
+        emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)
+        return 1
+    }
+    if lhs_fk == 1 && rhs_fk == 2 {
+        // cvtss2sd xmm1, xmm1: F3 0F 5A C9
+        emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC9)
+        return 1
+    }
+    return lhs_fk
+}
+
 // Convert a just-evaluated float in xmm0 to the kind a destination slot
 // declares, updating expr_is_float to match. `dst_fk`: 1 = f64, 2 = f32,
 // anything else = leave alone (an integer destination takes the raw bits,
@@ -2799,6 +2826,27 @@ fn emit_float_store_convert(uint64 dst_fk) {
         emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)
         expr_is_float = 1
     }
+}
+
+// Convert raw float bits ALREADY IN RAX from src_fk to dst_fk, leaving the
+// converted bits back in rax. The field-write paths park the value's bits and
+// only learn the destination field's type after the address expression has
+// run, so they cannot use emit_float_store_convert (which works on xmm0
+// before the crossing). Touches rax/xmm0 only -- every caller has the
+// destination address parked in rcx by then.
+fn emit_rax_float_convert(uint64 src_fk, uint64 dst_fk) {
+    if src_fk == 0 { return }
+    if dst_fk == 0 { return }
+    if src_fk == dst_fk { return }
+    emit_rax_bits_to_xmm0(src_fk)
+    if dst_fk == 2 {
+        // cvtsd2ss xmm0, xmm0: F2 0F 5A C0
+        emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)
+    } else {
+        // cvtss2sd xmm0, xmm0: F3 0F 5A C0
+        emit_byte(0xF3); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)
+    }
+    emit_float_bits_to_rax(dst_fk)
 }
 
 // The other direction: raw bits sitting in rax become a float in xmm0.
@@ -4958,6 +5006,8 @@ fn gen_expr(uint64 node) {
                     } else {
                         emit_load_xmm0_f64(ft0)
                     }
+                    // Mixed f32/f64: promote the f32 side, as ir.mlr does.
+                    lhs_is_float = emit_unify_float_pair(lhs_is_float, rhs_is_float)
                     uint32 op_tok_fb = ast_data1(node)
                     uint64 wop_fb = op_tok_fb
                     uint64 pfb = cg_tokens + wop_fb * 16
@@ -5012,6 +5062,8 @@ fn gen_expr(uint64 node) {
                     } else {
                         emit_load_xmm0_f64(ft1)
                     }
+                    // Mixed f32/f64: promote the f32 side, as ir.mlr does.
+                    lhs_is_float = emit_unify_float_pair(lhs_is_float, rhs_is_float2)
                     uint32 op_tok_fc = ast_data1(node)
                     uint64 wop_fc = op_tok_fc
                     uint64 pfc = cg_tokens + wop_fc * 16
@@ -5068,6 +5120,8 @@ fn gen_expr(uint64 node) {
                     } else {
                         emit_load_xmm0_f64(binop_temp)
                     }
+                    // Mixed f32/f64: promote the f32 side, as ir.mlr does.
+                    lhs_is_float = emit_unify_float_pair(lhs_is_float, rhs_is_float3)
                     uint32 op_tok_fd = ast_data1(node)
                     uint64 wop_fd = op_tok_fd
                     uint64 pfd = cg_tokens + wop_fd * 16
@@ -5585,6 +5639,7 @@ fn gen_expr(uint64 node) {
                     emit_store_xmm0_f64(fcmp_temp_s)
                 }
                 gen_expr(wrhs)
+                uint64 lhs_is_float_s_rhsfk = expr_is_float
                 // movsd xmm1, xmm0 (RHS): F2 0F 10 C8
                 emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x10); emit_byte(0xC8)
                 // reload LHS into xmm0
@@ -5593,6 +5648,10 @@ fn gen_expr(uint64 node) {
                 } else {
                     emit_load_xmm0_f64(fcmp_temp_s)
                 }
+                // Mixed f32/f64: promote the f32 side, as ir.mlr does. Without
+                // this `f32 a = 1.5f; a == 1.5` was FALSE -- ucomiss read the
+                // f64 literal's low 32 bits.
+                lhs_is_float_s = emit_unify_float_pair(lhs_is_float_s, lhs_is_float_s_rhsfk)
                 // ucomisd xmm0, xmm1: 66 0F 2E C1  (ucomiss: 0F 2E C1)
                 if lhs_is_float_s == 2 {
                     emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)
@@ -5630,6 +5689,7 @@ fn gen_expr(uint64 node) {
                     emit_store_xmm0_f64(fcmp_temp_r)
                 }
                 gen_expr(wrhs)
+                uint64 lhs_is_float_r_rhsfk = expr_is_float
                 // movsd xmm1, xmm0 (RHS): F2 0F 10 C8
                 emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x10); emit_byte(0xC8)
                 // reload LHS into xmm0
@@ -5638,6 +5698,10 @@ fn gen_expr(uint64 node) {
                 } else {
                     emit_load_xmm0_f64(fcmp_temp_r)
                 }
+                // Mixed f32/f64: promote the f32 side, as ir.mlr does. Without
+                // this `f32 a = 1.5f; a == 1.5` was FALSE -- ucomiss read the
+                // f64 literal's low 32 bits.
+                lhs_is_float_r = emit_unify_float_pair(lhs_is_float_r, lhs_is_float_r_rhsfk)
                 // ucomisd xmm0, xmm1: 66 0F 2E C1  (ucomiss: 0F 2E C1)
                 if lhs_is_float_r == 2 {
                     emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)
@@ -5678,6 +5742,7 @@ fn gen_expr(uint64 node) {
                     emit_store_xmm0_f64(cmp_temp)
                 }
                 gen_expr(wrhs)
+                uint64 lhs_is_float_k_rhsfk = expr_is_float
                 // movsd xmm1, xmm0 (RHS): F2 0F 10 C8
                 emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x10); emit_byte(0xC8)
                 // reload LHS into xmm0
@@ -5686,6 +5751,10 @@ fn gen_expr(uint64 node) {
                 } else {
                     emit_load_xmm0_f64(cmp_temp)
                 }
+                // Mixed f32/f64: promote the f32 side, as ir.mlr does. Without
+                // this `f32 a = 1.5f; a == 1.5` was FALSE -- ucomiss read the
+                // f64 literal's low 32 bits.
+                lhs_is_float_k = emit_unify_float_pair(lhs_is_float_k, lhs_is_float_k_rhsfk)
                 // ucomisd xmm0, xmm1: 66 0F 2E C1  (ucomiss: 0F 2E C1)
                 if lhs_is_float_k == 2 {
                     emit_byte(0x0F); emit_byte(0x2E); emit_byte(0xC1)
@@ -9963,6 +10032,12 @@ fn gen_stmt(uint64 node) {
         uint64 wic = init_child
         if wic != 0 {
             gen_expr(wic)
+            // Narrow/widen to the DECLARED kind first. An unsuffixed literal
+            // is an f64, and emit_store_xmm0_f32 writes the low 32 bits of
+            // xmm0 -- the low half of an f64 mantissa, i.e. zero. That is why
+            // `f32 a = 1.5` read back 0 under --legacy while the IR backend
+            // (ir_coerce_float_store) was correct.
+            emit_float_store_convert(fkind_from_type_kind(wtype))
             if is_float_type(wtype) != 0 {
                 if is_f32_type(wtype) != 0 {
                     emit_store_xmm0_f32(offset)
@@ -10011,8 +10086,13 @@ fn gen_stmt(uint64 node) {
                         uint64 widx_w = idx_ch_w
                         gen_expr(widx_w)
                         emit_store_rax_to_stack(saf_idx_slot)
-                        // Evaluate value → park it
+                        // Evaluate value → park it. This path had NO float
+                        // crossing at all, so `pts[i].x = 1.5` parked whatever
+                        // rax held; and it needs the same narrowing every other
+                        // field write does.
                         gen_expr(wval)
+                        emit_float_store_convert(fkind_from_type_kind(struct_field_type_kind_by_tok(sia_w, field_tok)))
+                        emit_float_bits_to_rax(expr_is_float)
                         emit_store_rax_to_stack(saf_slot)
                         // Reload the index for the scaling below
                         emit_load_rax_from_stack(saf_idx_slot)
@@ -10057,6 +10137,10 @@ fn gen_stmt(uint64 node) {
                     // temp_slot_0.
                     uint64 nfw_slot = alloc_scratch_slot()
                     gen_expr(wval)
+                    // The destination field's type is only known after the
+                    // chain below has been evaluated, so remember the VALUE's
+                    // kind and convert at the reload instead.
+                    uint64 nfw_vfk = expr_is_float
                     if expr_is_float == 1 {
                         emit_byte(0x66); emit_byte(0x48); emit_byte(0x0F)
                         emit_byte(0x7E); emit_byte(0xC0)
@@ -10078,6 +10162,7 @@ fn gen_stmt(uint64 node) {
                         }
                         emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1) // mov rcx, rax
                         emit_load_rax_from_stack(nfw_slot)
+                        emit_rax_float_convert(nfw_vfk, fkind_from_type_kind(struct_field_type_kind_by_tok(nsi_w, field_tok)))
                         if nfsz_w == 1 {
                             emit_byte(0x88); emit_byte(0x01)
                         } else if nfsz_w == 2 {
@@ -10132,6 +10217,9 @@ fn gen_stmt(uint64 node) {
             }
             // Evaluate value
             gen_expr(wval)
+            // The struct is resolved below, so remember the value's kind and
+            // convert at the reload -- see emit_rax_float_convert.
+            uint64 fw_vfk = expr_is_float
             if expr_is_float == 1 {
                 // f64: move xmm0 bits into rax so rax-based store path works
                 // movq rax, xmm0: 66 48 0F 7E C0
@@ -10158,6 +10246,7 @@ fn gen_stmt(uint64 node) {
                 // rax = address. Load value from temp, store
                 emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1) // mov rcx, rax (addr)
                 emit_load_rax_from_stack(temp_slot_0)
+                emit_rax_float_convert(fw_vfk, fkind_from_type_kind(struct_field_type_kind_by_tok(si, field_tok)))
                 // Store based on field size
                 if fsz == 1 {
                     emit_byte(0x88); emit_byte(0x01) // mov %al, (%rcx)
@@ -10224,6 +10313,8 @@ fn gen_stmt(uint64 node) {
         uint64 offset = var_lookup(name_tok)
         if offset != 0xFFFFFFFF {
             uint64 vtype_a = var_type_lookup(name_tok)
+            // Same narrowing/widening the declaration needs.
+            emit_float_store_convert(fkind_from_type_kind(vtype_a))
             if is_float_type(vtype_a) != 0 {
                 if is_f32_type(vtype_a) != 0 {
                     emit_store_xmm0_f32(offset)
@@ -10240,7 +10331,10 @@ fn gen_stmt(uint64 node) {
                 // and rax holds junk -- the same crossing the struct-field
                 // store above does. Without it a store to a float static wrote
                 // garbage, and the value the next read appeared to return was
-                // only the xmm0 the store had left behind.
+                // only the xmm0 the store had left behind. Convert to the
+                // static's declared kind first, for the same reason a local
+                // declaration does.
+                emit_float_store_convert(static_fkind_of(name_tok))
                 emit_float_bits_to_rax(expr_is_float)
                 emit_static_store(soff)
             }

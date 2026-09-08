@@ -664,6 +664,23 @@ fn emit_a64_float_bits_to_x0(uint64 fk) {
     if fk == 2 { emit_a64(0x1E260000) }   // fmov w0, s0
 }
 
+// Bring the two sides of a float binary op or comparison to a COMMON kind,
+// returning the kind the op should then use. Call with the LHS in d0/s0 and the
+// RHS in d1/s1, each loaded with its OWN kind. The x86 twin is
+// emit_unify_float_pair in codegen.mlr; see its comment for why a mixed-kind
+// float expression used to read one operand at the wrong width.
+fn emit_a64_unify_float_pair(uint64 lhs_fk, uint64 rhs_fk) -> uint64 {
+    if lhs_fk == 2 && rhs_fk == 1 {
+        emit_a64(0x1E22C000)   // fcvt d0, s0
+        return 1
+    }
+    if lhs_fk == 1 && rhs_fk == 2 {
+        emit_a64(0x1E22C021)   // fcvt d1, s1
+        return 1
+    }
+    return lhs_fk
+}
+
 // Convert a just-evaluated float in d0/s0 to the kind a destination slot
 // declares, updating expr_is_float_a64 to match. The x86 twin is
 // emit_float_store_convert in codegen.mlr; see its comment for why an f64
@@ -679,6 +696,24 @@ fn emit_a64_float_store_convert(uint64 dst_fk) {
         emit_a64(0x1E22C000)   // fcvt d0, s0
         expr_is_float_a64 = 1
     }
+}
+
+// Convert raw float bits ALREADY IN X0 from src_fk to dst_fk, leaving the
+// converted bits back in x0. The x86 twin is emit_rax_float_convert; see its
+// comment for why the field-write paths need this shape rather than
+// emit_a64_float_store_convert. Touches x0/d0/s0 only -- callers have the
+// destination address in x10 by then.
+fn emit_a64_x0_float_convert(uint64 src_fk, uint64 dst_fk) {
+    if src_fk == 0 { return }
+    if dst_fk == 0 { return }
+    if src_fk == dst_fk { return }
+    emit_a64_x0_bits_to_float(src_fk)
+    if dst_fk == 2 {
+        emit_a64(0x1E624000)   // fcvt s0, d0
+    } else {
+        emit_a64(0x1E22C000)   // fcvt d0, s0
+    }
+    emit_a64_float_bits_to_x0(dst_fk)
 }
 
 // The other direction: raw bits sitting in x0 become a float in d0/s0.
@@ -1768,8 +1803,11 @@ fn gen_expr_a64(uint64 node) {
             uint32 rhs_idx = ast_data2(node)
             uint64 wrhs = rhs_idx
             gen_expr_a64(wrhs)
-            // RHS in d0/s0 → move to d1/s1
-            if lhs_is_float_b == 2 {
+            uint64 rhs_is_float_b = expr_is_float_a64
+            // RHS in d0/s0 → move to d1/s1, using the RHS's OWN kind. Using the
+            // LHS's kind here moved the wrong half of the register whenever the
+            // two disagreed.
+            if rhs_is_float_b == 2 {
                 emit_a64(0x1E204001) // fmov s1, s0
             } else {
                 emit_a64(0x1E604001) // fmov d1, d0
@@ -1780,6 +1818,8 @@ fn gen_expr_a64(uint64 node) {
             } else {
                 emit_a64_load_d0(binop_temp)
             }
+            // Mixed f32/f64: promote the f32 side, as ir.mlr does.
+            lhs_is_float_b = emit_a64_unify_float_pair(lhs_is_float_b, rhs_is_float_b)
             // d0 = LHS, d1 = RHS (or s0/s1 for f32)
             uint32 op_tok_fb = ast_data1(node)
             uint64 wop_fb = op_tok_fb
@@ -2048,14 +2088,24 @@ fn gen_expr_a64(uint64 node) {
             uint32 rhs_idx = ast_data2(node)
             uint64 wrhs = rhs_idx
             gen_expr_a64(wrhs)
-            // RHS in d0/s0 → move to d1/s1
-            if lhs_is_float_c == 2 {
+            uint64 rhs_is_float_c = expr_is_float_a64
+            // RHS in d0/s0 → move to d1/s1 with the RHS's OWN kind, reload the
+            // LHS with its own, then bring both to a common kind before fcmp.
+            // Without this `f32 a = 1.5f; a == 1.5` was FALSE.
+            if rhs_is_float_c == 2 {
                 emit_a64(0x1E204001) // fmov s1, s0
-                emit_a64_load_s0(cmp_temp)
-                emit_a64(0x1E212000) // fcmp s0, s1
             } else {
                 emit_a64(0x1E604001) // fmov d1, d0
+            }
+            if lhs_is_float_c == 2 {
+                emit_a64_load_s0(cmp_temp)
+            } else {
                 emit_a64_load_d0(cmp_temp)
+            }
+            lhs_is_float_c = emit_a64_unify_float_pair(lhs_is_float_c, rhs_is_float_c)
+            if lhs_is_float_c == 2 {
+                emit_a64(0x1E212000) // fcmp s0, s1
+            } else {
                 emit_a64(0x1E612000) // fcmp d0, d1
             }
             // fcmp sets NZCV. Use same condition codes as integer unsigned:
@@ -5126,6 +5176,10 @@ fn gen_stmt_a64(uint64 node) {
         uint64 wic = init_child
         if wic != 0 {
             gen_expr_a64(wic)
+            // Narrow/widen to the DECLARED kind first -- emit_a64_store_s0
+            // writes the low 32 bits of d0, i.e. zero for an f64 value, which
+            // is why `f32 a = 1.5` read back 0 under --legacy.
+            emit_a64_float_store_convert(fkind_from_type_kind(wtype_a))
             if is_float_type(wtype_a) != 0 {
                 if is_f32_type(wtype_a) != 0 {
                     emit_a64_store_s0(offset)
@@ -5175,6 +5229,8 @@ fn gen_stmt_a64(uint64 node) {
         if offset != 0xFFFFFFFF {
             // Check if this variable is float-typed
             uint64 vtype_as = var_type_lookup(name_tok)
+            // Same narrowing/widening the declaration needs.
+            emit_a64_float_store_convert(fkind_from_type_kind(vtype_as))
             if is_float_type(vtype_as) != 0 {
                 if is_f32_type(vtype_as) != 0 {
                     emit_a64_store_s0(offset)
@@ -5187,7 +5243,10 @@ fn gen_stmt_a64(uint64 node) {
         } else {
             uint64 soff = static_lookup(name_tok)
             if soff != 0xFFFFFFFF {
-                // emit_a64_static_store writes x0; a float value is in d0/s0.
+                // emit_a64_static_store writes x0; a float value is in d0/s0,
+                // and has to be converted to the static's declared kind first
+                // for the same reason a local declaration does.
+                emit_a64_float_store_convert(static_fkind_of(name_tok))
                 emit_a64_float_bits_to_x0(expr_is_float_a64)
                 emit_a64_static_store(soff)
             }
@@ -5777,8 +5836,13 @@ fn gen_stmt_a64(uint64 node) {
                         uint64 widx_aw = idx_ch_aw
                         gen_expr_a64(widx_aw)
                         emit_a64_store_x0(saf_idx_slot_a)
-                        // Evaluate value → park it
+                        // Evaluate value → park it. This path had NO float
+                        // crossing at all, so `pts[i].x = 1.5` parked whatever
+                        // x0 held; and it needs the same narrowing every other
+                        // field write does.
                         gen_expr_a64(wval)
+                        emit_a64_float_store_convert(fkind_from_type_kind(struct_field_type_kind_by_tok(sia_aw, field_tok)))
+                        emit_a64_float_bits_to_x0(expr_is_float_a64)
                         emit_a64_store_x0(saf_slot_a)
                         // Reload the index for the scaling below
                         emit_a64_load_x0(saf_idx_slot_a)
@@ -5812,6 +5876,10 @@ fn gen_stmt_a64(uint64 node) {
                     // expression and can reach temp_slot_0.
                     uint64 nfw_slot_a = alloc_scratch_slot()
                     gen_expr_a64(wval)
+                    // The destination field's type is only known after the
+                    // chain below has run, so remember the VALUE's kind and
+                    // convert at the reload instead.
+                    uint64 nfw_vfk_a = expr_is_float_a64
                     if expr_is_float_a64 == 1 {
                         // fmov x0, d0
                         emit_a64(0x9E660000)
@@ -5831,6 +5899,7 @@ fn gen_stmt_a64(uint64 node) {
                         }
                         emit_a64_mov(10, 0)
                         emit_a64_load_x0(nfw_slot_a)
+                        emit_a64_x0_float_convert(nfw_vfk_a, fkind_from_type_kind(struct_field_type_kind_by_tok(nsi_wa, field_tok)))
                         if nfsz_wa == 1 { emit_a64_strb(0, 10, 0) }
                         else if nfsz_wa == 2 { emit_a64_strh(0, 10, 0) }
                         else if nfsz_wa == 4 { emit_a64_str32(0, 10, 0) }
@@ -5878,6 +5947,10 @@ fn gen_stmt_a64(uint64 node) {
             if si != 0xFFFFFFFF {
                 // Check if field is a float type
                 uint64 fftk_w = struct_field_type_kind_by_tok(si, field_tok)
+                // Both float arms below store d0/s0 straight to the slot, so
+                // an f64 value going into an f32 field wrote the low 32 bits
+                // of d0 -- zero. Convert to the field's kind first.
+                emit_a64_float_store_convert(fkind_from_type_kind(fftk_w))
                 if fftk_w == 96 {
                     // f64 field: value is in d0, save to temp, compute addr, store
                     emit_a64_store_d0(temp_slot_0)
