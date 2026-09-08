@@ -1,0 +1,176 @@
+# Confirming the CUDA path on native Linux
+
+MLRift's NVIDIA runtime (`std/cuda.mlr`) has been validated on **native
+Windows** and on **Ubuntu 24.04 under WSL2**. WSL2 is a real Driver API on a
+real GPU, and it exercises the whole Linux code path — `dlopen`, `dlsym`, the
+SysV indirect call, `/proc/self/exe` sidecar discovery, the JIT, the launch —
+but its `libcuda.so.1` is a **passthrough shim over the Windows kernel-mode
+driver**. It is not evidence about a native Linux driver.
+
+This page closes that gap. It is a confirmation, not a re-derivation: on a
+booted Linux box with an NVIDIA driver it should take about five minutes, and
+every expected output is stated so a deviation is obvious.
+
+Everything here runs from a plain checkout. **No CUDA toolkit is needed** — no
+`nvcc`, no `ptxas`, no headers, no `libcudart`. No ROCm, no clang, no C
+compiler either: MLRift compiles MLRift.
+
+---
+
+## 0. What the machine has to have
+
+```sh
+uname -m                              # expect: x86_64
+ldconfig -p | grep libcuda.so.1       # expect: at least one line
+nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+```
+
+`libcuda.so.1` comes from the **kernel-mode driver package**
+(`nvidia-driver-<ver>` on Debian/Ubuntu, `nvidia-utils` on Arch), not from the
+CUDA toolkit. If `ldconfig` does not list it, nothing below will work and the
+launcher will say so by name.
+
+The GPU must be at least **sm_120-capable, or the PTX must be retargeted** —
+the emitted sidecar declares `.target sm_120`. On an older card the driver's
+JIT rejects the image and prints its own compile log, which is a clear failure,
+not a silent one.
+
+`x86_64` is required: `std/cuda.mlr` refuses arm64 Linux by name. That refusal
+is a policy about untested ground, not a technical wall — see the "Refused
+targets" section of [`CUDA_API.md`](CUDA_API.md).
+
+**A live X/Wayland session is not needed.** Nothing here opens a display; the
+Driver API talks to the driver directly. A headless box or a USB-boot console
+is fine.
+
+---
+
+## 1. Build the compiler, then the two launchers
+
+```sh
+cd /path/to/MLRift
+make build                                     # self-hosts build/mlrc
+
+./build/mlrc --arch=x86_64 --target=nvptx \
+    examples/nvptx_add_smoke.mlr    -o /tmp/nvptx_add_smoke
+./build/mlrc --arch=x86_64 --target=nvptx \
+    examples/nvptx_golden_exec.mlr  -o /tmp/nvptx_golden_exec
+```
+
+Each build prints a line like
+
+```
+wrote /tmp/nvptx_add_smoke.ptx (nvptx module)
+```
+
+Note the **`.ptx` is appended to `-o`**, not substituted for an extension, and
+the launcher finds it by appending `.ptx` to its own `/proc/self/exe`. The two
+files must stay side by side. If you copy the binary somewhere, copy the
+sidecar too.
+
+Confirm the emitted PTX is the same bytes the goldens pin — this is what makes
+a green run below say something about the checked-in fixtures rather than only
+about this build:
+
+```sh
+LC_ALL=C cmp /tmp/nvptx_add_smoke.ptx tests/golden/nvptx_add_f32.ptx \
+    && echo "sidecar == golden"
+```
+
+Expected: `sidecar == golden`, and nothing else.
+
+---
+
+## 2. Run the gate
+
+```sh
+/tmp/nvptx_add_smoke;   echo "EXITCODE=$?"
+/tmp/nvptx_golden_exec; echo "EXITCODE=$?"
+```
+
+Expected output, exactly:
+
+```
+[smoke] sidecar: /tmp/nvptx_add_smoke.ptx
+NVPTX ADD: GREEN (65535/65535 bit-identical)
+EXITCODE=0
+```
+
+```
+[gexec] sidecar: /tmp/nvptx_golden_exec.ptx
+  int_ops_u64   : PASS (1000/1000 bit-identical, 24 canary lanes intact)
+  int_ops_probe : PASS (1000/1000 bit-identical, 24 canary lanes intact)
+    (probe doubled 334 of 1000 lanes — a constant partition here would mean the chain is unobserved)
+  f32_ops       : PASS (1000/1000 bit-identical, 24 canary lanes intact)
+  fill_a        : PASS (1000/1000 bit-identical, 24 canary lanes intact)
+  fill_b@128    : PASS (1000/1000 bit-identical, 24 canary lanes intact)
+  nested_nontail: PASS (1000/1000 bit-identical, 24 canary lanes intact)
+  nested@n=4    : PASS (1000/1000 bit-identical, 24 canary lanes intact)
+NVPTX GOLDEN EXEC: GREEN (7/7 checks bit-identical)
+EXITCODE=0
+```
+
+The sidecar line will name wherever you put the binaries. Everything else is
+byte-for-byte what Windows and WSL2 printed.
+
+**There is no partial pass.** Both programs exit non-zero and say why on any
+mismatch: a wrong lane prints the index and the two f32 bit patterns, a
+clobbered canary says the `gid < n` guard is missing, and a rejected PTX image
+is printed together with the driver's own JIT compile log.
+
+---
+
+## 3. One command, if you would rather not read
+
+Steps 0 through 2 are already a script:
+
+```sh
+./scripts/cuda_linux_gate.sh
+```
+
+It checks the host, self-hosts the compiler, builds both launchers, compares
+the sidecar against the golden, runs both, and exits 0 only if all of that
+passed. `set -e` is what makes it a gate rather than a transcript: every
+command in it exits non-zero on failure, so the closing line is only ever
+reached after all of them succeeded.
+
+**It detects WSL2 and refuses to claim native Linux there.** That is not
+decoration: the first run of this script was under WSL2 and it printed
+"NATIVE LINUX: both launchers GREEN", a claim it had no way to support. It now
+says WSL2 out loud, at the top and at the bottom, and only prints the native
+line on a kernel whose `osrelease` does not say `microsoft`.
+
+---
+
+## 4. What to do with a green run
+
+A native-Linux green run is **new evidence**, so record it where the claims
+live. Three files say "WSL2, native Linux unrun" today and all three should
+change together:
+
+1. `tests/golden/nvptx_hw_validated.md5` — add a native-Linux block beside the
+   Windows and WSL2 ones, with the kernel version, the distro, the driver
+   version and the two GREEN lines. **Do not touch the hashes**: a native run
+   from an unmodified checkout reproduces exactly the pinned bytes, and if it
+   does not, the right response is to find out why, not to re-seed.
+2. `docs/CUDA_API.md` — the "What has actually been run" table.
+3. `README.md` — the runtime table row and the NVIDIA section's table.
+
+If any hash *did* move, something in `examples/`, `std/cuda.mlr`,
+`std/exe_path.mlr` or the emitter changed since the pin was written; the suite
+rows `nvptx_add_smoke_sidecar_is_golden` and `nvptx_golden_exec_runs_the_goldens`
+print both the value they computed and the value they wanted.
+
+---
+
+## Troubleshooting
+
+| Symptom | Meaning |
+|---|---|
+| `[cuda] could not load libcuda.so.1` + a `dlerror:` line | The kernel-mode driver is missing, or one of the library's own dependencies is. The `dlerror` text distinguishes the two. |
+| `[cuda] std/cuda.mlr supports x86-64 Windows and x86-64 Linux only` | Not an x86-64 Linux build. The message prints `get_arch_id()` and what each value means. |
+| `[exe_path] readlink("/proc/self/exe") returned 0` | `/proc` is not mounted — a container or chroot built without it. |
+| `[smoke] no usable PTX beside this binary` | The `.ptx` sidecar is not next to the binary. It is found by appending `.ptx` to the image's own path. |
+| `[smoke] the file beside this binary does not begin with // mlrc-nvptx-sidecar v1` | The sidecar is stale, hand-edited, or from another toolchain. Rebuild with `--target=nvptx`. |
+| `[cuda] the driver's JIT REJECTED this PTX image` | The driver's own compile log is printed underneath. On a pre-Blackwell card the usual cause is `.target sm_120`. |
+| `[cuda] cuInit failed: CUresult 100 (CUDA_ERROR_NO_DEVICE)` | The library loaded but the driver sees no GPU — a common shape when the module is not loaded (`lsmod \| grep nvidia`) or the card is bound to `vfio-pci`. |

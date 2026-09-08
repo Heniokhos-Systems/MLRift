@@ -205,7 +205,7 @@ is what's OS-bound:
 |---|:---:|:---:|:---:|
 | `--target=amdgpu-native` (KFD shim, no ROCm DSOs) | ✅ shipped | ❌ — KFD is Linux-only | ❌ |
 | `--target=hip-amd` (links `libamdhip64.so` / `amdhip64.dll`) | ✅ | ⚠ untested but ROCm has Windows builds | ❌ — no ROCm |
-| `--target=nvptx` (PTX sidecar + `nvcuda.dll`, no CUDA toolkit) | ⚠ emitter works; runtime is Windows-only today | ✅ shipped | ❌ — no NVIDIA driver |
+| `--target=nvptx` (PTX sidecar + the CUDA Driver API, no CUDA toolkit) | ⚠ shipped; validated under WSL2, native Linux unrun | ✅ shipped | ❌ — no NVIDIA driver |
 | Native Metal backend (Apple) | n/a | n/a | not implemented |
 
 The KFD shim talks directly to `/dev/kfd` via `ioctl()` — that's the
@@ -215,6 +215,15 @@ AMD support is reachable today via the HIP runtime path with no
 emitter changes (same code-object bytes, just a different DSO).
 macOS would need a separate Metal/MPS backend, planned alongside
 Slice C (NVIDIA PTX) as the next-platform work.
+
+The NVIDIA row's Linux caveat is about **evidence, not code**: the shim
+resolves `libcuda.so.1` through `dlopen` and both Tier-3 launchers run
+green there, but the only Linux they have run on is **WSL2**, whose
+`libcuda.so.1` is a passthrough shim over the Windows kernel-mode
+driver.  That exercises every line this project owns — the loader path,
+`dlsym`, the SysV indirect call, `/proc/self/exe` sidecar discovery —
+and none of a native Linux driver.  `docs/CUDA_LINUX_PROCEDURE.md` is
+the five-minute procedure that closes the gap.
 
 ### Qwen3-0.6B on RX 7800 XT — destroy-PyTorch comparison
 
@@ -437,32 +446,62 @@ in `docs/bench_2026-05-13.md`.
 
 `--target=nvptx` emits a **PTX sidecar** next to the host binary — build
 `x.mlr -o x` and you also get `x.ptx` — which the host program JITs at run
-time through the CUDA **Driver API** in `nvcuda.dll`. That means **no CUDA
-toolkit**: no `nvcc`, no `ptxas`, no headers, no `libcudart`. The driver's own
-JIT turns the PTX into SASS. `std/cuda.mlr` is the shim; it resolves the ~15
-Driver API entry points by name and calls them through MLRift's Microsoft-x64
-indirect-call support.
+time through the CUDA **Driver API**. That means **no CUDA toolkit**: no
+`nvcc`, no `ptxas`, no headers, no `libcudart`. The driver's own JIT turns the
+PTX into SASS. `std/cuda.mlr` is the shim; it resolves the 15 Driver API entry
+points by name and calls them through MLRift's foreign indirect-call support.
 
-Validated end to end on an **RTX 5080 (sm_120, driver 610.62, no toolkit
-installed)**: `examples/nvptx_add_smoke.mlr` computes 65 535 lanes on the GPU
-and compares them **bit-identically** against a CPU reference, with a sentinel
+**Windows and Linux.** The shim opens `nvcuda.dll` with `LoadLibraryA` on
+Windows and `libcuda.so.1` with `dlopen(RTLD_NOW)` on Linux, and the launchers
+find their `.ptx` sidecar with `GetModuleFileNameA` or `/proc/self/exe`
+(`std/exe_path.mlr`). That is the entire platform difference — the fifteen
+entry points, the parameter marshalling and the error handling are one
+implementation, and the call itself needs no seam at all, because MLRift's
+`call_ptr_win64` lowers to a plain SysV indirect call off the x86-64/PE slice.
+Every other target is refused by name at `cuda_init()`, including arm64 Linux,
+which would probably work and has never been tried.
+
+**What has actually been run, and where.** Both Tier-3 launchers —
+`examples/nvptx_add_smoke.mlr`, which computes 65 535 lanes on the GPU and
+compares them **bit-identically** against a CPU reference with a sentinel
 canary proving the `gid < n` guard is present, and
-`examples/nvptx_golden_exec.mlr` executes six kernels covering uint64
-arithmetic, f32 arithmetic, multi-entry modules and nested control flow.
+`examples/nvptx_golden_exec.mlr`, which executes six kernels covering uint64
+arithmetic, f32 arithmetic, multi-entry modules and nested control flow —
+print GREEN and exit 0 on:
+
+| | GPU / driver | library | status |
+|---|---|---|---|
+| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ validated |
+| **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ validated |
+| **Native Linux** | — | — | ❌ **not run** |
+
+WSL2 is a real Driver API over a real GPU and it exercises every line of the
+Linux path this project owns, but its `libcuda.so.1` is a **passthrough shim
+over the Windows kernel-mode driver** — it is not evidence about a native
+Linux driver, and it is not presented as any.
+**[`docs/CUDA_LINUX_PROCEDURE.md`](docs/CUDA_LINUX_PROCEDURE.md)** is a
+copy-pasteable procedure for confirming it on a native Linux box; it takes
+about five minutes and states the exact expected output.
+
 The exact bytes that ran are pinned in `tests/golden/nvptx_hw_validated.md5`,
-so editing either launcher or the emitter turns the suite red with
-"re-run on hardware" rather than silently re-certifying itself.
+so editing either launcher, either std module it imports, or the emitter turns
+the suite red with "re-run on hardware" rather than silently re-certifying
+itself.
 
 **Scope, plainly.** Slice 0 lowers one kernel shape — the elementwise
 `block_idx_x() * N + tid_local_x()` form with uint64/f32 locals, integer and
 f32 arithmetic, unsafe f32 load/store and `if` guards. Anything else is
 **refused at compile time with a named reason**, not silently miscompiled.
-The device runtime is Windows-only today because the shim resolves
-`nvcuda.dll`; the emitter itself is host-agnostic.
+The emitter is host-agnostic and emits the same PTX on every platform; only
+the runtime shim knows which OS it is on.
 
 ```
-mlrc --arch=x86_64 --emit=pe --target=nvptx prog.mlr -o prog   # prog.exe + prog.ptx
+mlrc --arch=x86_64 --emit=pe --target=nvptx prog.mlr -o prog   # prog.exe + prog.exe.ptx  (Windows)
+mlrc --arch=x86_64           --target=nvptx prog.mlr -o prog   # prog     + prog.ptx      (Linux)
 ```
+
+The sidecar is found by **appending** `.ptx` to the running image's own path,
+so the two files have to travel together.
 
 Full runtime API reference: **[`docs/CUDA_API.md`](docs/CUDA_API.md)**.
 

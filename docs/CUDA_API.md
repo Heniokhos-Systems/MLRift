@@ -1,7 +1,8 @@
 # `std/cuda.mlr` — CUDA Driver API shim
 
-MLRift's NVIDIA GPU runtime. It loads `nvcuda.dll`, resolves the Driver API by
-name, and calls it through MLRift's Microsoft-x64 indirect-call support.
+MLRift's NVIDIA GPU runtime. It loads the display driver's own shared library,
+resolves the Driver API by name, and calls it through MLRift's foreign
+indirect-call support.
 
 **There is no CUDA toolkit dependency.** No `nvcc`, no `ptxas`, no headers, no
 `libcudart` — the driver's own JIT turns PTX into SASS at run time. The only
@@ -14,20 +15,74 @@ binary (see the NVIDIA section of the README).
 
 ## Platform
 
-**Windows on x86-64 only, and it says so rather than crashing.** The shim is
-built on `win_load_library`, `win_get_proc_address` and `call_ptr_win64`. On
-every other target those lower to constant 0 or are refused outright, so
-`cuda_init()` checks `get_arch_id()` — a compile-time constant — and exits with
-a named reason instead of making a null call:
+**x86-64 Windows and x86-64 Linux.** Everything else is refused by name at
+`cuda_init()` rather than allowed to fall into a pile of null calls.
+
+| `get_arch_id()` | target | driver library | resolver |
+|---|---|---|---|
+| 3 | x86-64 Windows | `nvcuda.dll` | `LoadLibraryA` / `GetProcAddress` |
+| 1 | x86-64 Linux | `libcuda.so.1` | `dlopen(RTLD_NOW)` / `dlsym` |
 
 ```
-[cuda] std/cuda.mlr is Windows / x86-64 only.
+mlrc --arch=x86_64 --emit=pe prog.mlr -o prog.exe   # Windows
+mlrc --arch=x86_64           prog.mlr -o prog       # Linux
 ```
 
-`call_ptr_win64` is also **default-backend only**; `--legacy` refuses
-`win_get_proc_address`. Build with `--arch=x86_64 --emit=pe`.
+`dlopen`, `dlsym` and `dlerror` are `@dynamic extern` declarations resolved out
+of **`libc.so.6`** — glibc 2.34 and later fold `libdl` into `libc`, so there is
+no separate library to name and the emitted ELF's only `DT_NEEDED` is libc.
+Those declarations cost a PE build nothing: its import table carries kernel32
+only.
 
-The emitter is host-agnostic — only this runtime is Windows-bound.
+`call_ptr_win64` is **default-backend only**; `--legacy` refuses
+`win_get_proc_address`.
+
+### The platform seam is three functions
+
+`_cu_lib_name()`, `_cu_lib_open()` and `_cu_lib_sym()`, all of them one
+`get_arch_id()` branch long. Nothing else in the module is platform-specific —
+the out-parameter slot idiom, the parameter registry, `cu_check`, the JIT log
+options, the NUL-terminated image copy and all fifteen entry points are shared.
+
+**The call is not part of the seam, and that is deliberate.** Every entry point
+is invoked with `call_ptr_win64` on *both* platforms. That builtin's name is
+narrower than what it does: it means "call foreign code with the platform's
+native C ABI". On x86-64/PE that is Microsoft x64 — arguments in
+`rcx/rdx/r8/r9` above 32 bytes of shadow space. Everywhere else `src/ir.mlr`
+gates the Win64 argument marker on `ir_win64_abi_active()`
+(`target_arch == 0 && target_os == 2`), so the lowering is **identical** to
+plain `call_ptr` — which is exactly right, because MLRift's internal
+convention on ELF *is* SysV, and SysV is also the C ABI `libcuda` exports.
+
+The alternative was a family of arity-dispatched wrappers, and hand-forwarding
+eleven arguments for `cuLaunchKernel` is precisely where a dropped argument is
+silent. The equivalence is pinned rather than assumed: the suite row
+`cuda_call_ptr_win64_is_call_ptr_off_pe` compiles one 11-argument indirect call
+twice, once with each builtin, and requires byte-identical x86-64 ELF *and* the
+right answer from running it.
+
+> ⚠️ Never weaken a call site in `std/cuda.mlr` to plain `call_ptr`. On
+> `--emit=pe` that places the arguments in the SysV registers and reserves no
+> shadow space, and both directions of getting this wrong are silent.
+
+### Refused targets
+
+`cuda_init()` names the reason for each:
+
+```
+[cuda] std/cuda.mlr supports x86-64 Windows and x86-64 Linux only; this build's get_arch_id() is 2
+```
+
+- **2, arm64 Linux** — `dlopen`, `dlsym` and the indirect call all work on that
+  slice, so this would very likely need nothing but deleting the refusal. No
+  arm64 host with an NVIDIA driver has ever run this code, so it is refused
+  rather than claimed.
+- **4, arm64 Windows** — `win_load_library` lowers to constant 0 there.
+- **5, 6, macOS** — NVIDIA ships no CUDA driver for it.
+- **7, 8, Android** — no `libcuda.so.1` on the platform.
+
+The emitter is host-agnostic and emits the same PTX everywhere; only this
+runtime knows which OS it is on.
 
 ---
 
@@ -43,15 +98,18 @@ cuda_shutdown()                   // cuDevicePrimaryCtxRelease
 
 ### `fn cuda_init() -> u64`
 
-Loads `nvcuda.dll`, resolves all 15 entry points, calls `cuInit(0)`, retains
-the primary context on device 0 and makes it current.
+Loads the driver library, resolves all 15 entry points, calls `cuInit(0)`,
+retains the primary context on device 0 and makes it current.
 
 Returns 0. **Every failure exits non-zero rather than returning one**, so there
 is no error path for a caller to forget. **Idempotent** — a second call is a
 no-op, so a library can call it defensively.
 
-Every `win_get_proc_address` result is checked against 0, because a mistyped
-export name otherwise becomes a null call far from its cause.
+Every resolve result is checked against 0, because a mistyped export name
+otherwise becomes a null call far from its cause. On Linux a failed
+`dlopen` also prints **`dlerror`'s own text**, which is the difference between
+"no NVIDIA driver installed" and "the library is there but one of its
+dependencies is not".
 
 ### `fn cuda_shutdown()`
 
@@ -175,9 +233,9 @@ each is range-checked and a value that does not fit exits with a message naming
 which one. Returns 0 — `cu_check` exits on anything else, so there is no other
 value to return.
 
-This is an 11-argument Microsoft-x64 call: four in registers, seven on the
-stack. It is the only site in the project exercising the Win64 stack-overflow
-argument path.
+This is an 11-argument foreign call — four in registers and seven on the stack
+under Microsoft x64, six and five under SysV. On PE it is the only site in the
+project exercising the Win64 stack-overflow argument path.
 
 **There is no constraint on block size.** The PTX emitter writes the index
 multiplier as a literal, never `%ntid.x`, so the emitted module carries no
@@ -216,24 +274,48 @@ is no partial-failure state for a caller to mishandle.
 deliberately; `_v2` has the same argument ABI and differs only in error
 reporting.
 
-The suite pins all 15 names in the built PE
-(`cuda_shim_pe_exports_resolved`), so a mistyped literal fails at build time
-rather than on the GPU.
+The suite pins all 15 names in **both** built images —
+`cuda_shim_pe_exports_resolved` and `cuda_shim_elf_exports_resolved` — so a
+mistyped literal fails at build time rather than on the GPU. The two are not
+redundant: on PE the names reach the image as `win_get_proc_address` arguments
+and on ELF as `dlsym` arguments, and a DCE pass that drops one on one slice and
+keeps it on the other is exactly the failure a dual-platform module invites.
+`cuda_shim_elf_links_libc_dl` additionally requires `DT_NEEDED libc.so.6` and
+the three `dl*` names in the ELF.
 
 ---
 
 ## Worked example
 
 `examples/nvptx_add_smoke.mlr` is the smallest complete use: it finds its own
-`.ptx` sidecar via `GetModuleFileNameA`, checks the provenance marker, uploads
-two f32 arrays, launches 256×256 threads over 65 535 elements, and compares the
-result **bit-identically** against a CPU reference — with a sentinel canary in
-element `n` proving the kernel's `gid < n` guard is present.
+`.ptx` sidecar with `exe_sidecar_path(".ptx")`, checks the provenance marker,
+uploads two f32 arrays, launches 256×256 threads over 65 535 elements, and
+compares the result **bit-identically** against a CPU reference — with a
+sentinel canary in element `n` proving the kernel's `gid < n` guard is present.
 
 `examples/nvptx_golden_exec.mlr` executes six kernels covering uint64
 arithmetic, f32 arithmetic, multi-entry modules and nested control flow.
 
-Both were validated on an **RTX 5080 (sm_120, driver 610.62, no CUDA toolkit)**.
-The bytes that ran are pinned in `tests/golden/nvptx_hw_validated.md5`, so
-editing either launcher or the emitter turns the suite red asking for a fresh
-hardware run rather than silently re-certifying itself.
+Both are dual-platform, and the sidecar discovery is the only part of them that
+had to learn a second OS — `std/exe_path.mlr` owns it.
+
+### What has actually been run
+
+| | GPU / driver | library | status |
+|---|---|---|---|
+| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (7/7)` |
+| **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same two lines, same exit 0 |
+| **Native Linux** | — | — | ❌ **not run** |
+
+> ⚠️ **WSL2 is not native Linux.** Its `libcuda.so.1` is a passthrough shim
+> over the *Windows* kernel-mode driver. It is a real Driver API on a real GPU
+> and it exercises every line of the Linux path this project owns — `dlopen`,
+> `dlsym`, the SysV indirect call, `/proc/self/exe` sidecar discovery, the JIT,
+> the launch — but it says nothing about a native Linux kernel-mode driver.
+> **[`CUDA_LINUX_PROCEDURE.md`](CUDA_LINUX_PROCEDURE.md)** is the procedure for
+> closing that; it is about five minutes on a booted Linux box.
+
+The bytes that ran are pinned in `tests/golden/nvptx_hw_validated.md5` — the
+launcher sources, the two `std` modules they import, the emitted sidecar and
+each golden's `.visible .entry` block — so editing any of them turns the suite
+red asking for a fresh hardware run rather than silently re-certifying itself.
