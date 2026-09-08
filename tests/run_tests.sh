@@ -8729,12 +8729,159 @@ rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
 
 # --- std/cuda.mlr, the CUDA Driver API shim -------------------------------
 #
-# Neither row can call the driver -- there is no NVIDIA GPU on this host, and
-# the shim is a PE-only unit. What they CAN pin is the two things that go wrong
-# silently and are invisible to the Windows-side Tier-2 run: an export name
-# that no longer reaches the binary, and the arch guard that is the only thing
-# standing between a non-Windows build and fifteen calls through null
-# function pointers.
+# No row here can call the driver: there is no NVIDIA GPU on this host. What
+# they CAN pin are the things that go wrong silently and are invisible to the
+# Tier-2 runs on the GPU box -- an export name that no longer reaches the
+# binary, the arch guard that decides which targets are allowed to try at all,
+# and (since the shim became dual-platform) that the Linux half really does
+# take the dlopen path rather than falling into the Windows one.
+#
+# THE SHIM IS NO LONGER PE-ONLY. std/cuda.mlr reaches nvcuda.dll through
+# LoadLibraryA on x86-64 Windows and libcuda.so.1 through dlopen on x86-64
+# Linux, so every export name has to survive into BOTH images and the four
+# ex-"refuses_non_windows" rows have been rewritten around what is now true.
+
+# --- the ELF half of every std/cuda.mlr caller ------------------------------
+#
+# WHAT THESE ROWS USED TO BE, AND WHY THEY COULD NOT STAY. Four rows named
+# *_refuses_non_windows built each nvptx example as an ELF, ran it, and required
+# it to die saying "Windows / x86-64 only". std/cuda.mlr is dual-platform now --
+# it reaches libcuda.so.1 through dlopen on x86-64 Linux -- so that assertion is
+# simply false, and deleting the rows would have left the Linux path with no
+# executed gate at all. They are replaced, one for one, by a row that runs the
+# same binary and asserts what is now true of it.
+#
+# THE ASSERTION IS HOST-DEPENDENT, and that is stated rather than hidden. Three
+# cases, all of them real checks; the PASS line says which one ran:
+#
+#   arm64 runner      std/cuda.mlr refuses get_arch_id 2 by design (dlopen and
+#                     the indirect call would both work there, but no arm64 box
+#                     with an NVIDIA driver has ever run this code). The refusal
+#                     is EXECUTED here, which is the only place in the suite it
+#                     can be.
+#   x86-64, no driver The common case, and this project's own dev box: the arch
+#                     guard must PASS (a refusal here means the accept-set is
+#                     wrong) and the failure must come from the loader, naming
+#                     libcuda.so.1 and carrying dlerror's own text.
+#   x86-64 + driver   dlopen succeeds, so the "could not load" message must NOT
+#                     appear -- and neither may the arch refusal. What happens
+#                     after that is the individual program's business (the two
+#                     Tier-2 examples then look for a hardcoded Windows path)
+#                     and is not this row's subject.
+#
+# FALSIFIED by changing the accept-set in cuda_supported() from {1,3} to {3}:
+# all four rows go red on an x86-64 host with the arch refusal in the output.
+CUDA_HAVE_LIBCUDA=0
+if LC_ALL=C ldconfig -p 2>/dev/null | grep -q 'libcuda\.so\.1'; then CUDA_HAVE_LIBCUDA=1; fi
+
+# $1 = row name, $2 = example source path (relative to the repo root)
+cuda_elf_row() {
+    local NAME="$1"; local SRC="$2"
+    TOTAL=$((TOTAL + 1))
+    local BIN=/tmp/cuda_elf_row_$$
+    rm -f "$BIN"
+    (cd "$DIR/.." && $MLRC "$SRC" -o "$BIN" >/dev/null 2>&1)
+    local BRC=$?
+    local OUT=""
+    local RC=0
+    # Only run it if it was actually built. Without this a build failure reports
+    # the shell's "No such file or directory" as the diagnostic and buries the
+    # real cause.
+    if [ $BRC -eq 0 ]; then OUT=$("$BIN" 2>&1); RC=$?; fi
+    local WHY=""
+    local OK=0
+    if [ $BRC -ne 0 ]; then
+        WHY="build failed"
+    elif [ "$RUN_ARCH" = "arm64" ]; then
+        if [ $RC -ne 0 ] && echo "$OUT" | grep -q "supports x86-64 Windows and x86-64 Linux only"; then
+            OK=1; WHY="arm64 host: arch guard refused, as designed"
+        else
+            WHY="arm64 host: expected the arch refusal"
+        fi
+    elif [ $CUDA_HAVE_LIBCUDA -eq 0 ]; then
+        if [ $RC -ne 0 ] \
+           && echo "$OUT" | grep -q "could not load libcuda.so.1" \
+           && echo "$OUT" | grep -q "dlerror:"; then
+            OK=1; WHY="x86-64, no driver: arch guard passed, dlopen named libcuda.so.1"
+        else
+            WHY="x86-64, no driver: expected the libcuda.so.1 load diagnostic with dlerror"
+        fi
+    else
+        if echo "$OUT" | grep -q "supports x86-64 Windows and x86-64 Linux only"; then
+            WHY="x86-64 with a driver: the arch guard refused a target it must accept"
+        elif echo "$OUT" | grep -q "could not load libcuda.so.1"; then
+            WHY="x86-64 with a driver: dlopen failed even though ldconfig lists libcuda.so.1"
+        else
+            OK=1; WHY="x86-64 with a driver: dlopen succeeded"
+        fi
+    fi
+    if [ $OK -eq 1 ]; then
+        PASS=$((PASS + 1)); echo "  $NAME: PASS ($WHY)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $NAME ($WHY; build rc=$BRC run rc=$RC out='$(echo "$OUT" | head -1)')"
+    fi
+    rm -f "$BIN"
+}
+
+# THE IMPORTED HALF OF BOTH LAUNCHERS, pinned for exactly the reason their own
+# sources are.
+#
+# THIS IS A HOLE THE REFACTOR OPENED, and it is worth naming. The manifest
+# hashes examples/nvptx_add_smoke.mlr and examples/nvptx_golden_exec.mlr
+# because the HOST half of a launcher decides what is actually observed. Since
+# the CUDA path became dual-platform, part of that host half MOVED OUT of those
+# two files: std/exe_path.mlr now finds the sidecar and validates its
+# provenance marker, and std/cuda.mlr chooses the library and the resolver. An
+# edit to either changes what runs on the GPU without moving a single pinned
+# byte -- the launcher sources would still match, the emitted PTX is unaffected
+# (neither module has a @kernel), and the manifest would still claim GREEN.
+# So both are hashed here too, and either one drifting is red until a hardware
+# run re-seeds it.
+#
+# Echoes the empty string when every pinned module matches, or a description of
+# what drifted.
+cuda_support_sources_drift() {
+    local MAN="$1"
+    local PROB=""
+    local PAIR KEY REL WANT GOT
+    for PAIR in "source_std_cuda:std/cuda.mlr" "source_std_exe_path:std/exe_path.mlr"; do
+        KEY="${PAIR%%:*}"; REL="${PAIR#*:}"
+        WANT=$(LC_ALL=C awk -v k="$KEY" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        GOT=$(LC_ALL=C md5sum < "$DIR/../$REL" 2>/dev/null | cut -d' ' -f1)
+        if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then
+            PROB="$PROB $REL(md5 $GOT != pinned ${WANT:-<absent>})"
+        fi
+    done
+    printf '%s' "$PROB"
+}
+
+# Count how many of std/cuda.mlr's fifteen entry-point names survive into an
+# emitted image, NUL-terminated and left-anchored. Shared by the PE and ELF
+# rows so the two cannot drift; see the long note above the PE row for why each
+# part of the pattern is load-bearing. Echoes "<found> <missing names>".
+cuda_names_in_image() {
+    local BIN="$1"
+    local TXT="$BIN.names.txt"
+    local N=0
+    local MISS=""
+    tr '\0' '\001' < "$BIN" > "$TXT" 2>/dev/null
+    local SYM
+    for SYM in cuInit cuDeviceGet cuDevicePrimaryCtxRetain \
+               cuDevicePrimaryCtxRelease cuCtxSetCurrent cuModuleLoadDataEx \
+               cuModuleGetFunction cuMemAlloc_v2 cuMemFree_v2 \
+               cuMemcpyHtoD_v2 cuMemcpyDtoH_v2 cuLaunchKernel \
+               cuCtxSynchronize cuGetErrorName cuGetErrorString; do
+        if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$SYM")" "$TXT" 2>/dev/null; then
+            N=$((N + 1))
+        else
+            MISS="$MISS $SYM"
+        fi
+    done
+    rm -f "$TXT"
+    echo "$N$MISS"
+}
+
 
 # The PE build of the Tier-2 probe must succeed, and all fifteen Driver API
 # export names must survive into the image. win_get_proc_address takes each
@@ -8759,71 +8906,282 @@ rm -f "$CUPE_BIN"
 (cd "$DIR/.." && $MLRC --emit=pe examples/nvptx_jit_probe.mlr -o "$CUPE_BIN" >/dev/null 2>&1)
 CUPE_RC=$?
 CUPE_MZ=$(head -c 2 "$CUPE_BIN" 2>/dev/null)
+CUPE_RES=$(cuda_names_in_image "$CUPE_BIN")
+CUPE_N=${CUPE_RES%% *}
 CUPE_MISS=""
-CUPE_N=0
-# NUL is mapped to \001 so the pattern can require the name to be followed by
-# its terminator. A bare substring search is not enough: misspelling cuInit as
-# cuInitZZ leaves "cuInit" in the image as a prefix and the row would pass.
-# 001 cannot occur inside any of these ASCII identifiers.
-CUPE_TXT=/tmp/cuda_shim_pe_$$.txt
-tr '\0' '\001' < "$CUPE_BIN" > "$CUPE_TXT" 2>/dev/null
-for CUPE_SYM in cuInit cuDeviceGet cuDevicePrimaryCtxRetain \
-                cuDevicePrimaryCtxRelease cuCtxSetCurrent cuModuleLoadDataEx \
-                cuModuleGetFunction cuMemAlloc_v2 cuMemFree_v2 \
-                cuMemcpyHtoD_v2 cuMemcpyDtoH_v2 cuLaunchKernel \
-                cuCtxSynchronize cuGetErrorName cuGetErrorString; do
-    # LEFT-ANCHORED as well as NUL-terminated. A bare "cuInit\001" match also
-    # succeeds inside "XcuInit\001", so a PREPENDED typo left the row blind the
-    # same way an appended one did before the terminator was required. The
-    # class excludes identifier characters, so the name must start a token.
-    #
-    # LC_ALL=C IS REQUIRED, not decoration. Under a UTF-8 locale grep -P works
-    # on CHARACTERS, so a preceding byte like 0xc3 (a `ret` opcode, and also a
-    # UTF-8 lead byte) makes the negated class fail to match and the row
-    # reported cuInit missing from an image that contained it. C forces bytes.
-    if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$CUPE_SYM")" "$CUPE_TXT" 2>/dev/null; then
-        CUPE_N=$((CUPE_N + 1))
-    else
-        CUPE_MISS="$CUPE_MISS $CUPE_SYM"
-    fi
-done
-rm -f "$CUPE_TXT"
+if [ "$CUPE_N" != "$CUPE_RES" ]; then CUPE_MISS="${CUPE_RES#* }"; fi
 if [ $CUPE_RC -eq 0 ] && [ "$CUPE_MZ" = "MZ" ] && [ "$CUPE_N" = "15" ]; then
     PASS=$((PASS + 1)); echo "  cuda_shim_pe_exports_resolved: PASS (15/15 entry points in the image)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: cuda_shim_pe_exports_resolved (rc=$CUPE_RC magic='$CUPE_MZ' found=$CUPE_N/15 missing:$CUPE_MISS)"
+    echo "FAIL: cuda_shim_pe_exports_resolved (rc=$CUPE_RC magic='$CUPE_MZ' found=$CUPE_N/15 missing: $CUPE_MISS)"
 fi
 rm -f "$CUPE_BIN"
 
-# The arch guard, executed rather than inspected. std/cuda.mlr builds fine for
-# any target -- win_load_library and win_get_proc_address lower to constant 0
-# off the x86-64/PE slice rather than refusing -- so without a runtime guard a
-# Linux build would sail into fifteen calls through null pointers. cuda_init()
-# checks get_arch_id() FIRST and refuses; this row runs the ELF and requires
-# both the non-zero exit and the reason. Falsifiable by changing the arch
-# constant the guard compares against.
+# THE SAME FIFTEEN NAMES, IN THE ELF IMAGE. Not redundant with the row above:
+# the two builds run different arms of std/cuda.mlr's platform seam, and the
+# names reach the image by different routes. On PE they are arguments to
+# win_get_proc_address; on ELF they are arguments to dlsym. A name that the
+# linker or the DCE pass drops on one slice and keeps on the other is exactly
+# the kind of difference a dual-platform module introduces, and only running
+# both checks can see it. A miss here is a dlsym returning NULL on a Linux box
+# with a driver -- a machine this suite also cannot reach.
 TOTAL=$((TOTAL + 1))
-CUEL_BIN=/tmp/cuda_shim_elf_$$
-rm -f "$CUEL_BIN"
-(cd "$DIR/.." && $MLRC examples/nvptx_jit_probe.mlr -o "$CUEL_BIN" >/dev/null 2>&1)
-CUEL_BRC=$?
-# Only run it if it was actually built. Without this a build failure reports
-# the shell's "No such file or directory" as the diagnostic and buries the
-# real cause.
-CUEL_OUT=""
-CUEL_RC=0
-if [ $CUEL_BRC -eq 0 ]; then
-    CUEL_OUT=$("$CUEL_BIN" 2>&1); CUEL_RC=$?
-fi
-if [ $CUEL_BRC -eq 0 ] && [ $CUEL_RC -ne 0 ] \
-   && echo "$CUEL_OUT" | grep -q "Windows / x86-64 only"; then
-    PASS=$((PASS + 1)); echo "  cuda_shim_refuses_non_windows: PASS (rc=$CUEL_RC)"
+CUEX_BIN=/tmp/cuda_shim_elfnames_$$
+rm -f "$CUEX_BIN"
+(cd "$DIR/.." && $MLRC examples/nvptx_jit_probe.mlr -o "$CUEX_BIN" >/dev/null 2>&1)
+CUEX_RC=$?
+CUEX_ELF=$(head -c 4 "$CUEX_BIN" 2>/dev/null | tr -d '\177')
+CUEX_RES=$(cuda_names_in_image "$CUEX_BIN")
+CUEX_N=${CUEX_RES%% *}
+CUEX_MISS=""
+if [ "$CUEX_N" != "$CUEX_RES" ]; then CUEX_MISS="${CUEX_RES#* }"; fi
+if [ $CUEX_RC -eq 0 ] && [ "$CUEX_ELF" = "ELF" ] && [ "$CUEX_N" = "15" ]; then
+    PASS=$((PASS + 1)); echo "  cuda_shim_elf_exports_resolved: PASS (15/15 entry points in the image)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: cuda_shim_refuses_non_windows (build rc=$CUEL_BRC run rc=$CUEL_RC out='$(echo "$CUEL_OUT" | head -1)')"
+    echo "FAIL: cuda_shim_elf_exports_resolved (rc=$CUEX_RC magic='$CUEX_ELF' found=$CUEX_N/15 missing: $CUEX_MISS)"
 fi
-rm -f "$CUEL_BIN"
+rm -f "$CUEX_BIN"
+
+# THE LINUX RESOLVE PATH REALLY IS dlopen/dlsym OUT OF libc. The shim declares
+# them `@dynamic extern`, which is what puts libc.so.6 in DT_NEEDED; get that
+# wrong (a typo'd declaration, a registry that stops emitting the DT_NEEDED)
+# and the binary either will not load at all or will call through a null. Two
+# things are checked, both on the ELF the row above just built the twin of:
+#
+#   DT_NEEDED libc.so.6   -- the loader will actually have libc mapped, and
+#   the three names       -- dlopen, dlsym and dlerror reach .dynstr.
+#
+# readelf is not assumed present: without it the row FAILS rather than skips,
+# because a row that vanishes with its tool is a green light for an untested
+# claim. It is in binutils, which this suite already needs for objdump.
+TOTAL=$((TOTAL + 1))
+CUDL_BIN=/tmp/cuda_shim_dyn_$$
+rm -f "$CUDL_BIN"
+(cd "$DIR/.." && $MLRC examples/nvptx_jit_probe.mlr -o "$CUDL_BIN" >/dev/null 2>&1)
+CUDL_RC=$?
+CUDL_DYN=$(LC_ALL=C readelf -d "$CUDL_BIN" 2>/dev/null)
+CUDL_LIBC=0
+CUDL_NAMES=0
+CUDL_MISS=""
+if printf '%s' "$CUDL_DYN" | grep -q "NEEDED.*libc\.so\.6"; then CUDL_LIBC=1; fi
+# readelf --dyn-syms says "Dynamic symbol information is not available" on these
+# images -- format_elf_dyn writes DT_SYMTAB/DT_STRTAB but no matching section
+# header, and readelf's symbol dump reads section headers. So the names are
+# matched in the raw bytes instead, NUL-terminated and left-anchored, exactly
+# as cuda_names_in_image does: a bare substring test would accept both a
+# prepended and an appended typo.
+CUDL_TXT=/tmp/cuda_shim_dyn_$$.txt
+tr '\0' '\001' < "$CUDL_BIN" > "$CUDL_TXT" 2>/dev/null
+for CUDL_S in dlopen dlsym dlerror; do
+    if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$CUDL_S")" "$CUDL_TXT" 2>/dev/null; then
+        CUDL_NAMES=$((CUDL_NAMES + 1))
+    else
+        CUDL_MISS="$CUDL_MISS $CUDL_S"
+    fi
+done
+rm -f "$CUDL_TXT"
+if [ $CUDL_RC -eq 0 ] && [ -n "$CUDL_DYN" ] && [ "$CUDL_LIBC" = "1" ] && [ "$CUDL_NAMES" = "3" ]; then
+    PASS=$((PASS + 1)); echo "  cuda_shim_elf_links_libc_dl: PASS (DT_NEEDED libc.so.6; dlopen/dlsym/dlerror in the image)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_shim_elf_links_libc_dl (rc=$CUDL_RC readelf_ran=$([ -n "$CUDL_DYN" ] && echo 1 || echo 0) libc=$CUDL_LIBC names=$CUDL_NAMES/3 missing:$CUDL_MISS)"
+fi
+rm -f "$CUDL_BIN"
+
+# THE ARCH GUARD ON A TARGET THIS HOST CANNOT EXECUTE. cuda_elf_row above runs
+# the guard's ACCEPT decision (arch 1 is allowed through to dlopen) and, on an
+# arm64 runner, its REFUSE decision as well. On an x86-64 runner nothing can
+# execute an arm64, Mach-O or Android image, so this row checks the next best
+# thing: that the arm64 ELF still builds and still carries the refusal text.
+#
+# WHAT IT CANNOT SEE, stated plainly rather than left to be assumed: it does
+# not prove the guard FIRES on that slice, only that the message survives into
+# the image. The firing is covered on an arm64 runner and by the falsification
+# recorded in the branch report; this row's job is to catch the message being
+# deleted or reworded away from the reason it gives.
+TOTAL=$((TOTAL + 1))
+CUAR_BIN=/tmp/cuda_shim_a64_$$
+rm -f "$CUAR_BIN"
+(cd "$DIR/.." && $MLRC --arch=arm64 examples/nvptx_jit_probe.mlr -o "$CUAR_BIN" >/dev/null 2>&1)
+CUAR_RC=$?
+CUAR_N=0
+CUAR_MISS=""
+for CUAR_S in "supports x86-64 Windows and x86-64 Linux only" \
+              "1 = x86-64 Linux" \
+              "3 = x86-64 Windows" \
+              "2 = arm64 Linux"; do
+    if LC_ALL=C grep -aqF "$CUAR_S" "$CUAR_BIN" 2>/dev/null; then
+        CUAR_N=$((CUAR_N + 1))
+    else
+        CUAR_MISS="$CUAR_MISS [$CUAR_S]"
+    fi
+done
+if [ $CUAR_RC -eq 0 ] && [ "$CUAR_N" = "4" ]; then
+    PASS=$((PASS + 1)); echo "  cuda_shim_arch_guard_names_its_reason: PASS (4/4 refusal strings in the arm64 image)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_shim_arch_guard_names_its_reason (build rc=$CUAR_RC found=$CUAR_N/4 missing:$CUAR_MISS)"
+fi
+rm -f "$CUAR_BIN"
+
+cuda_elf_row cuda_shim_elf_reaches_libcuda examples/nvptx_jit_probe.mlr
+
+# THE INVARIANT THE EMPTY CALL SEAM RESTS ON. std/cuda.mlr calls all fifteen
+# Driver API entry points through call_ptr_win64 on BOTH platforms, and does
+# not carry a Linux-specific set of call wrappers, because off the x86-64/PE
+# slice that builtin lowers EXACTLY like plain call_ptr -- src/ir.mlr gates the
+# Microsoft-x64 argument marker on ir_win64_abi_active(), which is
+# target_arch == 0 && target_os == 2. If that ever stops being true, every
+# Linux CUDA call starts placing its arguments in rcx/rdx/r8/r9 and reserving
+# shadow space against a SysV callee, and NOTHING else in the suite would
+# notice: the calls would still be made, still return, and return garbage.
+#
+# So it is pinned here, at the only level where it is decidable without a GPU:
+# one source, compiled twice for x86-64 ELF with nothing different but the
+# builtin's name, must produce BYTE-IDENTICAL binaries.
+#
+# ELEVEN ARGUMENTS ON PURPOSE. Six go in registers and five spill to the
+# outgoing stack block, which is the half of the lowering the two ABIs disagree
+# about most; a two-argument probe would be identical under either.
+#
+# FALSIFIABLE by perturbing the input -- drop one argument from the win64 copy
+# and the two binaries differ. Verified that way on this branch.
+TOTAL=$((TOTAL + 1))
+CPEQ_A="$DIR/../test_tmp_cpeq_a_$$.mlr"
+CPEQ_B="$DIR/../test_tmp_cpeq_b_$$.mlr"
+CPEQ_BODY='fn cpeq_sink(u64 a,u64 b,u64 c,u64 d,u64 e,u64 f,u64 g,u64 h,u64 i,u64 j,u64 k) -> u64 {
+    return a + b*2 + c*3 + d*4 + e*5 + f*6 + g*7 + h*8 + i*9 + j*10 + k*11
+}
+fn main() {
+    u64 p = fn_addr("cpeq_sink")
+    u64 r = CALLOP(p, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    print(r)
+    print("\n")
+    exit(0)
+}'
+printf '%s\n' "${CPEQ_BODY/CALLOP/call_ptr}"       > "$CPEQ_A"
+printf '%s\n' "${CPEQ_BODY/CALLOP/call_ptr_win64}" > "$CPEQ_B"
+CPEQ_OA=/tmp/cpeq_a_$$
+CPEQ_OB=/tmp/cpeq_b_$$
+rm -f "$CPEQ_OA" "$CPEQ_OB"
+(cd "$DIR/.." && $MLRC --arch=x86_64 "$CPEQ_A" -o "$CPEQ_OA" >/dev/null 2>&1)
+CPEQ_RA=$?
+(cd "$DIR/.." && $MLRC --arch=x86_64 "$CPEQ_B" -o "$CPEQ_OB" >/dev/null 2>&1)
+CPEQ_RB=$?
+CPEQ_SAME=0
+if [ $CPEQ_RA -eq 0 ] && [ $CPEQ_RB -eq 0 ] && cmp -s "$CPEQ_OA" "$CPEQ_OB"; then CPEQ_SAME=1; fi
+# And the value both of them compute, so a "byte-identical" that is identically
+# wrong cannot pass. 1+4+9+16+25+36+49+64+81+100+121 = 506.
+CPEQ_VAL=""
+if [ $CPEQ_RB -eq 0 ] && [ "$RUN_ARCH" = "x86_64" ]; then
+    chmod +x "$CPEQ_OB" 2>/dev/null
+    CPEQ_VAL=$("$CPEQ_OB" 2>&1)
+else
+    CPEQ_VAL="506"   # cross-built; the byte comparison is still meaningful
+fi
+if [ "$CPEQ_SAME" = "1" ] && [ "$CPEQ_VAL" = "506" ]; then
+    PASS=$((PASS + 1)); echo "  cuda_call_ptr_win64_is_call_ptr_off_pe: PASS (11-arg indirect call, byte-identical ELF, value 506)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_call_ptr_win64_is_call_ptr_off_pe (rcA=$CPEQ_RA rcB=$CPEQ_RB identical=$CPEQ_SAME value='$CPEQ_VAL' want 506)"
+fi
+rm -f "$CPEQ_A" "$CPEQ_B" "$CPEQ_OA" "$CPEQ_OB"
+
+# std/exe_path.mlr, EXECUTED. This is the module both nvptx launchers now use
+# to find the .ptx sidecar the emitter wrote beside them, and on Linux it is
+# brand new code -- readlink("/proc/self/exe") rather than
+# GetModuleFileNameA. The Windows arm is proven by the Tier-3 runs on the GPU
+# box (the launchers print the sidecar path they resolved); the LINUX arm is
+# proven here, because on a host with no NVIDIA driver the launchers die in
+# cuda_init long before they reach it.
+#
+# Three claims, all of them things that fail silently or nearly so:
+#   1. exe_own_path() returns THIS binary's path, not argv[0] and not the cwd,
+#   2. exe_sidecar_path(".ptx") is that path with .ptx appended -- the emitter
+#      APPENDS, so a launcher that replaced the extension would open nothing,
+#   3. sidecar_has_marker accepts the real marker, rejects a different file,
+#      rejects a NEAR MISS that differs in one byte, and refuses a buffer
+#      whose declared LENGTH is shorter than the marker even when the bytes
+#      past that length would have matched.
+#
+# FALSIFIABLE by perturbing the reference: comparing against the wrong path, or
+# against a sidecar name with the extension replaced instead of appended, turns
+# the row red. Verified both ways on this branch.
+TOTAL=$((TOTAL + 1))
+EXEP_SRC="$DIR/../test_tmp_exepath_$$.mlr"
+cat > "$EXEP_SRC" <<'EXEPEOF'
+import "std/exe_path.mlr"
+
+fn main() {
+    println_str(exe_own_path())
+    println_str(exe_sidecar_path(".ptx"))
+    // The marker the nvptx sidecars carry, matched against a buffer that
+    // starts with it and continues past it.
+    if sidecar_has_marker("// mlrc-nvptx-sidecar v1\ntrailing", 33, "// mlrc-nvptx-sidecar v1\n") == 0 {
+        print("MARKER-REJECTED-ITS-OWN\n")
+        exit(1)
+    }
+    // A file from somewhere else must not pass. THE BUFFER IS LONGER THAN THE
+    // MARKER ON PURPOSE: the first version of this case passed a 24-byte
+    // buffer against a 25-byte marker, so the length guard rejected it before
+    // a single byte was compared and the case was vacuous -- it stayed green
+    // with sidecar_has_marker perturbed to never reject on a mismatch. Caught
+    // by exactly that perturbation.
+    if sidecar_has_marker("// some other toolchain wrote this\n", 35, "// mlrc-nvptx-sidecar v1\n") != 0 {
+        print("MARKER-FALSE-POSITIVE\n")
+        exit(1)
+    }
+    // A NEAR MISS whose ONLY difference is the marker's LAST byte: 24 matching
+    // bytes, then a space where the marker has its newline. Chosen there
+    // deliberately -- a compare that stops one byte early is the classic way to
+    // get this wrong, and a near miss that differed earlier would survive it.
+    // Falsified by exactly that off-by-one.
+    if sidecar_has_marker("// mlrc-nvptx-sidecar v1 rest", 29, "// mlrc-nvptx-sidecar v1\n") != 0 {
+        print("MARKER-NEAR-MISS-ACCEPTED\n")
+        exit(1)
+    }
+    // A buffer shorter than the marker must be rejected on the LENGTH.
+    //
+    // THE BUFFER IS THE FULL MARKER AND THE LENGTH IS A LIE, which is what
+    // makes this case falsifiable. Passing a genuinely short literal instead
+    // ("// mlr", 6) cannot be: with the length guard removed the compare runs
+    // off the end of the literal into whatever follows it, that almost always
+    // mismatches, and the case stays green while reading out of bounds. Here
+    // the bytes past the declared length DO continue the marker, so the guard
+    // is the only thing that can reject -- delete it and this case turns red
+    // deterministically. Verified by deleting it.
+    if sidecar_has_marker("// mlrc-nvptx-sidecar v1\n", 6, "// mlrc-nvptx-sidecar v1\n") != 0 {
+        print("MARKER-IGNORED-THE-LENGTH\n")
+        exit(1)
+    }
+    print("MARKERS-OK\n")
+    exit(0)
+}
+EXEPEOF
+EXEP_BIN=/tmp/exe_path_probe_$$
+rm -f "$EXEP_BIN"
+(cd "$DIR/.." && $MLRC $MLRC_FLAGS "$EXEP_SRC" -o "$EXEP_BIN" >/dev/null 2>&1)
+EXEP_BRC=$?
+EXEP_OUT=""
+EXEP_RC=0
+if [ $EXEP_BRC -eq 0 ]; then chmod +x "$EXEP_BIN"; EXEP_OUT=$("$EXEP_BIN" 2>&1); EXEP_RC=$?; fi
+EXEP_WANT=$(readlink -f "$EXEP_BIN" 2>/dev/null)
+EXEP_P1=$(printf '%s\n' "$EXEP_OUT" | sed -n '1p')
+EXEP_P2=$(printf '%s\n' "$EXEP_OUT" | sed -n '2p')
+EXEP_M=$(printf '%s\n' "$EXEP_OUT" | sed -n '3p')
+if [ $EXEP_BRC -eq 0 ] && [ $EXEP_RC -eq 0 ] \
+   && [ -n "$EXEP_WANT" ] \
+   && [ "$EXEP_P1" = "$EXEP_WANT" ] \
+   && [ "$EXEP_P2" = "$EXEP_WANT.ptx" ] \
+   && [ "$EXEP_M" = "MARKERS-OK" ]; then
+    PASS=$((PASS + 1)); echo "  exe_path_finds_own_binary: PASS (own path, appended sidecar, 4/4 marker cases)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: exe_path_finds_own_binary (build rc=$EXEP_BRC run rc=$EXEP_RC path='$EXEP_P1' want='$EXEP_WANT' sidecar='$EXEP_P2' markers='$EXEP_M')"
+fi
+rm -f "$EXEP_SRC" "$EXEP_BIN"
 
 # The same two checks for examples/nvptx_launch_exercise.mlr. cuda_launch is an
 # eleven-argument Microsoft-x64 call and the one place op 87's Win64
@@ -8858,27 +9216,7 @@ else
 fi
 rm -f "$XRPE_BIN"
 
-TOTAL=$((TOTAL + 1))
-XREL_BIN=/tmp/cuda_xr_elf_$$
-rm -f "$XREL_BIN"
-(cd "$DIR/.." && $MLRC examples/nvptx_launch_exercise.mlr -o "$XREL_BIN" >/dev/null 2>&1)
-XREL_BRC=$?
-# Only run it if it was actually built. Without this a build failure reports
-# the shell's "No such file or directory" as the diagnostic and buries the
-# real cause.
-XREL_OUT=""
-XREL_RC=0
-if [ $XREL_BRC -eq 0 ]; then
-    XREL_OUT=$("$XREL_BIN" 2>&1); XREL_RC=$?
-fi
-if [ $XREL_BRC -eq 0 ] && [ $XREL_RC -ne 0 ] \
-   && echo "$XREL_OUT" | grep -q "Windows / x86-64 only"; then
-    PASS=$((PASS + 1)); echo "  cuda_launch_exercise_refuses_non_windows: PASS (rc=$XREL_RC)"
-else
-    FAIL=$((FAIL + 1))
-    echo "FAIL: cuda_launch_exercise_refuses_non_windows (build rc=$XREL_BRC run rc=$XREL_RC out='$(echo "$XREL_OUT" | head -1)')"
-fi
-rm -f "$XREL_BIN"
+cuda_elf_row cuda_launch_exercise_elf_reaches_libcuda examples/nvptx_launch_exercise.mlr
 
 # --- the two slice-0 Tier-3 launchers -------------------------------------
 #
@@ -8932,24 +9270,7 @@ else
 fi
 rm -f "$SMPE_BIN"
 
-TOTAL=$((TOTAL + 1))
-SMEL_BIN=/tmp/nvptx_smoke_elf_$$
-rm -f "$SMEL_BIN"
-(cd "$DIR/.." && $MLRC examples/nvptx_add_smoke.mlr -o "$SMEL_BIN" >/dev/null 2>&1)
-SMEL_BRC=$?
-SMEL_OUT=""
-SMEL_RC=0
-if [ $SMEL_BRC -eq 0 ]; then
-    SMEL_OUT=$("$SMEL_BIN" 2>&1); SMEL_RC=$?
-fi
-if [ $SMEL_BRC -eq 0 ] && [ $SMEL_RC -ne 0 ] \
-   && echo "$SMEL_OUT" | grep -q "Windows / x86-64 only"; then
-    PASS=$((PASS + 1)); echo "  nvptx_add_smoke_refuses_non_windows: PASS (rc=$SMEL_RC)"
-else
-    FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_add_smoke_refuses_non_windows (build rc=$SMEL_BRC run rc=$SMEL_RC out='$(echo "$SMEL_OUT" | head -1)')"
-fi
-rm -f "$SMEL_BIN"
+cuda_elf_row nvptx_add_smoke_elf_reaches_libcuda examples/nvptx_add_smoke.mlr
 
 # THE ROW THAT CARRIES THE HARDWARE EVIDENCE FORWARD. The smoke launcher was
 # run on an RTX 5080 and reported 65535/65535 lanes bit-identical; what it
@@ -8986,13 +9307,15 @@ SMSC_GOT=""
 if [ $SMSC_RC -eq 0 ]; then SMSC_GOT=$(LC_ALL=C md5sum < "$SMSC_OUT.ptx" | cut -d' ' -f1); fi
 SMSC_SWANT=$(LC_ALL=C awk '$1=="source_nvptx_add_smoke"{print $2}' "$SMSC_MAN" 2>/dev/null)
 SMSC_SGOT=$(LC_ALL=C md5sum < "$DIR/../examples/nvptx_add_smoke.mlr" 2>/dev/null | cut -d' ' -f1)
+SMSC_SUP=$(cuda_support_sources_drift "$SMSC_MAN")
 if [ $SMSC_RC -eq 0 ] && [ "$SMSC_SAME" = "1" ] \
    && [ -n "$SMSC_WANT" ] && [ "$SMSC_GOT" = "$SMSC_WANT" ] \
-   && [ -n "$SMSC_SWANT" ] && [ "$SMSC_SGOT" = "$SMSC_SWANT" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_add_smoke_sidecar_is_golden: PASS (byte-identical to nvptx_add_f32.ptx; sidecar and launcher source both match the hardware pin)"
+   && [ -n "$SMSC_SWANT" ] && [ "$SMSC_SGOT" = "$SMSC_SWANT" ] \
+   && [ -z "$SMSC_SUP" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_add_smoke_sidecar_is_golden: PASS (byte-identical to nvptx_add_f32.ptx; sidecar, launcher source and imported std modules all match the hardware pin)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_add_smoke_sidecar_is_golden (rc=$SMSC_RC same_as_golden=$SMSC_SAME ptx got=$SMSC_GOT want=$SMSC_WANT; source got=$SMSC_SGOT want=$SMSC_SWANT)"
+    echo "FAIL: nvptx_add_smoke_sidecar_is_golden (rc=$SMSC_RC same_as_golden=$SMSC_SAME ptx got=$SMSC_GOT want=$SMSC_WANT; source got=$SMSC_SGOT want=$SMSC_SWANT; imports:$SMSC_SUP)"
     echo "      what runs on the GPU is no longer what was validated on one."
     echo "      RE-RUN examples/nvptx_add_smoke.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
 fi
@@ -9024,24 +9347,7 @@ else
 fi
 rm -f "$GEPE_BIN"
 
-TOTAL=$((TOTAL + 1))
-GEEL_BIN=/tmp/nvptx_gexec_elf_$$
-rm -f "$GEEL_BIN"
-(cd "$DIR/.." && $MLRC examples/nvptx_golden_exec.mlr -o "$GEEL_BIN" >/dev/null 2>&1)
-GEEL_BRC=$?
-GEEL_OUT=""
-GEEL_RC=0
-if [ $GEEL_BRC -eq 0 ]; then
-    GEEL_OUT=$("$GEEL_BIN" 2>&1); GEEL_RC=$?
-fi
-if [ $GEEL_BRC -eq 0 ] && [ $GEEL_RC -ne 0 ] \
-   && echo "$GEEL_OUT" | grep -q "Windows / x86-64 only"; then
-    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_refuses_non_windows: PASS (rc=$GEEL_RC)"
-else
-    FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_golden_exec_refuses_non_windows (build rc=$GEEL_BRC run rc=$GEEL_RC out='$(echo "$GEEL_OUT" | head -1)')"
-fi
-rm -f "$GEEL_BIN"
+cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.mlr
 
 # THE SAME EVIDENCE LINK FOR THE OTHER FOUR GOLDENS, plus the two things that
 # link cannot carry on its own.
@@ -9156,8 +9462,18 @@ else
     GESC_MISS="$GESC_MISS source(md5 $GESC_SGOT != pinned $GESC_SWANT)"
     GESC_STALE=1
 fi
+# The imported half -- std/cuda.mlr and std/exe_path.mlr -- for the reason
+# cuda_support_sources_drift explains: part of this launcher's HOST half now
+# lives in those two files, and an edit to either changes what runs on the GPU
+# without moving a byte of anything else the manifest pins.
+GESC_SUP=$(cuda_support_sources_drift "$GESC_MAN")
+if [ -n "$GESC_SUP" ]; then
+    GESC_SRC_OK=0
+    GESC_MISS="$GESC_MISS imports:$GESC_SUP"
+    GESC_STALE=1
+fi
 if [ $GESC_RC -eq 0 ] && [ "$GESC_N" = "5" ] && [ "$GESC_SRC_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_runs_the_goldens: PASS (4 golden blocks + the probe verbatim; blocks and launcher source match the hardware pin)"
+    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_runs_the_goldens: PASS (4 golden blocks + the probe verbatim; blocks, launcher source and imported std modules match the hardware pin)"
 else
     FAIL=$((FAIL + 1))
     echo "FAIL: nvptx_golden_exec_runs_the_goldens (rc=$GESC_RC matched=$GESC_N/5 src_ok=$GESC_SRC_OK problems:$GESC_MISS)"
