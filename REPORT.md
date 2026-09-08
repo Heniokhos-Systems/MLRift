@@ -100,8 +100,9 @@ handing a stale or foreign `.ptx` to the JIT gives either a confusing
 `exe_path` accepts arm64 Linux (arch 2) where `std/cuda.mlr` refuses it. The
 difference is deliberate and written down in both files: what is uncertain
 there is a *vendor kernel driver*; what is uncertain here is nothing —
-`readlink` and `/proc/self/exe` have no architecture-specific behaviour. Not
-executed on arm64 either way, and both files say so.
+`readlink` and `/proc/self/exe` have no architecture-specific behaviour.
+**Neither has ever been built for arm64, let alone run** — see F1 in section
+10; both files say so.
 
 ### 1.4 Refused targets
 
@@ -293,7 +294,7 @@ Four rows changed meaning, five are new, none were deleted.
   cuda_shim_pe_exports_resolved: PASS (15/15 entry points in the image)
   cuda_shim_elf_exports_resolved: PASS (15/15 entry points in the image)              NEW
   cuda_shim_elf_links_libc_dl: PASS (DT_NEEDED libc.so.6; dlopen/dlsym/dlerror in the image)  NEW
-  cuda_shim_arch_guard_names_its_reason: PASS (4/4 refusal strings in the arm64 image) NEW
+  cuda_shim_arch_guard_text_and_known_arm64_defect: PASS (4/4 refusal strings; --arch=arm64 still mis-emits e_machine 62, the known defect)  NEW
   cuda_shim_elf_reaches_libcuda: PASS (x86-64, no driver: arch guard passed, dlopen named libcuda.so.1)
   cuda_call_ptr_win64_is_call_ptr_off_pe: PASS (11-arg indirect call, byte-identical ELF, value 506)  NEW
   exe_path_finds_own_binary: PASS (own path, appended sidecar, 4/4 marker cases)      NEW
@@ -309,16 +310,20 @@ rethought rather than deleted.** They built each nvptx example as an ELF, ran
 it, and required `"Windows / x86-64 only"`. Deleting them would have left the
 Linux path with no *executed* gate. They are replaced one for one by
 `cuda_elf_row`, which runs the same binary and asserts what is now true, with
-three host-dependent branches — all real checks, and the PASS line says which
-one ran:
+**two** host-dependent branches — both real checks, and the PASS line says
+which one ran:
 
-- **arm64 runner** — the arch guard's *refuse* decision, **executed**. The only
-  place in the suite that can run it.
-- **x86-64, no driver** (this dev box) — the arch guard must *pass* (a refusal
-  here means the accept-set is wrong) and the failure must come from the
-  loader, naming `libcuda.so.1` and carrying `dlerror`'s own text.
-- **x86-64 with a driver** — `dlopen` must succeed; neither the arch refusal
-  nor the load diagnostic may appear.
+- **no driver on the host** (this dev box) — the arch guard must *pass* (a
+  refusal here means the accept-set is wrong) and the failure must come from
+  the loader, naming `libcuda.so.1` and carrying `dlerror`'s own text.
+- **a driver on the host** — `dlopen` must succeed: neither the arch refusal
+  nor the load diagnostic may appear, the program must have *printed something*
+  and must not have died on a signal.
+
+It originally had a third, arm64 branch claiming to execute the guard's
+*refuse* decision. **That branch was a lie and is gone** — see F1 and F3 in
+section 10. The row now requires the built image's `e_machine` to match the
+host's and fails loudly otherwise.
 
 ### 4.1 `cuda_call_ptr_win64_is_call_ptr_off_pe`
 
@@ -342,7 +347,7 @@ naive copy would have hit the real worktree). Each perturbation changed an
 |---|---|---|
 | P1 | `_cu_name()` returns `"cuMemFreeZ_v2"` | `cuda_shim_pe_exports_resolved` **and** `cuda_shim_elf_exports_resolved` -> `found=14/15 missing: cuMemFree_v2` |
 | P2 | `@dynamic extern fn dlerror` renamed to `dlerrorZ` | `cuda_shim_elf_links_libc_dl` -> `names=2/3 missing: dlerror`; all four `*_elf_reaches_libcuda` rows red too (`run rc=127`) |
-| P3 | refusal line reworded `2 = arm64 Linux` -> `2 = aarch64 Linux` | `cuda_shim_arch_guard_names_its_reason` -> `found=3/4 missing: [2 = arm64 Linux]` |
+| P3 | refusal line reworded `2 = arm64 Linux` -> `2 = aarch64 Linux` | the arch-guard row -> `found=3/4 missing: [2 = arm64 Linux]` (re-run as R2 after the row was reshaped; section 10) |
 | P4 | `cuda_supported()` accept-set shrunk to `{3}` | all four `*_elf_reaches_libcuda` rows red: `out='[cuda] std/cuda.mlr supports x86-64 Windows and x86-64 Linux only; this build's get_arch_id() is 1'` |
 | P5 | `src/ir.mlr`: `ir_win64_abi_active()` -> `return 1` | `cuda_call_ptr_win64_is_call_ptr_off_pe` -> `identical=0 value='104' want 506` — **the silent wrong answer the row exists to catch** (and three pre-existing ABI rows went red alongside it) |
 | P6a | `readlink("/proc/self/cwd")` instead of `/proc/self/exe` | `exe_path_finds_own_binary` -> `path='.../perturb' want='/tmp/exe_path_probe_...'` |
@@ -385,8 +390,8 @@ untouched.
 ```
 source_nvptx_add_smoke   84a7d7c898b1914bd7598c6d8fc0e8b7   (was d265dc3c...)
 source_nvptx_golden_exec 70805d9eecc6025d5f13db23926b2724   (was 66d14b73...)
-source_std_cuda          1f809b0ce3c9a01dd19aa1bc05abf857   NEW
-source_std_exe_path      d30c188de57e97d8c44bc3675a286cbb   NEW
+source_std_cuda          b2f9051fcf7bda340d541ee3b1d862d9   NEW  (re-seeded once, section 10)
+source_std_exe_path      176ac8b510fd9cfeac0952b930d9c685   NEW  (re-seeded once, section 10)
 ```
 
 **Seeded from the runs in 3.1 and 3.2, both of which were performed after the
@@ -453,17 +458,21 @@ running image's own path — so the two files must travel together.
 
 1. **Native Linux.** The whole point of section 7. WSL2 is a passthrough shim;
    nothing here is evidence about a native kernel-mode driver.
-2. **arm64 Linux is refused, not broken.** `dlopen`, `dlsym` and the indirect
-   call are all live on that slice; the refusal is a policy about untested
-   ground. Removing it is likely a one-line change and must not be made without
-   a run.
-3. **`cuda_shim_arch_guard_names_its_reason` inspects, it does not execute.** It
-   greps an arm64 image for the refusal text. It proves the message survives;
-   it does **not** prove the guard fires on that slice. That is covered on an
-   arm64 runner (via `cuda_elf_row`) and by P4, and the row's comment says so.
-4. **`cuda_elf_row` is host-dependent by construction.** Only the
-   "x86-64, no driver" branch has ever executed here. The other two are written
-   and unexercised.
+2. **arm64 Linux is refused, and today it cannot even be built.** `dlopen`,
+   `dlsym` and the indirect call are all live on that slice, so on the merits
+   the refusal may be a one-line change — but any unit with a `@dynamic extern`
+   mis-emits an x86-64 ELF under `--arch=arm64` (pre-existing compiler defect,
+   registered, not fixed here). See F1 in section 10.
+3. **The arch guard's *refuse* decision is executed nowhere.** The row that
+   claimed to was inspecting an x86-64 image; it now pins the defect instead
+   and goes red when the defect closes. My earlier justification — "on an
+   x86-64 runner nothing can execute an arm64 image" — was **wrong**:
+   `qemu-aarch64-static` is installed here and the suite already binds it as
+   `$QEMU_A64`. What cannot be executed is an image that was never arm64.
+4. **`cuda_elf_row`'s "driver on the host" branch has still never executed** on
+   real hardware. Its logic is now proven by an `ldconfig` shim plus two
+   perturbed failure paths (R3/R4, section 10), but no box here has both an
+   NVIDIA driver and a Linux suite run.
 5. **The GPU-side coverage is unchanged** — same PTX, same goldens, same
    `.target sm_120`. This branch widened *where* the launchers run, not *what*
    they observe.
@@ -478,3 +487,174 @@ running image's own path — so the two files must travel together.
    accepted by the front end and unreachable in fact.
 8. **Forbidden toolchain: none used.** No hipcc, ROCm, HIP, clang, C or Rust.
    MLRift compiled MLRift throughout, including the self-host on WSL2 in 3.3.
+
+---
+
+# 10. Review response — F1 to F4
+
+Commit `3e1a4ea`. Every fix landed; the four items are closed. Sections 1, 4, 5,
+6 and 9 above were corrected in place where they had gone stale, rather than
+left to disagree with this one.
+
+## F1 — the "arm64 image" was an x86-64 ELF
+
+**Reproduced independently before changing anything**, with the reviewer's own
+program plus the real subject:
+
+```
+dyn_a64      e_machine=62   Advanced Micro Devices X86-64      <- @dynamic extern
+nodyn_a64    e_machine=183  AArch64                            <- same code, no extern
+probe(HEAD)  e_machine=62   Advanced Micro Devices X86-64
+probe(fc6b23b) e_machine=183  AArch64
+```
+
+The last two lines are the part I had missed and that the review did not state
+either: **this branch is what triggered the defect for these files.** At the
+branch point `std/cuda.mlr` had no `@dynamic extern`, so `--arch=arm64` on
+`examples/nvptx_jit_probe.mlr` really did produce an AArch64 image. Adding
+`dlopen`/`dlsym`/`dlerror` routed the unit through the x86-64-only
+`src/format_elf_dyn.mlr`. The compiler defect is pre-existing and is **not**
+fixed here — it needs an AArch64 dynamic-ELF emitter (PLT/GOT) — but the
+regression in what the row could see is mine.
+
+The row is now `cuda_shim_arch_guard_text_and_known_arm64_defect`. Renamed on
+purpose: the old name outlived its claim, which is how it stayed green while
+meaning nothing. It asserts two things, and its PASS line states both:
+
+```
+cuda_shim_arch_guard_text_and_known_arm64_defect: PASS (4/4 refusal strings;
+  --arch=arm64 still mis-emits e_machine 62, the known defect)
+```
+
+1. `e_machine == 62`. **Green means the known-broken state is still the state.**
+   When the compiler defect closes this goes **red by design**, and the failure
+   text says what to do: build with `--arch=arm64`, run under `$QEMU_A64`
+   (`qemu-aarch64-static`, already bound near the ARM64 cross-compilation
+   section), require a non-zero exit and the refusal string — the guard's
+   *refuse* decision executed for the first time — and update the four prose
+   sites in the same change.
+2. the four refusal strings. Because of (1) that image is x86-64, so this proves
+   the message survives into a built image and **not** that the guard fires on
+   arm64. Written in the row's comment, not implied by its name.
+
+**`cuda_elf_row`'s arm64 branch is deleted, not repaired.** It was worse than
+vacuous: `make test` drives `$MLRC` through a wrapper injecting
+`--arch=x86_64`, so the binary is x86-64 whatever the host is, and an arm64
+host would have got exit 126 ("cannot execute") read as a missing refusal. The
+row now requires the built image's `e_machine` to equal the host's and fails
+loudly otherwise — never a skip, never a branch that has never run.
+
+Prose reworded at all four sites plus the runtime message itself:
+`std/cuda.mlr` header and the `cuda_init` refusal text, `std/exe_path.mlr`,
+`docs/CUDA_API.md` refused-targets bullet 2, and section 9.2 above.
+
+**My REPORT's justification was wrong and is corrected.** `qemu-aarch64-static`
+*is* installed here and *is* already wired in as `QEMU_A64`
+(`tests/run_tests.sh:2561`). What cannot be executed is an image that was never
+arm64.
+
+## F2 — the gate script now checks the checkout against the manifest, first
+
+`scripts/cuda_linux_gate.sh` md5s all four `source_*` files against
+`tests/golden/nvptx_hw_validated.md5` **before** the host check, the build or
+the run, prints each, and exits 1 on any mismatch. Moved ahead of the driver
+check on purpose, so a wrong checkout is reported even on a box with no GPU.
+
+```
+=== checkout vs the hardware manifest ===
+  examples/nvptx_add_smoke.mlr  84a7d7c898b1914bd7598c6d8fc0e8b7  ok
+  examples/nvptx_golden_exec.mlr  70805d9eecc6025d5f13db23926b2724  ok
+  std/cuda.mlr  b2f9051fcf7bda340d541ee3b1d862d9  ok
+  std/exe_path.mlr  176ac8b510fd9cfeac0952b930d9c685  ok
+```
+
+Falsified with one comment line appended to `std/cuda.mlr` in a git-free scratch
+copy:
+
+```
+  std/cuda.mlr  a1fe328f2ea8d171e1014eb5cd2c1683  != pinned 1f809b0ce3c9a01dd19aa1bc05abf857
+
+This checkout is NOT the one tests/golden/nvptx_hw_validated.md5 describes.
+A green run from here would certify bytes that never executed, so it stops now.
+...
+rc=1     (clean checkout: rc=1 too, stopped later at the driver check)
+```
+
+The review is right that this was the worse instance of the class: I closed it
+in the suite (P7) and left it open in the script that produces the *next*
+manifest entry — the one nobody else can reproduce.
+
+## F3 — the "driver on the host" branch no longer passes by absence
+
+`[ -n "$OUT" ]` and `[ $RC -lt 128 ]` added. Proven by perturbing the failure
+path of `std/cuda.mlr` in a git-free scratch copy, under a `PATH` shim that
+makes `ldconfig` report `libcuda.so.1` so the branch is actually taken, and
+running **both** the shipped harness and the fixed one over the same tree:
+
+| perturbation | pre-fix harness (`a5fbf7d`) | fixed harness |
+|---|---|---|
+| failure path prints nothing, `exit(1)` | `PASS (x86-64 with a driver: dlopen succeeded)` | `FAIL … the program printed nothing at all -- it died before it could diagnose anything; run rc=1 out=''` |
+| failure path prints, then `store64(0,0)` | `PASS (x86-64 with a driver: dlopen succeeded)` | `FAIL … killed by signal 11 rather than exiting with a diagnosis; run rc=139` |
+
+Both perturbations were applied programmatically and each effect asserted
+against both harnesses, so "the old code passed this" is measured, not argued.
+
+## F4 — doc drift, and a hint on the wrong branch
+
+- `docs/CUDA_LINUX_PROCEDURE.md` §3 no longer says `osrelease`; it names all
+  three signals and states that any one of them is enough to refuse, and why
+  that asymmetry is deliberate. It also documents the new manifest check.
+- The `(is /proc mounted?)` hint moved off the `n == 0` arm, which cannot
+  report it — a missing `/proc/self/exe` is `ENOENT`, i.e. `-1`, which widens to
+  `0xFFFFFFFFFFFFFFFF` and lands in the `n >= cap` arm. The `n == 0` message now
+  says what it actually means (a zero-length link, and why it is still checked:
+  an unchecked 0 would NUL-terminate at offset 0 and hand the caller `.ptx` as
+  an absolute path). The troubleshooting table has both rows.
+
+## Falsification of the reshaped rows
+
+Every perturbation applied programmatically in a `cp -a` + `rm -rf .git` copy,
+confirmed `fatal: not a git repository` each time, with the effect asserted.
+
+| # | perturbation (input) | asserted effect |
+|---|---|---|
+| R1 | the three `@dynamic extern` declarations in `std/cuda.mlr` replaced by ordinary stubs, so `--arch=arm64` emits a real AArch64 image | `e_machine` measured as **183**, then `FAIL: … (e_machine=183 -- THE ARM64 DYNAMIC-ELF DEFECT IS FIXED)` — the red-when-fixed signal firing |
+| R2 | `2 = arm64 Linux` reworded to `2 = aarch64 Linux` | `FAIL: … found=3/4 missing: [2 = arm64 Linux]` |
+| R3 | dlopen-failure path prints nothing (under the `ldconfig` shim) | old harness PASS, fixed harness FAIL "printed nothing at all" |
+| R4 | dlopen-failure path prints then `store64(0,0)` (under the shim) | old harness PASS, fixed harness FAIL "killed by signal 11" |
+| F2 | one comment line appended to `std/cuda.mlr` | `cuda_linux_gate.sh` exits 1 naming the file and both hashes |
+
+## Re-run and re-seed
+
+The pin-moving edits (F1 prose in `std/cuda.mlr` and `std/exe_path.mlr`, F4's
+hint move) were **bundled into one batch**, so one hardware round trip:
+`774/774` red on the two manifest rows exactly as designed, then build, run,
+re-seed.
+
+- **Windows 11, native** — RTX 5080 Laptop (sm_120), 610.62, no toolkit:
+  `NVPTX ADD: GREEN (65535/65535 bit-identical)` EXITCODE=0;
+  `NVPTX GOLDEN EXEC: GREEN (7/7 checks bit-identical)` EXITCODE=0.
+- **WSL2, Ubuntu-24.04**, same machine: the same two GREEN lines, both
+  EXITCODE=0. Still **not** native-Linux evidence.
+
+Only the two `source_std_*` hashes moved. Device side unmoved: the sidecar is
+still `cmp`-equal to `tests/golden/nvptx_add_f32.ptx`, and all five `block_*`
+hashes still match. Run first, seed after — the runs above were performed on
+binaries built from the sources whose md5s are now in the manifest, and no
+`.mlr` file has been touched since.
+
+## Gates after the fixes
+
+| gate | result |
+|---|---|
+| `make test` | **774/774, 0 failed** |
+| `make bootstrap` | `PASS: fixed point at 1866172 bytes` |
+| byte-identity ×4 | `13c70804…` `bd3d15f6…` `7507b032…` `15aa10ae…` — all unchanged |
+| `git status --short src/` | empty — `src/` still untouched |
+| `scripts/cuda_linux_gate.sh` | manifest check 4/4 ok, then stops at the driver check on this AMD box |
+
+## Not done, as instructed
+
+F5 (`/dev/dxg` as a fourth WSL signal) and the `src/main.mlr` arm64 dynamic-ELF
+fix are queued, not started. The latter is registered as a compiler defect and
+needs its own branch.
