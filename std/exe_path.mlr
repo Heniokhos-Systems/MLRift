@@ -1,0 +1,210 @@
+// std/exe_path.mlr — the running image's own filesystem path, and sidecar
+// paths derived from it, on Windows and Linux.
+//
+// WHY THIS EXISTS. A --target=nvptx build writes its PTX beside the host
+// binary by APPENDING ".ptx" to -o, so a launcher has to find the file next to
+// itself rather than next to the working directory it happened to be started
+// from. Both nvptx launchers needed that and each carried its own copy of the
+// Windows-only mechanism; the copies drifted (one masked GetModuleFileNameA's
+// DWORD return to 32 bits and one did not) and neither could be taught about
+// Linux without teaching the other. One implementation, here.
+//
+// PLATFORM. Windows x86-64 (get_arch_id 3) and Linux, x86-64 or arm64
+// (get_arch_id 1 and 2). The seam is exactly one function,
+// _exe_fill_own_path, and it is two primitives wide:
+//
+//   Windows   kernel32!GetModuleFileNameA(NULL, buf, cap), reached through
+//             win_load_library / win_get_proc_address / call_ptr_win64.
+//   Linux     readlink("/proc/self/exe", buf, cap) through libc.
+//
+// Everything else -- the buffer, the truncation rule, the suffix append, the
+// diagnostics -- is shared, because it is not platform-specific.
+//
+// TRUNCATION IS THE FAILURE BOTH APIs HIDE, and it is the reason this module
+// is more than two lines. GetModuleFileNameA fills the buffer and returns
+// nSize when the path does not fit; readlink fills the buffer and returns
+// bufsiz. Neither reports an error the caller is obliged to read, and
+// appending ".ptx" to a truncated path opens some other file or none. A return
+// EQUAL to the capacity is therefore treated as failure on both.
+//
+// NO SILENT FALLBACK. Every failure prints what happened and exits non-zero.
+// There is no 0 return for a caller to forget to check.
+
+// readlink(2) through glibc. Declared to return uint64 rather than int64 ON
+// PURPOSE: the real ssize_t is -1 on error, and -1 widened to u64 is
+// 0xFFFFFFFFFFFFFFFF, which the `n >= cap` truncation check below rejects
+// anyway. That makes the error path independent of how the front end decides
+// to compare a signed 64-bit value, which is a thing this compiler has had
+// bugs in before.
+@dynamic extern fn readlink(uint64 path, uint64 buf, uint64 bufsz) -> uint64
+
+// Bytes the OS is allowed to write. 1024 is what the two nvptx launchers used
+// before this module existed, kept so their behaviour is unchanged: a path
+// longer than this is a loud failure, not a truncated open. Linux PATH_MAX is
+// 4096 and Windows' long-path form goes further still, so this is a policy
+// limit rather than a system one -- raise it here, in one place, if a real path
+// ever needs it.
+static u64 EXE_PATH_CAP = 1024
+
+// Room past the path for a caller's suffix and the NUL. 176 bytes is far more
+// than ".ptx" needs; the append loop below checks the bound regardless, so this
+// number can only ever cost memory, never correctness.
+static u64 EXE_PATH_SLACK = 176
+
+fn _exe_die(u64 msg) {
+    print("[exe_path] ")
+    print_str(msg)
+    print("\n")
+    exit(1)
+}
+
+// One buffer, big enough for the longest path we accept plus a suffix.
+fn _exe_alloc() -> u64 {
+    u64 b = alloc(EXE_PATH_CAP + EXE_PATH_SLACK)
+    if b == 0 {
+        _exe_die("out of memory allocating the module-path buffer")
+    }
+    memset(b, 0, EXE_PATH_CAP + EXE_PATH_SLACK)
+    return b
+}
+
+// Write this image's own path into `buf`, NUL-terminate it, and return its
+// length in bytes. Dies rather than return a length the caller cannot trust.
+//
+// THE ONLY PLATFORM-SPECIFIC FUNCTION IN THIS FILE. get_arch_id() is a
+// compile-time constant (src/ir.mlr), so the branch not taken is dead code on
+// the slice being built.
+fn _exe_fill_own_path(u64 buf) -> u64 {
+    u64 arch = get_arch_id()
+
+    if arch == 3 {
+        // x86-64 Windows. get_module_path() is a constant-0 stub on the
+        // default IR backend and GetModuleFileNameA is wired only into
+        // --legacy codegen, so neither is usable from here; go to kernel32
+        // directly.
+        u64 k32 = win_load_library("kernel32.dll")
+        if k32 == 0 {
+            _exe_die("LoadLibraryA(\"kernel32.dll\") returned NULL. Off the x86-64 PE slice win_load_library is a constant 0, so this binary is not a Windows build.")
+        }
+        u64 gmfn = win_get_proc_address(k32, "GetModuleFileNameA")
+        if gmfn == 0 {
+            _exe_die("kernel32.dll has no export GetModuleFileNameA")
+        }
+        // MASKED TO 32 BITS. GetModuleFileNameA returns a DWORD, and the Win64
+        // ABI leaves RAX[63:32] unspecified for a 32-bit return;
+        // call_ptr_win64 hands back the whole register. kernel32 zero-extends
+        // in practice, and any garbage in the high half would trip the
+        // truncation check below -- so this can only ever have been a loud
+        // false failure, never a false pass. Masked anyway, because relying on
+        // an unspecified register half is not a thing to leave in a program
+        // whose job is to be trusted.
+        u64 plen = call_ptr_win64(gmfn, 0, buf, EXE_PATH_CAP) & 0xFFFFFFFF
+        if plen == 0 {
+            _exe_die("GetModuleFileNameA returned 0 -- could not determine this image's own path")
+        }
+        if plen >= EXE_PATH_CAP {
+            _exe_die("GetModuleFileNameA truncated the path (returned the full buffer size); move this binary somewhere with a shorter path")
+        }
+        store8(buf + plen, 0)
+        return plen
+    }
+
+    // ARM64 LINUX (2) IS ACCEPTED ALONGSIDE x86-64 (1), and that is a
+    // deliberately different call from the one std/cuda.mlr makes about the
+    // same arch id. What is uncertain there is a vendor kernel driver; what is
+    // uncertain here is nothing -- readlink and /proc/self/exe are libc and
+    // kernel interfaces with no architecture-specific behaviour, reached
+    // through the same @dynamic extern on both slices. NOT EXECUTED HERE: this
+    // project has no arm64 Linux host, so the claim rests on the mechanism
+    // rather than on a run, and it is written down rather than implied.
+    if arch == 1 || arch == 2 {
+        // Linux. /proc/self/exe is a symlink to the running image, and
+        // readlink resolves it. It does NOT NUL-terminate, hence the store
+        // below; and it returns bufsiz on truncation, hence the same equal-to-
+        // capacity rule the Windows arm uses.
+        //
+        // /proc HAS TO BE MOUNTED. It is on every ordinary Linux system and on
+        // WSL2, but a container built without it, or a chroot, will fail here
+        // -- with the message below, naming the file, rather than by opening
+        // the wrong sidecar.
+        u64 n = readlink("/proc/self/exe", buf, EXE_PATH_CAP)
+        if n == 0 {
+            _exe_die("readlink(\"/proc/self/exe\") returned 0 -- could not determine this image's own path (is /proc mounted?)")
+        }
+        if n >= EXE_PATH_CAP {
+            // Also the -1 error return: (u64)-1 is 0xFFFFFFFFFFFFFFFF, which
+            // is >= the capacity. One check, both failures.
+            _exe_die("readlink(\"/proc/self/exe\") failed or truncated the path; move this binary somewhere with a shorter path, and check that /proc is mounted")
+        }
+        store8(buf + n, 0)
+        return n
+    }
+
+    print("[exe_path] no way to find this image's own path on arch id ")
+    print(arch)
+    print("\n")
+    print("[exe_path] implemented for Windows x86-64 (3, GetModuleFileNameA) and Linux (1 and 2, /proc/self/exe).\n")
+    print("[exe_path] arm64 Windows (4) would need an a64 IAT-call emitter; win_load_library is constant 0 there.\n")
+    print("[exe_path] macOS (5, 6) has no /proc; it wants _NSGetExecutablePath. Android (7, 8) is untried.\n")
+    exit(1)
+    // NO `return 0` HERE. exit() does not come back, but the compiler does not
+    // know that, and a trailing return earns an "unreachable code after
+    // return/break/exit" warning on EVERY build of EVERY program that imports
+    // this file. Falling off the end of a u64 function is accepted by the
+    // front end and is unreachable in fact.
+}
+
+// This image's own path, NUL-terminated. The caller owns the buffer.
+fn exe_own_path() -> u64 {
+    u64 b = _exe_alloc()
+    _exe_fill_own_path(b)
+    return b
+}
+
+// Does the buffer `buf` of `len` bytes begin with the NUL-terminated string
+// `marker`?
+//
+// WHY IT LIVES HERE. A sidecar found by exe_sidecar_path is a file whose only
+// credential is its NAME, and a name is not provenance: a hand-edited .ptx, a
+// leftover from another toolchain, or a stale sidecar from a build that wrote
+// something else there all sit at exactly the same path. Handing one to a JIT
+// produces either a confusing error or, far worse, a module that loads and
+// computes something unrelated. Finding the file and deciding it is ours are
+// two halves of one job, so they live together -- and this half was, like the
+// path discovery, a copy in each of the two nvptx launchers.
+//
+// Returns 1 on match, 0 otherwise. A marker longer than the buffer is 0, not a
+// read past the end.
+fn sidecar_has_marker(u64 buf, u64 len, u64 marker) -> u64 {
+    if buf == 0 || marker == 0 { return 0 }
+    u64 i = 0
+    while load8(marker + i) != 0 {
+        if i >= len { return 0 }
+        if load8(buf + i) != load8(marker + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// This image's own path with `suffix` (a NUL-terminated string) appended --
+// e.g. exe_sidecar_path(".ptx") for the sidecar a --target=nvptx build writes
+// beside the host binary. The caller owns the buffer.
+fn exe_sidecar_path(u64 suffix) -> u64 {
+    if suffix == 0 {
+        _exe_die("exe_sidecar_path: null suffix")
+    }
+    u64 b = _exe_alloc()
+    u64 n = _exe_fill_own_path(b)
+    u64 i = 0
+    while load8(suffix + i) != 0 {
+        // Room for the byte AND the NUL that follows it. Off by one here would
+        // be a one-byte heap overrun on a path near the limit.
+        if n + i + 1 >= EXE_PATH_CAP + EXE_PATH_SLACK {
+            _exe_die("exe_sidecar_path: path plus suffix does not fit in the buffer")
+        }
+        store8(b + n + i, load8(suffix + i))
+        i = i + 1
+    }
+    store8(b + n + i, 0)
+    return b
+}

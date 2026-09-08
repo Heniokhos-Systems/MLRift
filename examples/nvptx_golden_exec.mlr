@@ -78,14 +78,25 @@
 //                 back holding the sentinel, and an unguarded kernel would
 //                 double them instead.
 //
-// WINDOWS / x86-64 ONLY, like the other two nvptx examples. Build and run:
+// x86-64 WINDOWS AND x86-64 LINUX, like examples/nvptx_add_smoke.mlr: the
+// driver library and this image's own path are the only platform-specific
+// parts, and std/cuda.mlr and std/exe_path.mlr own both. Build and run:
 //
-//   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
-//       examples/nvptx_golden_exec.mlr -o nvptx_golden_exec.exe
-//   scp nvptx_golden_exec.exe nvptx_golden_exec.exe.ptx pante@10.55.0.2:C:/Users/pante/
-//   ssh pante@10.55.0.2 'powershell -NoProfile -Command "& C:\Users\pante\nvptx_golden_exec.exe; Write-Output \"EXITCODE=$LASTEXITCODE\""'
+//   Windows
+//     ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+//         examples/nvptx_golden_exec.mlr -o nvptx_golden_exec.exe
+//     scp nvptx_golden_exec.exe nvptx_golden_exec.exe.ptx pante@10.55.0.2:C:/Users/pante/
+//     ssh pante@10.55.0.2 'powershell -NoProfile -Command "& C:\Users\pante\nvptx_golden_exec.exe; Write-Output \"EXITCODE=$LASTEXITCODE\""'
+//
+//   Linux
+//     ./build/mlrc --arch=x86_64 --target=nvptx \
+//         examples/nvptx_golden_exec.mlr -o nvptx_golden_exec
+//     ./nvptx_golden_exec
+//
+// See docs/CUDA_LINUX_PROCEDURE.md for the full native-Linux run.
 
 import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
 import "../std/io.mlr"
 
 fn block_idx_x() -> uint64 { return 0 }
@@ -447,47 +458,13 @@ fn launch3(u64 kf, u64 gx, u64 bx, u64 p0, u64 p1, u64 p2) {
 }
 
 // ---------------------------------------------------------------------------
-// Sidecar path (same mechanism as examples/nvptx_add_smoke.mlr)
+// Sidecar path -- std/exe_path.mlr, shared with examples/nvptx_add_smoke.mlr
 // ---------------------------------------------------------------------------
-
-fn own_ptx_path() -> u64 {
-    u64 k32 = win_load_library("kernel32.dll")
-    if k32 == 0 {
-        die("LoadLibraryA(\"kernel32.dll\") returned NULL — this is not a Windows x86-64 build")
-    }
-    u64 gmfn = win_get_proc_address(k32, "GetModuleFileNameA")
-    if gmfn == 0 { die("kernel32.dll has no export GetModuleFileNameA") }
-
-    u64 buf = alloc(1200)
-    if buf == 0 { die("out of memory allocating the module-path buffer") }
-    memset(buf, 0, 1200)
-
-    // Masked to 32 bits: GetModuleFileNameA returns a DWORD and the Win64 ABI
-    // leaves RAX[63:32] unspecified. See the same spot in
-    // examples/nvptx_add_smoke.mlr for the full reasoning.
-    u64 plen = call_ptr_win64(gmfn, 0, buf, 1024) & 0xFFFFFFFF
-    if plen == 0 { die("GetModuleFileNameA returned 0") }
-    if plen >= 1024 {
-        die("GetModuleFileNameA truncated the path (returned the full buffer size)")
-    }
-    store8(buf + plen, 46)
-    store8(buf + plen + 1, 112)
-    store8(buf + plen + 2, 116)
-    store8(buf + plen + 3, 120)
-    store8(buf + plen + 4, 0)
-    return buf
-}
-
-fn ptx_has_marker(u64 buf, u64 len) -> u64 {
-    u64 want = "// mlrc-nvptx-sidecar v1\n"
-    if len < 25 { return 0 }
-    u64 i = 0
-    while i < 25 {
-        if load8(buf + i) != load8(want + i) { return 0 }
-        i = i + 1
-    }
-    return 1
-}
+//
+// This used to be a second copy of the Windows-only GetModuleFileNameA dance,
+// and the two copies had already drifted: one masked the DWORD return to 32
+// bits and one did not. One implementation now, in std/exe_path.mlr, which
+// also knows about /proc/self/exe.
 
 // ---------------------------------------------------------------------------
 // main
@@ -504,7 +481,7 @@ fn main() {
         exit(1)
     }
 
-    u64 path = own_ptx_path()
+    u64 path = exe_sidecar_path(".ptx")
     print("[gexec] sidecar: ")
     println_str(path)
 
@@ -520,7 +497,8 @@ fn main() {
     u64 ptx_len = load64(lenslot)
     dealloc(lenslot)
 
-    if ptx_has_marker(ptx, ptx_len) == 0 {
+    // Provenance, not just a filename: sidecar_has_marker (std/exe_path.mlr).
+    if sidecar_has_marker(ptx, ptx_len, "// mlrc-nvptx-sidecar v1\n") == 0 {
         print("[gexec] the file beside this binary does not begin with\n")
         print("[gexec]   // mlrc-nvptx-sidecar v1\n")
         print("[gexec] so it was not written by this toolchain. Refusing to JIT it.\n")

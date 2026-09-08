@@ -32,19 +32,29 @@
 // and the sidecar this build writes is byte-identical to that golden .ptx —
 // which is what makes a green run here evidence ABOUT the golden.
 //
-// WINDOWS / x86-64 ONLY, like both predecessors: std/cuda.mlr rides
-// win_load_library / win_get_proc_address / call_ptr_win64, which do nothing
-// off the x86-64 PE slice, and cuda_init() refuses at runtime with the reason.
+// x86-64 WINDOWS AND x86-64 LINUX. std/cuda.mlr reaches nvcuda.dll through
+// LoadLibraryA on one and libcuda.so.1 through dlopen on the other, and
+// std/exe_path.mlr finds this image's own path through GetModuleFileNameA or
+// /proc/self/exe; cuda_init() refuses every other target at runtime with the
+// reason. Build and run:
 //
-//   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
-//       examples/nvptx_add_smoke.mlr -o nvptx_add_smoke.exe
-//   scp nvptx_add_smoke.exe nvptx_add_smoke.exe.ptx pante@10.55.0.2:C:/Users/pante/
-//   ssh pante@10.55.0.2 'powershell -NoProfile -Command "& C:\Users\pante\nvptx_add_smoke.exe; Write-Output \"EXITCODE=$LASTEXITCODE\""'
+//   Windows
+//     ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+//         examples/nvptx_add_smoke.mlr -o nvptx_add_smoke.exe
+//     scp nvptx_add_smoke.exe nvptx_add_smoke.exe.ptx pante@10.55.0.2:C:/Users/pante/
+//     ssh pante@10.55.0.2 'powershell -NoProfile -Command "& C:\Users\pante\nvptx_add_smoke.exe; Write-Output \"EXITCODE=$LASTEXITCODE\""'
 //
-// Both files must be copied: the sidecar is found by appending ".ptx" to the
-// running image's own path, so it has to sit next to the .exe.
+//   Linux
+//     ./build/mlrc --arch=x86_64 --target=nvptx \
+//         examples/nvptx_add_smoke.mlr -o nvptx_add_smoke
+//     ./nvptx_add_smoke
+//
+// Both files must be copied or kept together: the sidecar is found by
+// appending ".ptx" to the running image's own path, so it has to sit next to
+// the binary. See docs/CUDA_LINUX_PROCEDURE.md for the full native-Linux run.
 
 import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
 import "../std/io.mlr"
 
 // Device intrinsics. Host-side stubs so the host compile resolves them; the
@@ -189,74 +199,12 @@ fn special_b(u64 i) -> u64 {
 // ---------------------------------------------------------------------------
 // Sidecar path: this image's own path with ".ptx" appended
 // ---------------------------------------------------------------------------
-
-// get_module_path() is a constant-0 stub on the default IR backend
-// (src/ir.mlr), and GetModuleFileNameA is wired only into --legacy codegen, so
-// neither is usable from here. Go to kernel32 directly through the builtins
-// this branch added.
 //
-// Returns a NUL-terminated path. Every failure exits; there is no 0 return to
-// forget to check.
-fn own_ptx_path() -> u64 {
-    u64 k32 = win_load_library("kernel32.dll")
-    if k32 == 0 {
-        die("LoadLibraryA(\"kernel32.dll\") returned NULL. Off the x86-64 PE slice win_load_library is a constant 0, so this binary is not a Windows build.")
-    }
-    u64 gmfn = win_get_proc_address(k32, "GetModuleFileNameA")
-    if gmfn == 0 {
-        die("kernel32.dll has no export GetModuleFileNameA")
-    }
-
-    u64 buf = alloc(1200)
-    if buf == 0 { die("out of memory allocating the module-path buffer") }
-    memset(buf, 0, 1200)
-
-    // GetModuleFileNameA(NULL, buf, 1024) -> length in chars, Win64 ABI.
-    // MASKED TO 32 BITS. GetModuleFileNameA returns a DWORD, and the Win64 ABI
-    // leaves RAX[63:32] unspecified for a 32-bit return; call_ptr_win64 hands
-    // back the whole register. kernel32 zero-extends in practice, and any
-    // garbage in the high half would trip the `plen >= 1024` check below — so
-    // this can only ever have been a loud false failure, never a false pass.
-    // Masked anyway, because relying on an unspecified register half is not a
-    // thing to leave in a program whose job is to be trusted.
-    u64 plen = call_ptr_win64(gmfn, 0, buf, 1024) & 0xFFFFFFFF
-    if plen == 0 {
-        die("GetModuleFileNameA returned 0 — could not determine this image's own path")
-    }
-    // TRUNCATION LOOKS LIKE SUCCESS. On a path longer than the buffer this API
-    // fills the buffer, returns nSize, and (pre-Windows-10-1607 semantics
-    // aside) does not report an error the caller is obliged to read. An
-    // equal value therefore means the path did NOT fit, and appending ".ptx"
-    // to a truncated path would open some other file or none.
-    if plen >= 1024 {
-        die("GetModuleFileNameA truncated the path (returned the full buffer size); move this binary somewhere with a shorter path")
-    }
-
-    // APPEND, matching the emitter: `-o x.exe` writes `x.exe.ptx`.
-    store8(buf + plen, 46)      // '.'
-    store8(buf + plen + 1, 112) // 'p'
-    store8(buf + plen + 2, 116) // 't'
-    store8(buf + plen + 3, 120) // 'x'
-    store8(buf + plen + 4, 0)
-    return buf
-}
-
-// The provenance marker every emitted sidecar starts with. A file that does
-// not carry it is not ours — a hand-edited .ptx, a leftover from another
-// toolchain, or (the shape this exists for) a stale sidecar from a build that
-// wrote something else there. Handing such a file to the JIT produces either a
-// confusing CUresult or, far worse, a module that loads and computes something
-// unrelated.
-fn ptx_has_marker(u64 buf, u64 len) -> u64 {
-    u64 want = "// mlrc-nvptx-sidecar v1\n"
-    if len < 25 { return 0 }
-    u64 i = 0
-    while i < 25 {
-        if load8(buf + i) != load8(want + i) { return 0 }
-        i = i + 1
-    }
-    return 1
-}
+// std/exe_path.mlr owns the mechanism -- GetModuleFileNameA on Windows,
+// readlink("/proc/self/exe") on Linux -- because examples/nvptx_golden_exec.mlr
+// needs exactly the same thing and the two copies that used to live in these
+// two files had already drifted apart. Every failure there exits; there is no
+// 0 return to forget to check.
 
 // ---------------------------------------------------------------------------
 // main
@@ -280,7 +228,7 @@ fn main() {
     }
 
     // --- the sidecar -------------------------------------------------------
-    u64 path = own_ptx_path()
+    u64 path = exe_sidecar_path(".ptx")
     print("[smoke] sidecar: ")
     println_str(path)
 
@@ -296,7 +244,10 @@ fn main() {
     u64 ptx_len = load64(lenslot)
     dealloc(lenslot)
 
-    if ptx_has_marker(ptx, ptx_len) == 0 {
+    // The provenance marker every emitted sidecar starts with. A file that
+    // does not carry it is not ours; sidecar_has_marker (std/exe_path.mlr)
+    // says why that matters.
+    if sidecar_has_marker(ptx, ptx_len, "// mlrc-nvptx-sidecar v1\n") == 0 {
         print("[smoke] the file beside this binary does not begin with\n")
         print("[smoke]   // mlrc-nvptx-sidecar v1\n")
         print("[smoke] so it was not written by this toolchain. Refusing to JIT it.\n")
