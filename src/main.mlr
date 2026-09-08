@@ -2493,18 +2493,21 @@ fn unit_front_end_errors(uint64 path) -> uint64 {
 // CALLED FROM main() AFTER compile() RETURNS, deliberately, not from inside
 // compile() beside the .co block. compile() exits non-zero from deep inside
 // semantic analysis and codegen, so a sidecar written before those ran left
-// a FRESH .ptx on disk next to a host binary that was never produced -- and
-// the Task-3 launcher loads whatever .ptx it finds, so a failed build
-// followed by a run would silently test the stale artifact. Writing after
-// compile() returns makes "a .ptx exists" imply "the host binary exists".
+// a FRESH .ptx on disk next to a host binary that was never produced. The
+// launchers refuse a sidecar that does not begin with the provenance marker,
+// so they would not silently RUN such a file today -- but a stale-yet-valid
+// one carries the marker perfectly well, which is the whole reason the marker
+// is not the last line of defence. Writing after compile() returns makes
+// "a .ptx exists" imply "the host binary exists".
 // The pre-dispatch guards in main() are what make this position sound. They
 // refuse every configuration in which compile() would not return normally
 // with a runnable host binary at output_path: the xtensa / riscv image paths,
 // which exit(0) from inside compile() before it returns; --emit=ir, which
-// dumps to stdout and leaves output_path nonexistent; and --emit=asm, which
-// does write output_path but writes an assembly listing there rather than a
-// runnable binary. So for every configuration that reaches here, compile()
-// returned and output_path is a host binary.
+// dumps to stdout and leaves output_path nonexistent; --emit=asm, which does
+// write output_path but writes an assembly listing there; and --emit=obj,
+// which writes a real ELF relocatable there -- convincing, and still not
+// something a device module can be loaded by. So for every configuration that
+// reaches here, compile() returned and output_path is a host binary.
 //
 // The module text itself comes from ptx_emit_from_module() in
 // src/format_ptx.mlr, walking the PRE-INLINE AST snapshot taken by
@@ -2516,13 +2519,16 @@ fn unit_front_end_errors(uint64 path) -> uint64 {
 // ones. `fn block_idx_x() -> uint64 { return 0 }` is exactly such a callee,
 // so by the time compile() returns, the kernel's index prologue has become
 // `0 * 256 + 0` — the emitter would either refuse a source it fully
-// supports or, worse, lower a constant. The AMD native path sidesteps this
-// by emitting its .co BEFORE inline_pass; that is no longer true -- it takes
-// the same snapshot now, for the same reason -- and this path never could,
-// because the
-// sidecar must not be written until the host binary is known to exist. So
-// compile() copies the AST arena just before inline_pass and the emitter
-// walks the copy. ast_buf is swapped for the duration and restored after.
+// supports or, worse, lower a constant. Both device paths therefore take the
+// same pre-inline snapshot: compile() copies the AST arena just before
+// inline_pass, and each emitter walks the copy. ast_buf is swapped for the
+// duration and restored after.
+//
+// Emitting from the live AST before inline_pass instead would work for the
+// kernel text but not for the ORDERING this file depends on: the sidecar must
+// not be written until the host binary is known to exist, and that is only
+// known once compile() has returned. The snapshot is what lets the two
+// requirements hold at once.
 static uint64 nvptx_snap_buf = 0
 static uint64 nvptx_snap_root = 0
 static uint64 nvptx_snap_src = 0
@@ -7771,8 +7777,8 @@ fn main() {
             write(2, nvarch, str_len(nvarch))
             exit(1)
         }
-        if emit_mode == 5 || emit_mode == 6 {
-            // Two DIFFERENT reasons, not one:
+        if emit_mode == 3 || emit_mode == 5 || emit_mode == 6 {
+            // THREE DIFFERENT reasons, not one:
             //
             //   --emit=ir  (6) dumps the IR to stdout and leaves output_path
             //              nonexistent entirely, so `-o t_ir` produced a
@@ -7782,12 +7788,24 @@ fn main() {
             //              one-line main) -- but a listing is not a runnable
             //              host binary, so there is still nothing for a
             //              device module to be loaded by.
+            //   --emit=obj (3) also writes output_path, and writes something
+            //              far more convincing: a real ELF relocatable. It is
+            //              still not a runnable host binary. Nothing loads a
+            //              .o, and the launchers find their module by
+            //              appending ".ptx" to their own RUNNING image's path
+            //              -- an object file is never a running image, so the
+            //              sidecar this would write beside it could not be
+            //              found by anything, ever. It was accepted (rc 0,
+            //              obj.o + obj.o.ptx) while the comment above
+            //              emit_nvptx_sidecar() claimed every such
+            //              configuration was refused.
             //
-            // Both are refused, for those two distinct reasons. An earlier
-            // revision of this guard justified both with "produce no file at
-            // -o", which is simply false for --emit=asm; the diagnostic below
-            // is worth only as much as its accuracy.
-            uint64 nvemit = "error: --target=nvptx needs a host binary at -o to load the module: --emit=ir writes no file there, and --emit=asm writes an assembly listing rather than a runnable binary\n"
+            // All three are refused, for those three distinct reasons. An
+            // earlier revision of this guard justified two of them with
+            // "produce no file at -o", which is simply false for --emit=asm
+            // and for --emit=obj; the diagnostic below is worth only as much
+            // as its accuracy.
+            uint64 nvemit = "error: --target=nvptx needs a runnable host binary at -o to load the module: --emit=ir writes no file there, --emit=asm writes an assembly listing, and --emit=obj writes a relocatable object -- none of them is something a .ptx sidecar could be loaded by\n"
             write(2, nvemit, str_len(nvemit))
             exit(1)
         }
@@ -7804,6 +7822,18 @@ fn main() {
 
     if want_fat != 0 {
         compile_fat(input_path, output_path)
+        // THE FAT PATH IS THE FLAG-FREE ONE. `mlrc x.mlr -o x` -- the plainest
+        // invocation there is, and exactly what the stale-sidecar rule's own
+        // comment calls "a plain one" -- takes this branch, not the else
+        // below, so a --target=nvptx build followed by a plain rebuild left
+        // the old x.ptx sitting beside a freshly written MLRB. --target=nvptx
+        // cannot reach here (it is refused for fat above), so there is never a
+        // sidecar to WRITE on this path; the only thing to do is clear one an
+        // earlier build left. The test suite could not see this because its
+        // $MLRC wrapper injects --arch, which takes every row down the non-fat
+        // branch -- the same environment-hat shape that made nvptx_refuses_fat
+        // vacuous once already, so its row invokes build/mlrc directly.
+        clear_stale_ptx_sidecar(output_path)
     } else {
         compile(input_path, output_path, arch, emit_mode)
         // Only reached when compile() returned, i.e. the host binary at

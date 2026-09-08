@@ -8368,14 +8368,68 @@ else
 fi
 rm -f /tmp/nvptx_fat_$$ /tmp/nvptx_fat_$$.ptx
 
-# NIT 5, refused for two DISTINCT reasons -- do not collapse them. --emit=ir
+# MAJOR 2, and the SAME ENVIRONMENT-HAT SHAPE as MAJOR 1 above. The
+# stale-sidecar rule says a build without --target=nvptx must clear a sidecar
+# an earlier build left, and nvptx_clears_stale_sidecar_on_plain_build pins
+# exactly that -- through $MLRC, which injects --arch, so its "plain" build is
+# the NON-fat path. The genuinely plain invocation, `mlrc x.mlr -o x` with no
+# flags at all, is the FAT path, and clear_stale_ptx_sidecar was called only on
+# the other branch:
+#
+#   mlrc --arch=x86_64 --emit=pe --target=nvptx x.mlr -o x  ->  x.ptx 1047 bytes
+#   mlrc x.mlr -o x                                         ->  MLRB, x.ptx STILL 1047
+#
+# Blast radius was small -- a slice extracted from an MLRB does not sit beside
+# x.ptx, so a launcher fails to FIND the module rather than loading a stale one
+# -- but "the rule holds except on the invocation the rule's own comment calls
+# plain" is not a rule. Like MAJOR 1 this row must invoke build/mlrc directly,
+# and fails loudly rather than skipping when it is absent.
+TOTAL=$((TOTAL + 1))
+NVFC_MLRC="$DIR/../build/mlrc"
+NVFC_OUT=/tmp/nvptx_fatclear_$$
+rm -f "$NVFC_OUT" "$NVFC_OUT.ptx"
+if [ ! -x "$NVFC_MLRC" ]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_clears_stale_sidecar_on_fat_build (needs an arch-free compiler at build/mlrc; not found)"
+else
+    # 1. a --target=nvptx build leaves a real sidecar
+    (cd "$DIR/.." && "$NVFC_MLRC" --arch=x86_64 --emit=pe --target=nvptx \
+        tests/golden/nvptx_add_f32.mlr -o "$NVFC_OUT" >/dev/null 2>&1)
+    NVFC_SEED=$(wc -c < "$NVFC_OUT.ptx" 2>/dev/null || echo 0)
+    # 2. the flag-free rebuild -- the fat path -- must clear it
+    (cd "$DIR/.." && "$NVFC_MLRC" tests/golden/nvptx_add_f32.mlr -o "$NVFC_OUT" >/dev/null 2>&1)
+    NVFC_RC=$?
+    NVFC_AFTER=$(wc -c < "$NVFC_OUT.ptx" 2>/dev/null || echo missing)
+    NVFC_MAGIC=$(head -c 4 "$NVFC_OUT" 2>/dev/null)
+    # The seed must be NON-EMPTY or the row proves nothing: clearing a sidecar
+    # that was already empty is not evidence.
+    if [ "$NVFC_SEED" -gt 0 ] 2>/dev/null && [ $NVFC_RC -eq 0 ] \
+       && [ "$NVFC_MAGIC" = "MLRB" ] && [ "$NVFC_AFTER" = "0" ]; then
+        PASS=$((PASS + 1)); echo "  nvptx_clears_stale_sidecar_on_fat_build: PASS (seeded $NVFC_SEED bytes, fat rebuild cleared it)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: nvptx_clears_stale_sidecar_on_fat_build (seed=$NVFC_SEED rc=$NVFC_RC magic='$NVFC_MAGIC' after=$NVFC_AFTER; want a non-empty seed, an MLRB, and a 0-byte sidecar)"
+    fi
+fi
+rm -f "$NVFC_OUT" "$NVFC_OUT.ptx"
+
+# NIT 5, refused for three DISTINCT reasons -- do not collapse them. --emit=ir
 # dumps to stdout and leaves -o nonexistent, so a .ptx there accompanied
 # nothing at all. --emit=asm DOES write -o (emit_asm_listing puts an 809-byte
 # listing there for a one-line main), but a listing is not a runnable host
 # binary, so there is still nothing to load the module. An earlier revision
 # justified both rows with "produces no file at -o", which is false for asm.
-nvptx_refuse_row nvptx_refuses_emit_ir  "needs a host binary" --arch=x86_64 --emit=ir  --target=nvptx
-nvptx_refuse_row nvptx_refuses_emit_asm "needs a host binary" --arch=x86_64 --emit=asm --target=nvptx
+#
+# --emit=obj was ACCEPTED until the final review: rc 0, a genuine ELF
+# relocatable at -o, and a 1047-byte .ptx beside it -- while the comment above
+# emit_nvptx_sidecar() claimed every configuration that cannot produce a
+# runnable host binary was refused. An object file is the most convincing of
+# the three non-binaries and still nothing a device module can be loaded BY:
+# the launchers find their sidecar by appending ".ptx" to their own RUNNING
+# image's path, and a .o is never a running image.
+nvptx_refuse_row nvptx_refuses_emit_ir  "needs a runnable host binary" --arch=x86_64 --emit=ir  --target=nvptx
+nvptx_refuse_row nvptx_refuses_emit_asm "needs a runnable host binary" --arch=x86_64 --emit=asm --target=nvptx
+nvptx_refuse_row nvptx_refuses_emit_obj "needs a runnable host binary" --arch=x86_64 --emit=obj --target=nvptx
 
 # arch guard: riscv32/xtensa images exit(0) from inside compile() before it
 # returns, which would silently skip the sidecar.
@@ -8434,11 +8488,7 @@ rm -f /tmp/golden_chk_$$ /tmp/golden_chk_$$.ptx
 (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
     tests/golden/nvptx_add_f32.mlr -o /tmp/golden_chk_$$ >/dev/null 2>&1)
 if diff -u "$DIR/golden/nvptx_add_f32.ptx" /tmp/golden_chk_$$.ptx > /tmp/golden_diff_$$ 2>&1; then
-    if [ -f "$DIR/golden/nvptx_add_f32.PROVISIONAL" ]; then
-        PASS=$((PASS + 1)); echo "  nvptx_golden_ptx: PASS (golden still PROVISIONAL — not hardware-validated)"
-    else
-        PASS=$((PASS + 1)); echo "  nvptx_golden_ptx: PASS"
-    fi
+    PASS=$((PASS + 1)); echo "  nvptx_golden_ptx: PASS"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_golden_ptx — emitted PTX differs from golden"
     head -20 /tmp/golden_diff_$$ | sed 's/^/    /'
@@ -8450,10 +8500,15 @@ rm -f /tmp/golden_chk_$$ /tmp/golden_chk_$$.ptx /tmp/golden_diff_$$
 # arithmetic/bitwise/shift mnemonics, the f32 mnemonics and hex literal
 # encoding, and multi-kernel emission plus block_dim_x(). Those paths exist
 # because slice 1 (noesis_60m) needs rem.u64 and the f32 arithmetic, so
-# deleting and rewriting them later is waste -- but an emitter path with no
-# gate on it is exactly how silent wrongness lands, and these mnemonics are
-# so far "valid by inspection" only. Same limitation as the row above: this
-# detects CHANGE, not correctness, until slice 1 validates them on hardware.
+# deleting and rewriting them later is waste.
+#
+# THESE ARE NO LONGER "VALID BY INSPECTION". All four fixtures were executed on
+# an RTX 5080 in Task 4 by examples/nvptx_golden_exec.mlr and checked lane by
+# lane against a CPU reference; tests/golden/nvptx_hw_validated.md5 pins the
+# bytes that ran, and each fixture's header records what its own run does and
+# does not observe. These rows still detect CHANGE rather than correctness --
+# that is what a golden compare is -- but the thing they are pinned to has been
+# run.
 # $1 = short fixture name; files are tests/golden/nvptx_<short>.{mlr,ptx}
 # and the row reports as nvptx_golden_<short>.
 nvptx_golden_row() {
@@ -8463,11 +8518,7 @@ nvptx_golden_row() {
     (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
         "tests/golden/$NAME.mlr" -o "/tmp/gr_$$" >/dev/null 2>&1)
     if diff -u "$DIR/golden/$NAME.ptx" "/tmp/gr_$$.ptx" > "/tmp/gr_diff_$$" 2>&1; then
-        if [ -f "$DIR/golden/$NAME.PROVISIONAL" ]; then
-            PASS=$((PASS + 1)); echo "  nvptx_golden_$SHORT: PASS (golden still PROVISIONAL — not hardware-validated)"
-        else
-            PASS=$((PASS + 1)); echo "  nvptx_golden_$SHORT: PASS"
-        fi
+        PASS=$((PASS + 1)); echo "  nvptx_golden_$SHORT: PASS"
     else
         FAIL=$((FAIL + 1)); echo "FAIL: nvptx_golden_$SHORT — emitted PTX differs from golden"
         head -20 "/tmp/gr_diff_$$" | sed 's/^/    /'
@@ -8772,12 +8823,14 @@ else
 fi
 rm -f "$CUEL_BIN"
 
-# The same two checks for examples/nvptx_launch_exercise.mlr. It is the ONLY
-# artifact in the tree that exercises cuda_launch -- an eleven-argument
-# Microsoft-x64 call, the one place op 87's Win64 stack-overflow argument block
-# is driven at all -- and nothing else here compiled it. A std/cuda.mlr
-# signature change would have broken it silently and stayed broken until
-# somebody next visited the Windows box.
+# The same two checks for examples/nvptx_launch_exercise.mlr. cuda_launch is an
+# eleven-argument Microsoft-x64 call and the one place op 87's Win64
+# stack-overflow argument block is driven at all; nvptx_add_smoke.mlr and
+# nvptx_golden_exec.mlr drive it too now (and have their own rows below), so
+# this is no longer the only artifact that does. It stays because it is the one
+# that drives it against a HARDCODED path with no sidecar discovery in the way,
+# and because a std/cuda.mlr signature change should break every caller's row,
+# not one of them.
 TOTAL=$((TOTAL + 1))
 XRPE_BIN=/tmp/cuda_xr_pe_$$.exe
 rm -f "$XRPE_BIN"
@@ -8908,6 +8961,13 @@ rm -f "$SMEL_BIN"
 #   those bytes hash to what tests/golden/nvptx_hw_validated.md5 recorded when
 #   the hardware run happened. The cmp alone would survive an emitter change
 #   followed by a re-seed, because both sides move together; the pin does not.
+#
+# AND THE LAUNCHER'S OWN SOURCE IS PINNED, which is not redundant with either.
+# The two checks above cover the DEVICE half. The HOST half decides what the run
+# actually observes -- the CPU reference, the launch geometry, the value of n --
+# and it leaves no trace in the sidecar at all. Changing `av + bv` to `av - bv`
+# in the smoke launcher's reference left the suite at 767/767 with a
+# byte-identical sidecar. So the .mlr is hashed too.
 TOTAL=$((TOTAL + 1))
 SMSC_OUT=/tmp/nvptx_smoke_sc_$$
 SMSC_MAN="$DIR/golden/nvptx_hw_validated.md5"
@@ -8922,13 +8982,16 @@ if [ $SMSC_RC -eq 0 ] && cmp -s "$SMSC_OUT.ptx" "$DIR/golden/nvptx_add_f32.ptx";
 SMSC_WANT=$(LC_ALL=C awk '$1=="sidecar_nvptx_add_f32"{print $2}' "$SMSC_MAN" 2>/dev/null)
 SMSC_GOT=""
 if [ $SMSC_RC -eq 0 ]; then SMSC_GOT=$(LC_ALL=C md5sum < "$SMSC_OUT.ptx" | cut -d' ' -f1); fi
+SMSC_SWANT=$(LC_ALL=C awk '$1=="source_nvptx_add_smoke"{print $2}' "$SMSC_MAN" 2>/dev/null)
+SMSC_SGOT=$(LC_ALL=C md5sum < "$DIR/../examples/nvptx_add_smoke.mlr" 2>/dev/null | cut -d' ' -f1)
 if [ $SMSC_RC -eq 0 ] && [ "$SMSC_SAME" = "1" ] \
-   && [ -n "$SMSC_WANT" ] && [ "$SMSC_GOT" = "$SMSC_WANT" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_add_smoke_sidecar_is_golden: PASS (byte-identical to nvptx_add_f32.ptx, md5 matches the hardware pin)"
+   && [ -n "$SMSC_WANT" ] && [ "$SMSC_GOT" = "$SMSC_WANT" ] \
+   && [ -n "$SMSC_SWANT" ] && [ "$SMSC_SGOT" = "$SMSC_SWANT" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_add_smoke_sidecar_is_golden: PASS (byte-identical to nvptx_add_f32.ptx; sidecar and launcher source both match the hardware pin)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_add_smoke_sidecar_is_golden (rc=$SMSC_RC same_as_golden=$SMSC_SAME got=$SMSC_GOT want=$SMSC_WANT)"
-    echo "      the PTX that runs on the GPU is no longer the PTX that was validated on one."
+    echo "FAIL: nvptx_add_smoke_sidecar_is_golden (rc=$SMSC_RC same_as_golden=$SMSC_SAME ptx got=$SMSC_GOT want=$SMSC_WANT; source got=$SMSC_SGOT want=$SMSC_SWANT)"
+    echo "      what runs on the GPU is no longer what was validated on one."
     echo "      RE-RUN examples/nvptx_add_smoke.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
 fi
 rm -f "$SMSC_OUT" "$SMSC_OUT.ptx"
@@ -8994,6 +9057,14 @@ rm -f "$GEEL_BIN"
 #             happened. VERBATIM alone cannot see an emitter change followed by
 #             a re-seed -- both sides move together and the diff stays clean.
 #             This is the check that makes such a re-seed red.
+#
+#   SOURCE    examples/nvptx_golden_exec.mlr is still the file that was run.
+#             VERBATIM and PINNED cover the DEVICE half only; the host half is
+#             what decides what the run observes, and it leaves no trace in the
+#             sidecar. Launching fill_b at 4 x 256 instead of 8 x 128 makes the
+#             %ntid.x claim unobserved, and giving nested_nontail G_N instead of
+#             4 makes the guard claim unobserved -- both with byte-identical
+#             sidecars and a green suite. So the .mlr is hashed as well.
 #
 #   PROBE     int_ops_probe is still int_ops_u64 with only its threshold
 #             changed. That probe is the ONLY thing that observes the uint64
@@ -9074,13 +9145,22 @@ if [ $GESC_RC -eq 0 ]; then
     fi
     rm -f /tmp/nvptx_pblk_$$
 fi
-if [ $GESC_RC -eq 0 ] && [ "$GESC_N" = "5" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_runs_the_goldens: PASS (4 golden blocks + the probe, verbatim and matching the hardware pin)"
+GESC_SWANT=$(LC_ALL=C awk '$1=="source_nvptx_golden_exec"{print $2}' "$GESC_MAN" 2>/dev/null)
+GESC_SGOT=$(LC_ALL=C md5sum < "$DIR/../examples/nvptx_golden_exec.mlr" 2>/dev/null | cut -d' ' -f1)
+GESC_SRC_OK=0
+if [ -n "$GESC_SWANT" ] && [ "$GESC_SGOT" = "$GESC_SWANT" ]; then
+    GESC_SRC_OK=1
+else
+    GESC_MISS="$GESC_MISS source(md5 $GESC_SGOT != pinned $GESC_SWANT)"
+    GESC_STALE=1
+fi
+if [ $GESC_RC -eq 0 ] && [ "$GESC_N" = "5" ] && [ "$GESC_SRC_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_runs_the_goldens: PASS (4 golden blocks + the probe verbatim; blocks and launcher source match the hardware pin)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_golden_exec_runs_the_goldens (rc=$GESC_RC matched=$GESC_N/5 problems:$GESC_MISS)"
+    echo "FAIL: nvptx_golden_exec_runs_the_goldens (rc=$GESC_RC matched=$GESC_N/5 src_ok=$GESC_SRC_OK problems:$GESC_MISS)"
     if [ "$GESC_STALE" = "1" ]; then
-        echo "      the PTX that runs on the GPU is no longer the PTX that was validated on one."
+        echo "      what runs on the GPU is no longer what was validated on one."
         echo "      RE-RUN examples/nvptx_golden_exec.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
     fi
 fi

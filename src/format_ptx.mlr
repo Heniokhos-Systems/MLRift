@@ -223,7 +223,7 @@ fn ptx_refuse_begin(uint64 what) {
 }
 
 fn ptx_refuse_end() {
-    uint64 m3 = "\nerror: --target=nvptx: slice 0 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, one `if` guard, and the block_idx_x() * N + tid_local_x() index form\n"
+    uint64 m3 = "\nerror: --target=nvptx: slice 0 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), and the block_idx_x() * N + tid_local_x() index form\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
@@ -524,8 +524,21 @@ fn ptx_int_lit_value(uint64 tok) -> uint64 {
 //
 // The decimal is parsed into an integer part and a fraction over a power of
 // ten, evaluated in the HOST's f64 and narrowed with f64_to_f32, then
-// reinterpreted through memory. Using the host FPU rather than hand-rolled
-// bit twiddling is what makes the rounding correct for the general case.
+// reinterpreted through memory. The host FPU does the arithmetic rather than
+// hand-rolled bit twiddling, which is the right shape -- but be precise about
+// what it buys, because an earlier version of this comment claimed it made
+// the rounding "correct for the general case" and it does not.
+//
+// THE RESIDUAL: this is int + frac/10^k in f64, then f64 -> f32. That is up to
+// THREE roundings (the division, the addition, the narrowing) where a
+// correctly-rounded decimal-to-binary32 conversion has one, so a decimal
+// sitting within about 2^-29 of an f32 tie can double-round to the neighbour.
+// It is exact for every literal currently in the tree -- 0.0, 0.5, 1.0, 1.5,
+// 2.0, all of which are dyadic and land exactly at every step -- and the
+// HOST's own float-literal path has the same shape, so the two agree and a
+// kernel constant matches its CPU reference either way. The case to watch for
+// is a slice-1 kernel writing something like 0.1, where "the emitter and the
+// host are consistently off by an ulp" would be true and still wrong.
 //
 // Exponent notation is REFUSED, not approximated: codegen.mlr's own float
 // parser silently drops the exponent, and a `1e-5` that emitted 0f3F800000
