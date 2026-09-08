@@ -11,7 +11,7 @@ DSO dependencies on Linux.
 **v1.1.0 highlights**
 
 - Self-hosted (`build/mlrc` is built from `src/*.mlr` by `build/mlrc`).
-- 487/487 tests pass, self-host fixed point holds.
+- 769/769 tests pass, self-host fixed point holds.
 - 8-target fat binary (`.mlrbo`) — Linux/macOS/Windows/Android × x86_64/arm64.
 - Native AMDGCN backend for gfx1100 + gfx1030; 31 LLM kernels reachable.
 - Four-platform benchmark report — see `benchmarks/BENCHMARKS.md`
@@ -205,6 +205,7 @@ is what's OS-bound:
 |---|:---:|:---:|:---:|
 | `--target=amdgpu-native` (KFD shim, no ROCm DSOs) | ✅ shipped | ❌ — KFD is Linux-only | ❌ |
 | `--target=hip-amd` (links `libamdhip64.so` / `amdhip64.dll`) | ✅ | ⚠ untested but ROCm has Windows builds | ❌ — no ROCm |
+| `--target=nvptx` (PTX sidecar + `nvcuda.dll`, no CUDA toolkit) | ⚠ emitter works; runtime is Windows-only today | ✅ shipped | ❌ — no NVIDIA driver |
 | Native Metal backend (Apple) | n/a | n/a | not implemented |
 
 The KFD shim talks directly to `/dev/kfd` via `ioctl()` — that's the
@@ -432,11 +433,42 @@ all in MLRift's `_emit_gemv_coop_bf16_padded_strided_inline`
 (`src/format_amdgpu_megakernel.mlr:991-1170`).  Full per-slice notes
 in `docs/bench_2026-05-13.md`.
 
+## NVIDIA GPU backend (slice 0)
+
+`--target=nvptx` emits a **PTX sidecar** next to the host binary — build
+`x.mlr -o x` and you also get `x.ptx` — which the host program JITs at run
+time through the CUDA **Driver API** in `nvcuda.dll`. That means **no CUDA
+toolkit**: no `nvcc`, no `ptxas`, no headers, no `libcudart`. The driver's own
+JIT turns the PTX into SASS. `std/cuda.mlr` is the shim; it resolves the ~15
+Driver API entry points by name and calls them through MLRift's Microsoft-x64
+indirect-call support.
+
+Validated end to end on an **RTX 5080 (sm_120, driver 610.62, no toolkit
+installed)**: `examples/nvptx_add_smoke.mlr` computes 65 535 lanes on the GPU
+and compares them **bit-identically** against a CPU reference, with a sentinel
+canary proving the `gid < n` guard is present, and
+`examples/nvptx_golden_exec.mlr` executes six kernels covering uint64
+arithmetic, f32 arithmetic, multi-entry modules and nested control flow.
+The exact bytes that ran are pinned in `tests/golden/nvptx_hw_validated.md5`,
+so editing either launcher or the emitter turns the suite red with
+"re-run on hardware" rather than silently re-certifying itself.
+
+**Scope, plainly.** Slice 0 lowers one kernel shape — the elementwise
+`block_idx_x() * N + tid_local_x()` form with uint64/f32 locals, integer and
+f32 arithmetic, unsafe f32 load/store and `if` guards. Anything else is
+**refused at compile time with a named reason**, not silently miscompiled.
+The device runtime is Windows-only today because the shim resolves
+`nvcuda.dll`; the emitter itself is host-agnostic.
+
+```
+mlrc --arch=x86_64 --emit=pe --target=nvptx prog.mlr -o prog   # prog.exe + prog.ptx
+```
+
 ## Build
 
 ```
 make build    # self-compiles build/mlrc (bootstrap committed)
-make test     # 439/439
+make test     # 769/769
 make bootstrap   # verify stage3 == stage4
 mlrc --version
 ```

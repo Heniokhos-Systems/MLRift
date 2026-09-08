@@ -50,13 +50,27 @@ Not every target defaults to IR. The release recipe is:
 | `mlrc-windows-x86_64.exe`  | default (IR)     | same |
 | `mlrc-macos-x86_64`        | default (IR)     | same |
 | `mlrc-android-x86_64`      | default (IR)     | same |
-| `mlrc-linux-arm64`         | **`--legacy`**   | IR ARM64 miscompiles `compile_fat`; legacy is 13 % larger but correct |
-| `mlrc-windows-arm64.exe`   | **`--legacy`**   | same |
-| `mlrc-macos-arm64`         | **`--legacy`**   | same |
-| `mlrc-android-arm64`       | **`--legacy`**   | same |
+| `mlrc-linux-arm64`         | default (IR)     | the IR ARM64 backend handles `compile_fat` correctly (see note) |
+| `mlrc-windows-arm64.exe`   | default (IR)     | same |
+| `mlrc-macos-arm64`         | default (IR)     | same |
+| `mlrc-android-arm64`       | default (IR)     | same |
 | `mlr-*` (runner, all 8)   | default (IR)     | simple program, no compile_fat — IR is fine |
 
-Inside `compile_fat` itself (building the 8-slice `.mlrbo`), every ARM64 slice dispatches to `gen_function_a64` (legacy) regardless of `emit_ir_mode`, so the arm64 slice users pull out of `mlrc.mlrbo` is also legacy-built. `--ir` (emit_ir_mode ≥ 2) forces the IR path through those slices for backend testing.
+Inside `compile_fat` itself (building the 8-slice `.mlrbo`), each ARM64 slice
+dispatches on `emit_ir_mode`: IR by default, `gen_function_a64` only under
+`--legacy` (`src/main.mlr`, the `if emit_ir_mode != 0 { ir_emit_arm64_function }
+else { gen_function_a64 }` blocks). So the arm64 slice a user pulls out of
+`mlrc.mlrbo` is IR-built, like every other slice.
+
+> **This table and the note above used to say the opposite** — that the four
+> ARM64 binaries were built with `--legacy` because "IR ARM64 miscompiles
+> `compile_fat`". That was true once and is not true now: the defect was fixed,
+> `make dist` passes no `--legacy` for any target, and the claim simply outlived
+> the fix. Verified 2026-09-08 by building `mlrc-linux-arm64` exactly as `dist`
+> does (`--arch=arm64`, no flag) and running it under `qemu-aarch64-static`: it
+> compiles a program correctly and its own `compile_fat` emits a valid 8-slice
+> `MLRB`. If you are reading this because something ARM64 broke, re-verify
+> rather than assuming either version.
 
 User-invoked `mlrc --arch=arm64 myprog.mlr -o myprog` still defaults to IR — the miscompile is specific to the `compile_fat` function's shape.
 

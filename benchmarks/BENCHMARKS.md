@@ -164,6 +164,25 @@ Source concatenated to a single ~1.7 MB file (≈215 k tokens, ≈134 k AST node
 
 IR is the default for every slice. Legacy codegen is retained as an explicit opt-out behind `--legacy` and is ~6× faster but emits ~7% larger output on ARM64 / PE / Mach-O slices.
 
+> ⚠️ **Do not take the speed without reading this.** The legacy backend has two
+> known **silent wrong-value** defects in float handling, found 2026-09-08 by
+> the differential corpus (`tests/diff/corpus/static_init.mlr`, which documents
+> both at the file):
+>
+> * **float statics do not read their own slot** — `static f64 x = 5.0` can read
+>   back `0`, and after a runtime store, reading one float static can return the
+>   value written to another. Context-dependent: with several integer statics
+>   declared ahead of it, the same static reads correctly.
+> * **unary minus on an f64 expression is silently dropped** — on a literal, on
+>   a variable, and in every sign-sensitive comparison. `b == -2.5` still looks
+>   true because the right-hand literal loses its sign too, which is why this
+>   went unnoticed.
+>
+> Neither affects anything shipped: `make dist` builds every target with the IR
+> backend, and the compiler's own source contains no static floats and no
+> negative float literals. The exposure is user code compiled with `--legacy`
+> that uses those constructs. Prefer the default until these are fixed.
+
 ### Native-hardware self-compile (not cross-compiled on x86_64 host)
 
 | Host | CPU | Single-arch IR | Fat binary (default IR) |
