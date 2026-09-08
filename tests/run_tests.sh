@@ -9028,10 +9028,18 @@ rm -f "$CUDL_BIN"
 # WHAT THIS ROW CLAIMED, AND WHY IT WAS VACUOUS. It built the probe with
 # --arch=arm64 and reported "4/4 refusal strings in the arm64 image". That
 # image is NOT an arm64 image. Any translation unit containing a `@dynamic
-# extern` routes through src/format_elf_dyn.mlr, which is x86-64 only
-# (src/main.mlr gates it on `arch != 2` alone), so `--arch=arm64` on such a
-# source emits an ELF whose e_machine is 62 -- x86-64 -- and qemu-aarch64
-# answers "Invalid ELF image for this architecture". Reproduced minimally: the
+# extern` routes through src/format_elf_dyn.mlr, which is x86-64 only.
+# src/main.mlr's dynamic-ELF gate is `dyn_sym_count_get() > 0 && emit_mode == 0
+# && arch != 2`, and NOTHING IN IT EXCLUDES ARM64.
+#
+# MIND THE TWO NUMBERING SCHEMES, because they collide exactly here and the
+# obvious reading of that gate is backwards. Every other "2" in this row is
+# get_arch_id()'s, where 2 is arm64 Linux. main.mlr's `arch` is a DIFFERENT
+# enum, set from --arch= at src/main.mlr:5842-5866: x86_64 = 0, arm64 = 1,
+# riscv32 = 2, xtensa = 3. So `arch != 2` excludes riscv32 and lets arm64
+# (which is 1) straight through into the x86-64 emitter. Hence: `--arch=arm64`
+# on such a source emits an ELF whose e_machine is 62 -- x86-64 -- and
+# qemu-aarch64 answers "Invalid ELF image for this architecture". Reproduced minimally: the
 # same three-line program builds as e_machine 183 without the extern and 62
 # with it.
 #
@@ -9059,7 +9067,33 @@ rm -f "$CUDL_BIN"
 #      suite does. cuda_elf_row proves the ACCEPT decision by executing it; the
 #      REFUSE decision is unexecuted everywhere, and that is stated rather than
 #      implied by a row name.
+#
+# AND A CONTROL BUILD, WITHOUT WHICH (1) IS ITSELF VACUOUS. "rc 0, e_machine
+# 62, four strings present" is EXACTLY what a plain --arch=x86_64 build of the
+# same probe would satisfy. So if --arch=arm64 were ever silently ignored -- a
+# flag-parse regression, a change to the Makefile wrapper that drives $MLRC --
+# this row would stay green while measuring nothing it claims to. The QEMU
+# cross-compilation section elsewhere in this file would catch that, but it is
+# SKIPPED ENTIRELY on a host without qemu-aarch64, so it is not a backstop this
+# row may lean on.
+#
+# The control is a unit with NO `@dynamic extern`, built with the same
+# --arch=arm64 through the same $MLRC. It must come out at e_machine 183, and
+# it is checked FIRST: only once --arch=arm64 is proven to still reach the
+# emitter does an e_machine of 62 from the extern unit mean "the dynamic-ELF
+# defect", rather than "the flag did nothing". Falsified by making --arch=arm64
+# a no-op in the compiler: the control drops to 62 and the row goes red on the
+# control, before it looks at the probe at all.
 TOTAL=$((TOTAL + 1))
+CUAR_CTL_SRC="$DIR/../test_tmp_a64ctl_$$.mlr"
+CUAR_CTL_BIN=/tmp/cuda_shim_a64ctl_$$
+rm -f "$CUAR_CTL_BIN"
+printf 'fn main() { exit(0) }\n' > "$CUAR_CTL_SRC"
+(cd "$DIR/.." && $MLRC --arch=arm64 "$CUAR_CTL_SRC" -o "$CUAR_CTL_BIN" >/dev/null 2>&1)
+CUAR_CTL_RC=$?
+CUAR_CTL_MACH=$(elf_machine "$CUAR_CTL_BIN")
+rm -f "$CUAR_CTL_SRC" "$CUAR_CTL_BIN"
+
 CUAR_BIN=/tmp/cuda_shim_a64_$$
 rm -f "$CUAR_BIN"
 (cd "$DIR/.." && $MLRC --arch=arm64 examples/nvptx_jit_probe.mlr -o "$CUAR_BIN" >/dev/null 2>&1)
@@ -9077,9 +9111,17 @@ for CUAR_S in "supports x86-64 Windows and x86-64 Linux only" \
         CUAR_MISS="$CUAR_MISS [$CUAR_S]"
     fi
 done
-if [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "62" ] && [ "$CUAR_N" = "4" ]; then
+if [ $CUAR_CTL_RC -ne 0 ] || [ "$CUAR_CTL_MACH" != "183" ]; then
+    # Checked BEFORE the probe. Without this the row cannot tell the compiler
+    # defect apart from --arch=arm64 being ignored, and both look like 62.
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (control build rc=$CUAR_CTL_RC e_machine=$CUAR_CTL_MACH want 183)"
+    echo "      A unit with NO @dynamic extern, built --arch=arm64, did not come out as AArch64."
+    echo "      So --arch=arm64 is not reaching the emitter, and nothing this row measures about"
+    echo "      the probe below would mean anything. Fix that first; the probe was not inspected."
+elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "62" ] && [ "$CUAR_N" = "4" ]; then
     PASS=$((PASS + 1))
-    echo "  cuda_shim_arch_guard_text_and_known_arm64_defect: PASS (4/4 refusal strings; --arch=arm64 still mis-emits e_machine 62, the known defect)"
+    echo "  cuda_shim_arch_guard_text_and_known_arm64_defect: PASS (control unit is AArch64, so --arch=arm64 works; 4/4 refusal strings; the @dynamic-extern unit still mis-emits e_machine 62, the known defect)"
 elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "183" ]; then
     FAIL=$((FAIL + 1))
     echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (e_machine=183 -- THE ARM64 DYNAMIC-ELF DEFECT IS FIXED)"
@@ -9087,11 +9129,13 @@ elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "183" ]; then
     echo "      Build the probe with --arch=arm64, run it under \$QEMU_A64 (qemu-aarch64-static,"
     echo "      already bound near the ARM64 cross-compilation section), and require a non-zero"
     echo "      exit plus 'supports x86-64 Windows and x86-64 Linux only' -- the arch guard's"
-    echo "      REFUSE decision executed for the first time. Update the prose in std/cuda.mlr,"
-    echo "      std/exe_path.mlr, docs/CUDA_API.md and REPORT.md in the same change."
+    echo "      REFUSE decision executed for the first time. FIVE prose sites assert the"
+    echo "      mis-emit and all must change in the same commit: std/cuda.mlr (the header AND"
+    echo "      the runtime refusal text), std/exe_path.mlr, docs/CUDA_API.md (refused targets),"
+    echo "      docs/CUDA_LINUX_PROCEDURE.md (prerequisites) and REPORT.md section 10."
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (build rc=$CUAR_RC e_machine=$CUAR_MACH want 62 found=$CUAR_N/4 missing:$CUAR_MISS)"
+    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (control e_machine=$CUAR_CTL_MACH ok; probe build rc=$CUAR_RC e_machine=$CUAR_MACH want 62 found=$CUAR_N/4 missing:$CUAR_MISS)"
 fi
 rm -f "$CUAR_BIN"
 

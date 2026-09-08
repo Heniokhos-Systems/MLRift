@@ -73,16 +73,28 @@ right answer from running it.
 [cuda] std/cuda.mlr supports x86-64 Windows and x86-64 Linux only; this build's get_arch_id() is 2
 ```
 
-- **2, arm64 Linux** — refused, and **arm64 dynamic builds currently mis-emit**
-  (see the known-defects register). `dlopen`, `dlsym` and the indirect call are
-  all live on that slice, so on the merits this may need nothing but deleting
-  the refusal — but no arm64 host with an NVIDIA driver has ever run it, and
-  today it cannot even be built: any unit containing a `@dynamic extern` routes
-  through the x86-64-only `src/format_elf_dyn.mlr`, so `--arch=arm64` produces
-  an ELF whose `e_machine` is x86-64 and `qemu-aarch64` refuses it. The suite
-  row `cuda_shim_arch_guard_text_and_known_arm64_defect` pins that state and
-  goes **red when the defect closes**, as the signal to execute the guard under
-  QEMU instead of grepping for its message.
+- **2, arm64 Linux** — refused, and **arm64 dynamic builds currently mis-emit**.
+  `dlopen`, `dlsym` and the indirect call are all live on that slice, so on the
+  merits this may need nothing but deleting the refusal — but no arm64 host
+  with an NVIDIA driver has ever run it, and today it cannot even be built.
+
+  Any unit containing a `@dynamic extern` routes through the x86-64-only
+  `src/format_elf_dyn.mlr`, so `--arch=arm64` produces an ELF whose `e_machine`
+  is x86-64 (62) and `qemu-aarch64` answers "Invalid ELF image for this
+  architecture". `src/main.mlr`'s dynamic-ELF gate is
+  `dyn_sym_count_get() > 0 && emit_mode == 0 && arch != 2`, and nothing in it
+  excludes arm64: **that `arch` is `main.mlr`'s own `--arch=` enum**
+  (`x86_64 = 0, arm64 = 1, riscv32 = 2, xtensa = 3`), not `get_arch_id()`'s, so
+  `!= 2` excludes *riscv32* and lets arm64 through into the x86-64 emitter. The
+  two numbering schemes collide exactly here and the gate reads backwards at a
+  glance.
+
+  This is a **pre-existing compiler defect**, not fixed on this branch —
+  closing it needs an AArch64 dynamic-ELF emitter (PLT/GOT). It is reproduced
+  in `REPORT.md` section 10 (F1) and pinned by the suite row
+  `cuda_shim_arch_guard_text_and_known_arm64_defect`, which goes **red when the
+  defect closes**, as the signal to execute the guard under QEMU instead of
+  grepping for its message.
 - **4, arm64 Windows** — `win_load_library` lowers to constant 0 there.
 - **5, 6, macOS** — NVIDIA ships no CUDA driver for it.
 - **7, 8, Android** — no `libcuda.so.1` on the platform.
