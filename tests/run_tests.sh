@@ -8095,9 +8095,11 @@ rm -f "$CP65_SRC"
 # --- call_ptr_win64 / win_load_library / win_get_proc_address -----------------
 #
 # call_ptr_win64 selects the MICROSOFT x64 ABI at a single call site. Its
-# Windows behaviour is gated on the Windows box (four real kernel32 exports;
-# see docs/superpowers/ledgers/2026-09-07-callptr-win64-port.md). What is
-# gated HERE is everything about it that is checkable on Linux:
+# Windows behaviour is gated on the Windows box: it is what drives the four
+# real kernel32 exports std/cuda.mlr and examples/nvptx_add_smoke.mlr call
+# through, so an ABI mistake there surfaces as a failed hardware run rather
+# than as anything visible from Linux. What is gated HERE is everything about
+# it that is checkable on Linux:
 #
 #   1. off the x86-64/PE slice it must lower EXACTLY like call_ptr, because
 #      there is no Microsoft x64 ABI on ELF and a fat binary compiles one
