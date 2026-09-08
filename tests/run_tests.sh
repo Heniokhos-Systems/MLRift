@@ -8823,6 +8823,176 @@ else
 fi
 rm -f "$XREL_BIN"
 
+# --- the two slice-0 Tier-3 launchers -------------------------------------
+#
+# examples/nvptx_add_smoke.mlr and examples/nvptx_golden_exec.mlr are the
+# artifacts that ran on the RTX 5080 and are the reason the five golden .ptx
+# fixtures no longer carry a .PROVISIONAL marker. Nothing without an NVIDIA GPU
+# can run them, but three things about them CAN be checked here, and each one
+# is a way they could rot into a lie:
+#
+#   1. they still build for PE (a std/cuda.mlr signature change breaks them),
+#   2. the kernel names they look up by string still exist in the image,
+#   3. and — the load-bearing one — the PTX their --target=nvptx build emits is
+#      still the golden PTX. The hardware evidence is about specific BYTES. If
+#      the emitter changes and the goldens are re-seeded to match, rows 8/9
+#      below go red and say so, which is the signal that the hardware run has
+#      to be repeated rather than inherited.
+#
+# nvptx_launch_exercise's two rows above are the template; these follow it.
+
+TOTAL=$((TOTAL + 1))
+SMPE_BIN=/tmp/nvptx_smoke_pe_$$.exe
+rm -f "$SMPE_BIN"
+(cd "$DIR/.." && $MLRC --emit=pe examples/nvptx_add_smoke.mlr -o "$SMPE_BIN" >/dev/null 2>&1)
+SMPE_RC=$?
+SMPE_MZ=$(head -c 2 "$SMPE_BIN" 2>/dev/null)
+SMPE_SYM=0
+SMPE_TXT=/tmp/nvptx_smoke_pe_$$.txt
+tr '\0' '\001' < "$SMPE_BIN" > "$SMPE_TXT" 2>/dev/null
+# Left-anchored and NUL-terminated, same reasoning as the rows above: a bare
+# substring match is blind to both a prepended and an appended typo, and
+# LC_ALL=C is required because grep -P works on characters under a UTF-8
+# locale and an opcode byte like 0xc3 then breaks the negated class.
+if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])add_f32\x01" "$SMPE_TXT" 2>/dev/null; then SMPE_SYM=1; fi
+rm -f "$SMPE_TXT"
+if [ $SMPE_RC -eq 0 ] && [ "$SMPE_MZ" = "MZ" ] && [ "$SMPE_SYM" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_add_smoke_pe_builds: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_add_smoke_pe_builds (rc=$SMPE_RC magic='$SMPE_MZ' name_in_exe=$SMPE_SYM)"
+fi
+rm -f "$SMPE_BIN"
+
+TOTAL=$((TOTAL + 1))
+SMEL_BIN=/tmp/nvptx_smoke_elf_$$
+rm -f "$SMEL_BIN"
+(cd "$DIR/.." && $MLRC examples/nvptx_add_smoke.mlr -o "$SMEL_BIN" >/dev/null 2>&1)
+SMEL_BRC=$?
+SMEL_OUT=""
+SMEL_RC=0
+if [ $SMEL_BRC -eq 0 ]; then
+    SMEL_OUT=$("$SMEL_BIN" 2>&1); SMEL_RC=$?
+fi
+if [ $SMEL_BRC -eq 0 ] && [ $SMEL_RC -ne 0 ] \
+   && echo "$SMEL_OUT" | grep -q "Windows / x86-64 only"; then
+    PASS=$((PASS + 1)); echo "  nvptx_add_smoke_refuses_non_windows: PASS (rc=$SMEL_RC)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_add_smoke_refuses_non_windows (build rc=$SMEL_BRC run rc=$SMEL_RC out='$(echo "$SMEL_OUT" | head -1)')"
+fi
+rm -f "$SMEL_BIN"
+
+# THE ROW THAT CARRIES THE HARDWARE EVIDENCE FORWARD. The smoke launcher was
+# run on an RTX 5080 and reported 65535/65535 lanes bit-identical; what it
+# actually executed was its own sidecar. That sidecar is byte-identical to
+# tests/golden/nvptx_add_f32.ptx, which is the only reason the golden may be
+# called hardware-validated. cmp, not a substring test: the launcher's module
+# contains exactly one entry and it must be the whole golden file.
+TOTAL=$((TOTAL + 1))
+SMSC_OUT=/tmp/nvptx_smoke_sc_$$
+rm -f "$SMSC_OUT" "$SMSC_OUT.ptx"
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+    examples/nvptx_add_smoke.mlr -o "$SMSC_OUT" >/dev/null 2>&1)
+SMSC_RC=$?
+if [ $SMSC_RC -eq 0 ] && cmp -s "$SMSC_OUT.ptx" "$DIR/golden/nvptx_add_f32.ptx"; then
+    PASS=$((PASS + 1)); echo "  nvptx_add_smoke_sidecar_is_golden: PASS (byte-identical to nvptx_add_f32.ptx)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_add_smoke_sidecar_is_golden (rc=$SMSC_RC; the launcher no longer emits the golden PTX, so the sm_120 run does not vouch for it)"
+fi
+rm -f "$SMSC_OUT" "$SMSC_OUT.ptx"
+
+TOTAL=$((TOTAL + 1))
+GEPE_BIN=/tmp/nvptx_gexec_pe_$$.exe
+rm -f "$GEPE_BIN"
+(cd "$DIR/.." && $MLRC --emit=pe examples/nvptx_golden_exec.mlr -o "$GEPE_BIN" >/dev/null 2>&1)
+GEPE_RC=$?
+GEPE_MZ=$(head -c 2 "$GEPE_BIN" 2>/dev/null)
+GEPE_N=0
+GEPE_MISS=""
+GEPE_TXT=/tmp/nvptx_gexec_pe_$$.txt
+tr '\0' '\001' < "$GEPE_BIN" > "$GEPE_TXT" 2>/dev/null
+for GEPE_SYM in int_ops_u64 int_ops_probe f32_ops fill_a fill_b nested_nontail; do
+    if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$GEPE_SYM")" "$GEPE_TXT" 2>/dev/null; then
+        GEPE_N=$((GEPE_N + 1))
+    else
+        GEPE_MISS="$GEPE_MISS $GEPE_SYM"
+    fi
+done
+rm -f "$GEPE_TXT"
+if [ $GEPE_RC -eq 0 ] && [ "$GEPE_MZ" = "MZ" ] && [ "$GEPE_N" = "6" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_pe_builds: PASS (6/6 kernel names in the image)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_golden_exec_pe_builds (rc=$GEPE_RC magic='$GEPE_MZ' found=$GEPE_N/6 missing:$GEPE_MISS)"
+fi
+rm -f "$GEPE_BIN"
+
+TOTAL=$((TOTAL + 1))
+GEEL_BIN=/tmp/nvptx_gexec_elf_$$
+rm -f "$GEEL_BIN"
+(cd "$DIR/.." && $MLRC examples/nvptx_golden_exec.mlr -o "$GEEL_BIN" >/dev/null 2>&1)
+GEEL_BRC=$?
+GEEL_OUT=""
+GEEL_RC=0
+if [ $GEEL_BRC -eq 0 ]; then
+    GEEL_OUT=$("$GEEL_BIN" 2>&1); GEEL_RC=$?
+fi
+if [ $GEEL_BRC -eq 0 ] && [ $GEEL_RC -ne 0 ] \
+   && echo "$GEEL_OUT" | grep -q "Windows / x86-64 only"; then
+    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_refuses_non_windows: PASS (rc=$GEEL_RC)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_golden_exec_refuses_non_windows (build rc=$GEEL_BRC run rc=$GEEL_RC out='$(echo "$GEEL_OUT" | head -1)')"
+fi
+rm -f "$GEEL_BIN"
+
+# THE SAME EVIDENCE LINK FOR THE OTHER FOUR GOLDENS. nvptx_golden_exec.mlr
+# holds six kernels in one module, so its sidecar cannot be cmp'd against any
+# single golden. What must hold instead is that each golden's `.visible .entry`
+# block appears in it VERBATIM and CONTIGUOUSLY — the emitter resets its
+# register and label counters per kernel, so it does today. Anything less and
+# the sm_120 run executed something other than the golden text.
+#
+# Byte-oriented throughout: LC_ALL=C, an exact whole-line match to find the
+# entry, and diff over the same line count.
+TOTAL=$((TOTAL + 1))
+GESC_OUT=/tmp/nvptx_gexec_sc_$$
+rm -f "$GESC_OUT" "$GESC_OUT.ptx"
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+    examples/nvptx_golden_exec.mlr -o "$GESC_OUT" >/dev/null 2>&1)
+GESC_RC=$?
+GESC_N=0
+GESC_MISS=""
+if [ $GESC_RC -eq 0 ]; then
+    for GESC_F in int_ops_u64 f32_ops multi_kernel nested_nontail; do
+        awk '/^\.visible \.entry/{p=1} p' "$DIR/golden/nvptx_$GESC_F.ptx" > /tmp/nvptx_gblk_$$
+        GESC_FIRST=$(head -1 /tmp/nvptx_gblk_$$)
+        GESC_NL=$(wc -l < /tmp/nvptx_gblk_$$)
+        GESC_LN=$(LC_ALL=C grep -n -F -x "$GESC_FIRST" "$GESC_OUT.ptx" 2>/dev/null | head -1 | cut -d: -f1)
+        if [ -n "$GESC_LN" ]; then
+            sed -n "${GESC_LN},$((GESC_LN + GESC_NL - 1))p" "$GESC_OUT.ptx" > /tmp/nvptx_sblk_$$
+            if LC_ALL=C diff -q /tmp/nvptx_gblk_$$ /tmp/nvptx_sblk_$$ >/dev/null 2>&1; then
+                GESC_N=$((GESC_N + 1))
+            else
+                GESC_MISS="$GESC_MISS $GESC_F(differs)"
+            fi
+            rm -f /tmp/nvptx_sblk_$$
+        else
+            GESC_MISS="$GESC_MISS $GESC_F(absent)"
+        fi
+        rm -f /tmp/nvptx_gblk_$$
+    done
+fi
+if [ $GESC_RC -eq 0 ] && [ "$GESC_N" = "4" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_runs_the_goldens: PASS (4/4 golden entry blocks verbatim in its sidecar)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_golden_exec_runs_the_goldens (rc=$GESC_RC matched=$GESC_N/4 problems:$GESC_MISS)"
+fi
+rm -f "$GESC_OUT" "$GESC_OUT.ptx"
+
 # --- PE byte-freeze for the Windows file-I/O shim --------------------------
 #
 # THE LEGACY PE EMITTER HAS NO OTHER COVERAGE. Nothing in this suite can RUN a
