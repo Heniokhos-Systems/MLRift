@@ -983,7 +983,8 @@ propagates. Two code items, five register corrections.
 | --- | --- |
 | `f4e4f85` | fix(legacy): `emit_rax_float_convert` left `rax_cache` claiming a stale value |
 | `b47218c` | test: commit the falsification sweep, and run it on every `make test` |
-| *(this)* | docs: the four register corrections |
+| `a640171` | docs: the register corrections |
+| `5cf682e` | chore: refresh committed bootstrap |
 
 Gates: `make test` **773/773** (772 + the new `float_static_bits_perturb` row) ·
 `make bootstrap` PASS (fixed point, 1873629 bytes) · byte identity **4/4
