@@ -1,0 +1,476 @@
+// examples/nvptx_add_smoke.mlr — the slice-0 deliverable: one MLRift @kernel
+// compiled to PTX by mlrc, JIT'd by the NVIDIA driver, run on a Blackwell GPU,
+// and checked BIT-FOR-BIT against a CPU reference computed in MLRift.
+//
+// Exits 0 only when every one of 65535 results is bit-identical AND the
+// out-of-range canary is untouched. Everything else exits non-zero and says
+// why. There is no tolerance anywhere in this file and no path that prints a
+// verdict it has not earned.
+//
+// HOW IT DIFFERS FROM ITS TWO PREDECESSORS, and why all three stay:
+//   examples/nvptx_jit_probe.mlr      stops at the module — proves the driver
+//                                     ACCEPTS our PTX, with the JIT's own log.
+//   examples/nvptx_launch_exercise.mlr launches 1024 elements from a HARDCODED
+//                                     PTX path — proves the eleven-argument
+//                                     cuLaunchKernel Win64 spill is right.
+//   this file                          finds its OWN sidecar, runs a full
+//                                     65535-element grid whose guard actually
+//                                     trips, and is the gate slice 0 is
+//                                     declared done by.
+//
+// THE @kernel LIVES IN THIS FILE. That is the question the plan left open, and
+// the answer, measured rather than assumed, is that it costs nothing. A
+// `@kernel` fn is an ordinary function to the host front end — the --emit=asm
+// listing of tests/golden/nvptx_add_f32.mlr really does contain an `add_f32:`
+// label and 57 lines of x86 for it — but the default IR backend drops
+// functions nothing calls, and the host binary is BYTE-IDENTICAL with the
+// @kernel present and with it deleted, for both --emit=pe and ELF. Meanwhile
+// --target=nvptx snapshots the pre-inlining AST and emits that same function
+// as PTX into the sidecar. So a kernel may sit beside the launcher that runs
+// it, with no host-side cost. The kernel text
+// below is character-for-character the text in tests/golden/nvptx_add_f32.mlr,
+// and the sidecar this build writes is byte-identical to that golden .ptx —
+// which is what makes a green run here evidence ABOUT the golden.
+//
+// WINDOWS / x86-64 ONLY, like both predecessors: std/cuda.mlr rides
+// win_load_library / win_get_proc_address / call_ptr_win64, which do nothing
+// off the x86-64 PE slice, and cuda_init() refuses at runtime with the reason.
+//
+//   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+//       examples/nvptx_add_smoke.mlr -o nvptx_add_smoke.exe
+//   scp nvptx_add_smoke.exe nvptx_add_smoke.exe.ptx pante@10.55.0.2:C:/Users/pante/
+//   ssh pante@10.55.0.2 'powershell -NoProfile -Command "& C:\Users\pante\nvptx_add_smoke.exe; Write-Output \"EXITCODE=$LASTEXITCODE\""'
+//
+// Both files must be copied: the sidecar is found by appending ".ptx" to the
+// running image's own path, so it has to sit next to the .exe.
+
+import "../std/cuda.mlr"
+import "../std/io.mlr"
+
+// Device intrinsics. Host-side stubs so the host compile resolves them; the
+// PTX emitter recognises the NAMES and turns them into %ctaid.x / %tid.x, so
+// the bodies here are never what runs on the GPU.
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+
+// IDENTICAL TEXT to tests/golden/nvptx_add_f32.mlr's @kernel. Keep it that way:
+// the Tier-1 golden gate compares that fixture's PTX against a checked-in file,
+// and the only reason a green run here says anything about that golden is that
+// the two sources emit the same bytes.
+@kernel
+fn add_f32(uint64 a_ptr, uint64 b_ptr, uint64 out_ptr, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 ap = a_ptr + gid * 4
+        uint64 bp = b_ptr + gid * 4
+        uint64 op = out_ptr + gid * 4
+        f32 a = 0.0
+        unsafe { *(ap as f32) -> a }
+        f32 b = 0.0
+        unsafe { *(bp as f32) -> b }
+        f32 r = a + b
+        unsafe { *(op as f32) = r }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+fn die(u64 msg) {
+    print("[smoke] ")
+    print_str(msg)
+    print("\n")
+    exit(1)
+}
+
+// 0x%08x. print() renders u64 in decimal, and two float bit patterns that
+// differ in one exponent bit are unreadable that way.
+fn print_hex32(u64 v) {
+    u64 b = alloc(16)
+    if b == 0 {
+        print("<oom>")
+    } else {
+        store8(b, 48)       // '0'
+        store8(b + 1, 120)  // 'x'
+        u64 i = 0
+        while i < 8 {
+            u64 nib = (v >> ((7 - i) * 4)) & 15
+            u64 c = 48 + nib
+            if nib > 9 { c = 87 + nib }
+            store8(b + 2 + i, c)
+            i = i + 1
+        }
+        store8(b + 10, 0)
+        print_str(b)
+        dealloc(b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input data
+// ---------------------------------------------------------------------------
+
+// murmur3 finaliser over a 32-bit lane. Deterministic, so a failing index is
+// reproducible from the index alone.
+fn mix32(u64 x) -> u64 {
+    u64 h = (x * 2654435761) & 0xFFFFFFFF
+    h = (h ^ (h >> 15)) & 0xFFFFFFFF
+    h = (h * 2246822519) & 0xFFFFFFFF
+    h = (h ^ (h >> 13)) & 0xFFFFFFFF
+    h = (h * 3266489917) & 0xFFFFFFFF
+    h = (h ^ (h >> 16)) & 0xFFFFFFFF
+    return h
+}
+
+// A finite f32 bit pattern with a pseudo-random sign and mantissa and an
+// exponent in [120, 143].
+//
+// THE EXPONENT WINDOW IS 24 WIDE ON PURPOSE, and it is the one number in this
+// file that has to be argued for. The kernel adds in f32; this program's CPU
+// reference is written in f32 but MLRift's IR backend may widen an f32 + f32
+// to f64 and narrow the result, and a *double* rounding can differ from a
+// single one. It cannot here: the exact sum of two f32 values whose exponents
+// differ by at most 23 needs at most 24 + 23 = 47 significand bits, which f64
+// holds EXACTLY, so the f64 intermediate is not a rounding at all and the
+// single narrowing to f32 is the same rounding the GPU performs. Widen this
+// window past 29 and the comparison starts reporting the host's arithmetic
+// instead of the kernel's.
+//
+// It also can never produce an infinity or a NaN — exponent 255 is
+// unreachable and finite + finite in this range cannot overflow — which
+// matters twice: NaN payloads are not architecturally pinned, so a NaN would
+// make a bitwise compare compare the wrong thing, and 0xFFFFFFFF (the
+// sentinel) is itself a NaN, so no legitimate result can ever forge it.
+fn gen_bits(u64 seed) -> u64 {
+    u64 h = mix32(seed)
+    u64 sign = (h >> 31) & 1
+    u64 expo = 120 + (h % 24)
+    u64 mant = h & 0x7FFFFF
+    return (sign << 31) | (expo << 23) | mant
+}
+
+// The first eight lanes are hand-picked rather than random, because the
+// interesting bitwise cases are exactly the ones a random sample almost never
+// produces. Each is a case where a "close enough" implementation passes a
+// tolerance check and fails this one:
+//
+//   0  -0.0 + -0.0  = -0.0   (a plus that returns +0.0 differs in one bit)
+//   1  -0.0 + +0.0  = +0.0   (round-to-nearest picks the POSITIVE zero)
+//   2   1.0 +  2.0  =  3.0   (exactly representable — no rounding at all)
+//   3   2^24 + 1.0          (a tie, resolved DOWN to 2^24 by ties-to-even)
+//   4   2^24 + 3.0          (a tie, resolved UP to 2^24+4 by ties-to-even)
+//   5   1.0 + -1.0  = +0.0   (cancellation to a positive zero)
+//   6   1e-45 + 3e-45       (subnormal + subnormal stays subnormal — a GPU
+//                            that flushed denormals would return +0.0)
+//   7   0x007FFFFF + 1ulp   (the subnormal/normal boundary crossing)
+fn special_a(u64 i) -> u64 {
+    if i == 0 { return 0x80000000 }
+    if i == 1 { return 0x80000000 }
+    if i == 2 { return 0x3F800000 }
+    if i == 3 { return 0x4B800000 }
+    if i == 4 { return 0x4B800000 }
+    if i == 5 { return 0x3F800000 }
+    if i == 6 { return 0x00000001 }
+    return 0x007FFFFF
+}
+
+fn special_b(u64 i) -> u64 {
+    if i == 0 { return 0x80000000 }
+    if i == 1 { return 0x00000000 }
+    if i == 2 { return 0x40000000 }
+    if i == 3 { return 0x3F800000 }
+    if i == 4 { return 0x40400000 }
+    if i == 5 { return 0xBF800000 }
+    if i == 6 { return 0x00000002 }
+    return 0x00000001
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar path: this image's own path with ".ptx" appended
+// ---------------------------------------------------------------------------
+
+// get_module_path() is a constant-0 stub on the default IR backend
+// (src/ir.mlr), and GetModuleFileNameA is wired only into --legacy codegen, so
+// neither is usable from here. Go to kernel32 directly through the builtins
+// this branch added.
+//
+// Returns a NUL-terminated path. Every failure exits; there is no 0 return to
+// forget to check.
+fn own_ptx_path() -> u64 {
+    u64 k32 = win_load_library("kernel32.dll")
+    if k32 == 0 {
+        die("LoadLibraryA(\"kernel32.dll\") returned NULL. Off the x86-64 PE slice win_load_library is a constant 0, so this binary is not a Windows build.")
+    }
+    u64 gmfn = win_get_proc_address(k32, "GetModuleFileNameA")
+    if gmfn == 0 {
+        die("kernel32.dll has no export GetModuleFileNameA")
+    }
+
+    u64 buf = alloc(1200)
+    if buf == 0 { die("out of memory allocating the module-path buffer") }
+    memset(buf, 0, 1200)
+
+    // GetModuleFileNameA(NULL, buf, 1024) -> length in chars, Win64 ABI.
+    u64 plen = call_ptr_win64(gmfn, 0, buf, 1024)
+    if plen == 0 {
+        die("GetModuleFileNameA returned 0 — could not determine this image's own path")
+    }
+    // TRUNCATION LOOKS LIKE SUCCESS. On a path longer than the buffer this API
+    // fills the buffer, returns nSize, and (pre-Windows-10-1607 semantics
+    // aside) does not report an error the caller is obliged to read. An
+    // equal value therefore means the path did NOT fit, and appending ".ptx"
+    // to a truncated path would open some other file or none.
+    if plen >= 1024 {
+        die("GetModuleFileNameA truncated the path (returned the full buffer size); move this binary somewhere with a shorter path")
+    }
+
+    // APPEND, matching the emitter: `-o x.exe` writes `x.exe.ptx`.
+    store8(buf + plen, 46)      // '.'
+    store8(buf + plen + 1, 112) // 'p'
+    store8(buf + plen + 2, 116) // 't'
+    store8(buf + plen + 3, 120) // 'x'
+    store8(buf + plen + 4, 0)
+    return buf
+}
+
+// The provenance marker every emitted sidecar starts with. A file that does
+// not carry it is not ours — a hand-edited .ptx, a leftover from another
+// toolchain, or (the shape this exists for) a stale sidecar from a build that
+// wrote something else there. Handing such a file to the JIT produces either a
+// confusing CUresult or, far worse, a module that loads and computes something
+// unrelated.
+fn ptx_has_marker(u64 buf, u64 len) -> u64 {
+    u64 want = "// mlrc-nvptx-sidecar v1\n"
+    if len < 25 { return 0 }
+    u64 i = 0
+    while i < 25 {
+        if load8(buf + i) != load8(want + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+fn main() {
+    // 256 blocks x 256 threads = 65536 threads for n = 65535, so the LAST
+    // thread is guarded out and `if gid < n` is actually exercised. With
+    // n = 65536 the guard would never trip and an emitter that dropped it
+    // entirely would still pass.
+    u64 n     = 65535
+    u64 nelem = 65536          // n + 1: the extra element is the canary
+    u64 nb    = nelem * 4
+
+    u64 ir = cuda_init()
+    if ir != 0 {
+        print("[smoke] cuda_init returned ")
+        print(ir)
+        print("\n")
+        exit(1)
+    }
+
+    // --- the sidecar -------------------------------------------------------
+    u64 path = own_ptx_path()
+    print("[smoke] sidecar: ")
+    println_str(path)
+
+    u64 lenslot = alloc(8)
+    if lenslot == 0 { die("out of memory") }
+    u64 ptx = mlr_map_file(path, lenslot)
+    if ptx == 0 {
+        print("[smoke] no usable PTX beside this binary.\n")
+        print("[smoke] a --target=nvptx build writes the sidecar by APPENDING .ptx to -o;\n")
+        print("[smoke] an absent or empty one is what a stale or host-only rebuild leaves behind.\n")
+        exit(1)
+    }
+    u64 ptx_len = load64(lenslot)
+    dealloc(lenslot)
+
+    if ptx_has_marker(ptx, ptx_len) == 0 {
+        print("[smoke] the file beside this binary does not begin with\n")
+        print("[smoke]   // mlrc-nvptx-sidecar v1\n")
+        print("[smoke] so it was not written by this toolchain. Refusing to JIT it.\n")
+        exit(1)
+    }
+
+    u64 mod = cuda_module_load_ptx(ptx, ptx_len)
+    if mod == 0 {
+        die("cuModuleLoadDataEx reported success but handed back a null CUmodule")
+    }
+    mlr_unmap_file(ptx, ptx_len)
+
+    // A mismatch between the emitter's `.visible .entry` name and this string
+    // surfaces right here: cu_check inside the wrapper dies on the CUresult.
+    u64 kf = cuda_get_function(mod, "add_f32")
+
+    // --- host buffers ------------------------------------------------------
+    u64 ha = alloc(nb)
+    u64 hb = alloc(nb)
+    u64 hr = alloc(nb)   // CPU reference
+    u64 ho = alloc(nb)   // sentinel source AND D2H destination
+    if ha == 0 || hb == 0 || hr == 0 || ho == 0 {
+        die("out of memory allocating host buffers")
+    }
+
+    // SENTINEL. 0xFFFFFFFF everywhere in the result buffer, uploaded to the
+    // device out buffer as well. gen_bits can never produce an infinity or a
+    // NaN, so no legitimate sum is 0xFFFFFFFF: a kernel that never ran, or a
+    // D2H that silently did nothing, leaves the sentinel in place and is
+    // caught, and the element past the guard stays untouched and is checked
+    // explicitly below.
+    memset(ho, 0xFF, nb)
+
+    u64 i = 0
+    while i < nelem {
+        u64 abits = 0
+        u64 bbits = 0
+        if i < 8 {
+            abits = special_a(i)
+            bbits = special_b(i)
+        } else if i == n {
+            // The canary lane. The kernel must NOT touch out[n]; these two are
+            // here only so the H2D copies read initialised memory, and their
+            // sum (3.0f) is deliberately not the sentinel, so an unguarded
+            // kernel overwrites the sentinel with something the check sees.
+            abits = 0x3F800000
+            bbits = 0x40000000
+        } else {
+            abits = gen_bits(i * 2)
+            bbits = gen_bits(i * 2 + 1)
+        }
+        store32(ha + i * 4, abits)
+        store32(hb + i * 4, bbits)
+        i = i + 1
+    }
+
+    // CPU reference, in f32, over the guarded range only.
+    i = 0
+    while i < n {
+        u64 pa = ha + i * 4
+        u64 pb = hb + i * 4
+        u64 pr = hr + i * 4
+        f32 av = 0.0
+        unsafe { *(pa as f32) -> av }
+        f32 bv = 0.0
+        unsafe { *(pb as f32) -> bv }
+        f32 rv = av + bv
+        unsafe { *(pr as f32) = rv }
+        i = i + 1
+    }
+
+    // --- device ------------------------------------------------------------
+    u64 da   = cuda_malloc(nb)
+    u64 db   = cuda_malloc(nb)
+    u64 dout = cuda_malloc(nb)
+    cuda_memcpy_h2d(da, ha, nb)
+    cuda_memcpy_h2d(db, hb, nb)
+    cuda_memcpy_h2d(dout, ho, nb)
+
+    // One alloc(8) slot per parameter holding that parameter's VALUE;
+    // kernelParams holds the ADDRESSES of the slots. MLRift has no scalar
+    // address-of, which is why the slots have to exist at all.
+    u64 s0 = alloc(8)
+    u64 s1 = alloc(8)
+    u64 s2 = alloc(8)
+    u64 s3 = alloc(8)
+    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 {
+        die("out of memory allocating parameter slots")
+    }
+    store64(s0, da)
+    store64(s1, db)
+    store64(s2, dout)
+    store64(s3, n)
+
+    u64 pp = cuda_params_new(4)
+    cuda_params_set(pp, 0, s0)
+    cuda_params_set(pp, 1, s1)
+    cuda_params_set(pp, 2, s2)
+    cuda_params_set(pp, 3, s3)
+
+    cuda_launch(kf, 256, 1, 1, 256, 1, 1, 0, pp)
+    cuda_sync()
+    cuda_memcpy_d2h(ho, dout, nb)
+
+    // --- the gate ----------------------------------------------------------
+    // BITWISE, never a tolerance. Precedent: perturbing residual_add_f32 to
+    // `a + b + 0.0` produced exactly one wrong value in 65536 — a signed zero
+    // — while max_abs and max_rel both stayed exactly 0.
+    u64 bad   = 0
+    u64 firsti = 0
+    u64 firstg = 0
+    u64 firste = 0
+    i = 0
+    while i < n {
+        u64 got  = load32(ho + i * 4)
+        u64 want = load32(hr + i * 4)
+        if got != want {
+            if bad == 0 {
+                firsti = i
+                firstg = got
+                firste = want
+            }
+            bad = bad + 1
+        }
+        i = i + 1
+    }
+
+    u64 canary = load32(ho + n * 4)
+
+    // Free before shutdown, and before any exit that follows, so a failing run
+    // still tears the context down cleanly.
+    cuda_params_free(pp)
+    dealloc(s0)
+    dealloc(s1)
+    dealloc(s2)
+    dealloc(s3)
+    cuda_free(da)
+    cuda_free(db)
+    cuda_free(dout)
+    cuda_shutdown()
+
+    if bad != 0 {
+        print("[smoke] MISMATCH at index ")
+        print(firsti)
+        print(": a=")
+        print_hex32(load32(ha + firsti * 4))
+        print(" b=")
+        print_hex32(load32(hb + firsti * 4))
+        print(" gpu=")
+        print_hex32(firstg)
+        print(" cpu=")
+        print_hex32(firste)
+        print("\n")
+        print("[smoke] NVPTX ADD: FAIL (")
+        print(bad)
+        print(" of ")
+        print(n)
+        print(" differ)\n")
+        exit(1)
+    }
+
+    // THE CANARY, and the reason it is not redundant with n = 65535. Thread
+    // 65535 exists (256 x 256 = 65536) and is supposed to be turned away by
+    // `if gid < n`. If the guard were dropped or wrong, that thread would
+    // write out[65535] — which sits inside cuMemAlloc's own granule padding,
+    // where nothing else would ever look. This is the only observer.
+    if canary != 0xFFFFFFFF {
+        print("[smoke] CANARY CLOBBERED: out[")
+        print(n)
+        print("] = ")
+        print_hex32(canary)
+        print(", expected 0xffffffff\n")
+        print("[smoke] the kernel wrote past its guard — `if gid < n` is missing or wrong\n")
+        print("[smoke] NVPTX ADD: FAIL\n")
+        exit(1)
+    }
+
+    print("NVPTX ADD: GREEN (")
+    print(n)
+    print("/")
+    print(n)
+    print(" bit-identical)\n")
+    exit(0)
+}
