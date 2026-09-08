@@ -1,40 +1,96 @@
-// std/cuda.mlr — the NVIDIA CUDA Driver API, reached directly through
-// nvcuda.dll. No CUDA toolkit, no cudart, no nvcc, no ptxas: the display
-// driver alone is the whole dependency, and the PTX our own emitter produces
-// is compiled by the driver's built-in JIT.
+// std/cuda.mlr — the NVIDIA CUDA Driver API, reached directly through the
+// display driver's own shared library: nvcuda.dll on Windows, libcuda.so.1 on
+// Linux. No CUDA toolkit, no cudart, no nvcc, no ptxas: the driver alone is
+// the whole dependency, and the PTX our own emitter produces is compiled by
+// the driver's built-in JIT.
 //
-// PLATFORM: Windows / x86-64 ONLY, and only on the default IR backend.
-// This module is built on three builtins that exist nowhere else —
-// win_load_library and win_get_proc_address lower to constant 0 off the
-// x86-64/PE slice (src/ir.mlr), and call_ptr_win64 is refused outright by the
-// AArch64 lowering (src/ir_aarch64.mlr) and by --legacy's win_* arms
-// (src/codegen*.mlr). cuda_init() therefore checks the target FIRST and says
-// so plainly, rather than letting a Linux build fall through to a
-// "LoadLibraryA failed" message that would send the reader hunting for a DLL
-// on a machine that has no DLLs. Nothing on a non-Windows build path should
-// import this file.
+// PLATFORM: x86-64 Windows (get_arch_id 3) and x86-64 Linux (get_arch_id 1).
+// cuda_init() checks the target FIRST and refuses anything else by name, so a
+// macOS or Android build cannot fall through into a pile of calls through null
+// pointers. arm64 Linux would very likely work -- dlopen, dlsym and call_ptr
+// are all live on that slice -- but it has never been run here and is
+// therefore refused rather than claimed.
 //
-// ABI: every entry point below is foreign Microsoft-x64 code, so every call
-// goes through call_ptr_win64 — NEVER plain call_ptr, which would place the
-// arguments in the SysV registers (MLRift's own internal convention, used even
-// on PE) and reserve no shadow space. Both directions of getting this wrong
-// are silent; see the long note at src/ir.mlr's call_ptr lowering.
+// THE PLATFORM SEAM IS TWO FUNCTIONS, _cu_lib_open and _cu_lib_sym, plus the
+// library name in _cu_lib_name(). Nothing else in this file is
+// platform-specific: the out-parameter slot idiom, the parameter registry,
+// cu_check, the JIT log options, the NUL-terminated image copy and all fifteen
+// entry points are shared, and must stay that way. If a change here makes you
+// want to copy a function, the seam is in the wrong place.
+//
+//   resolve   Windows: LoadLibraryA / GetProcAddress (win_load_library,
+//             win_get_proc_address). Linux: dlopen(RTLD_NOW) / dlsym, declared
+//             as @dynamic extern below and resolved out of libc.so.6 -- glibc
+//             2.34 and later fold libdl into libc, so there is no separate
+//             library to name and the emitted ELF's only DT_NEEDED is libc.
+//
+//   call      NOTHING. See the ABI note below; this is the surprising half.
+//
+// ABI: every entry point below is foreign C code, and every call goes through
+// call_ptr_win64 on BOTH platforms. The builtin's name is narrower than what
+// it does -- it means "call foreign code with the platform's native C ABI":
+//
+//   x86-64 / PE      Microsoft x64. Arguments in rcx/rdx/r8/r9, the rest above
+//                    32 bytes of shadow space.
+//   everywhere else  IDENTICAL LOWERING TO PLAIN call_ptr. src/ir.mlr gates
+//                    the Win64 argument marker on ir_win64_abi_active(), which
+//                    is target_arch == 0 && target_os == 2, so on x86-64 ELF
+//                    the two builtins emit the same IR_ARG imms and the same
+//                    IR_CALL_IND. That is not a coincidence to be tolerated,
+//                    it is the right answer: MLRift's internal convention on
+//                    ELF *is* SysV, and SysV is also the C ABI libcuda
+//                    exports.
+//
+// So the call seam is empty, and deliberately so. The alternative was a family
+// of arity-dispatched wrappers -- _cu_call0/1/2/3/5/11, each branching on
+// get_arch_id() and forwarding its arguments -- and hand-forwarding ELEVEN
+// arguments for cuLaunchKernel is exactly the kind of place where a dropped
+// argument is silent and the launch simply computes the wrong thing. Zero
+// duplicated code beats six hand-written forwarders. The equivalence is
+// pinned, not assumed: tests/run_tests.sh's
+// cuda_call_ptr_win64_is_call_ptr_off_pe row builds one source twice, once
+// with each builtin, and requires byte-identical x86-64 ELF.
+//
+// NEVER weaken a call site here to plain call_ptr. On --emit=pe that would
+// place the arguments in the SysV registers and reserve no shadow space, and
+// both directions of getting this wrong are silent; see the long note at
+// src/ir.mlr's call_ptr lowering.
 //
 // OUT-PARAMETERS: the real API writes results through pointers, and MLRift has
 // no scalar address-of. Every such result goes through an alloc(8) slot whose
 // address is passed to the driver and whose contents are read back — the same
 // pattern the KFD/HIP launchers use for hipMalloc.
 //
-// NO SILENT FALLBACK, ANYWHERE. A missing DLL, a missing export, a non-zero
-// CUresult and a rejected PTX image each print what happened and exit
+// NO SILENT FALLBACK, ANYWHERE. A missing library, a missing export, a
+// non-zero CUresult and a rejected PTX image each print what happened and exit
 // non-zero. There is no path through this module that keeps going after the
 // driver said no.
+//
+// VALIDATED: Windows 11 on an RTX 5080 Laptop GPU (native, driver 610.62) and
+// Ubuntu-24.04 under WSL2 on that same machine. WSL2's libcuda.so.1 is a real
+// Driver API over a real GPU but it is a passthrough shim over the Windows
+// driver, so it is NOT evidence for a native Linux kernel-mode driver. See
+// docs/CUDA_API.md, which states exactly what has and has not been run.
+
+// dlopen / dlsym / dlerror, resolved out of libc.so.6. On a PE build these
+// declarations cost nothing: the import table is emitted from the win_* path
+// and carries kernel32 only -- verified by objdump on an --emit=pe binary
+// holding these same declarations, and by running it on Windows.
+@dynamic extern fn dlopen(uint64 path, uint64 flags) -> uint64
+@dynamic extern fn dlsym(uint64 handle, uint64 name) -> uint64
+@dynamic extern fn dlerror() -> uint64
+
+// RTLD_NOW. Bind every symbol at load time rather than lazily: this module
+// resolves all fifteen entry points immediately anyway, and a lazy binding
+// failure would surface as a crash inside the driver instead of a null from
+// dlsym. Value 2 on Linux/glibc; it is ABI, so it is spelled out.
+static u64 CU_RTLD_NOW = 2
 
 // ---------------------------------------------------------------------------
 // Resolved state
 // ---------------------------------------------------------------------------
 
-static u64 _cu_lib   = 0    // HMODULE for nvcuda.dll
+static u64 _cu_lib   = 0    // HMODULE (Windows) / void* (Linux) for the driver library
 static u64 _cu_ready = 0    // 1 once cuda_init has completed successfully
 static u64 _cu_dev   = 0    // CUdevice (an ordinal, 4 bytes wide)
 static u64 _cu_ctx   = 0    // CUcontext, the retained primary context
@@ -68,14 +124,16 @@ static u64 CU_JIT_LOG_CAP = 8192
 // Entry-point names — ONE literal each, for both the resolve and the message
 // ---------------------------------------------------------------------------
 //
-// Each of these strings is used twice: win_get_proc_address resolves it, and
-// cu_check prints it when that entry point fails. They MUST be the same
-// literal, and this accessor is what makes them so.
+// Each of these strings is used twice: _cu_lib_sym resolves it, and cu_check
+// prints it when that entry point fails. They MUST be the same literal, and
+// this accessor is what makes them so.
 //
 // WHY, and it is not tidiness. The harness row cuda_shim_pe_exports_resolved
 // checks that all fifteen names reach the PE image, because a name that never
 // reaches it is a GetProcAddress miss on a machine the Linux suite cannot
-// run. When the resolve and the message held SEPARATE copies of the literal,
+// run. The sibling row cuda_shim_elf_exports_resolved makes the same check
+// of the ELF image, where the miss would be a dlsym null instead. When the
+// resolve and the message held SEPARATE copies of the literal,
 // six of the fifteen -- cuInit, cuDeviceGet, cuDevicePrimaryCtxRetain,
 // cuDevicePrimaryCtxRelease, cuCtxSetCurrent, cuModuleLoadDataEx -- could be
 // misspelled at the resolve and the row still passed 15/15, because the
@@ -133,6 +191,49 @@ fn _cu_name(u64 i) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// THE PLATFORM SEAM — three functions, and nothing else in this file
+// ---------------------------------------------------------------------------
+//
+// get_arch_id() is a compile-time constant (src/ir.mlr), so on any one slice
+// exactly one arm of each of these survives and the other is dead code.
+
+// 1 if this build's target is one this module has been run on. Kept as a
+// predicate rather than inlined into cuda_init, because the launchers' own
+// diagnostics want to ask the same question.
+fn cuda_supported() -> u64 {
+    u64 a = get_arch_id()
+    if a == 1 { return 1 }   // x86-64 Linux
+    if a == 3 { return 1 }   // x86-64 Windows
+    return 0
+}
+
+// The driver library's name on this platform. ONE LITERAL PER PLATFORM, used
+// by both the load and every diagnostic that mentions it, for the same reason
+// _cu_name() exists below: a name that appears only in a message cannot drift
+// away from the name that is actually attempted.
+//
+// libcuda.so.1 is the SONAME, deliberately not a path. It is what ldconfig
+// resolves on a normal Linux install, and it is also what resolves under WSL2,
+// where /usr/lib/wsl/lib is placed on the loader's search path by the distro's
+// own ld.so.conf.d drop-in. No WSL special case is needed or wanted.
+fn _cu_lib_name() -> u64 {
+    if get_arch_id() == 3 { return "nvcuda.dll" }
+    return "libcuda.so.1"
+}
+
+// Load the driver library, or 0. The null check is the caller's.
+fn _cu_lib_open(u64 name) -> u64 {
+    if get_arch_id() == 3 { return win_load_library(name) }
+    return dlopen(name, CU_RTLD_NOW)
+}
+
+// Resolve one export out of it, or 0.
+fn _cu_lib_sym(u64 handle, u64 name) -> u64 {
+    if get_arch_id() == 3 { return win_get_proc_address(handle, name) }
+    return dlsym(handle, name)
+}
+
+// ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
 
@@ -167,9 +268,11 @@ fn _cu_require_ready(u64 who) {
 // Resolve one export, or die naming it. A typo'd export name otherwise becomes
 // a call through 0 somewhere much later, with nothing pointing back here.
 fn _cu_resolve(u64 name) -> u64 {
-    u64 p = win_get_proc_address(_cu_lib, name)
+    u64 p = _cu_lib_sym(_cu_lib, name)
     if p == 0 {
-        print("[cuda] nvcuda.dll has no export named ")
+        print("[cuda] ")
+        print_str(_cu_lib_name())
+        print(" has no export named ")
         println_str(name)
         print("[cuda] the library loaded but does not provide the Driver API entry points this build needs;\n")
         print("[cuda] that means a driver far older than the one this was written against (610.62 / CUDA 13.3)\n")
@@ -229,49 +332,79 @@ fn cu_check(u64 rc, u64 fname) {
 // cuda_init
 // ---------------------------------------------------------------------------
 
-// Load nvcuda.dll, resolve every entry point, cuInit(0), retain the primary
+// Load the driver library, resolve every entry point, cuInit(0), retain the primary
 // context on device 0 and make it current. Returns 0; every failure exits
 // non-zero instead of returning one. Idempotent: a second call is a no-op.
 fn cuda_init() -> u64 {
     if _cu_ready != 0 { return 0 }
 
-    // get_arch_id() is a compile-time constant: 3 is x86_64 + Windows. Off
-    // that slice the win_* builtins are constant 0 and every call below would
-    // be a null call, so refuse here where the reason is still nameable.
-    if get_arch_id() != 3 {
-        print("[cuda] std/cuda.mlr is Windows / x86-64 only.\n")
-        print("[cuda] It is built on win_load_library, win_get_proc_address and call_ptr_win64, which lower to\n")
-        print("[cuda] constant 0 (or are refused outright) on every other target. Build this unit with\n")
-        print("[cuda]   --arch=x86_64 --emit=pe\n")
+    // get_arch_id() is a compile-time constant: 1 is x86_64 + Linux, 3 is
+    // x86_64 + Windows. Off those two slices _cu_lib_open would either call a
+    // constant-0 win_load_library or dlopen a library the platform does not
+    // ship, so refuse here where the reason is still nameable.
+    if cuda_supported() == 0 {
+        print("[cuda] std/cuda.mlr supports x86-64 Windows and x86-64 Linux only; this build's get_arch_id() is ")
+        print(get_arch_id())
+        print("\n")
+        print("[cuda]   1 = x86-64 Linux    (libcuda.so.1 via dlopen)   SUPPORTED\n")
+        print("[cuda]   3 = x86-64 Windows  (nvcuda.dll via LoadLibraryA) SUPPORTED\n")
+        print("[cuda]   2 = arm64 Linux: dlopen, dlsym and the indirect call all work on that slice, so this\n")
+        print("[cuda]     would very likely need nothing but deleting the refusal -- but no arm64 host with an\n")
+        print("[cuda]     NVIDIA driver has ever run this code, so it is refused rather than claimed.\n")
+        print("[cuda]   4 = arm64 Windows: win_load_library lowers to constant 0 on that slice (src/ir.mlr).\n")
+        print("[cuda]   5, 6 = macOS: NVIDIA ships no CUDA driver for it at all.\n")
+        print("[cuda]   7, 8 = Android: no libcuda.so.1 on the platform.\n")
+        print("[cuda] Build with --arch=x86_64, plus --emit=pe for Windows.\n")
         exit(1)
     }
 
     // Load and resolve ONCE per process, even across an init / shutdown /
-    // init cycle. LoadLibraryA bumps a refcount on every call and this module
-    // deliberately never calls FreeLibrary (see cuda_shutdown), so repeating
-    // it would leak one reference per cycle for no benefit -- the handle and
-    // the fifteen entry points stay valid the whole time. What DOES have to
-    // repeat is the context retain below, which is refcounted against
-    // cuDevicePrimaryCtxRelease.
+    // init cycle. LoadLibraryA and dlopen both bump a refcount on every call
+    // and this module deliberately never calls FreeLibrary / dlclose (see
+    // cuda_shutdown), so repeating it would leak one reference per cycle for
+    // no benefit -- the handle and the fifteen entry points stay valid the
+    // whole time. What DOES have to repeat is the context retain below, which
+    // is refcounted against cuDevicePrimaryCtxRelease.
     if _cu_lib == 0 {
-        // One source of truth for the library name: the diagnostic below
-        // prints the name that was actually attempted, so it cannot drift
+        // One source of truth for the library name: the diagnostics below
+        // print the name that was actually attempted, so it cannot drift
         // from the call.
-        u64 dll = "nvcuda.dll"
-        _cu_lib = win_load_library(dll)
+        u64 libname = _cu_lib_name()
+        _cu_lib = _cu_lib_open(libname)
         if _cu_lib == 0 {
-            print("[cuda] LoadLibraryA(\"")
-            print_str(dll)
-            print("\") failed -- the NVIDIA Driver API is not reachable.\n")
-            print("[cuda] Two files have to be present, and only the second one does any work:\n")
-            print("[cuda]   C:\\Windows\\System32\\nvcuda.dll\n")
-            print("[cuda]     -- installed by the display driver, but only a FORWARDER; it exports the API\n")
-            print("[cuda]        names and hands every one of them to the real implementation below.\n")
-            print("[cuda]   C:\\Windows\\System32\\DriverStore\\FileRepository\\<nv_dispi.inf_amd64_*>\\nvcuda64.dll\n")
-            print("[cuda]     -- the actual Driver API. If the System32 forwarder exists and this still fails,\n")
-            print("[cuda]        this is the file that is missing or mismatched.\n")
-            print("[cuda] Fix: reinstall the NVIDIA display driver. NO CUDA TOOLKIT IS REQUIRED -- this module\n")
-            print("[cuda] deliberately uses no cudart, nvcc or ptxas.\n")
+            print("[cuda] could not load ")
+            print_str(libname)
+            print(" -- the NVIDIA Driver API is not reachable.\n")
+
+            if get_arch_id() == 3 {
+                print("[cuda] Two files have to be present, and only the second one does any work:\n")
+                print("[cuda]   C:\\Windows\\System32\\nvcuda.dll\n")
+                print("[cuda]     -- installed by the display driver, but only a FORWARDER; it exports the API\n")
+                print("[cuda]        names and hands every one of them to the real implementation below.\n")
+                print("[cuda]   C:\\Windows\\System32\\DriverStore\\FileRepository\\<nv_dispi.inf_amd64_*>\\nvcuda64.dll\n")
+                print("[cuda]     -- the actual Driver API. If the System32 forwarder exists and this still fails,\n")
+                print("[cuda]        this is the file that is missing or mismatched.\n")
+            } else {
+                // dlerror() is the only place the loader says WHY, and it is
+                // the difference between "no NVIDIA driver installed" and "the
+                // library is there but a dependency of it is not". It is
+                // consumed by reading it, so read it exactly once.
+                u64 e = dlerror()
+                if e != 0 {
+                    print("[cuda] dlerror: ")
+                    println_str(e)
+                }
+                print("[cuda] libcuda.so.1 is installed by the NVIDIA KERNEL-MODE DRIVER package, not by the\n")
+                print("[cuda]   CUDA toolkit -- nvidia-driver-<ver> on Debian/Ubuntu, nvidia-utils on Arch. It\n")
+                print("[cuda]   normally lands in /usr/lib/x86_64-linux-gnu and is picked up by ldconfig.\n")
+                print("[cuda] Under WSL2 the same soname is provided by /usr/lib/wsl/lib, which the distro puts\n")
+                print("[cuda]   on the loader path itself; if it is missing there, the Windows-side driver is\n")
+                print("[cuda]   too old for WSL GPU passthrough.\n")
+                print("[cuda] Check with:  ldconfig -p | grep libcuda.so.1\n")
+            }
+
+            print("[cuda] Fix: install or reinstall the NVIDIA display driver. NO CUDA TOOLKIT IS REQUIRED --\n")
+            print("[cuda] this module deliberately uses no cudart, nvcc or ptxas.\n")
             exit(1)
         }
 
@@ -322,9 +455,9 @@ fn cuda_init() -> u64 {
 }
 
 // Release the primary context, for symmetry with cuda_init. The library
-// handle is deliberately NOT freed: FreeLibrary on nvcuda while the driver
-// still has per-process state alive buys nothing at exit and is a known way to
-// crash on the way out.
+// handle is deliberately NOT freed: FreeLibrary (or dlclose) on the driver
+// library while it still has per-process state alive buys nothing at exit and
+// is a known way to crash on the way out.
 //
 // THIS INVALIDATES EVERYTHING THE CONTEXT OWNED. When the release drops the
 // primary context's refcount to zero the driver tears it down, taking every
@@ -514,9 +647,10 @@ fn cuda_memcpy_d2h(u64 dst_host, u64 src_dev, u64 nbytes) {
 // Launch
 // ---------------------------------------------------------------------------
 
-// Guard one of cuLaunchKernel's `unsigned int` arguments. Win64 passes it in a
-// 64-bit register and the callee reads the low 32 bits, so a value that does
-// not fit is TRUNCATED SILENTLY -- a grid of 2^32 would launch as a grid of 0.
+// Guard one of cuLaunchKernel's `unsigned int` arguments. Both ABIs this
+// module calls under pass it in a 64-bit register and the callee reads the low
+// 32 bits, so a value that does not fit is TRUNCATED SILENTLY -- a grid of
+// 2^32 would launch as a grid of 0.
 fn _cu_u32_or_die(u64 v, u64 what) {
     if v <= 0xFFFFFFFF { return }
     print("[cuda] cuda_launch: ")
