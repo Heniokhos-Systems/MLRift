@@ -76,9 +76,11 @@ static f64[3] farr
 static f32[3] fsarr
 static f64 facc = 1.0
 static f32[3] gsarr
+static f32 nstat = 0.0f
 
 struct StaleProbe { f64 x; u64 y }
 struct F32Field { f32 v; u64 y }
+struct NestOuter { F32Field a; u64 z }
 struct FloatLast { u64 y; f64 x }
 
 fn bits64(f64 v) -> u64 {
@@ -238,5 +240,52 @@ fn main() {
     f32 wid = 1.5f
     la[0] = wid
     println(bits64(la[0]))                              // 4609434218613702656
+
+    // --- f32 narrowing / widening in EVERY store position -------------------
+    // Unsuffixed on purpose: the suffixed form was never the broken case.
+    f32 nd = 1.5
+    println(bits32(nd))                                 // 1069547520
+    f32 na = 0.0f
+    na = 1.5
+    println(bits32(na))                                 // 1069547520
+    nstat = 1.5
+    println(bits32(nstat))                              // 1069547520
+    F32Field nf = F32Field { v: 0.0f, y: 1 }
+    nf.v = 1.5
+    println(bits32(nf.v))                               // 1069547520
+    NestOuter no
+    no.a.v = 1.5
+    println(bits32(no.a.v))                             // 1069547520
+    F32Field[3] nfa
+    nfa[0].v = 1.5
+    println(bits32(nfa[0].v))                           // 1069547520
+    f32 wsrc = 2.5f
+    f64 wdst = wsrc
+    println(bits64(wdst))                               // 4612811918334230528
+
+    // --- mixed f32/f64 operands --------------------------------------------
+    // Both sides used to be taken at the LHS's width, so `f32 a = 1.5f;
+    // a == 1.5` was FALSE and a mixed add read one operand at the wrong width.
+    f32 mx = 1.5f
+    f64 my = 2.5
+    // Bound through an f64 local: the checker types a mixed binop as the
+    // LHS's kind, so `bits64(mx + my)` is refused outright.
+    f64 mixa = mx + my
+    println(bits64(mixa))                               // 4616189618054758400
+    f64 mixb = my + mx
+    println(bits64(mixb))                               // 4616189618054758400
+    if mx == 1.5 { println(1) } else { println(0) }     // 1
+    if mx < 2.0 { println(1) } else { println(0) }      // 1
+    f64 mz = 1.5
+    if mz == mx { println(1) } else { println(0) }      // 1
+
+    // The struct LITERAL field, UNSUFFIXED -- the one position that was wrong
+    // in ALL FOUR backends, so it is invisible to a purely differential row
+    // and is pinned by absolute value in tests/float_static_bits.mlr as well.
+    F32Field sln = F32Field { v: 1.5, y: 4 }
+    println(bits32(sln.v))                              // 1069547520
+    F32Field slp = F32Field { 1.5, 5 }
+    println(bits32(slp.v))                              // 1069547520
+    println(slp.y)                                      // 5
     exit(0)
 }

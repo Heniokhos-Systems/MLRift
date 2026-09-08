@@ -26,11 +26,13 @@ static f32[3] fsarr
 static f64 acc = 1.0
 // f32 static array with an UNSUFFIXED literal -- the store has to narrow.
 static f32[3] gsarr
+static f32 nstat = 0.0f
 static u64 bad = 0
 static u64 seven = 7
 
 struct StaleProbe { f64 x; u64 y }
 struct F32Field { f32 v; u64 y }
+struct NestOuter { F32Field a; u64 z }
 struct FloatLast { u64 y; f64 x }
 
 fn bits64(f64 v) -> u64 {
@@ -193,6 +195,70 @@ fn main() {
     f32 wid = 1.5f
     la[0] = wid
     check(49, bits64(la[0]), 4609434218613702656)
+
+    // --- f32 narrowing / widening in EVERY store position -----------------
+    // An unsuffixed literal is an f64; storing four bytes of one writes the
+    // low half of its mantissa, i.e. zero. Every literal below is UNSUFFIXED
+    // on purpose -- the suffixed form was never the broken case.
+    f32 nd = 1.5                       // declaration
+    check(50, bits32(nd), 1069547520)
+    f32 na = 0.0f
+    na = 1.5                           // assignment
+    check(51, bits32(na), 1069547520)
+    nstat = 1.5                        // static assignment
+    check(52, bits32(nstat), 1069547520)
+    F32Field nf = F32Field { v: 0.0f, y: 1 }
+    nf.v = 1.5                         // plain field write
+    check(53, bits32(nf.v), 1069547520)
+    NestOuter no
+    no.a.v = 1.5                       // nested field write
+    check(54, bits32(no.a.v), 1069547520)
+    F32Field[3] nfa
+    nfa[0].v = 1.5                     // struct-array field write (had NO
+    check(55, bits32(nfa[0].v), 1069547520)   // float crossing at all)
+    // ... and the widening direction: an f32 value into an f64 slot.
+    f32 wsrc = 2.5f
+    f64 wdst = wsrc
+    check(56, bits64(wdst), 4612811918334230528)
+
+    // --- mixed f32/f64 operands -------------------------------------------
+    // Both sides used to be taken at the LHS's width. `f32 a = 1.5f; a == 1.5`
+    // was FALSE, and a mixed add read one operand's bits at the wrong width.
+    // This is the pair that made callptr_f32_mixed_args_legacy pass BEFORE the
+    // fixes: the store wrote 0 and the compare read the literal wrong too, so
+    // the two cancelled.
+    f32 mx = 1.5f
+    f64 my = 2.5
+    // Bound through an f64 local: the CHECKER types a mixed binop as the
+    // LHS's kind, so `bits64(mx + my)` is refused outright (a refusal, not a
+    // silent wrong value -- recorded in REPORT.md). The declaration form is
+    // what real code writes and what both backends must agree on.
+    f64 mixa = mx + my
+    check(57, bits64(mixa), 4616189618054758400)
+    f64 mixb = my + mx
+    check(58, bits64(mixb), 4616189618054758400)
+    u64 mcmp = 0
+    if mx == 1.5 { mcmp = 1 }
+    check(59, mcmp, 1)
+    u64 mcmp2 = 0
+    if mx < 2.0 { mcmp2 = 1 }
+    check(60, mcmp2, 1)
+    u64 mcmp3 = 0
+    f64 mz = 1.5
+    if mz == mx { mcmp3 = 1 }
+    check(61, mcmp3, 1)
+
+    // The struct LITERAL field, UNSUFFIXED. This is the one position that was
+    // wrong in ALL FOUR backends -- the literal loop never consulted the
+    // field's declared type, so an f64 literal was stored four bytes wide into
+    // an f32 field. Rows 36-39 above use suffixed literals and so pass even
+    // against the pre-fix emitters; without these two the default-backend half
+    // of that defect would have no row at all.
+    F32Field sln = F32Field { v: 1.5, y: 4 }
+    check(62, bits32(sln.v), 1069547520)
+    F32Field slp = F32Field { 1.5, 5 }
+    check(63, bits32(slp.v), 1069547520)
+    check(64, slp.y, 5)
 
     if bad == 0 {
         println("FLOAT_STATIC_BITS OK")

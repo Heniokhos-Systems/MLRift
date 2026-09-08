@@ -9490,7 +9490,7 @@ for FSB_MODE in "ir" "legacy"; do
         # Verdict AND exit code, and they have to agree: the program exits
         # with the number of mismatches and prints the marker only at zero.
         if [ $FSB_RC -eq 0 ] && echo "$FSB_OUT" | grep -q "FLOAT_STATIC_BITS OK"; then
-            PASS=$((PASS + 1)); echo "  float_static_bits_$FSB_MODE: PASS (49 bit patterns)"
+            PASS=$((PASS + 1)); echo "  float_static_bits_$FSB_MODE: PASS (64 bit patterns)"
         else
             FAIL=$((FAIL + 1))
             echo "FAIL: float_static_bits_$FSB_MODE (rc=$FSB_RC)"
