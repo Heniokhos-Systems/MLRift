@@ -8462,7 +8462,9 @@ rm -rf "$NVDEEP"
 
 # MINOR 4: the sidecar used to be written before semantic analysis, so a source
 # whose HOST compile fails left a fresh .ptx on disk beside no host binary --
-# and the Task-3 launcher loads whatever .ptx it finds. `kp` is host-referenced
+# and a fresh emitter-written .ptx carries the provenance marker, so the
+# launchers would load it. (They refuse a sidecar WITHOUT the marker, so the
+# hazard is exactly this case: our own output, orphaned.) `kp` is host-referenced
 # from main, so the undefined device builtin is a hard host error. The expected
 # message is the HOST error, which also pins that the failure is the host
 # compile rather than an nvptx guard firing early.
