@@ -24,10 +24,14 @@ static f64 fstore = 0.0
 static f64[3] farr
 static f32[3] fsarr
 static f64 acc = 1.0
+// f32 static array with an UNSUFFIXED literal -- the store has to narrow.
+static f32[3] gsarr
 static u64 bad = 0
 static u64 seven = 7
 
 struct StaleProbe { f64 x; u64 y }
+struct F32Field { f32 v; u64 y }
+struct FloatLast { u64 y; f64 x }
 
 fn bits64(f64 v) -> u64 {
     u64 p = alloc(8)
@@ -146,6 +150,49 @@ fn main() {
     i64 iv = 7
     i64 nv = -iv
     check(31, 0 - nv, 7)
+
+    // --- struct literals with float fields ------------------------------
+    // The aarch64 legacy backend stored x0 for EVERY field, so a float field
+    // got whatever x0 last held: p.x came back as 1, 10 or 100. Row 17 above
+    // only ever read sp.y, which is why this survived that row.
+    check(36, bits64(sp.x), 4612811918334230528)
+    F32Field ff = F32Field { v: 1.5f, y: 1 }
+    check(37, bits32(ff.v), 1069547520)
+    FloatLast fl = FloatLast { y: 2, x: 1.25 }
+    check(38, bits64(fl.x), 4608308318706860032)
+    check(39, fl.y, 2)
+
+    // --- LOCAL float arrays ----------------------------------------------
+    // Local arrays recorded their element SIZE and nothing about their class,
+    // so `la[i]` was integer-typed in every backend: `la[0] + la[1]` added two
+    // IEEE bit patterns and landed on a NaN, with all four backends agreeing.
+    f64[4] la
+    la[0] = 1.25
+    la[1] = 2.75
+    check(40, bits64(la[0]), 4608308318706860032)
+    check(41, bits64(la[1]), 4613374868287651840)
+    check(42, bits64(la[0] * 2.0), 4612811918334230528)
+    check(43, bits64(-la[0]), 13831680355561635840)
+    la[2] = la[0] + la[1]
+    check(44, bits64(la[2]), 4616189618054758400)
+    la[3] = 0.5
+    la[3] += 1.0
+    check(45, bits64(la[3]), 4609434218613702656)
+
+    // f32 element stores must NARROW. An unsuffixed literal is an f64, and
+    // writing 4 bytes of one stores the low half of its mantissa: zero. This
+    // was wrong in the IR backends too, not just the legacy ones.
+    f32[3] ls
+    ls[0] = 1.5
+    check(46, bits32(ls[0]), 1069547520)
+    ls[1] = 1.5f
+    check(47, bits32(ls[1]), 1069547520)
+    gsarr[0] = 1.5
+    check(48, bits32(gsarr[0]), 1069547520)
+    // ... and an f64 element store must WIDEN an f32 value.
+    f32 wid = 1.5f
+    la[0] = wid
+    check(49, bits64(la[0]), 4609434218613702656)
 
     if bad == 0 {
         println("FLOAT_STATIC_BITS OK")

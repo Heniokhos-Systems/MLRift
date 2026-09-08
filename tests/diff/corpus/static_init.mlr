@@ -36,17 +36,31 @@
 // of the thing under test passes whenever the two agree on the same wrong
 // answer, which is precisely how the float-static defect stayed hidden.
 //
-// TWO THINGS ARE STILL ABSENT, and they are different in kind -- missing
-// features in the legacy backends rather than miscompiles, and NOT divergences
-// this file can express without failing every run:
+// TWO THINGS ARE STILL ABSENT. Neither is something this file can express
+// without failing every run, and the reasons are different in each case:
 //
-//   * println() OF A FLOAT. The legacy backends have no float formatter at
-//     all; the integer path prints whatever is in rax. So this file inspects
-//     float BITS and never prints a float.
-//   * UNSUFFIXED f32. `f32 a = 1.5` gives the literal f64 bits and stores the
-//     low 32 of them (zero), because the legacy backends never narrow f64 to
-//     f32 on a declaration or assignment. Every f32 literal here is written
-//     with the `f` suffix, which produces an f32 directly.
+//   * println() OF A FLOAT. The legacy backends have no float formatter and
+//     their integer path printed whatever was in rax/x0, so `println(1.5)`
+//     printed 10. That is now a COMPILE-TIME REFUSAL under --legacy, which is
+//     precisely why it cannot live here: tests/diff/run.sh SKIPs a program the
+//     legacy backend refuses, so a row for it would make this file go quiet
+//     rather than fail. It is checked in tests/run_tests.sh instead
+//     (legacy_refuses_float_print). This file inspects float BITS throughout
+//     and never prints a float.
+//   * UNSUFFIXED f32 IN THE TWO POSITIONS THAT STILL DO NOT NARROW. An
+//     unsuffixed literal is an f64; storing four bytes of one into an f32 slot
+//     writes the low half of its mantissa, i.e. zero. Where that is now fixed
+//     it is exercised here UNSUFFIXED on purpose -- `static f32 fs = 1.5` (the
+//     parser packs the initialiser), `ls[0] = 1.5` and `gsarr[0] = 1.5` (local
+//     and static array elements, fixed together with the local-array element
+//     kind). Two positions still store zero and so appear here only with an
+//     `f` suffix:
+//         - a struct LITERAL field, `S32 { v: 1.5 }` -- zero in ALL FOUR
+//           backends, the IR ones included, so it is invisible to this file by
+//           construction;
+//         - a scalar f32 local (`f32 a = 1.5`) and a direct field assignment
+//           (`s.v = 1.5`) -- correct under IR, zero under --legacy.
+//     See REPORT.md; both are recorded rather than silently avoided.
 static u64 iu = 7
 static i64 ineg = -3
 static u64 ibig = 0xDEADBEEF
@@ -61,8 +75,11 @@ static f64 fstore = 0.0
 static f64[3] farr
 static f32[3] fsarr
 static f64 facc = 1.0
+static f32[3] gsarr
 
 struct StaleProbe { f64 x; u64 y }
+struct F32Field { f32 v; u64 y }
+struct FloatLast { u64 y; f64 x }
 
 fn bits64(f64 v) -> u64 {
     u64 p = alloc(8)
@@ -182,5 +199,44 @@ fn main() {
     // Integer negation is unaffected.
     i64 iv = 7
     println(0 - iv)                                     // -7
+
+    // --- struct literals with float fields ---------------------------------
+    // The aarch64 legacy backend stored x0 for EVERY field, so a float field
+    // took whatever x0 last held. The stale-flag probe above reads only sp.y,
+    // which is why this needed its own row.
+    println(bits64(sp.x))                               // 4612811918334230528
+    F32Field ff = F32Field { v: 1.5f, y: 1 }
+    println(bits32(ff.v))                               // 1069547520
+    FloatLast fl = FloatLast { y: 2, x: 1.25 }
+    println(bits64(fl.x))                               // 4608308318706860032
+    println(fl.y)                                       // 2
+
+    // --- LOCAL float arrays ------------------------------------------------
+    // These carried no element type in ANY backend, so `la[0] + la[1]` was an
+    // integer add of two IEEE bit patterns -- a NaN that all four backends
+    // agreed on, which is why no differential row could ever have caught it.
+    f64[4] la
+    la[0] = 1.25
+    la[1] = 2.75
+    println(bits64(la[0]))                              // 4608308318706860032
+    println(bits64(la[1]))                              // 4613374868287651840
+    println(bits64(la[0] * 2.0))                        // 4612811918334230528
+    println(bits64(-la[0]))                             // 13831680355561635840
+    la[2] = la[0] + la[1]
+    println(bits64(la[2]))                              // 4616189618054758400
+    la[3] = 0.5
+    la[3] += 1.0
+    println(bits64(la[3]))                              // 4609434218613702656
+
+    // f32 element stores narrow, f64 element stores widen. UNSUFFIXED on
+    // purpose: this is the one f32-literal position that is now correct.
+    f32[3] ls
+    ls[0] = 1.5
+    println(bits32(ls[0]))                              // 1069547520
+    gsarr[0] = 1.5
+    println(bits32(gsarr[0]))                           // 1069547520
+    f32 wid = 1.5f
+    la[0] = wid
+    println(bits64(la[0]))                              // 4609434218613702656
     exit(0)
 }
