@@ -9501,6 +9501,37 @@ for FSB_MODE in "ir" "legacy"; do
     fi
 done
 rm -f "$FSB_BIN"
+# --- the float_static_bits gate must be able to FAIL ------------------------
+#
+# A gate you have not seen fail is not known to work. This row perturbs EVERY
+# expected value in float_static_bits.mlr, one at a time, in all four backend
+# configurations, and requires each perturbation to turn the gate red -- so a
+# row that has quietly stopped checking anything is a FAILURE here rather than
+# a silent pass over there.
+#
+# It runs in about a second, which is the only reason it is a suite row rather
+# than a manual tool. Wiring it in matters: the sweep previously existed only
+# in a review session's scratch directory, so its "zero inert" result was a
+# claim nobody could re-check. Requires python3 and, for the arm64 half,
+# qemu-aarch64-static; the script says so rather than quietly halving its
+# coverage, and SKIPs here if python3 is absent.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "  float_static_bits_perturb: SKIP (no python3)"
+else
+    PB_LOG=/tmp/mlr_perturb_$$.log
+    (cd "$RR" && python3 tests/perturb_float_static_bits.py "$MLRCBIN" > "$PB_LOG" 2>&1)
+    PB_RC=$?
+    PB_SUM=$(grep -E "^perturbations:" "$PB_LOG" | head -1)
+    if [ $PB_RC -eq 0 ] && grep -q "^INERT ROWS: 0$" "$PB_LOG"; then
+        PASS=$((PASS + 1)); echo "  float_static_bits_perturb: PASS ($PB_SUM, 0 inert)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: float_static_bits_perturb (rc=$PB_RC)"
+        grep -E "^(perturb:|INERT|  row |WARNING)" "$PB_LOG" | head -6 | sed 's/^/    /'
+    fi
+    rm -f "$PB_LOG"
+fi
 # --- --legacy refuses print/println of a float -----------------------------
 #
 # Neither legacy backend has a float formatter; the variadic print path has a
