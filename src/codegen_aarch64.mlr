@@ -664,6 +664,23 @@ fn emit_a64_float_bits_to_x0(uint64 fk) {
     if fk == 2 { emit_a64(0x1E260000) }   // fmov w0, s0
 }
 
+// Convert a just-evaluated float in d0/s0 to the kind a destination slot
+// declares, updating expr_is_float_a64 to match. The x86 twin is
+// emit_float_store_convert in codegen.mlr; see its comment for why an f64
+// stored into an f32 slot used to read back as zero.
+fn emit_a64_float_store_convert(uint64 dst_fk) {
+    if expr_is_float_a64 == 0 { return }
+    if dst_fk == 2 && expr_is_float_a64 == 1 {
+        emit_a64(0x1E624000)   // fcvt s0, d0
+        expr_is_float_a64 = 2
+        return
+    }
+    if dst_fk == 1 && expr_is_float_a64 == 2 {
+        emit_a64(0x1E22C000)   // fcvt d0, s0
+        expr_is_float_a64 = 1
+    }
+}
+
 // The other direction: raw bits sitting in x0 become a float in d0/s0.
 fn emit_a64_x0_bits_to_float(uint64 fk) {
     if fk == 1 { emit_a64(0x9E670000) }   // fmov d0, x0
@@ -1648,9 +1665,9 @@ fn gen_expr_a64(uint64 node) {
         uint64 wi = idx_child
         gen_expr_a64(wi)
         emit_a64_mov(10, 0)
-        // Float kind of the ARRAY. Only static arrays carry one; a local
-        // `f64[N]` records no element type in this backend -- see REPORT.md.
-        uint64 idx_fk_a = 0
+        // Float kind of the ARRAY ELEMENT. arr_elem_fkind_lookup covers local
+        // arrays and falls through to static ones, so both shapes type-flow.
+        uint64 idx_fk_a = arr_elem_fkind_lookup(warrta)
         if arr_offset != 0xFFFFFFFF {
             emit_a64_load_x0(arr_offset)
         } else {
@@ -1658,7 +1675,6 @@ fn gen_expr_a64(uint64 node) {
             if sasa != 0xFFFFFFFF && sasa != 0 {
                 uint64 soffa = static_lookup(warrta)
                 emit_a64_static_lea(soffa)
-                idx_fk_a = static_fkind_of(warrta)
             } else {
                 arr_offset = 0
                 emit_a64_load_x0(arr_offset)
@@ -5003,7 +5019,8 @@ fn gen_stmt_a64(uint64 node) {
             uint64 arem2 = var_frame_size & 15
             if arem2 != 0 { var_frame_size = var_frame_size + 16 - arem2 }
             uint64 ptr_offset = var_declare(name_tok)
-            arr_elem_register(name_tok, elem_size_v)
+            uint64 arr_fk_va = type_tok_fkind(type_tok_v)
+            arr_elem_register(name_tok, elem_size_v, arr_fk_va)
             arr_count_set_last(arr_size)
             emit_a64_add_imm(0, 31, a64_var_base + arr_offset)
             emit_a64_store_x0(ptr_offset)
@@ -5640,11 +5657,16 @@ fn gen_stmt_a64(uint64 node) {
             uint64 ia_idx_slot_a = alloc_scratch_slot()
             // The parked value travels through x0, so a float value has to
             // come out of d0/s0 first or `arr[i] = 2.75` parks junk and stores
-            // THAT -- the array-element twin of the scalar-static store.
+            // THAT -- the array-element twin of the scalar-static store. It
+            // also has to be CONVERTED to the element's kind first; see
+            // emit_a64_float_store_convert.
+            uint32 wr_arr_tok_a = ast_data1(node)
+            uint64 wr_fk_a = arr_elem_fkind_lookup(wr_arr_tok_a)
             if wicmp_a == 1 {
                 gen_expr_a64(wi)
                 emit_a64_store_x0(compound_temp_slot)
                 gen_expr_a64(wrhs)
+                emit_a64_float_store_convert(wr_fk_a)
                 emit_a64_float_bits_to_x0(expr_is_float_a64)
                 emit_a64_store_x0(ia_val_slot_a)
                 emit_a64_load_x0(compound_temp_slot)
@@ -5653,6 +5675,7 @@ fn gen_stmt_a64(uint64 node) {
                 gen_expr_a64(wi)
                 emit_a64_store_x0(ia_idx_slot_a)
                 gen_expr_a64(wrhs)
+                emit_a64_float_store_convert(wr_fk_a)
                 emit_a64_float_bits_to_x0(expr_is_float_a64)
                 emit_a64_store_x0(ia_val_slot_a)
             }
