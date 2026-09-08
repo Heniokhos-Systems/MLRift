@@ -9459,6 +9459,48 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: static_init_refusals$SIU_WHY"
 fi
 rm -rf "$SIU_DIR"
+# --- legacy float statics + unary minus, ABSOLUTE values -------------------
+#
+# tests/diff/corpus/static_init.mlr covers the same ground DIFFERENTIALLY, and
+# a differential row passes whenever the two backends agree -- including when
+# they agree on the same wrong answer, which is how the float-static defect
+# survived being "covered". This row pins the IEEE-754 bit patterns
+# themselves, so a wrong value fails even if every backend produces it.
+#
+# Two defects, both silent wrong values with backend divergence, both fixed:
+#   * a float static was loaded with the INTEGER instruction while consumers
+#     read the float register, so `static f64 fd = 5.0` read back as 0 alone
+#     in a file and CORRECTLY when other float work had left the right value
+#     in that register -- and a store to one float static was what the next
+#     read of a different one returned.
+#   * unary minus on a float ran the integer `neg` on a register nothing
+#     reads, so the sign was dropped on literals, on variables and in every
+#     sign-sensitive comparison.
+# Run under BOTH backends: the defects were legacy-only, and the IR arm is
+# what makes the row a comparison rather than a self-fulfilling one.
+FSB_SRC="$DIR/float_static_bits.mlr"
+FSB_BIN="/tmp/mlr_fsbits_$$.bin"
+for FSB_MODE in "ir" "legacy"; do
+    if [ "$FSB_MODE" = "legacy" ]; then FSB_FLAG="--legacy"; else FSB_FLAG=""; fi
+    TOTAL=$((TOTAL + 1))
+    rm -f "$FSB_BIN"
+    if $MLRC --arch=$RUN_ARCH $FSB_FLAG "$FSB_SRC" -o "$FSB_BIN" >/dev/null 2>&1 && [ -s "$FSB_BIN" ]; then
+        chmod +x "$FSB_BIN"
+        FSB_OUT=$("$FSB_BIN" 2>&1); FSB_RC=$?
+        # Verdict AND exit code, and they have to agree: the program exits
+        # with the number of mismatches and prints the marker only at zero.
+        if [ $FSB_RC -eq 0 ] && echo "$FSB_OUT" | grep -q "FLOAT_STATIC_BITS OK"; then
+            PASS=$((PASS + 1)); echo "  float_static_bits_$FSB_MODE: PASS (35 bit patterns)"
+        else
+            FAIL=$((FAIL + 1))
+            echo "FAIL: float_static_bits_$FSB_MODE (rc=$FSB_RC)"
+            echo "$FSB_OUT" | head -8 | sed 's/^/    /'
+        fi
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: float_static_bits_$FSB_MODE (must compile)"
+    fi
+done
+rm -f "$FSB_BIN"
 # Two more defects in the same family, and NEITHER is visible to the
 # all-integer `many_args_*` rows earlier in this file.
 #

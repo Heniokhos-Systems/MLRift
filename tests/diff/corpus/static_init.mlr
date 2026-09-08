@@ -10,44 +10,74 @@
 // forms that remain, bit-exactly, so a future disagreement about static data is
 // a corpus failure rather than something nobody runs.
 //
-// TWO THINGS ARE DELIBERATELY ABSENT, and both are findings rather than
-// oversights. Earlier drafts of this very file contained them and failed,
-// which is the corpus doing its job on code nobody had run:
+// TWO THINGS USED TO BE DELIBERATELY ABSENT, and both were findings rather than
+// oversights. Earlier drafts of this very file contained them and failed, which
+// is the corpus doing its job on code nobody had run:
 //
-//   * FLOAT STATICS. The legacy backend does not handle them correctly at all
-//     -- an initialised `static f64 fd = 5.0` reads back as 0, and even after
-//     a runtime store several float statics read back as 1.0 or 0, while the
-//     IR backend is correct throughout.
-//   * NEGATIVE FLOATS, IN ANY FORM. `f64 b = -2.5` inspected bit-wise gives
+//   * FLOAT STATICS. Neither legacy backend consulted the parser's fkind
+//     table, so a float static was loaded with the INTEGER instruction into
+//     rax/x0 while every consumer of a float expression reads xmm0/d0. An
+//     initialised `static f64 fd = 5.0` read back as 0 alone in a file, read
+//     back CORRECTLY when any float work happened to have left the right value
+//     in that register, and made every other float static appear to hold the
+//     value most recently stored to any of them.
+//   * NEGATIVE FLOATS, IN ANY FORM. `f64 b = -2.5` inspected bit-wise gave
 //     13836183955189006336 (-2.5) under the IR backend and 4612811918334230528
-//     (+2.5) under legacy. This was first written up as "the sign is lost at
-//     the declaration"; that UNDERSTATES it. Review established the real
-//     scope: **unary minus on an f64 expression is silently dropped by the
-//     legacy backend** -- on a literal, on a variable (`-b`), and in every
-//     sign-sensitive comparison (`b < 0.0` is false, `b * 2.0` is +5.0).
-//     Runtime subtraction (`0.0 - x`) is correct, and `b == -2.5` is true in
-//     both only because the right-hand literal loses its sign too, which is
-//     exactly why it hid. Legacy `println(f64)` is in the same family.
+//     (+2.5) under legacy: **unary minus on a float expression was silently
+//     dropped by the legacy backends** -- on a literal, on a variable (`-b`),
+//     and in every sign-sensitive comparison (`b < 0.0` was false, `b * 2.0`
+//     was +5.0). `b == -2.5` was true in both only because the right-hand
+//     literal lost its sign too, which is exactly why it hid.
 //
-//     So there is NO negative float anywhere in this file, not even as a
-//     local: any check that would pass today is one that passes BECAUSE of
-//     the defect, and a row that cannot fail is worse than no row.
+// BOTH ARE FIXED, so both are rows now -- that is what the previous version of
+// this header promised would happen "the day those defects close". Every
+// expected value below was computed from the IEEE-754 encoding by hand, NOT by
+// running either backend, because a differential row whose reference came out
+// of the thing under test passes whenever the two agree on the same wrong
+// answer, which is precisely how the float-static defect stayed hidden.
 //
-// Both are pre-existing and outside the change that added this file;
-// reproducers are in the Task 3 report. Adding rows for them before the fixes
-// would fail every run and teach people to ignore this file. They become rows
-// the day those defects close.
+// TWO THINGS ARE STILL ABSENT, and they are different in kind -- missing
+// features in the legacy backends rather than miscompiles, and NOT divergences
+// this file can express without failing every run:
+//
+//   * println() OF A FLOAT. The legacy backends have no float formatter at
+//     all; the integer path prints whatever is in rax. So this file inspects
+//     float BITS and never prints a float.
+//   * UNSUFFIXED f32. `f32 a = 1.5` gives the literal f64 bits and stores the
+//     low 32 of them (zero), because the legacy backends never narrow f64 to
+//     f32 on a declaration or assignment. Every f32 literal here is written
+//     with the `f` suffix, which produces an f32 directly.
 static u64 iu = 7
 static i64 ineg = -3
 static u64 ibig = 0xDEADBEEF
 static u64 imask = ~0
 static u64 ichar = 'A'
 
+// Float statics: two f64 scalars, an f32 scalar, a store target, an array.
+static f64 fd = 5.0
+static f64 fe = 2.5
+static f32 fs = 1.5
+static f64 fstore = 0.0
+static f64[3] farr
+static f32[3] fsarr
+static f64 facc = 1.0
+
+struct StaleProbe { f64 x; u64 y }
+
 fn bits64(f64 v) -> u64 {
     u64 p = alloc(8)
     u64 b = 0
     unsafe { *(p as f64) = v }
     unsafe { *(p as uint64) -> b }
+    return b
+}
+
+fn bits32(f32 v) -> u64 {
+    u64 p = alloc(8)
+    u64 b = 0
+    unsafe { *(p as uint64) = 0 }
+    unsafe { *(p as f32) = v }
+    unsafe { *(p as uint32) -> b }
     return b
 }
 
@@ -59,13 +89,98 @@ fn main() {
     println(ichar)
 
     // Float LOCALS, bit-exact: the two backends must agree on the literal
-    // packing and on comparison. Positive only -- see the header on why no
-    // negative float appears anywhere in this file.
+    // packing and on comparison.
     f64 a = 5.0
     f64 c = 2.5
     println(bits64(a))
     println(bits64(c))
     if a == 5.0 { println(1) } else { println(0) }
     if a > c { println(1) } else { println(0) }
+
+    // --- float statics -----------------------------------------------------
+    // ALONE-IN-A-FILE shape: nothing above has left 5.0 in the float register,
+    // so a backend that never loads the slot reads whatever is there. This is
+    // the shape that used to print 0.
+    println(bits64(fd))                                 // 4617315517961601024
+    println(bits64(fe))                                 // 4612811918334230528
+    println(bits32(fs))                                 // 1069547520
+    if fd == 5.0 { println(1) } else { println(0) }     // 1
+    if fe == 2.5 { println(1) } else { println(0) }     // 1
+    if fd > fe { println(1) } else { println(0) }       // 1
+    println(bits64(fd + fe))                            // 4620130267728707584 (7.5)
+    println(bits64(fd * 2.0))                           // 4621819117588971520 (10.0)
+    f64 lifted = fe
+    println(bits64(lifted))                             // 4612811918334230528
+
+    // AFTER-FLOAT-WORK shape: the reads above have left float values in the
+    // register, so a backend that never loads the slot reads a PLAUSIBLE
+    // number instead of 0. Both shapes have to hold, or a fix validated on one
+    // of them looks correct while fixing nothing.
+    println(bits64(fd))                                 // 4617315517961601024
+    println(bits64(fe))                                 // 4612811918334230528
+
+    // A store to one float static must not be what the next read of a
+    // DIFFERENT one returns.
+    fstore = 7.25
+    println(bits64(fstore))                             // 4619848792751996928
+    println(bits64(fd))                                 // 4617315517961601024 (untouched)
+    println(bits64(fe))                                 // 4612811918334230528 (untouched)
+
+    // Static float arrays: write then read back, and read two at once.
+    farr[0] = 1.25
+    farr[1] = 2.75
+    println(bits64(farr[0]))                            // 4608308318706860032
+    println(bits64(farr[1]))                            // 4613374868287651840
+    f64 e0 = farr[0]
+    f64 e1 = farr[1]
+    println(bits64(e0 + e1))                            // 4616189618054758400 (4.0)
+
+    // f32 static array, and compound assignment to a float static.
+    fsarr[0] = 1.5f
+    fsarr[1] = -0.5f
+    println(bits32(fsarr[0]))                           // 1069547520
+    println(bits32(fsarr[1]))                           // 3204448256
+    facc += 1.5
+    println(bits64(facc))                               // 4612811918334230528 (2.5)
+    facc = -facc
+    println(bits64(facc))                               // 13836183955189006336 (-2.5)
+
+    // A static read must not be left ANNOUNCED as a float by the expression
+    // before it. This exact shape -- a float field followed by an integer
+    // static -- read y as the BITS OF X on x86 legacy, because the
+    // struct-literal path saw a stale flag and moved the float register over
+    // the value it had just loaded. Printing `iu` on its own would not catch
+    // it: the integer print path never consults the flag.
+    StaleProbe sp = StaleProbe { x: c, y: iu }
+    println(sp.y)                                       // 7
+
+    // --- unary minus on floats ---------------------------------------------
+    f64 nl = -2.5
+    println(bits64(nl))                                 // 13836183955189006336
+    f64 pb = 2.5
+    println(bits64(-pb))                                // 13836183955189006336
+    if nl < 0.0 { println(1) } else { println(0) }      // 1
+    println(bits64(nl * 2.0))                           // 13840687554816376832 (-5.0)
+    println(bits64(-fd))                                // 13840687554816376832 (-5.0)
+    println(bits64(-(-2.5)))                            // 4612811918334230528 (+2.5)
+    // -0.0: BOTH backends lower `-x` as 0.0 - x, so this is +0.0 (bits 0), not
+    // the sign-flipped 0x8000000000000000. Pinned deliberately -- it is the
+    // one case where the two possible lowerings disagree.
+    f64 zf = 0.0
+    println(bits64(-zf))                                // 0
+    // f32, `f`-suffixed so no narrowing conversion is involved.
+    f32 gf = -1.5f
+    println(bits32(gf))                                 // 3217031168
+    f32 hf = 1.5f
+    println(bits32(-hf))                                // 3217031168
+    // The two mirrors at the same code site: `!` and `~` take the RAW BITS of
+    // a float and produce an integer.
+    println(!c)                                         // 0   (2.5 bits nonzero)
+    println(!zf)                                        // 1   (0.0 bits zero)
+    println(~c)                                         // 13833932155375321087
+    println(~hf)                                        // 18446744072640004095
+    // Integer negation is unaffected.
+    i64 iv = 7
+    println(0 - iv)                                     // -7
     exit(0)
 }

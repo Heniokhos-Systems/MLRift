@@ -1,0 +1,156 @@
+// ABSOLUTE-VALUE gate for the two legacy float defects. The differential
+// corpus (tests/diff/corpus/static_init.mlr) proves the two backends AGREE;
+// it cannot prove they agree on the RIGHT answer, and "both backends agree on
+// the same wrong value" is exactly the shape that hid the float-static defect
+// for as long as it hid. So this file pins the IEEE-754 bit patterns
+// themselves.
+//
+// Every `want` below was derived from the IEEE-754 encoding, NOT by running
+// either backend:
+//   5.0  = 0x4014000000000000    2.5  = 0x4004000000000000
+//   7.5  = 0x401E000000000000    10.0 = 0x4024000000000000
+//   7.25 = 0x401D000000000000    1.25 = 0x3FF4000000000000
+//   2.75 = 0x4006000000000000    4.0  = 0x4010000000000000
+//   -2.5 = 0xC004000000000000    -5.0 = 0xC014000000000000
+//   1.5f = 0x3FC00000           -1.5f = 0xBFC00000
+//
+// Run under BOTH backends. Exits with the number of mismatches, and prints
+// the OK marker only when there are none, so the verdict and the exit code
+// cannot disagree.
+static f64 fd = 5.0
+static f64 fe = 2.5
+static f32 fs = 1.5
+static f64 fstore = 0.0
+static f64[3] farr
+static f32[3] fsarr
+static f64 acc = 1.0
+static u64 bad = 0
+static u64 seven = 7
+
+struct StaleProbe { f64 x; u64 y }
+
+fn bits64(f64 v) -> u64 {
+    u64 p = alloc(8)
+    u64 b = 0
+    unsafe { *(p as f64) = v }
+    unsafe { *(p as uint64) -> b }
+    return b
+}
+
+fn bits32(f32 v) -> u64 {
+    u64 p = alloc(8)
+    u64 b = 0
+    unsafe { *(p as uint64) = 0 }
+    unsafe { *(p as f32) = v }
+    unsafe { *(p as uint32) -> b }
+    return b
+}
+
+fn check(u64 id, u64 got, u64 want) {
+    if got != want {
+        bad = bad + 1
+        print("  row ")
+        print(id)
+        print(" got ")
+        print(got)
+        print(" want ")
+        println(want)
+    }
+}
+
+fn main() {
+    // --- float statics -----------------------------------------------------
+    // Read before any other float work: nothing has left a plausible value in
+    // the float register, so a backend that never loads the slot reads 0.
+    check(1, bits64(fd), 4617315517961601024)
+    check(2, bits64(fe), 4612811918334230528)
+    check(3, bits32(fs), 1069547520)
+    // Read again, now that float work HAS happened. This shape used to look
+    // correct while the defect was wide open, so both shapes are pinned.
+    check(4, bits64(fd), 4617315517961601024)
+    check(5, bits64(fe), 4612811918334230528)
+
+    u64 eq1 = 0
+    if fd == 5.0 { eq1 = 1 }
+    check(6, eq1, 1)
+    u64 gt1 = 0
+    if fd > fe { gt1 = 1 }
+    check(7, gt1, 1)
+    check(8, bits64(fd + fe), 4620130267728707584)
+    check(9, bits64(fd * 2.0), 4621819117588971520)
+    f64 lifted = fe
+    check(10, bits64(lifted), 4612811918334230528)
+
+    // A store to one float static must land, and must not become what the
+    // next read of a DIFFERENT one returns.
+    fstore = 7.25
+    check(11, bits64(fstore), 4619848792751996928)
+    check(12, bits64(fd), 4617315517961601024)
+    check(13, bits64(fe), 4612811918334230528)
+
+    // Static float arrays.
+    farr[0] = 1.25
+    farr[1] = 2.75
+    check(14, bits64(farr[0]), 4608308318706860032)
+    check(15, bits64(farr[1]), 4613374868287651840)
+    f64 e0 = farr[0]
+    f64 e1 = farr[1]
+    check(16, bits64(e0 + e1), 4616189618054758400)
+
+    // f32 static array, and compound assignment to a float static.
+    fsarr[0] = 1.5f
+    fsarr[1] = -0.5f
+    check(32, bits32(fsarr[0]), 1069547520)
+    check(33, bits32(fsarr[1]), 3204448256)
+    acc += 1.5
+    check(34, bits64(acc), 4612811918334230528)
+    acc = -acc
+    check(35, bits64(acc), 13836183955189006336)
+
+    // A float expression must not leave the static read after it announced as
+    // a float. This shape read y as the bits of x on x86 legacy.
+    // x MUST be a float LOCAL and y an integer STATIC. The float field left
+    // the flag set; the static read that follows it never cleared the flag,
+    // so the struct-literal path moved the float register over the value it
+    // had just loaded and y came back as the BITS OF X.
+    f64 probe_x = 2.5
+    StaleProbe sp = StaleProbe { x: probe_x, y: seven }
+    check(17, sp.y, 7)
+
+    // --- unary minus on floats ---------------------------------------------
+    f64 nl = -2.5
+    check(18, bits64(nl), 13836183955189006336)
+    f64 pb = 2.5
+    check(19, bits64(-pb), 13836183955189006336)
+    u64 lt0 = 0
+    if nl < 0.0 { lt0 = 1 }
+    check(20, lt0, 1)
+    check(21, bits64(nl * 2.0), 13840687554816376832)
+    check(22, bits64(-fd), 13840687554816376832)
+    check(23, bits64(-(-2.5)), 4612811918334230528)
+    // `-x` lowers as 0.0 - x in every backend, so -0.0 comes out as +0.0.
+    f64 zf = 0.0
+    check(24, bits64(-zf), 0)
+    // f32, `f`-suffixed: an unsuffixed f32 literal is a separate, still-open
+    // legacy gap (no f64 -> f32 narrowing on a declaration).
+    f32 gf = -1.5f
+    check(25, bits32(gf), 3217031168)
+    f32 hf = 1.5f
+    check(26, bits32(-hf), 3217031168)
+    // The two mirrors at the same code site.
+    check(27, !fe, 0)
+    check(28, !zf, 1)
+    check(29, ~fe, 13833932155375321087)
+    check(30, ~hf, 18446744072640004095)
+    // Integer negation is unaffected.
+    i64 iv = 7
+    i64 nv = -iv
+    check(31, 0 - nv, 7)
+
+    if bad == 0 {
+        println("FLOAT_STATIC_BITS OK")
+    } else {
+        println("FLOAT_STATIC_BITS FAIL")
+    }
+    exit(bad)
+}
