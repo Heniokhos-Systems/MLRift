@@ -1,0 +1,685 @@
+// examples/nvptx_golden_exec.mlr — Tier-3 execution for the FOUR golden
+// fixtures that examples/nvptx_add_smoke.mlr does not reach.
+//
+// WHY IT EXISTS. Task 2 seeded five golden .ptx fixtures from emitter output
+// that had never run on a GPU, each with a .PROVISIONAL sibling. The add_f32
+// shape is proven end to end by nvptx_add_smoke.mlr; the other four were only
+// ever *compiled*. "It compiles" is not evidence — the driver's JIT will
+// happily accept a `rem.u64` that computes the wrong thing, and a join label
+// in the wrong place is legal PTX that silently drops a store. So this program
+// runs all four on the RTX 5080 and checks every lane BIT-FOR-BIT against a
+// CPU reference written in MLRift.
+//
+// THE KERNEL TEXT BELOW IS CHARACTER-FOR-CHARACTER THE FIXTURES' TEXT. That is
+// what makes a green run here evidence ABOUT those goldens: the emitter resets
+// its register and label counters per kernel, so each `.visible .entry` block
+// in this program's sidecar is byte-identical to the corresponding block in
+// tests/golden/nvptx_<name>.ptx. Verify it, do not assume it:
+//
+//   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+//       examples/nvptx_golden_exec.mlr -o /tmp/ge.exe
+//   export LC_ALL=C
+//   for f in int_ops_u64 f32_ops multi_kernel nested_nontail; do
+//     awk '/^\.visible \.entry/{p=1} p' tests/golden/nvptx_$f.ptx > /tmp/blk
+//     LN=$(grep -n -F -x "$(head -1 /tmp/blk)" /tmp/ge.exe.ptx | head -1 | cut -d: -f1)
+//     sed -n "${LN},$((LN + $(wc -l < /tmp/blk) - 1))p" /tmp/ge.exe.ptx > /tmp/sblk
+//     diff -q /tmp/blk /tmp/sblk && echo "$f verbatim"
+//   done
+//
+// LC_ALL=C because these are byte comparisons, and a UTF-8 locale makes grep
+// and diff reason about characters instead. All four blocks match today.
+//
+// WHAT EACH TEST CAN AND CANNOT SEE — stated here rather than discovered later:
+//
+//   int_ops_u64   Its uint64 chain reaches the output through exactly one
+//                 predicate, `j < 4096`, and the correct j is one of
+//                 {48,50,52,54,58} for every lane. So the golden kernel's own
+//                 output CANNOT distinguish a correct div/rem/and/or/xor/shl/
+//                 shr from most wrong ones. That is a property of the fixture,
+//                 not something this program may change (the text has to stay
+//                 identical). int_ops_probe below closes the hole: same chain,
+//                 same emitted mnemonics, threshold 49 instead of 4096, which
+//                 splits the lanes on the value of j and therefore observes
+//                 the arithmetic. Substituting | & or a wrong shift for any
+//                 operator in the chain moves at least one lane across that
+//                 threshold; 4096 leaves them all on the same side.
+//
+//   f32_ops       Every operation feeds the stored result, so all of
+//                 mul/sub/div.rn/neg/add and the hex-typed literals are
+//                 observed. Input exponents are confined to [128,140] so the
+//                 CPU reference cannot double-round — see gen_f32_ops_bits.
+//
+//   multi_kernel  Both entries run. fill_b is launched with a block size of
+//                 128, NOT 256: it derives its index from block_dim_x()
+//                 (%ntid.x), and an emitter that had folded the literal 256 in
+//                 there instead would compute the wrong global index for every
+//                 block after the first. That mismatch is the point of the
+//                 128-thread launch.
+//
+//   nested_nontail  Both inner guards double lanes the reference predicts, and
+//                 the trailing store after them is the statement an over-shared
+//                 join label would skip. The sentinel makes a skipped store
+//                 visible: the lane would come back 0xFFFFFFFF.
+//
+// WINDOWS / x86-64 ONLY, like the other two nvptx examples. Build and run:
+//
+//   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+//       examples/nvptx_golden_exec.mlr -o nvptx_golden_exec.exe
+//   scp nvptx_golden_exec.exe nvptx_golden_exec.exe.ptx pante@10.55.0.2:C:/Users/pante/
+//   ssh pante@10.55.0.2 'powershell -NoProfile -Command "& C:\Users\pante\nvptx_golden_exec.exe; Write-Output \"EXITCODE=$LASTEXITCODE\""'
+
+import "../std/cuda.mlr"
+import "../std/io.mlr"
+
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+fn block_dim_x() -> uint64 { return 0 }
+
+// --- verbatim from tests/golden/nvptx_int_ops_u64.mlr ----------------------
+@kernel
+fn int_ops_u64(uint64 out_ptr, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    uint64 a = gid + 7
+    uint64 b = a - 3
+    uint64 c = b * 10
+    uint64 d = c / 6
+    uint64 e = d % 5
+    uint64 f = e & 255
+    uint64 g = f | 16
+    uint64 h = g ^ 9
+    uint64 i = h << 2
+    uint64 j = i >> 1
+    if gid < n {
+        uint64 p = out_ptr + gid * 4
+        f32 v = 0.0
+        unsafe { *(p as f32) -> v }
+        if j < 4096 {
+            f32 s = v + v
+            unsafe { *(p as f32) = s }
+        }
+    }
+}
+
+// --- NOT a golden fixture: the observability probe described above ---------
+// Identical to int_ops_u64 except for the threshold. 49 sits between j=48
+// (e==1) and j=50 (e==0), so the set of doubled lanes is a function of the
+// whole arithmetic chain instead of being constant.
+@kernel
+fn int_ops_probe(uint64 out_ptr, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    uint64 a = gid + 7
+    uint64 b = a - 3
+    uint64 c = b * 10
+    uint64 d = c / 6
+    uint64 e = d % 5
+    uint64 f = e & 255
+    uint64 g = f | 16
+    uint64 h = g ^ 9
+    uint64 i = h << 2
+    uint64 j = i >> 1
+    if gid < n {
+        uint64 p = out_ptr + gid * 4
+        f32 v = 0.0
+        unsafe { *(p as f32) -> v }
+        if j < 49 {
+            f32 s = v + v
+            unsafe { *(p as f32) = s }
+        }
+    }
+}
+
+// --- verbatim from tests/golden/nvptx_f32_ops.mlr --------------------------
+@kernel
+fn f32_ops(uint64 a_ptr, uint64 out_ptr, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 ap = a_ptr + gid * 4
+        uint64 op = out_ptr + gid * 4
+        f32 x = 0.0
+        unsafe { *(ap as f32) -> x }
+        f32 two = 2.0
+        f32 half = 0.5
+        f32 y = x * two
+        f32 z = y - half
+        f32 w = z / two
+        f32 r = -w
+        f32 s = r + 1.5
+        f32 acc
+        acc = s + s
+        unsafe { *(op as f32) = acc }
+    }
+}
+
+// --- verbatim from tests/golden/nvptx_multi_kernel.mlr ---------------------
+// Kept adjacent and in this order so the two entries emit as one contiguous
+// pair matching the golden's own two-entry sequence.
+@kernel
+fn fill_a(uint64 out_ptr, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 p = out_ptr + gid * 4
+        f32 one = 1.0
+        unsafe { *(p as f32) = one }
+    }
+}
+
+@kernel
+fn fill_b(uint64 out_ptr, uint64 n) {
+    uint64 bid = block_idx_x()
+    uint64 bdim = block_dim_x()
+    uint64 tid = tid_local_x()
+    uint64 gid = bid * bdim + tid
+    if gid < n {
+        uint64 p = out_ptr + gid * 4
+        f32 two = 2.0
+        unsafe { *(p as f32) = two }
+    }
+}
+
+// --- verbatim from tests/golden/nvptx_nested_nontail.mlr -------------------
+@kernel
+fn nested_nontail(uint64 out_ptr, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 p = out_ptr + gid * 4
+        f32 v = 0.0
+        unsafe { *(p as f32) -> v }
+        if gid < 8 {
+            v = v + v
+        }
+        if gid < 4 {
+            v = v + v
+        }
+        unsafe { *(p as f32) = v }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+fn die(u64 msg) {
+    print("[gexec] ")
+    print_str(msg)
+    print("\n")
+    exit(1)
+}
+
+fn print_hex32(u64 v) {
+    u64 b = alloc(16)
+    if b == 0 {
+        print("<oom>")
+    } else {
+        store8(b, 48)
+        store8(b + 1, 120)
+        u64 i = 0
+        while i < 8 {
+            u64 nib = (v >> ((7 - i) * 4)) & 15
+            u64 c = 48 + nib
+            if nib > 9 { c = 87 + nib }
+            store8(b + 2 + i, c)
+            i = i + 1
+        }
+        store8(b + 10, 0)
+        print_str(b)
+        dealloc(b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data
+// ---------------------------------------------------------------------------
+
+fn mix32(u64 x) -> u64 {
+    u64 h = (x * 2654435761) & 0xFFFFFFFF
+    h = (h ^ (h >> 15)) & 0xFFFFFFFF
+    h = (h * 2246822519) & 0xFFFFFFFF
+    h = (h ^ (h >> 13)) & 0xFFFFFFFF
+    h = (h * 3266489917) & 0xFFFFFFFF
+    h = (h ^ (h >> 16)) & 0xFFFFFFFF
+    return h
+}
+
+// Seeds for the kernels that only DOUBLE their input (int_ops_u64,
+// int_ops_probe, nested_nontail). Doubling is exact in f32, so the exponent
+// window only has to stay clear of overflow after two doublings and clear of
+// the subnormal range; [120,143] does both, and 255 is unreachable so no lane
+// can ever hold an infinity or a NaN — which matters because 0xFFFFFFFF, the
+// sentinel, IS a NaN and no legitimate value may forge it.
+fn gen_double_bits(u64 seed) -> u64 {
+    u64 h = mix32(seed)
+    u64 sign = (h >> 31) & 1
+    u64 expo = 120 + (h % 24)
+    u64 mant = h & 0x7FFFFF
+    return (sign << 31) | (expo << 23) | mant
+}
+
+// Seeds for f32_ops. THE WINDOW IS [128,140] AND THAT IS LOAD-BEARING.
+// f32_ops computes ((2x - 0.5) / 2) negated, plus 1.5, plus itself. MLRift's
+// IR backend may evaluate an f32 + f32 as f64 and narrow, and a double
+// rounding can differ from the single rounding the GPU performs — but only
+// when the exact result needs more than 53 significand bits, i.e. when the two
+// addends' exponents differ by more than 29.
+//
+// |x| >= 2 keeps 2x away from 0.5, so `y - half` cannot cancel down toward
+// zero and drag a later exponent far away from 1.5's. With |x| in [2, 2^13]:
+// |y| in [4, 2^14] (spread from 0.5 at most 15), |z| >= 3.5, |w| >= 1.75,
+// |s| >= 0.25 (spread from 1.5 at most 15), and s + s is exact. Every f64
+// intermediate is therefore exact and the single narrowing to f32 is the same
+// rounding the GPU does. Widen this window and the test starts reporting the
+// host's arithmetic rather than the kernel's.
+fn gen_f32_ops_bits(u64 seed) -> u64 {
+    u64 h = mix32(seed)
+    u64 sign = (h >> 31) & 1
+    u64 expo = 128 + (h % 13)
+    u64 mant = h & 0x7FFFFF
+    return (sign << 31) | (expo << 23) | mant
+}
+
+// The uint64 chain from the fixture, evaluated on the host. Any divergence
+// between this and the GPU's answer shows up as a lane that was doubled when
+// it should not have been, or the reverse.
+fn chain_j(u64 gid) -> u64 {
+    u64 a = gid + 7
+    u64 b = a - 3
+    u64 c = b * 10
+    u64 d = c / 6
+    u64 e = d % 5
+    u64 f = e & 255
+    u64 g = f | 16
+    u64 h = g ^ 9
+    u64 i = h << 2
+    return i >> 1
+}
+
+// ---------------------------------------------------------------------------
+// Shared state for the four tests
+// ---------------------------------------------------------------------------
+
+static u64 G_N     = 1000    // lanes the kernels are told to cover
+static u64 G_ELEM  = 1024    // lanes actually allocated; [G_N, G_ELEM) is canary
+static u64 G_BYTES = 4096    // G_ELEM * 4
+
+static u64 g_fail = 0
+
+// Compare [0, G_N) bitwise and require [G_N, G_ELEM) to still hold the
+// sentinel. Reports the first mismatch of each kind and counts the test as
+// failed; never exits, so one broken kernel does not hide the other three.
+fn verify(u64 name, u64 got, u64 want) {
+    u64 bad = 0
+    u64 fi = 0
+    u64 fg = 0
+    u64 fw = 0
+    u64 i = 0
+    while i < G_N {
+        u64 gv = load32(got + i * 4)
+        u64 wv = load32(want + i * 4)
+        if gv != wv {
+            if bad == 0 {
+                fi = i
+                fg = gv
+                fw = wv
+            }
+            bad = bad + 1
+        }
+        i = i + 1
+    }
+
+    u64 clob = 0
+    u64 ci = 0
+    u64 cv = 0
+    i = G_N
+    while i < G_ELEM {
+        u64 s = load32(got + i * 4)
+        if s != 0xFFFFFFFF {
+            if clob == 0 {
+                ci = i
+                cv = s
+            }
+            clob = clob + 1
+        }
+        i = i + 1
+    }
+
+    if bad != 0 {
+        print("  ")
+        print_str(name)
+        print(": FAIL — ")
+        print(bad)
+        print(" of ")
+        print(G_N)
+        print(" lanes differ; first at ")
+        print(fi)
+        print(" gpu=")
+        print_hex32(fg)
+        print(" cpu=")
+        print_hex32(fw)
+        print("\n")
+        g_fail = g_fail + 1
+    } else if clob != 0 {
+        print("  ")
+        print_str(name)
+        print(": FAIL — ")
+        print(clob)
+        print(" canary lanes clobbered; first at ")
+        print(ci)
+        print(" = ")
+        print_hex32(cv)
+        print(" (expected 0xffffffff)\n")
+        g_fail = g_fail + 1
+    } else {
+        print("  ")
+        print_str(name)
+        print(": PASS (")
+        print(G_N)
+        print("/")
+        print(G_N)
+        print(" bit-identical, ")
+        print(G_ELEM - G_N)
+        print(" canary lanes intact)\n")
+    }
+}
+
+// A 4-parameter launch is the widest any of these kernels needs; the two- and
+// three-parameter ones just leave the tail unused. Built and freed per launch
+// so the registry in std/cuda.mlr never holds a stale entry.
+fn launch2(u64 kf, u64 gx, u64 bx, u64 p0, u64 p1) {
+    u64 s0 = alloc(8)
+    u64 s1 = alloc(8)
+    if s0 == 0 || s1 == 0 { die("out of memory allocating parameter slots") }
+    store64(s0, p0)
+    store64(s1, p1)
+    u64 pp = cuda_params_new(2)
+    cuda_params_set(pp, 0, s0)
+    cuda_params_set(pp, 1, s1)
+    cuda_launch(kf, gx, 1, 1, bx, 1, 1, 0, pp)
+    cuda_sync()
+    // cuda_params_free, NEVER dealloc: the bounds registry is keyed by the
+    // array's address, so a bare dealloc leaves an entry that a later alloc
+    // reusing that address would collide with.
+    cuda_params_free(pp)
+    dealloc(s0)
+    dealloc(s1)
+}
+
+fn launch3(u64 kf, u64 gx, u64 bx, u64 p0, u64 p1, u64 p2) {
+    u64 s0 = alloc(8)
+    u64 s1 = alloc(8)
+    u64 s2 = alloc(8)
+    if s0 == 0 || s1 == 0 || s2 == 0 { die("out of memory allocating parameter slots") }
+    store64(s0, p0)
+    store64(s1, p1)
+    store64(s2, p2)
+    u64 pp = cuda_params_new(3)
+    cuda_params_set(pp, 0, s0)
+    cuda_params_set(pp, 1, s1)
+    cuda_params_set(pp, 2, s2)
+    cuda_launch(kf, gx, 1, 1, bx, 1, 1, 0, pp)
+    cuda_sync()
+    cuda_params_free(pp)
+    dealloc(s0)
+    dealloc(s1)
+    dealloc(s2)
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar path (same mechanism as examples/nvptx_add_smoke.mlr)
+// ---------------------------------------------------------------------------
+
+fn own_ptx_path() -> u64 {
+    u64 k32 = win_load_library("kernel32.dll")
+    if k32 == 0 {
+        die("LoadLibraryA(\"kernel32.dll\") returned NULL — this is not a Windows x86-64 build")
+    }
+    u64 gmfn = win_get_proc_address(k32, "GetModuleFileNameA")
+    if gmfn == 0 { die("kernel32.dll has no export GetModuleFileNameA") }
+
+    u64 buf = alloc(1200)
+    if buf == 0 { die("out of memory allocating the module-path buffer") }
+    memset(buf, 0, 1200)
+
+    u64 plen = call_ptr_win64(gmfn, 0, buf, 1024)
+    if plen == 0 { die("GetModuleFileNameA returned 0") }
+    if plen >= 1024 {
+        die("GetModuleFileNameA truncated the path (returned the full buffer size)")
+    }
+    store8(buf + plen, 46)
+    store8(buf + plen + 1, 112)
+    store8(buf + plen + 2, 116)
+    store8(buf + plen + 3, 120)
+    store8(buf + plen + 4, 0)
+    return buf
+}
+
+fn ptx_has_marker(u64 buf, u64 len) -> u64 {
+    u64 want = "// mlrc-nvptx-sidecar v1\n"
+    if len < 25 { return 0 }
+    u64 i = 0
+    while i < 25 {
+        if load8(buf + i) != load8(want + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+fn main() {
+    u64 nb = G_BYTES
+
+    u64 ir = cuda_init()
+    if ir != 0 {
+        print("[gexec] cuda_init returned ")
+        print(ir)
+        print("\n")
+        exit(1)
+    }
+
+    u64 path = own_ptx_path()
+    print("[gexec] sidecar: ")
+    println_str(path)
+
+    u64 lenslot = alloc(8)
+    if lenslot == 0 { die("out of memory") }
+    u64 ptx = mlr_map_file(path, lenslot)
+    if ptx == 0 {
+        print("[gexec] no usable PTX beside this binary.\n")
+        print("[gexec] a --target=nvptx build writes the sidecar by APPENDING .ptx to -o;\n")
+        print("[gexec] an absent or empty one is what a stale or host-only rebuild leaves behind.\n")
+        exit(1)
+    }
+    u64 ptx_len = load64(lenslot)
+    dealloc(lenslot)
+
+    if ptx_has_marker(ptx, ptx_len) == 0 {
+        print("[gexec] the file beside this binary does not begin with\n")
+        print("[gexec]   // mlrc-nvptx-sidecar v1\n")
+        print("[gexec] so it was not written by this toolchain. Refusing to JIT it.\n")
+        exit(1)
+    }
+
+    u64 mod = cuda_module_load_ptx(ptx, ptx_len)
+    if mod == 0 { die("cuModuleLoadDataEx succeeded but handed back a null CUmodule") }
+    mlr_unmap_file(ptx, ptx_len)
+
+    u64 k_int   = cuda_get_function(mod, "int_ops_u64")
+    u64 k_probe = cuda_get_function(mod, "int_ops_probe")
+    u64 k_f32   = cuda_get_function(mod, "f32_ops")
+    u64 k_filla = cuda_get_function(mod, "fill_a")
+    u64 k_fillb = cuda_get_function(mod, "fill_b")
+    u64 k_nest  = cuda_get_function(mod, "nested_nontail")
+
+    u64 hseed = alloc(nb)
+    u64 hin   = alloc(nb)
+    u64 hout  = alloc(nb)
+    u64 href  = alloc(nb)
+    if hseed == 0 || hin == 0 || hout == 0 || href == 0 {
+        die("out of memory allocating host buffers")
+    }
+
+    u64 din  = cuda_malloc(nb)
+    u64 dout = cuda_malloc(nb)
+
+    // ---- seeds ------------------------------------------------------------
+    // Sentinel everywhere first, then real values only in [0, G_N). The lanes
+    // at [G_N, G_ELEM) keep 0xFFFFFFFF all the way through: they are what a
+    // missing or wrong `gid < n` guard would overwrite.
+    memset(hseed, 0xFF, nb)
+    u64 i = 0
+    while i < G_N {
+        store32(hseed + i * 4, gen_double_bits(i))
+        i = i + 1
+    }
+
+    // ---- 1. int_ops_u64 ---------------------------------------------------
+    // Every lane's j is < 4096, so every lane in range doubles.
+    memcpy(hin, hseed, nb)
+    memset(href, 0xFF, nb)
+    i = 0
+    while i < G_N {
+        u64 p = hseed + i * 4
+        f32 v = 0.0
+        unsafe { *(p as f32) -> v }
+        f32 d = v + v
+        u64 q = href + i * 4
+        unsafe { *(q as f32) = d }
+        i = i + 1
+    }
+    memset(hout, 0xFF, nb)
+    cuda_memcpy_h2d(dout, hin, nb)
+    launch2(k_int, 4, 256, dout, G_N)
+    cuda_memcpy_d2h(hout, dout, nb)
+    verify("int_ops_u64   ", hout, href)
+
+    // ---- 2. int_ops_probe (observability of the uint64 chain) -------------
+    // Doubles a lane only when chain_j(gid) < 49, i.e. only when e == 1. Any
+    // wrong operator in the chain moves lanes across that threshold.
+    memcpy(hin, hseed, nb)
+    memset(href, 0xFF, nb)
+    u64 doubled = 0
+    i = 0
+    while i < G_N {
+        u64 p = hseed + i * 4
+        f32 v = 0.0
+        unsafe { *(p as f32) -> v }
+        u64 q = href + i * 4
+        if chain_j(i) < 49 {
+            f32 d = v + v
+            unsafe { *(q as f32) = d }
+            doubled = doubled + 1
+        } else {
+            unsafe { *(q as f32) = v }
+        }
+        i = i + 1
+    }
+    memset(hout, 0xFF, nb)
+    cuda_memcpy_h2d(dout, hin, nb)
+    launch2(k_probe, 4, 256, dout, G_N)
+    cuda_memcpy_d2h(hout, dout, nb)
+    verify("int_ops_probe ", hout, href)
+    print("    (probe doubled ")
+    print(doubled)
+    print(" of ")
+    print(G_N)
+    print(" lanes — a constant partition here would mean the chain is unobserved)\n")
+
+    // ---- 3. f32_ops -------------------------------------------------------
+    memset(hin, 0xFF, nb)
+    i = 0
+    while i < G_N {
+        store32(hin + i * 4, gen_f32_ops_bits(i))
+        i = i + 1
+    }
+    memset(href, 0xFF, nb)
+    i = 0
+    while i < G_N {
+        u64 p = hin + i * 4
+        f32 x = 0.0
+        unsafe { *(p as f32) -> x }
+        f32 two = 2.0
+        f32 half = 0.5
+        f32 y = x * two
+        f32 z = y - half
+        f32 w = z / two
+        f32 r = -w
+        f32 s = r + 1.5
+        f32 acc = s + s
+        u64 q = href + i * 4
+        unsafe { *(q as f32) = acc }
+        i = i + 1
+    }
+    memset(hout, 0xFF, nb)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hout, nb)
+    launch3(k_f32, 4, 256, din, dout, G_N)
+    cuda_memcpy_d2h(hout, dout, nb)
+    verify("f32_ops       ", hout, href)
+
+    // ---- 4a. fill_a (256-thread blocks) -----------------------------------
+    memset(href, 0xFF, nb)
+    i = 0
+    while i < G_N {
+        store32(href + i * 4, 0x3F800000)
+        i = i + 1
+    }
+    memset(hout, 0xFF, nb)
+    cuda_memcpy_h2d(dout, hout, nb)
+    launch2(k_filla, 4, 256, dout, G_N)
+    cuda_memcpy_d2h(hout, dout, nb)
+    verify("fill_a        ", hout, href)
+
+    // ---- 4b. fill_b (128-thread blocks — %ntid.x must be READ) ------------
+    // 8 x 128 = 1024 threads for 1000 lanes, same coverage as 4 x 256 but a
+    // DIFFERENT block size. fill_b derives its index from block_dim_x(); an
+    // emitter that folded 256 in there would leave lanes 128..255 of every
+    // block writing far out of range and most of [0, 1000) untouched.
+    memset(href, 0xFF, nb)
+    i = 0
+    while i < G_N {
+        store32(href + i * 4, 0x40000000)
+        i = i + 1
+    }
+    memset(hout, 0xFF, nb)
+    cuda_memcpy_h2d(dout, hout, nb)
+    launch2(k_fillb, 8, 128, dout, G_N)
+    cuda_memcpy_d2h(hout, dout, nb)
+    verify("fill_b@128    ", hout, href)
+
+    // ---- 5. nested_nontail ------------------------------------------------
+    // x4 for lanes 0..3, x2 for lanes 4..7, unchanged for the rest — and the
+    // trailing store must have happened for EVERY lane, which the sentinel
+    // proves: a skipped store leaves 0xFFFFFFFF behind.
+    memcpy(hin, hseed, nb)
+    memset(href, 0xFF, nb)
+    i = 0
+    while i < G_N {
+        u64 p = hseed + i * 4
+        f32 v = 0.0
+        unsafe { *(p as f32) -> v }
+        if i < 8 { v = v + v }
+        if i < 4 { v = v + v }
+        u64 q = href + i * 4
+        unsafe { *(q as f32) = v }
+        i = i + 1
+    }
+    memset(hout, 0xFF, nb)
+    cuda_memcpy_h2d(dout, hin, nb)
+    launch2(k_nest, 4, 256, dout, G_N)
+    cuda_memcpy_d2h(hout, dout, nb)
+    verify("nested_nontail", hout, href)
+
+    cuda_free(din)
+    cuda_free(dout)
+    cuda_shutdown()
+
+    if g_fail != 0 {
+        print("NVPTX GOLDEN EXEC: FAIL (")
+        print(g_fail)
+        print(" of 6 kernels wrong)\n")
+        exit(1)
+    }
+    print("NVPTX GOLDEN EXEC: GREEN (6/6 kernels bit-identical)\n")
+    exit(0)
+}
