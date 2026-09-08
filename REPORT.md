@@ -239,7 +239,7 @@ arm64  ir        7507b0321fec3b5540641f64ccd3e30c
 arm64  --legacy  15aa10aefa681b5eeb3cd062f38e9fbf
 ```
 
-This is the expected result and it is load-bearing rather than a formality. The
+This is the EXPECTED result, and it is **not evidence that the fixes work**. The
 compiler's own source (`build/mlrc.mlr`, the concatenation of `SRCS`) contains
 **no float static, no float array, and no unary minus on a float** — checked, not
 assumed. It *does* contain f64 locals and float arithmetic (`src/runtime.mlr`
@@ -252,6 +252,13 @@ static path, which runs on **every** static read and so could in principle have
 moved the legacy hashes. It was committed separately from defect B for exactly
 that attribution, measured, and did not move them. Nothing was landed on a
 moved hash.
+
+*(Correction from review: an earlier draft called these hashes "load-bearing".
+They are not. Because the frozen source has no float static, no float array and
+no unary minus on a float, four unchanged hashes prove only that **nothing else
+moved** — they are a blast-radius check, not a correctness check. What proves
+the fixes work is §6: the pre-fix emitters failing the new rows, and the
+perturbation sweep.)*
 
 The known gap the frozen baseline does not cover — PE output — is unchanged by
 this work: no PE-specific code was touched, and `tests/pe/win_io_freeze.mlr`
@@ -358,4 +365,245 @@ tests/diff/corpus/static_init.mlr  +140 -25  the rows the header promised
 tests/float_static_bits.mlr        +156      new absolute-value gate, 35 rows
 tests/run_tests.sh                 +42       drives it under both backends
 build/mlrc                                   refreshed bootstrap, at fixed point
+```
+
+---
+
+# Review round 2 — four further defects
+
+Everything below was found by the reviewer and fixed here. Three of the four are
+in the **default** backend as well as the legacy ones, which makes them a harder
+class than the two this branch started with: both backends agree on the wrong
+answer, so no differential harness can see them.
+
+| commit | what |
+| --- | --- |
+| `15fe2ac` | fix(legacy/arm64): struct literals stored `x0` for float fields |
+| `1ed54b2` | fix: local float arrays carried no element type, in all four backends |
+| `d9b70a3` | fix(legacy): refuse `print`/`println` of a float instead of printing junk |
+| `f24eed7` | test: rows for the struct-literal, local-array and float-print findings |
+| `04d2881` | chore: refresh committed bootstrap |
+
+Gates: `make test` **772/772** · `make bootstrap` PASS (fixed point, 1870789
+bytes) · byte identity **4/4 unchanged** · `tests/diff/run.sh` 12/0/1 backend,
+15/0 crossarch.
+
+## R1. arm64 legacy struct literals stored `x0` for every field
+
+`src/codegen_aarch64.mlr`, the StructLit arm of `gen_expr_a64`. It stored `x0`
+for every field regardless of class. A float field's value is in `d0`/`s0` and
+`x0` holds junk, so the field took whatever `x0` last held:
+
+```
+                            x86 IR / x86 legacy / arm64 IR      arm64 legacy
+P { x: b, y: 3 }  -> p.x    4612811918334230528                 1
+Q { y: 4, x: 1.25 } -> q.x  4608308318706860032                 100
+P { x: 2.5, .. }  -> p.x    4612811918334230528                 10
+R { v: 1.5f, .. } -> r.v    1069547520                          10
+p.x = 7.5         -> p.x    4620130267728707584                 4620130267738707584 (correct)
+```
+
+The x86 twin at `codegen.mlr` (StructLit) has crossed from `xmm0` since it was
+written; this backend never had the equivalent. A later *direct* `p.x = 7.5` was
+always right, which is what kept it out of sight.
+
+**This corrects §1 of the first report.** It said arm64 legacy "does not
+reproduce the stale-flag shape". That was true but for the wrong reason: this
+path does not consult `expr_is_float_a64` **at all**, so there was nothing stale
+to consume — the value was wrong for a simpler and worse reason. Fixed with one
+call to the existing `emit_a64_float_bits_to_x0`, which emits `fmov x0, d0` for
+f64 and `fmov w0, s0` for f32, the latter feeding the 4-byte `str32` case
+correctly.
+
+**Why the row-17 probe missed it:** row 17 reads `sp.y`, the *integer* field. The
+new rows 36-39 read the float field, in both positions and both widths.
+
+## R2. Local float arrays carried no element type — in all four backends
+
+`static_fkinds` has recorded a float kind for **static** arrays since the parser
+was taught to fill it in. A local `f64[N]` recorded its element **size**
+(`arr_elem_table`) and nothing about its class, in every backend. So `la[i]`
+produced an integer-typed value and everything downstream lowered as integer
+arithmetic:
+
+```
+f64[4] la; la[0] = 1.25; la[1] = 2.75          IR (default)            want
+la[0]                    4608308318706860032                           4608308318706860032
+la[0] * 2.0              0                                             4612811918334230528
+-la[0]                   13838435755002691584  (two's complement)      13831680355561635840
+la[0] + la[1]            9221683186994511872   (a NaN)                 4616189618054758400
+println(la[0])           raw bits                                      1.250000
+```
+
+`0x3FF4000000000000 + 0x4006000000000000 = 0x7FFA…`, which is why the sum is a
+NaN — the two IEEE bit patterns are being added as integers. **Both IR backends
+agreed with both legacy backends on every one of those**, so no differential
+harness could ever have seen it. The legacy backends were worse still: even
+`bits64(la[0])` returned the `xmm0`/`d0` leftover, so the first report's "going
+through a named local is correct" held for the IR backends only.
+
+**Fix — propagation, not structure.** The element kind now travels with the
+element size. `arr_elem_register` takes a third argument and parks it in the
+4-byte column at `+12` that the 16-byte entry has always had and nothing has
+ever used. `arr_elem_fkind_lookup` is the exact mirror of `arr_elem_lookup` —
+local declarations first, falling through to `static_fkind_of` — so the two
+cannot disagree about which table wins for a name that is in both. The three
+Index READ paths (`ir.mlr`, `codegen.mlr`, `codegen_aarch64.mlr`) read it where
+they previously read `static_fkind_of` directly. Struct-array registrations pass
+0. Per-function reset was already handled (`arr_elem_count = 0`).
+
+**The STORE half had its own silent zero, also in the default backend.**
+`IR_STORE` writes the vreg payload at the given width with no coercion, so an
+f64 value going into an f32 element stored the low 32 bits of the f64 — zero for
+any ordinary value. `f32[N] a; a[0] = 1.5` therefore read back **0 under the IR
+backends too**, and the same held for a `static f32[N]`. The IR path now runs the
+value through the existing `ir_coerce_float_store`; the two legacy paths gain a
+matching `emit_float_store_convert` / `emit_a64_float_store_convert`
+(`cvtsd2ss`/`cvtss2sd`, `fcvt s0,d0`/`fcvt d0,s0`), so all four narrow and widen
+alike. ~40 lines across three files, as scoped.
+
+## R3. The unsuffixed-f32 gap is NOT legacy-only — §8b corrected
+
+The first report's §8b called this a legacy-only gap. That was wrong. Measured
+position by position, with an unsuffixed `1.5`:
+
+| position | IR (default) | legacy | status |
+| --- | --- | --- | --- |
+| scalar static `static f32 x = 1.5` | 1069547520 | 1069547520 | fine (the parser packs the initialiser) |
+| local array `f32[N] ls; ls[0] = 1.5` | **0** | **0** | **FIXED by R2** |
+| static array `static f32[N] gs; gs[0] = 1.5` | **0** | **0** | **FIXED by R2** |
+| scalar local `f32 a = 1.5` | 1069547520 | **0** | open, legacy only |
+| direct field `s.v = 1.5` | 1069547520 | **0** | open, legacy only |
+| struct literal `S32 { v: 1.5 }` | **0** | **0** | **open, ALL FOUR** |
+
+So §8b understated it twice over: two of the six positions were wrong in the
+**default** backend, and one still is.
+
+The corpus header is corrected too. It claimed "every f32 literal here is
+written with the `f` suffix", which `static f32 fs = 1.5` already contradicted.
+It now names the positions that narrow — exercised **unsuffixed on purpose**,
+since that is the interesting case — and the two that do not.
+
+### What remains open on the struct-field half
+
+**`S32 { v: 1.5 }` stores 0 in all four backends.** The struct *literal* path is
+the only field-write position with no coercion. A direct `s.v = 1.5` already
+coerces under IR: `ir.mlr` calls `ir_coerce_float_store(val_v, ftk)` at three
+field-write sites (nested field, struct-array field, plain field), with `ftk`
+from `struct_field_type_kind_by_tok`. The StructLit loop, in all three files,
+lowers the field expression and stores it at `struct_field_size` bytes without
+consulting the field's type kind at all.
+
+**The fix is known and small** — the field type kind is already in the struct
+table at `fentry + 12`, with both accessors present (`struct_field_type_kind` for
+positional fields, `struct_field_type_kind_by_tok` for named ones), so it is one
+`ir_coerce_float_store` call in `ir.mlr` and one
+`emit_float_store_convert` / `emit_a64_float_store_convert` call in each legacy
+backend, at the point each already computes `foff`/`fsize`. It is left undone
+only because it was outside the scope this round set (item 3 was explicitly
+scoped as wording), **not** because it is hard or unclear, and it is recorded
+here rather than parked silently.
+
+The legacy scalar-local and direct-field half (`f32 a = 1.5`, `s.v = 1.5` under
+`--legacy`) is the residue of the original §8b: the legacy backends still never
+narrow on a scalar declaration or a field assignment. That one is the genuine
+type-flow feature §8b described, and it stays as described.
+
+## R4. `println` of a float under `--legacy` — refusal taken
+
+Confirmed as reported: `println(1.5)` printed `10`, `println(-10.5)` printed
+`10`, `println(0.0 - 0.5)` printed `10` — three different values, one wrong
+number, silently. The variadic print path has a string arm and an integer arm,
+and the integer arm formats whatever is in `rax`/`x0`.
+
+The first report recommended a compile-time refusal and did not take it. Taken
+now, in its own commit, ~10 lines at each backend's value arm gated on
+`expr_is_float != 0`:
+
+```
+error: print/println of a float is not supported by the --legacy backend
+note: the default (IR) backend prints floats; --legacy has no float formatter
+```
+
+Writing the formatter still means hand-emitting a second `IR_FMT_F64` in two
+instruction sets, bit-compatible down to rounding and the `1e18` case; that
+remains a feature and remains undone. The refusal is the honest interim: it
+cannot be mistaken for a number, `--legacy` is an explicit opt-out, and the
+default backend prints floats correctly.
+
+**It cannot be a corpus row.** `tests/diff/run.sh` SKIPs a program the legacy
+backend refuses, so the corpus would go *quiet* rather than fail. It is checked
+in `tests/run_tests.sh` as `legacy_refuses_float_print`, from both directions —
+refused under `--legacy`, and still printing the right decimal under the default
+backend — plus a guard that integer and string printing are byte-for-byte
+unchanged, or a too-wide refusal would pass unnoticed.
+
+## R5. Evidence for round 2
+
+**Against the branch-base emitters.** `src/codegen.mlr`, `src/codegen_aarch64.mlr`
+and `src/ir.mlr` all restored to `9a005a2` in a git-free scratch copy (`cp -a`,
+then `rm -rf .git`, then `git -C <copy> status` confirmed
+`fatal: not a git repository`), recompiled, then run against the **new** gates:
+
+```
+float_static_bits_ir       FAIL rc=7   rows 42 43 44 45 46 48 49   (x86 and arm64, identical)
+float_static_bits_legacy   FAIL rc=35  x86    /  rc=37 arm64
+diff_corpus_backend        FAIL        33 of 58 rows differ x86, 35 of 58 arm64
+legacy_refuses_float_print FAIL        all four shapes accepted
+Results: 768/772
+```
+
+The `float_static_bits_ir` line is the important one: this is the first time the
+IR arm has failed anything in this file, and it fails exactly the seven
+local-array and f32-narrowing rows. The arm64-legacy row failing two more than
+x86 (rows 36-38) is R1, which is arm64-legacy-only.
+
+**Perturbation, every member.** All 49 expected values in
+`tests/float_static_bits.mlr` perturbed one at a time across all four backend
+configs — **196 perturbations, zero inert**, each producing a non-zero exit code
+*and* the FAIL marker. All five expected-output references inside the
+`legacy_refuses_float_print` row perturbed one at a time — all five turn it red
+(the first attempt at one of them was a `sed` quoting mistake that silently
+matched nothing and reported PASS; redone in Python, which is why every
+perturbation is now applied programmatically and its effect asserted rather than
+eyeballed).
+
+**Byte identity, four configs, unchanged — and stated plainly: that is EXPECTED
+and is not evidence any of this works.** The frozen source declares no float
+array of any kind, no float static, and no unary minus on a float, so unchanged
+hashes are a blast-radius check only. R2 touched `ir.mlr`, the default backend's
+lowering, which is the one change this round with real reach; the hashes did not
+move, which is the result that would have stopped the work had it gone the other
+way.
+
+## R6. Queue — recorded, deliberately not fixed
+
+Left alone at the reviewer's explicit instruction, listed so they are not lost:
+
+* **`println(-iv)` diverges** — IR prints `18446744073709551609`, legacy `-7`.
+  `ir.mlr` never calls `ir_vreg_signed_set` on the `IR_NEG` dest, while
+  `codegen.mlr` forces signed for a UnaryOp negate. The gates use `0 - iv`, which
+  sidesteps it; a `println(-iv)` row would fail today.
+* **The checker types `!x`/`~x` as the operand's kind** (`analysis.mlr`), so
+  `if !z` on an f64 is rejected even though all four backends now treat the
+  result as an integer.
+* **Runtime `fd = 3` / `fa[0] = 3` / `f64 l = 3`** store the raw bits `3`, a
+  denormal, in all four backends. Not a divergence, but the parser refuses
+  `static f64 x = 5` while the same thing at runtime is silently accepted.
+
+Plus, from R3 above: the **struct-literal f32 field** (all four backends) and the
+**legacy scalar-local / direct-field f32 narrowing** (legacy only).
+
+## R7. Files changed this round
+
+```
+src/codegen.mlr             type_tok_fkind, arr_elem_fkind_lookup,
+                            emit_float_store_convert, Index read/write,
+                            array decl, print refusal
+src/codegen_aarch64.mlr     the same, plus the StructLit float crossing (R1)
+src/ir.mlr                  array decl kind, Index read kind, Index store coercion
+tests/float_static_bits.mlr 35 -> 49 rows
+tests/diff/corpus/static_init.mlr  45 -> 58 rows, header corrected
+tests/run_tests.sh          legacy_refuses_float_print, row-count label
+build/mlrc                  refreshed bootstrap, at fixed point
 ```
