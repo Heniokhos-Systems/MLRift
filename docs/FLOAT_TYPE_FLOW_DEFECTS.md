@@ -1,4 +1,17 @@
-# Two legacy-backend float defects: root cause, fix, evidence
+# Float type-flow defects in MLRift: register, root causes, evidence
+
+**Eighteen defects — fifteen fixed, three queued.** Read the register at the
+end of this file before touching float handling in any backend; it exists so a
+future session does not re-derive any of this.
+
+The work started as two legacy-backend defects (float statics not reading their
+own slot; unary minus on f64 silently dropped) and grew, because chasing them
+kept surfacing the same shape: **a float's type failing to propagate through an
+aggregate, a unary operator, a comparison, or a print.** Four of the eighteen
+were wrong in the DEFAULT backend, not only under `--legacy` — and because both
+backends were usually *equally* wrong, the differential harness could not see
+them. They were found by writing bit-exact value gates, not by comparing
+backends.
 
 Branch `legacy-float-fix`, based on `main` @ `9a005a2`.
 
