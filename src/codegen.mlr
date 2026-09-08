@@ -4407,6 +4407,11 @@ fn gen_expr(uint64 node) {
         }
         // mov rcx, rax (save index)
         emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1)
+        // Float kind of the ARRAY, for the same reason the scalar-static read
+        // needs it. Only static arrays carry one (static_fkinds is filled in by
+        // the parser); a local `f64[N]` records no element type anywhere in
+        // this backend, so it stays 0 -- see REPORT.md.
+        uint64 idx_fk = 0
         if arr_offset != 0xFFFFFFFF {
             emit_load_rax_from_stack(arr_offset)
         } else {
@@ -4414,6 +4419,7 @@ fn gen_expr(uint64 node) {
             if sas != 0xFFFFFFFF && sas != 0 {
                 uint64 soff_a = static_lookup(warrt)
                 emit_static_lea(soff_a)
+                idx_fk = static_fkind_of(warrt)
             } else {
                 arr_offset = 0
                 emit_load_rax_from_stack(arr_offset)
@@ -4438,6 +4444,12 @@ fn gen_expr(uint64 node) {
         } else {
             // movq (%rax,%rcx,8), %rax
             emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(sib)
+        }
+        if idx_fk == 1 || idx_fk == 2 {
+            emit_rax_bits_to_xmm0(idx_fk)
+            expr_is_float = idx_fk
+        } else {
+            expr_is_float = 0
         }
         return
     }
@@ -4671,12 +4683,32 @@ fn gen_expr(uint64 node) {
         } else {
             uint64 soff = static_lookup(tok)
             if soff != 0xFFFFFFFF {
+                // A static read produces an INTEGER unless proven otherwise.
+                // This branch used to leave expr_is_float at whatever the
+                // PREVIOUS expression set, so `S { a: somefloat, b: someint }`
+                // read b as the bits of a: the struct-literal path saw a stale
+                // 1 and moved xmm0 over the loaded value.
+                expr_is_float = 0
                 // Static array: emit LEA (address). Scalar: emit MOV (value).
                 uint64 sas_i = static_array_size_of(wident_tok)
                 if sas_i != 0xFFFFFFFF && sas_i != 0 {
                     emit_static_lea(soff)
                 } else {
                     emit_static_load(soff)
+                    // A float static's bits arrive in rax like any other
+                    // static's, and every consumer of a float expression reads
+                    // xmm0. Saying neither which class the value is nor putting
+                    // it where that class lives is the whole of the float-static
+                    // defect: `f(fd)` passed an UNTOUCHED xmm0 (so it read 0, or
+                    // -- worse -- whatever the last float left there, which is
+                    // why a nearby float made it look correct), and `fd == 5.0`
+                    // compared junk. Integer statics were fine precisely because
+                    // rax is where they already belong.
+                    uint64 sfk_ld = static_fkind_of(wident_tok)
+                    if sfk_ld == 1 || sfk_ld == 2 {
+                        emit_rax_bits_to_xmm0(sfk_ld)
+                        expr_is_float = sfk_ld
+                    }
                 }
                 // A file-scope static struct is a struct VALUE at its own
                 // address, exactly like a local struct variable — say so, or
@@ -10094,6 +10126,12 @@ fn gen_stmt(uint64 node) {
         } else {
             uint64 soff = static_lookup(name_tok)
             if soff != 0xFFFFFFFF {
+                // emit_static_store writes rax, but a float value is in xmm0
+                // and rax holds junk -- the same crossing the struct-field
+                // store above does. Without it a store to a float static wrote
+                // garbage, and the value the next read appeared to return was
+                // only the xmm0 the store had left behind.
+                emit_float_bits_to_rax(expr_is_float)
                 emit_static_store(soff)
             }
         }
@@ -10593,10 +10631,14 @@ fn gen_stmt(uint64 node) {
             // temp_slot_0/temp_slot_1 (any builtin call does).
             uint64 ia_val_slot = alloc_scratch_slot()
             uint64 ia_idx_slot = alloc_scratch_slot()
+            // The parked value travels through rax, so a float value has to
+            // come out of xmm0 first or `arr[i] = 2.75` parks junk and stores
+            // THAT -- the array-element twin of the scalar-static store above.
             if wicmp == 1 {
                 gen_expr(wi)
                 emit_store_rax_to_stack(compound_temp_slot)
                 gen_expr(wrhs)
+                emit_float_bits_to_rax(expr_is_float)
                 emit_store_rax_to_stack(ia_val_slot)
                 emit_load_rax_from_stack(compound_temp_slot)
             } else {
@@ -10605,6 +10647,7 @@ fn gen_stmt(uint64 node) {
                 emit_store_rax_to_stack(ia_idx_slot)
                 // Evaluate value → park it
                 gen_expr(wrhs)
+                emit_float_bits_to_rax(expr_is_float)
                 emit_store_rax_to_stack(ia_val_slot)
                 // Reload the index: the bounds check below reads it in rax
                 emit_load_rax_from_stack(ia_idx_slot)

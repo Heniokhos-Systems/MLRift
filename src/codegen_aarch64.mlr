@@ -1557,11 +1557,25 @@ fn gen_expr_a64(uint64 node) {
         } else {
             uint64 soff = static_lookup(tok)
             if soff != 0xFFFFFFFF {
+                // A static read produces an INTEGER unless proven otherwise;
+                // leaving the flag at whatever the previous expression set let
+                // a stale 1 make a later consumer move d0 over the value. See
+                // the twin comment in gen_expr (codegen.mlr).
+                expr_is_float_a64 = 0
                 uint64 sas_ia = static_array_size_of(wait_tok)
                 if sas_ia != 0xFFFFFFFF && sas_ia != 0 {
                     emit_a64_static_lea(soff)
                 } else {
                     emit_a64_static_load(soff)
+                    // The float static's bits arrive in x0 and every consumer
+                    // of a float expression reads d0/s0 -- so an untouched
+                    // d0 was what `f(fd)` actually passed (0, or whatever the
+                    // last float left there) and what `fd == 5.0` compared.
+                    uint64 sfk_ld_a = static_fkind_of(wait_tok)
+                    if sfk_ld_a == 1 || sfk_ld_a == 2 {
+                        emit_a64_x0_bits_to_float(sfk_ld_a)
+                        expr_is_float_a64 = sfk_ld_a
+                    }
                 }
                 // A file-scope static struct is a struct VALUE at its own
                 // address, exactly like a local struct variable.
@@ -1626,6 +1640,9 @@ fn gen_expr_a64(uint64 node) {
         uint64 wi = idx_child
         gen_expr_a64(wi)
         emit_a64_mov(10, 0)
+        // Float kind of the ARRAY. Only static arrays carry one; a local
+        // `f64[N]` records no element type in this backend -- see REPORT.md.
+        uint64 idx_fk_a = 0
         if arr_offset != 0xFFFFFFFF {
             emit_a64_load_x0(arr_offset)
         } else {
@@ -1633,6 +1650,7 @@ fn gen_expr_a64(uint64 node) {
             if sasa != 0xFFFFFFFF && sasa != 0 {
                 uint64 soffa = static_lookup(warrta)
                 emit_a64_static_lea(soffa)
+                idx_fk_a = static_fkind_of(warrta)
             } else {
                 arr_offset = 0
                 emit_a64_load_x0(arr_offset)
@@ -1652,6 +1670,12 @@ fn gen_expr_a64(uint64 node) {
             emit_a64_ldr32(0, 0, 0)
         } else {
             emit_a64_ldr(0, 0, 0)
+        }
+        if idx_fk_a == 1 || idx_fk_a == 2 {
+            emit_a64_x0_bits_to_float(idx_fk_a)
+            expr_is_float_a64 = idx_fk_a
+        } else {
+            expr_is_float_a64 = 0
         }
         return
     }
@@ -5111,6 +5135,8 @@ fn gen_stmt_a64(uint64 node) {
         } else {
             uint64 soff = static_lookup(name_tok)
             if soff != 0xFFFFFFFF {
+                // emit_a64_static_store writes x0; a float value is in d0/s0.
+                emit_a64_float_bits_to_x0(expr_is_float_a64)
                 emit_a64_static_store(soff)
             }
         }
@@ -5604,10 +5630,14 @@ fn gen_stmt_a64(uint64 node) {
             // index are each parked across the evaluation of the other.
             uint64 ia_val_slot_a = alloc_scratch_slot()
             uint64 ia_idx_slot_a = alloc_scratch_slot()
+            // The parked value travels through x0, so a float value has to
+            // come out of d0/s0 first or `arr[i] = 2.75` parks junk and stores
+            // THAT -- the array-element twin of the scalar-static store.
             if wicmp_a == 1 {
                 gen_expr_a64(wi)
                 emit_a64_store_x0(compound_temp_slot)
                 gen_expr_a64(wrhs)
+                emit_a64_float_bits_to_x0(expr_is_float_a64)
                 emit_a64_store_x0(ia_val_slot_a)
                 emit_a64_load_x0(compound_temp_slot)
                 emit_a64_store_x0(ia_idx_slot_a)
@@ -5615,6 +5645,7 @@ fn gen_stmt_a64(uint64 node) {
                 gen_expr_a64(wi)
                 emit_a64_store_x0(ia_idx_slot_a)
                 gen_expr_a64(wrhs)
+                emit_a64_float_bits_to_x0(expr_is_float_a64)
                 emit_a64_store_x0(ia_val_slot_a)
             }
             uint32 arr_tok = ast_data1(node)
