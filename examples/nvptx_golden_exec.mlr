@@ -33,21 +33,28 @@
 //
 //   int_ops_u64   Its uint64 chain reaches the output through exactly one
 //                 predicate, `j < 4096`, and the correct j is one of
-//                 {48,50,52,54,58} for every lane. So the golden kernel's own
-//                 output CANNOT distinguish a correct div/rem/and/or/xor/shl/
-//                 shr from most wrong ones. That is a property of the fixture,
-//                 not something this program may change (the text has to stay
-//                 identical). int_ops_probe below closes the hole: same chain,
-//                 same emitted mnemonics, threshold 49 instead of 4096, which
+//                 {48,50,52} for every lane -- d = ((gid+4)*10)/6 steps by 5
+//                 every three lanes, so e cycles 1,3,0 and e in {2,4} never
+//                 occurs. So the golden kernel's own output CANNOT distinguish
+//                 a correct div/rem/and/or/xor/shl/shr from most wrong ones.
+//                 That is a property of the fixture, not something this
+//                 program may change (the text has to stay identical).
+//                 int_ops_probe below closes the hole: same chain, same
+//                 emitted mnemonics, threshold 49 instead of 4096, which
 //                 splits the lanes on the value of j and therefore observes
-//                 the arithmetic. Substituting | & or a wrong shift for any
-//                 operator in the chain moves at least one lane across that
-//                 threshold; 4096 leaves them all on the same side.
+//                 the arithmetic. 49 sits between j=48 (e==1) and j=50 (e==0),
+//                 so a wrong operator anywhere in the chain moves lanes across
+//                 it; 4096 leaves every one of {48,50,52} on the same side.
 //
-//   f32_ops       Every operation feeds the stored result, so all of
-//                 mul/sub/div.rn/neg/add and the hex-typed literals are
-//                 observed. Input exponents are confined to [128,140] so the
-//                 CPU reference cannot double-round — see gen_f32_ops_bits.
+//   f32_ops       Every operation feeds the stored result, so mul, sub, neg,
+//                 add and the hex-typed literals are observed. ONE RESIDUAL:
+//                 the divisor is the literal 2.0, so the quotient is exact
+//                 under every rounding mode and under div.approx/div.full
+//                 too — execution pins that a division HAPPENS and that its
+//                 value is right, but the `.rn` suffix itself is pinned only
+//                 by the Tier-1 golden text. Input exponents are confined to
+//                 [128,140] so the CPU reference cannot double-round — see
+//                 gen_f32_ops_bits.
 //
 //   multi_kernel  Both entries run. fill_b is launched with a block size of
 //                 128, NOT 256: it derives its index from block_dim_x()
@@ -56,10 +63,20 @@
 //                 block after the first. That mismatch is the point of the
 //                 128-thread launch.
 //
-//   nested_nontail  Both inner guards double lanes the reference predicts, and
-//                 the trailing store after them is the statement an over-shared
-//                 join label would skip. The sentinel makes a skipped store
-//                 visible: the lane would come back 0xFFFFFFFF.
+//   nested_nontail  Run TWICE, because one launch does not observe what the
+//                 fixture exists to pin. The kernel is IN-PLACE: it loads
+//                 out[gid], maybe doubles it, and stores it back. For lanes
+//                 >= 8 that store writes the value it just read, so a skipped
+//                 trailing store is INVISIBLE there — the seed is also the
+//                 expected value. Only lanes 0-7 observe the joins and the
+//                 store at all, and the [n, G_ELEM) canary is likewise blind
+//                 to a dropped OUTER guard here, because an unguarded lane
+//                 would load the sentinel and store it back unchanged.
+//                 So: launch 1 (n = 1000) checks lanes 0-3 quadrupled and 4-7
+//                 doubled against 992 pass-through lanes; launch 2 (n = 4)
+//                 turns lanes 4-7 into real guard observers — they must come
+//                 back holding the sentinel, and an unguarded kernel would
+//                 double them instead.
 //
 // WINDOWS / x86-64 ONLY, like the other two nvptx examples. Build and run:
 //
@@ -101,9 +118,12 @@ fn int_ops_u64(uint64 out_ptr, uint64 n) {
 }
 
 // --- NOT a golden fixture: the observability probe described above ---------
-// Identical to int_ops_u64 except for the threshold. 49 sits between j=48
-// (e==1) and j=50 (e==0), so the set of doubled lanes is a function of the
-// whole arithmetic chain instead of being constant.
+// Identical to int_ops_u64 except for the threshold, and the suite enforces
+// that: nvptx_golden_exec_runs_the_goldens diffs this block's PTX against the
+// int_ops_u64 golden block with the entry name and 4096 -> 49 normalised, so a
+// probe that drifted from the fixture it vouches for goes red. 49 sits between
+// j=48 (e==1) and j=50 (e==0) — the real set is {48,50,52} — so the doubled
+// lanes are a function of the whole arithmetic chain instead of a constant.
 @kernel
 fn int_ops_probe(uint64 out_ptr, uint64 n) {
     uint64 gid = block_idx_x() * 256 + tid_local_x()
@@ -302,16 +322,20 @@ static u64 G_BYTES = 4096    // G_ELEM * 4
 
 static u64 g_fail = 0
 
-// Compare [0, G_N) bitwise and require [G_N, G_ELEM) to still hold the
-// sentinel. Reports the first mismatch of each kind and counts the test as
-// failed; never exits, so one broken kernel does not hide the other three.
-fn verify(u64 name, u64 got, u64 want) {
+// Compare [0, n) bitwise and require [n, G_ELEM) to still hold the sentinel.
+// Reports the first mismatch of each kind and counts the check as failed;
+// never exits, so one broken kernel does not hide the others.
+//
+// `n` IS A PARAMETER, not G_N. The nested_nontail fixture needs a second
+// launch with n = 4 to observe its outer guard at all (see the header), and a
+// verify hard-wired to G_N could not express it.
+fn verify(u64 name, u64 got, u64 want, u64 n) {
     u64 bad = 0
     u64 fi = 0
     u64 fg = 0
     u64 fw = 0
     u64 i = 0
-    while i < G_N {
+    while i < n {
         u64 gv = load32(got + i * 4)
         u64 wv = load32(want + i * 4)
         if gv != wv {
@@ -328,7 +352,7 @@ fn verify(u64 name, u64 got, u64 want) {
     u64 clob = 0
     u64 ci = 0
     u64 cv = 0
-    i = G_N
+    i = n
     while i < G_ELEM {
         u64 s = load32(got + i * 4)
         if s != 0xFFFFFFFF {
@@ -347,7 +371,7 @@ fn verify(u64 name, u64 got, u64 want) {
         print(": FAIL — ")
         print(bad)
         print(" of ")
-        print(G_N)
+        print(n)
         print(" lanes differ; first at ")
         print(fi)
         print(" gpu=")
@@ -371,11 +395,11 @@ fn verify(u64 name, u64 got, u64 want) {
         print("  ")
         print_str(name)
         print(": PASS (")
-        print(G_N)
+        print(n)
         print("/")
-        print(G_N)
+        print(n)
         print(" bit-identical, ")
-        print(G_ELEM - G_N)
+        print(G_ELEM - n)
         print(" canary lanes intact)\n")
     }
 }
@@ -438,7 +462,10 @@ fn own_ptx_path() -> u64 {
     if buf == 0 { die("out of memory allocating the module-path buffer") }
     memset(buf, 0, 1200)
 
-    u64 plen = call_ptr_win64(gmfn, 0, buf, 1024)
+    // Masked to 32 bits: GetModuleFileNameA returns a DWORD and the Win64 ABI
+    // leaves RAX[63:32] unspecified. See the same spot in
+    // examples/nvptx_add_smoke.mlr for the full reasoning.
+    u64 plen = call_ptr_win64(gmfn, 0, buf, 1024) & 0xFFFFFFFF
     if plen == 0 { die("GetModuleFileNameA returned 0") }
     if plen >= 1024 {
         die("GetModuleFileNameA truncated the path (returned the full buffer size)")
@@ -551,7 +578,7 @@ fn main() {
     cuda_memcpy_h2d(dout, hin, nb)
     launch2(k_int, 4, 256, dout, G_N)
     cuda_memcpy_d2h(hout, dout, nb)
-    verify("int_ops_u64   ", hout, href)
+    verify("int_ops_u64   ", hout, href, G_N)
 
     // ---- 2. int_ops_probe (observability of the uint64 chain) -------------
     // Doubles a lane only when chain_j(gid) < 49, i.e. only when e == 1. Any
@@ -578,7 +605,7 @@ fn main() {
     cuda_memcpy_h2d(dout, hin, nb)
     launch2(k_probe, 4, 256, dout, G_N)
     cuda_memcpy_d2h(hout, dout, nb)
-    verify("int_ops_probe ", hout, href)
+    verify("int_ops_probe ", hout, href, G_N)
     print("    (probe doubled ")
     print(doubled)
     print(" of ")
@@ -615,7 +642,7 @@ fn main() {
     cuda_memcpy_h2d(dout, hout, nb)
     launch3(k_f32, 4, 256, din, dout, G_N)
     cuda_memcpy_d2h(hout, dout, nb)
-    verify("f32_ops       ", hout, href)
+    verify("f32_ops       ", hout, href, G_N)
 
     // ---- 4a. fill_a (256-thread blocks) -----------------------------------
     memset(href, 0xFF, nb)
@@ -628,7 +655,7 @@ fn main() {
     cuda_memcpy_h2d(dout, hout, nb)
     launch2(k_filla, 4, 256, dout, G_N)
     cuda_memcpy_d2h(hout, dout, nb)
-    verify("fill_a        ", hout, href)
+    verify("fill_a        ", hout, href, G_N)
 
     // ---- 4b. fill_b (128-thread blocks — %ntid.x must be READ) ------------
     // 8 x 128 = 1024 threads for 1000 lanes, same coverage as 4 x 256 but a
@@ -645,12 +672,18 @@ fn main() {
     cuda_memcpy_h2d(dout, hout, nb)
     launch2(k_fillb, 8, 128, dout, G_N)
     cuda_memcpy_d2h(hout, dout, nb)
-    verify("fill_b@128    ", hout, href)
+    verify("fill_b@128    ", hout, href, G_N)
 
-    // ---- 5. nested_nontail ------------------------------------------------
-    // x4 for lanes 0..3, x2 for lanes 4..7, unchanged for the rest — and the
-    // trailing store must have happened for EVERY lane, which the sentinel
-    // proves: a skipped store leaves 0xFFFFFFFF behind.
+    // ---- 5a. nested_nontail, n = 1000 -------------------------------------
+    // x4 for lanes 0..3, x2 for lanes 4..7, pass-through for the rest.
+    //
+    // WHAT THIS LAUNCH DOES NOT SEE, stated because an earlier version of this
+    // comment claimed the opposite. The kernel is IN-PLACE, so for lanes >= 8
+    // the trailing store writes back the value it just read and a SKIPPED
+    // store is indistinguishable from a performed one — the seed is also the
+    // expected value. Only lanes 0-7 observe the joins and the store here. The
+    // [G_N, G_ELEM) canary is blind too: an unguarded lane would load the
+    // sentinel and store the sentinel. Launch 5b is what covers the guard.
     memcpy(hin, hseed, nb)
     memset(href, 0xFF, nb)
     i = 0
@@ -668,7 +701,45 @@ fn main() {
     cuda_memcpy_h2d(dout, hin, nb)
     launch2(k_nest, 4, 256, dout, G_N)
     cuda_memcpy_d2h(hout, dout, nb)
-    verify("nested_nontail", hout, href)
+    verify("nested_nontail", hout, href, G_N)
+
+    // ---- 5b. nested_nontail, n = 4 ----------------------------------------
+    // The same kernel told to cover only four lanes, launched with the same
+    // 4 x 256 grid so 1020 of the 1024 threads must be turned away by
+    // `if gid < n`. LANES 4-7 ARE THE OBSERVERS: they sit inside the inner
+    // `gid < 8` guard but outside the outer one, so a kernel that dropped or
+    // mis-emitted the outer guard DOUBLES them, while a correct one leaves
+    // them holding their seed. Launch 5a cannot see that — there, lanes 4-7
+    // are supposed to be doubled.
+    //
+    // Lanes 8-999 stay blind even here, for the same in-place reason as 5a: an
+    // unguarded lane would load its seed and store its seed. Four observing
+    // lanes is what this fixture's shape allows, and four is enough.
+    //
+    // THE REFERENCE IS THE SEED, NOT THE SENTINEL, for lanes 4-999. The device
+    // buffer is uploaded from the seeds, so a lane the kernel does not touch
+    // comes back holding its seed; an earlier version of this expected the
+    // sentinel there and the gate reported 996 clobbered lanes, correctly.
+    memcpy(hin, hseed, nb)
+    memset(href, 0xFF, nb)
+    i = 0
+    while i < G_N {
+        u64 p4 = hseed + i * 4
+        f32 v4 = 0.0
+        unsafe { *(p4 as f32) -> v4 }
+        if i < 4 {
+            v4 = v4 + v4
+            v4 = v4 + v4
+        }
+        u64 q4 = href + i * 4
+        unsafe { *(q4 as f32) = v4 }
+        i = i + 1
+    }
+    memset(hout, 0xFF, nb)
+    cuda_memcpy_h2d(dout, hin, nb)
+    launch2(k_nest, 4, 256, dout, 4)
+    cuda_memcpy_d2h(hout, dout, nb)
+    verify("nested@n=4    ", hout, href, G_N)
 
     cuda_free(din)
     cuda_free(dout)
@@ -677,9 +748,9 @@ fn main() {
     if g_fail != 0 {
         print("NVPTX GOLDEN EXEC: FAIL (")
         print(g_fail)
-        print(" of 6 kernels wrong)\n")
+        print(" of 7 checks wrong)\n")
         exit(1)
     }
-    print("NVPTX GOLDEN EXEC: GREEN (6/6 kernels bit-identical)\n")
+    print("NVPTX GOLDEN EXEC: GREEN (7/7 checks bit-identical)\n")
     exit(0)
 }

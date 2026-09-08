@@ -15,10 +15,28 @@
 //
 // The shape is a legal kernel: the only dereference is `out_ptr + gid * 4`,
 // guarded by `gid < n`. EXECUTED ON HARDWARE by examples/nvptx_golden_exec.mlr
-// (RTX 5080, sm_120, driver 610.62): 1000 lanes bit-identical, with lanes 0-3
-// quadrupled, 4-7 doubled and the rest passed through, and every lane's
-// trailing store observed — a sentinel would survive in any lane an
-// over-shared join label caused that store to skip.
+// (RTX 5080, sm_120, driver 610.62), twice, and it takes two launches to
+// observe what this fixture exists to pin:
+//
+//   n = 1000  1000 lanes bit-identical: lanes 0-3 quadrupled, 4-7 doubled, the
+//             rest passed through. ONLY LANES 0-7 OBSERVE ANYTHING. The kernel
+//             is IN-PLACE, so for a pass-through lane the trailing store
+//             writes back the value it just read and a store that never
+//             happened is indistinguishable from one that did. The
+//             out-of-range canary is blind here for the same reason: a lane
+//             that escaped the outer guard would load the sentinel and store
+//             the sentinel.
+//   n = 4     the same 4 x 256 grid, so 1020 of the 1024 threads must be
+//             turned away. Lanes 4-7 are inside `gid < 8` but outside
+//             `gid < n`, so a dropped or mis-emitted OUTER guard doubles them;
+//             a correct kernel leaves them holding their seed unchanged. Four
+//             observing lanes, and lanes 8+ stay blind for the same in-place
+//             reason. This is the launch that observes the guard.
+//
+// So the join-label placement is pinned by lanes 0-7 and the outer guard by
+// the second launch; the other 992 lanes are a shape check, not an
+// observation. Stated because an earlier version of this header claimed every
+// lane's store was observed, which is false.
 fn block_idx_x() -> uint64 { return 0 }
 fn tid_local_x() -> uint64 { return 0 }
 
