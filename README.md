@@ -464,6 +464,8 @@ The device runtime is Windows-only today because the shim resolves
 mlrc --arch=x86_64 --emit=pe --target=nvptx prog.mlr -o prog   # prog.exe + prog.ptx
 ```
 
+Full runtime API reference: **[`docs/CUDA_API.md`](docs/CUDA_API.md)**.
+
 ## Build
 
 ```
