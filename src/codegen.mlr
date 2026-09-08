@@ -1858,17 +1858,24 @@ fn static_struct_lookup(uint64 name_tok) -> uint64 {
 
 // Map a type keyword token (u8..u64 / i8..i64 / uint8..uint64) to its byte size.
 // Default 1 (byte) for anything else, so legacy u8 arrays keep working.
-// Map a declaration's type token to the fkind convention shared by
-// static_fkinds, arr_elem_table and expr_is_float: 1 = f64, 2 = f32,
-// 0 = anything else.
+// Map a TYPE-TOKEN KIND to the fkind convention shared by static_fkinds,
+// arr_elem_table and expr_is_float: 1 = f64, 2 = f32, 0 = anything else.
+// The struct table stores field types in the type-kind form
+// (struct_field_type_kind), so this is the bridge between the two.
+@export
+fn fkind_from_type_kind(uint64 type_kind) -> uint64 {
+    if type_kind == 96 { return 1 }
+    if type_kind == 95 { return 2 }
+    return 0
+}
+
+// Same, starting from a declaration's type TOKEN.
 fn type_tok_fkind(uint64 type_tok) -> uint64 {
     uint64 p = cg_tokens + type_tok * 16
     uint32 k = 0
     unsafe { *(p as uint32) -> k }
     uint64 wk = k
-    if wk == 96 { return 1 }
-    if wk == 95 { return 2 }
-    return 0
+    return fkind_from_type_kind(wk)
 }
 
 fn type_tok_elem_size(uint64 type_tok) -> uint64 {
@@ -3933,6 +3940,20 @@ fn gen_expr(uint64 node) {
                 unsafe { *(fs_addr as uint32) -> fs32 }
                 fsize = fs32
             }
+            // Convert to the FIELD's float kind first. The struct literal is
+            // the one field-write position that never consulted the declared
+            // type, so `S { v: 1.5 }` with an f32 v stored the low 32 bits of
+            // the f64 literal -- zero. Direct field writes (`s.v = 1.5`) have
+            // always coerced; only the literal did not.
+            uint64 slit_ftk = 0
+            if wnamed != 0 {
+                uint32 slit_fname = ast_tok(wfchild)
+                uint64 wslit_fn = slit_fname
+                slit_ftk = struct_field_type_kind_by_tok(si, wslit_fn)
+            } else {
+                slit_ftk = struct_field_type_kind(si, fidx)
+            }
+            emit_float_store_convert(fkind_from_type_kind(slit_ftk))
             // If expr produced a float, move xmm0 bits into rax
             if expr_is_float == 1 {
                 // movq rax, xmm0: 66 48 0F 7E C0
