@@ -114,9 +114,18 @@ fn _exe_fill_own_path(u64 buf) -> u64 {
     // same arch id. What is uncertain there is a vendor kernel driver; what is
     // uncertain here is nothing -- readlink and /proc/self/exe are libc and
     // kernel interfaces with no architecture-specific behaviour, reached
-    // through the same @dynamic extern on both slices. NOT EXECUTED HERE: this
-    // project has no arm64 Linux host, so the claim rests on the mechanism
-    // rather than on a run, and it is written down rather than implied.
+    // through the same @dynamic extern on both slices.
+    //
+    // IT HAS NEVER BEEN BUILT, LET ALONE RUN, AND CANNOT BE TODAY. Any unit
+    // containing a `@dynamic extern` -- this one does, for readlink -- routes
+    // through src/format_elf_dyn.mlr, which is x86-64 only, so `--arch=arm64`
+    // emits an ELF whose e_machine is 62 and qemu-aarch64 refuses it. That is
+    // a pre-existing compiler defect (it needs an AArch64 dynamic-ELF emitter,
+    // PLT and GOT) and is recorded in the known-defects register, not fixed
+    // here. So: accepted on the merits of the mechanism, arm64 dynamic builds
+    // currently mis-emit, and no arm64 binary of this file has ever existed.
+    // The suite row cuda_shim_arch_guard_text_and_known_arm64_defect pins that
+    // state and goes red when the defect closes.
     if arch == 1 || arch == 2 {
         // Linux. /proc/self/exe is a symlink to the running image, and
         // readlink resolves it. It does NOT NUL-terminate, hence the store
@@ -129,12 +138,21 @@ fn _exe_fill_own_path(u64 buf) -> u64 {
         // the wrong sidecar.
         u64 n = readlink("/proc/self/exe", buf, EXE_PATH_CAP)
         if n == 0 {
-            _exe_die("readlink(\"/proc/self/exe\") returned 0 -- could not determine this image's own path (is /proc mounted?)")
+            // A zero-length link. Not the "/proc is missing" case -- that one
+            // is ENOENT and comes back as -1, which lands in the arm below;
+            // saying "is /proc mounted?" here sent the reader after a cause
+            // this branch cannot have. It should not be reachable at all, and
+            // is checked because an unchecked 0 would NUL-terminate at offset
+            // 0 and hand the caller ".ptx" as an absolute path.
+            _exe_die("readlink(\"/proc/self/exe\") returned a zero-length path")
         }
         if n >= EXE_PATH_CAP {
-            // Also the -1 error return: (u64)-1 is 0xFFFFFFFFFFFFFFFF, which
-            // is >= the capacity. One check, both failures.
-            _exe_die("readlink(\"/proc/self/exe\") failed or truncated the path; move this binary somewhere with a shorter path, and check that /proc is mounted")
+            // TWO failures, one check. readlink returns bufsiz when the path
+            // did not fit, and -1 on error -- and (u64)-1 is
+            // 0xFFFFFFFFFFFFFFFF, which is also >= the capacity. THE ERROR
+            // CASE IS THE COMMON ONE: a missing or unmounted /proc is ENOENT,
+            // so it arrives here, not above.
+            _exe_die("readlink(\"/proc/self/exe\") failed or truncated the path -- check that /proc is mounted, and that this binary's path is under 1024 bytes")
         }
         store8(buf + n, 0)
         return n

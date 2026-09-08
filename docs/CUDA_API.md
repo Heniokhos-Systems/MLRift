@@ -73,10 +73,16 @@ right answer from running it.
 [cuda] std/cuda.mlr supports x86-64 Windows and x86-64 Linux only; this build's get_arch_id() is 2
 ```
 
-- **2, arm64 Linux** — `dlopen`, `dlsym` and the indirect call all work on that
-  slice, so this would very likely need nothing but deleting the refusal. No
-  arm64 host with an NVIDIA driver has ever run this code, so it is refused
-  rather than claimed.
+- **2, arm64 Linux** — refused, and **arm64 dynamic builds currently mis-emit**
+  (see the known-defects register). `dlopen`, `dlsym` and the indirect call are
+  all live on that slice, so on the merits this may need nothing but deleting
+  the refusal — but no arm64 host with an NVIDIA driver has ever run it, and
+  today it cannot even be built: any unit containing a `@dynamic extern` routes
+  through the x86-64-only `src/format_elf_dyn.mlr`, so `--arch=arm64` produces
+  an ELF whose `e_machine` is x86-64 and `qemu-aarch64` refuses it. The suite
+  row `cuda_shim_arch_guard_text_and_known_arm64_defect` pins that state and
+  goes **red when the defect closes**, as the signal to execute the guard under
+  QEMU instead of grepping for its message.
 - **4, arm64 Windows** — `win_load_library` lowers to constant 0 there.
 - **5, 6, macOS** — NVIDIA ships no CUDA driver for it.
 - **7, 8, Android** — no `libcuda.so.1` on the platform.
@@ -282,6 +288,11 @@ and on ELF as `dlsym` arguments, and a DCE pass that drops one on one slice and
 keeps it on the other is exactly the failure a dual-platform module invites.
 `cuda_shim_elf_links_libc_dl` additionally requires `DT_NEEDED libc.so.6` and
 the three `dl*` names in the ELF.
+
+The arch guard's **accept** decision is executed (`cuda_elf_row`, which runs
+each ELF and requires it to get past the guard and fail in the *loader*). Its
+**refuse** decision is executed nowhere, for the reason in the arm64 bullet
+above, and no row name claims otherwise.
 
 ---
 

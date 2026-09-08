@@ -20,6 +20,54 @@ set -e
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$REPO"
 
+# THE CHECKOUT MUST BE THE CHECKOUT THE MANIFEST PINS, AND THIS IS CHECKED
+# BEFORE ANYTHING RUNS.
+#
+# WHY IT IS HERE RATHER THAN LEFT TO THE SUITE. docs/CUDA_LINUX_PROCEDURE.md
+# tells you to fill in the manifest's native-Linux block after a green run and
+# explicitly NOT to re-seed the hashes -- which is only sound if the sources
+# that ran are the sources those hashes describe. Without this check, a native
+# run on a locally modified std/cuda.mlr or std/exe_path.mlr would be recorded
+# as validating pinned bytes that never executed. That is the same class of
+# defect the suite closes with cuda_support_sources_drift, and leaving it open
+# in the script that PRODUCES the next manifest entry is worse, because the
+# next entry is the one nobody else can reproduce.
+#
+# The suite's own rows check the same four files; this is not redundant with
+# them, because the person running this script on a USB-booted box is not
+# running `make test` first, and the failure it prevents is silent.
+echo "=== checkout vs the hardware manifest ==="
+MAN=tests/golden/nvptx_hw_validated.md5
+MAN_BAD=0
+for PAIR in \
+    "source_nvptx_add_smoke:examples/nvptx_add_smoke.mlr" \
+    "source_nvptx_golden_exec:examples/nvptx_golden_exec.mlr" \
+    "source_std_cuda:std/cuda.mlr" \
+    "source_std_exe_path:std/exe_path.mlr"; do
+    KEY=${PAIR%%:*}
+    REL=${PAIR#*:}
+    WANT=$(LC_ALL=C awk -v k="$KEY" '$1==k{print $2}' "$MAN")
+    GOT=$(LC_ALL=C md5sum < "$REL" | cut -d' ' -f1)
+    if [ -z "$WANT" ]; then
+        echo "  $REL  $GOT  -- NO ENTRY '$KEY' IN $MAN"
+        MAN_BAD=1
+    elif [ "$WANT" = "$GOT" ]; then
+        echo "  $REL  $GOT  ok"
+    else
+        echo "  $REL  $GOT  != pinned $WANT"
+        MAN_BAD=1
+    fi
+done
+if [ "$MAN_BAD" = "1" ]; then
+    echo
+    echo "This checkout is NOT the one $MAN describes."
+    echo "A green run from here would certify bytes that never executed, so it stops now."
+    echo "Either check out the pinned sources, or -- if the edits are deliberate -- run the"
+    echo "full procedure and RE-SEED the manifest from what you actually ran, per its own"
+    echo "header. Do not fill in the native-Linux block from a modified tree."
+    exit 1
+fi
+
 # WSL2 IS DETECTED AND SAID OUT LOUD, and this is not decoration. This script
 # was first run under WSL2 and cheerfully printed "NATIVE LINUX: both launchers
 # GREEN" -- a claim it had no way to support. WSL2's libcuda.so.1 is a

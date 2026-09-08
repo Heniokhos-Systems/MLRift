@@ -36,8 +36,10 @@ JIT rejects the image and prints its own compile log, which is a clear failure,
 not a silent one.
 
 `x86_64` is required: `std/cuda.mlr` refuses arm64 Linux by name. That refusal
-is a policy about untested ground, not a technical wall — see the "Refused
-targets" section of [`CUDA_API.md`](CUDA_API.md).
+is partly policy about untested ground and partly a hard blocker today — arm64
+dynamic builds mis-emit an x86-64 ELF, so the binary could not be produced even
+if the refusal were deleted. See the "Refused targets" section of
+[`CUDA_API.md`](CUDA_API.md).
 
 **A live X/Wayland session is not needed.** Nothing here opens a display; the
 Driver API talks to the driver directly. A headless box or a USB-boot console
@@ -134,11 +136,24 @@ passed. `set -e` is what makes it a gate rather than a transcript: every
 command in it exits non-zero on failure, so the closing line is only ever
 reached after all of them succeeded.
 
+**It checks the checkout against the manifest before anything else.** The four
+`source_*` hashes in `tests/golden/nvptx_hw_validated.md5` must match
+`examples/nvptx_add_smoke.mlr`, `examples/nvptx_golden_exec.mlr`,
+`std/cuda.mlr` and `std/exe_path.mlr`, or it stops with exit 1. Step 4 below
+tells you to fill in the native block *without* re-seeding, and that is only
+sound if the sources that ran are the sources those hashes describe — otherwise
+a run on a locally modified tree gets recorded as validating bytes that never
+executed.
+
 **It detects WSL2 and refuses to claim native Linux there.** That is not
 decoration: the first run of this script was under WSL2 and it printed
 "NATIVE LINUX: both launchers GREEN", a claim it had no way to support. It now
-says WSL2 out loud, at the top and at the bottom, and only prints the native
-line on a kernel whose `osrelease` does not say `microsoft`.
+says WSL2 out loud at the top and at the bottom, and prints the native line
+only when **none** of three independent signals fires —
+`/proc/sys/fs/binfmt_misc/WSLInterop`, `microsoft` in `/proc/version`, and
+`/usr/lib/wsl/lib` — naming the ones that did. Any single signal is enough to
+refuse; that asymmetry is deliberate, because the failure that matters is
+calling WSL2 native, never the reverse.
 
 ---
 
@@ -169,7 +184,8 @@ print both the value they computed and the value they wanted.
 |---|---|
 | `[cuda] could not load libcuda.so.1` + a `dlerror:` line | The kernel-mode driver is missing, or one of the library's own dependencies is. The `dlerror` text distinguishes the two. |
 | `[cuda] std/cuda.mlr supports x86-64 Windows and x86-64 Linux only` | Not an x86-64 Linux build. The message prints `get_arch_id()` and what each value means. |
-| `[exe_path] readlink("/proc/self/exe") returned 0` | `/proc` is not mounted — a container or chroot built without it. |
+| `[exe_path] readlink("/proc/self/exe") failed or truncated the path` | Usually `/proc` is not mounted — a container or chroot built without it. `readlink` reports that as `-1`, which this message covers along with a path over 1024 bytes. |
+| `[exe_path] readlink("/proc/self/exe") returned a zero-length path` | Should be unreachable. A missing `/proc` is `-1`, not 0, and lands in the row above. |
 | `[smoke] no usable PTX beside this binary` | The `.ptx` sidecar is not next to the binary. It is found by appending `.ptx` to the image's own path. |
 | `[smoke] the file beside this binary does not begin with // mlrc-nvptx-sidecar v1` | The sidecar is stale, hand-edited, or from another toolchain. Rebuild with `--target=nvptx`. |
 | `[cuda] the driver's JIT REJECTED this PTX image` | The driver's own compile log is printed underneath. On a pre-Blackwell card the usual cause is `.target sm_120`. |

@@ -8751,23 +8751,31 @@ rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
 # executed gate at all. They are replaced, one for one, by a row that runs the
 # same binary and asserts what is now true of it.
 #
-# THE ASSERTION IS HOST-DEPENDENT, and that is stated rather than hidden. Three
-# cases, all of them real checks; the PASS line says which one ran:
+# THE ASSERTION IS HOST-DEPENDENT, and that is stated rather than hidden. Two
+# cases, both of them real checks; the PASS line says which one ran:
 #
-#   arm64 runner      std/cuda.mlr refuses get_arch_id 2 by design (dlopen and
-#                     the indirect call would both work there, but no arm64 box
-#                     with an NVIDIA driver has ever run this code). The refusal
-#                     is EXECUTED here, which is the only place in the suite it
-#                     can be.
-#   x86-64, no driver The common case, and this project's own dev box: the arch
-#                     guard must PASS (a refusal here means the accept-set is
-#                     wrong) and the failure must come from the loader, naming
-#                     libcuda.so.1 and carrying dlerror's own text.
-#   x86-64 + driver   dlopen succeeds, so the "could not load" message must NOT
-#                     appear -- and neither may the arch refusal. What happens
-#                     after that is the individual program's business (the two
-#                     Tier-2 examples then look for a hardcoded Windows path)
-#                     and is not this row's subject.
+#   no driver on the host   The common case, and this project's own dev box: the
+#                     arch guard must PASS (a refusal here means the accept-set
+#                     is wrong) and the failure must come from the LOADER,
+#                     naming libcuda.so.1 and carrying dlerror's own text.
+#   a driver on the host    dlopen succeeds, so the "could not load" message
+#                     must NOT appear -- and neither may the arch refusal. What
+#                     happens after that is the individual program's business
+#                     (the two Tier-2 examples then look for a hardcoded Windows
+#                     path) and is not this row's subject. It must still have
+#                     PRINTED something and not have died on a signal; see the
+#                     note on that branch.
+#
+# THERE IS NO arm64 BRANCH, AND THERE WAS ONE, AND IT WAS A LIE. It claimed to
+# execute the arch guard's REFUSE decision on an arm64 runner. It could not:
+# `make test` drives $MLRC through a wrapper that injects --arch=x86_64, so the
+# binary is x86-64 whatever the host is, and an arm64 host would have got exit
+# 126 ("cannot execute") -- which the branch would have read as a missing
+# refusal, or, had the string been present in the image, as a pass. And it could
+# not even be repaired by passing --arch=arm64, because of the compiler defect
+# that cuda_shim_arch_guard_text_and_known_arm64_defect below exists to record.
+# So the row now REQUIRES the built image to match the host and fails loudly
+# otherwise -- never a silent skip, and never a branch that has never run.
 #
 # FALSIFIED by changing the accept-set in cuda_supported() from {1,3} to {3}:
 # all four rows go red on an x86-64 host with the arch refusal in the output.
@@ -8787,42 +8795,67 @@ cuda_elf_row() {
     # Only run it if it was actually built. Without this a build failure reports
     # the shell's "No such file or directory" as the diagnostic and buries the
     # real cause.
-    if [ $BRC -eq 0 ]; then OUT=$("$BIN" 2>&1); RC=$?; fi
+    local MACH=""
+    if [ $BRC -eq 0 ]; then
+        MACH=$(elf_machine "$BIN")
+        if [ "$MACH" = "$HOST_ELF_MACHINE" ]; then OUT=$("$BIN" 2>&1); RC=$?; fi
+    fi
     local WHY=""
     local OK=0
     if [ $BRC -ne 0 ]; then
         WHY="build failed"
-    elif [ "$RUN_ARCH" = "arm64" ]; then
-        if [ $RC -ne 0 ] && echo "$OUT" | grep -q "supports x86-64 Windows and x86-64 Linux only"; then
-            OK=1; WHY="arm64 host: arch guard refused, as designed"
-        else
-            WHY="arm64 host: expected the arch refusal"
-        fi
+    elif [ "$MACH" != "$HOST_ELF_MACHINE" ]; then
+        # Loud, never a skip. Two ways to get here and both want a human:
+        # a genuinely cross-built image, or the arm64 dynamic-ELF mis-emit.
+        WHY="built an e_machine=$MACH image on a host that runs $HOST_ELF_MACHINE, so the binary was never executed; see cuda_shim_arch_guard_text_and_known_arm64_defect"
     elif [ $CUDA_HAVE_LIBCUDA -eq 0 ]; then
         if [ $RC -ne 0 ] \
            && echo "$OUT" | grep -q "could not load libcuda.so.1" \
            && echo "$OUT" | grep -q "dlerror:"; then
-            OK=1; WHY="x86-64, no driver: arch guard passed, dlopen named libcuda.so.1"
+            OK=1; WHY="no driver on the host: arch guard passed, dlopen named libcuda.so.1"
         else
-            WHY="x86-64, no driver: expected the libcuda.so.1 load diagnostic with dlerror"
+            WHY="no driver on the host: expected the libcuda.so.1 load diagnostic with dlerror"
         fi
     else
+        # THIS BRANCH USED TO PASS BY ABSENCE. It checked only that neither the
+        # arch refusal nor the load diagnostic appeared, so a process that
+        # printed NOTHING -- a segfault inside dlopen, a death before the first
+        # write -- was green. Empty output and a signal death are now failures
+        # in their own right: a shell reports a signal as 128+n, so anything at
+        # or above 128 is a crash rather than a diagnosis.
         if echo "$OUT" | grep -q "supports x86-64 Windows and x86-64 Linux only"; then
-            WHY="x86-64 with a driver: the arch guard refused a target it must accept"
+            WHY="driver on the host: the arch guard refused a target it must accept"
         elif echo "$OUT" | grep -q "could not load libcuda.so.1"; then
-            WHY="x86-64 with a driver: dlopen failed even though ldconfig lists libcuda.so.1"
+            WHY="driver on the host: dlopen failed even though ldconfig lists libcuda.so.1"
+        elif [ -z "$OUT" ]; then
+            WHY="driver on the host: the program printed nothing at all -- it died before it could diagnose anything"
+        elif [ $RC -ge 128 ]; then
+            WHY="driver on the host: killed by signal $((RC - 128)) rather than exiting with a diagnosis"
         else
-            OK=1; WHY="x86-64 with a driver: dlopen succeeded"
+            OK=1; WHY="driver on the host: dlopen succeeded"
         fi
     fi
     if [ $OK -eq 1 ]; then
         PASS=$((PASS + 1)); echo "  $NAME: PASS ($WHY)"
     else
         FAIL=$((FAIL + 1))
-        echo "FAIL: $NAME ($WHY; build rc=$BRC run rc=$RC out='$(echo "$OUT" | head -1)')"
+        echo "FAIL: $NAME ($WHY; build rc=$BRC e_machine=$MACH run rc=$RC out='$(echo "$OUT" | head -1)')"
     fi
     rm -f "$BIN"
 }
+
+# An ELF's e_machine, in decimal, straight out of the header (offset 18, two
+# bytes, little-endian). 62 = x86-64, 183 = AArch64. Read with od rather than
+# readelf because it is one field and od is already used elsewhere in this
+# suite; readelf is only reached for the dynamic section, which has no such
+# fixed offset.
+elf_machine() {
+    od -An -tu2 -j18 -N2 "$1" 2>/dev/null | tr -d ' \n'
+}
+
+# What this host can actually execute, in the same units.
+HOST_ELF_MACHINE=62
+if [ "$RUN_ARCH" = "arm64" ]; then HOST_ELF_MACHINE=183; fi
 
 # THE IMPORTED HALF OF BOTH LAUNCHERS, pinned for exactly the reason their own
 # sources are.
@@ -8990,22 +9023,48 @@ else
 fi
 rm -f "$CUDL_BIN"
 
-# THE ARCH GUARD ON A TARGET THIS HOST CANNOT EXECUTE. cuda_elf_row above runs
-# the guard's ACCEPT decision (arch 1 is allowed through to dlopen) and, on an
-# arm64 runner, its REFUSE decision as well. On an x86-64 runner nothing can
-# execute an arm64, Mach-O or Android image, so this row checks the next best
-# thing: that the arm64 ELF still builds and still carries the refusal text.
+# THE ARCH GUARD ON A TARGET THAT CANNOT CURRENTLY BE BUILT, LET ALONE RUN.
 #
-# WHAT IT CANNOT SEE, stated plainly rather than left to be assumed: it does
-# not prove the guard FIRES on that slice, only that the message survives into
-# the image. The firing is covered on an arm64 runner and by the falsification
-# recorded in the branch report; this row's job is to catch the message being
-# deleted or reworded away from the reason it gives.
+# WHAT THIS ROW CLAIMED, AND WHY IT WAS VACUOUS. It built the probe with
+# --arch=arm64 and reported "4/4 refusal strings in the arm64 image". That
+# image is NOT an arm64 image. Any translation unit containing a `@dynamic
+# extern` routes through src/format_elf_dyn.mlr, which is x86-64 only
+# (src/main.mlr gates it on `arch != 2` alone), so `--arch=arm64` on such a
+# source emits an ELF whose e_machine is 62 -- x86-64 -- and qemu-aarch64
+# answers "Invalid ELF image for this architecture". Reproduced minimally: the
+# same three-line program builds as e_machine 183 without the extern and 62
+# with it.
+#
+# THE DEFECT IS PRE-EXISTING AND IS NOT FIXED HERE -- closing it needs an
+# AArch64 dynamic-ELF emitter (PLT/GOT) and belongs on its own branch -- but
+# THIS BRANCH IS WHAT TRIGGERED IT for these files: std/cuda.mlr had no
+# `@dynamic extern` before, so at the branch point this same build really did
+# produce an AArch64 image. Checked: fc6b23b's probe is e_machine 183, HEAD's
+# is 62.
+#
+# SO THE ROW ASSERTS WHAT IS TRUE TODAY, and says so in its own PASS line:
+#
+#   1. the --arch=arm64 build still mis-emits e_machine 62. Green here means
+#      "the known-broken state is still the state". THE DAY THE COMPILER DEFECT
+#      CLOSES THIS ROW GOES RED, on purpose, with a message saying to replace
+#      the grep with a real execution -- qemu-aarch64-static is installed on
+#      this box and the suite already binds it as $QEMU_A64, so the moment the
+#      image is genuinely AArch64 the guard can be EXECUTED rather than
+#      inspected. That is the signal, and it is the only reason this half of
+#      the row exists.
+#
+#   2. the four refusal strings are in that image. Because of (1) the image is
+#      x86-64, so this proves only that the message survives into a built
+#      image -- it does NOT prove the guard FIRES on arm64, and nothing in this
+#      suite does. cuda_elf_row proves the ACCEPT decision by executing it; the
+#      REFUSE decision is unexecuted everywhere, and that is stated rather than
+#      implied by a row name.
 TOTAL=$((TOTAL + 1))
 CUAR_BIN=/tmp/cuda_shim_a64_$$
 rm -f "$CUAR_BIN"
 (cd "$DIR/.." && $MLRC --arch=arm64 examples/nvptx_jit_probe.mlr -o "$CUAR_BIN" >/dev/null 2>&1)
 CUAR_RC=$?
+CUAR_MACH=$(elf_machine "$CUAR_BIN")
 CUAR_N=0
 CUAR_MISS=""
 for CUAR_S in "supports x86-64 Windows and x86-64 Linux only" \
@@ -9018,11 +9077,21 @@ for CUAR_S in "supports x86-64 Windows and x86-64 Linux only" \
         CUAR_MISS="$CUAR_MISS [$CUAR_S]"
     fi
 done
-if [ $CUAR_RC -eq 0 ] && [ "$CUAR_N" = "4" ]; then
-    PASS=$((PASS + 1)); echo "  cuda_shim_arch_guard_names_its_reason: PASS (4/4 refusal strings in the arm64 image)"
+if [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "62" ] && [ "$CUAR_N" = "4" ]; then
+    PASS=$((PASS + 1))
+    echo "  cuda_shim_arch_guard_text_and_known_arm64_defect: PASS (4/4 refusal strings; --arch=arm64 still mis-emits e_machine 62, the known defect)"
+elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "183" ]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (e_machine=183 -- THE ARM64 DYNAMIC-ELF DEFECT IS FIXED)"
+    echo "      This row is red BY DESIGN when that happens, and the fix is to stop grepping."
+    echo "      Build the probe with --arch=arm64, run it under \$QEMU_A64 (qemu-aarch64-static,"
+    echo "      already bound near the ARM64 cross-compilation section), and require a non-zero"
+    echo "      exit plus 'supports x86-64 Windows and x86-64 Linux only' -- the arch guard's"
+    echo "      REFUSE decision executed for the first time. Update the prose in std/cuda.mlr,"
+    echo "      std/exe_path.mlr, docs/CUDA_API.md and REPORT.md in the same change."
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: cuda_shim_arch_guard_names_its_reason (build rc=$CUAR_RC found=$CUAR_N/4 missing:$CUAR_MISS)"
+    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (build rc=$CUAR_RC e_machine=$CUAR_MACH want 62 found=$CUAR_N/4 missing:$CUAR_MISS)"
 fi
 rm -f "$CUAR_BIN"
 
