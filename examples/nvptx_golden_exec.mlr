@@ -55,9 +55,12 @@
 //                 under every rounding mode and under div.approx/div.full
 //                 too — execution pins that a division HAPPENS and that its
 //                 value is right, but the `.rn` suffix itself is pinned only
-//                 by the Tier-1 golden text. Input exponents are confined to
-//                 [128,140] so the CPU reference cannot double-round — see
-//                 gen_f32_ops_bits.
+//                 by the Tier-1 golden text. Host and device perform the same
+//                 roundings, so agreement does not depend on the input
+//                 exponents; the window [128,140] only makes the single f64
+//                 add `r + 1.5` exact. That also means this test CANNOT tell
+//                 whether `+ 1.5` was typed f64 or f32 -- float_semantics is
+//                 the check that does. See gen_f32_ops_bits.
 //
 //   multi_kernel  Both entries run. fill_b is launched with a block size of
 //                 128, NOT 256: it derives its index from block_dim_x()
@@ -96,8 +99,9 @@
 //                 output is shown to depend on its input (mandate 6).
 //
 // x86-64 WINDOWS AND x86-64 LINUX, like examples/nvptx_add_smoke.mlr: the
-// driver library and this image's own path are the only platform-specific
-// parts, and std/cuda.mlr and std/exe_path.mlr own both. Build and run:
+// driver library and this image's own path are platform-specific, and
+// std/cuda.mlr and std/exe_path.mlr own both; std/io.mlr's mlr_map_file, which
+// reads the sidecar, also chooses mmap or read by platform. Build and run:
 //
 //   Windows
 //     ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
@@ -351,13 +355,14 @@ fn gen_double_bits(u64 seed) -> u64 {
 // bound on them is needed for agreement. The one f64 add is s = r + 1.5: the
 // exact sum of two binary32 values spans at most d + 25 bits when their
 // exponents differ by d, so it fits binary64's 53 bits whenever d <= 28, and
-// only a bound on |r| is needed. With |x| in [2, 2^13): |y| is in [4, 2^14),
-// |z| in [3.5, 2^14 + 0.5] and |r| = |w| in [1.75, 2^13 + 0.25], give or take
-// an ulp of f32 rounding, which cannot move any of them across a power of two
-// that matters here. So r's exponent is in [0, 13] and 1.5's is 0: d <= 13,
-// the f64 sum is exact, and its narrowing to f32 is the same single rounding
-// an all-f32 `r + 1.5` would perform. s + s is a doubling, exact in f32 unless
-// it overflows, and |s| < 2^14 rules that out.
+// only a bound on |r| is needed. The biased exponents 128..140 are unbiased
+// 1..13, so |x| is in [2, 2^14). Then |y| is in [4, 2^15), |z| in
+// [3.5, 2^15 + 0.5] and |r| = |w| in [1.75, 2^14 + 0.25] (f32 rounding
+// included), so r's exponent is in [0, 14] and 1.5's is 0: d <= 14, the f64
+// sum is exact, and its narrowing to f32 is the same single rounding an
+// all-f32 `r + 1.5` would perform. |s| is in [0.25, 2^14 + 1.75], so s + s is
+// an exact doubling, nowhere near overflow. All of this was checked
+// exhaustively over the 2 * 13 * 2^23 patterns this generator can produce.
 fn gen_f32_ops_bits(u64 seed) -> u64 {
     u64 h = mix32(seed)
     u64 sign = (h >> 31) & 1
@@ -383,7 +388,7 @@ fn chain_j(u64 gid) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Shared state for the four tests
+// Shared state for the slice-0 tests (sections 1-5 of main)
 // ---------------------------------------------------------------------------
 
 static u64 G_N     = 1000    // lanes the kernels are told to cover
@@ -484,9 +489,10 @@ fn verify(u64 name, u64 got, u64 want, u64 n) {
     }
 }
 
-// A 4-parameter launch is the widest any of these kernels needs; the two- and
-// three-parameter ones just leave the tail unused. Built and freed per launch
-// so the registry in std/cuda.mlr never holds a stale entry.
+// One helper per parameter count the kernels use: launch2 and launch3 here,
+// launch5 (float_semantics) below. Parameter slots and the kernelParams array
+// are built and freed per launch so the registry in std/cuda.mlr never holds a
+// stale entry.
 fn launch2(u64 kf, u64 gx, u64 bx, u64 p0, u64 p1) {
     u64 s0 = alloc(8)
     u64 s1 = alloc(8)

@@ -9816,8 +9816,8 @@ if [ -z "$GESC_RWANT" ] || [ "$GESC_RGOT" != "$GESC_RWANT" ]; then
 fi
 # The imported half -- std/cuda.mlr, std/exe_path.mlr and std/io.mlr -- for the
 # reason cuda_support_sources_drift explains: part of this launcher's HOST half
-# now lives in those three files, and an edit to any of them changes what runs on the GPU
-# without moving a byte of anything else the manifest pins.
+# now lives in those three files, and an edit to any of them changes what runs
+# on the GPU without moving a byte of anything else the manifest pins.
 GESC_SUP=$(cuda_support_sources_drift "$GESC_MAN")
 if [ -n "$GESC_SUP" ]; then
     GESC_SRC_OK=0
