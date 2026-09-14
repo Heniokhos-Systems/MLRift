@@ -93,6 +93,10 @@ static uint64 ptx_bits_slot = 0
 // which is the invariant emit_nvptx_sidecar's call position exists to keep.
 static uint64 ptx_stale_path = 0
 
+// --nvptx-kernel=NAME: when non-zero, a pointer to a NUL-terminated name.
+// Only the @kernel with that exact name is emitted. Set by src/main.mlr.
+static uint64 ptx_only_kernel = 0
+
 // The pinned three-directive header. Single source of truth: main.mlr's
 // rc==3 (no @kernel) path writes this same string, so the two cannot drift.
 // `.target sm_120` — never sm_120a/sm_120f, which are not forward-compatible.
@@ -181,6 +185,14 @@ fn ptx_tok_is(uint64 tok, uint64 s, uint64 n) -> uint64 {
         i = i + 1
     }
     return 1
+}
+
+fn ptx_kernel_selected(uint64 fn_node) -> uint64 {
+    if ptx_only_kernel == 0 { return 1 }
+    uint32 nt = ast_data1(fn_node)
+    uint64 wnt = nt
+    if ptx_tok_is(wnt, ptx_only_kernel, str_len(ptx_only_kernel)) != 0 { return 1 }
+    return 0
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1475,10 +1487,23 @@ fn ptx_emit_from_module(uint64 root, uint64 source, uint64 out_buf, uint64 out_c
         uint32 k = ast_kind(wc)
         uint64 wk = k
         if wk == 2 {
-            if ast_fn_is_kernel(wc) != 0 { kernels = kernels + 1 }
+            if ast_fn_is_kernel(wc) != 0 && ptx_kernel_selected(wc) != 0 { kernels = kernels + 1 }
         }
         uint32 nx = ast_next(wc)
         wc = nx
+    }
+    // Before the rc==3 return: a misspelled name must not fall through to the
+    // header-only sidecar and an exit status of 0.
+    if kernels == 0 && ptx_only_kernel != 0 {
+        // main.mlr sets ptx_stale_path before calling us (main.mlr:2781);
+        // exiting without this would leave a previous build's sidecar behind.
+        ptx_drop_stale_sidecar()
+        uint64 m = "error: --nvptx-kernel="
+        write(2, m, str_len(m))
+        write(2, ptx_only_kernel, str_len(ptx_only_kernel))
+        uint64 m2 = ": no @kernel with that name in this file\n"
+        write(2, m2, str_len(m2))
+        exit(1)
     }
     if kernels == 0 { return 3 }
 
@@ -1489,7 +1514,7 @@ fn ptx_emit_from_module(uint64 root, uint64 source, uint64 out_buf, uint64 out_c
         uint32 k2 = ast_kind(wc2)
         uint64 wk2 = k2
         if wk2 == 2 {
-            if ast_fn_is_kernel(wc2) != 0 { ptx_emit_kernel(wc2) }
+            if ast_fn_is_kernel(wc2) != 0 && ptx_kernel_selected(wc2) != 0 { ptx_emit_kernel(wc2) }
         }
         uint32 nx2 = ast_next(wc2)
         wc2 = nx2

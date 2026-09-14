@@ -9783,6 +9783,29 @@ else
 fi
 rm -f "$NVP_OUT" "$NVP_OUT.ptx"
 
+# nvptx_coverage_matches_pin: every @kernel's NVPTX status, from the REAL emitter
+# (one compile per kernel via --nvptx-kernel), must equal the pinned table. It
+# fails when coverage changes in EITHER direction, so every unlock is recorded
+# deliberately. A missing python3 is a FAIL, not a skip. The tool exits 2 on an
+# empty enumeration, which breaks the && chain and fails the row.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_coverage_matches_pin (python3 missing -- a missing prerequisite is not a pass)"
+else
+    COV_TMP=$(mktemp)
+    if (cd "$RR" && LC_ALL=C python3 tools/nvptx_coverage.py --compiler "$RR/build/mlrc" --out "$COV_TMP") \
+       && [ -f "$RR/tests/nvptx/coverage.tsv" ] \
+       && LC_ALL=C diff -u "$RR/tests/nvptx/coverage.tsv" "$COV_TMP" > "$COV_TMP.diff"; then
+        NCOMP=$(LC_ALL=C awk -F'\t' '$3=="compiles"' "$COV_TMP" | wc -l)
+        NALL=$(LC_ALL=C awk -F'\t' 'NR>1' "$COV_TMP" | wc -l)
+        PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: nvptx_coverage_matches_pin (coverage changed or pin missing; update tests/nvptx/coverage.tsv deliberately)"
+        head -40 "$COV_TMP.diff" 2>/dev/null
+    fi
+    rm -f "$COV_TMP" "$COV_TMP.diff"
+fi
+
 # --targets= with amdgpu-native emitted a fat binary and NO .co, at rc 0.
 TOTAL=$((TOTAL + 1))
 ANF_OUT=/tmp/amdfat_$$
