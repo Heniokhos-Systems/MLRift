@@ -11,13 +11,14 @@ paths are resolved against the repo root.
 import argparse, glob, os, re, subprocess, sys, tempfile
 
 ANNOT = re.compile(r"@([A-Za-z_][A-Za-z0-9_]*)(\([^)]*\))?\s*")
-KERNEL_LINE = re.compile(r"^\s*@kernel\b", re.M)
+KERNEL_ANNOT = re.compile(r"@kernel\b")
 
 def kernels_in(path):
     """Mirror the parser (parser.mlr parse_module, `while kind == 21`):
     annotations stack, and newlines between them and `fn` are insignificant.
     So `@kernel` stays pending across blank lines and other `@...` lines, and
-    `@kernel fn NAME(` on one line counts too."""
+    annotations on the `fn` line itself (`@kernel fn NAME(`,
+    `@export @kernel fn NAME(`) count too."""
     names, want = [], False
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -36,10 +37,12 @@ def kernels_in(path):
                 if m:
                     names.append(m.group(1))
             want = False
+    # Independent count: every `@kernel` in the comment-stripped text of each
+    # line, wherever it sits (`@export @kernel fn x(` included).
     with open(path, encoding="utf-8") as f:
-        expected = len(KERNEL_LINE.findall(f.read()))
+        expected = sum(len(KERNEL_ANNOT.findall(l.split("//", 1)[0])) for l in f)
     if expected != len(names):
-        print(f"nvptx_coverage: {path}: {expected} line(s) start with @kernel but "
+        print(f"nvptx_coverage: {path}: {expected} @kernel annotation(s) but "
               f"{len(names)} kernel name(s) were enumerated -- refusing to drop kernels "
               f"from the table", file=sys.stderr)
         sys.exit(2)

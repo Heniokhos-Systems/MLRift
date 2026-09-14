@@ -9821,11 +9821,12 @@ rm -f "$NVK_OUT" "$NVK_OUT.ptx"
 NVK_FIRST=missing
 if [ -f "$RR/$NVK_SRC" ]; then
     (cd "$RR" && $MLRC --emit=pe --target=nvptx "$NVK_SRC" -o "$NVK_OUT" >/dev/null 2>&1)
-    NVK_FIRST=$(wc -c < "$NVK_OUT.ptx" 2>/dev/null || echo missing)
+    if [ -f "$NVK_OUT.ptx" ]; then NVK_FIRST=$(wc -c < "$NVK_OUT.ptx"); fi
 fi
 NVK_ERR=$( (cd "$RR" && $MLRC --emit=pe --target=nvptx --nvptx-kernel=no_such_kernel "$NVK_SRC" -o "$NVK_OUT" 2>&1 >/dev/null) )
 NVK_RC=$?
-NVK_AFTER=$(wc -c < "$NVK_OUT.ptx" 2>/dev/null || echo missing)
+NVK_AFTER=missing
+if [ -f "$NVK_OUT.ptx" ]; then NVK_AFTER=$(wc -c < "$NVK_OUT.ptx"); fi
 rm -f "$NVK_OUT" "$NVK_OUT.ptx"
 NVK_ERR2=$( (cd "$RR" && $MLRC --emit=pe --nvptx-kernel=add_f32 "$NVK_SRC" -o "$NVK_OUT" 2>&1 >/dev/null) )
 NVK_RC2=$?
