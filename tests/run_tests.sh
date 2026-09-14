@@ -8557,6 +8557,48 @@ printf '%s\n' \
   '}' \
   'fn main() { exit(0) }' > "$NVR_SRC"
 nvptx_refuse_row nvptx_refuses_f64_compare "f64-typed comparison in an if condition (a bare float literal is f64 on the host; slice 1 compares uint64 only)" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    uint64 x = 0' \
+  '    x = 0.5' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_u64_assign_f64 "assignment of an f64-typed value to a uint64 local (a bare float literal is f64 on the host)" --arch=x86_64 --emit=pe --target=nvptx
+
+# The other half of the same three sites: an operand that really IS an f32
+# local keeps the f32 wording. Without these, reordering the class checks or
+# merging the two classes into one message would leave every row green.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 v = 0.0f' \
+  '    uint64 x = n + v' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_u64_f32_mix "mixed uint64 and f32 operands in one binary expression" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 v = 0.0f' \
+  '    if n < v {' \
+  '        uint64 y = n' \
+  '    }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_f32_compare "f32 comparison in an if condition (slice 1 compares uint64 only)" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    uint64 x = 0' \
+  '    f32 v = 0.0f' \
+  '    x = v' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_u64_assign_f32 "assignment between a uint64 and an f32" --arch=x86_64 --emit=pe --target=nvptx
 printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 
 # MINOR 3: ptx_path_buf is 1024 bytes. A >1019-char -o overflowed the stack
@@ -9772,9 +9814,9 @@ if [ -z "$GESC_RWANT" ] || [ "$GESC_RGOT" != "$GESC_RWANT" ]; then
     GESC_MISS="$GESC_MISS reference(md5 $GESC_RGOT != pinned ${GESC_RWANT:-<absent>})"
     GESC_STALE=1
 fi
-# The imported half -- std/cuda.mlr and std/exe_path.mlr -- for the reason
-# cuda_support_sources_drift explains: part of this launcher's HOST half now
-# lives in those two files, and an edit to either changes what runs on the GPU
+# The imported half -- std/cuda.mlr, std/exe_path.mlr and std/io.mlr -- for the
+# reason cuda_support_sources_drift explains: part of this launcher's HOST half
+# now lives in those three files, and an edit to any of them changes what runs on the GPU
 # without moving a byte of anything else the manifest pins.
 GESC_SUP=$(cuda_support_sources_drift "$GESC_MAN")
 if [ -n "$GESC_SUP" ]; then

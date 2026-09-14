@@ -341,17 +341,23 @@ fn gen_double_bits(u64 seed) -> u64 {
 // now lowers that step the same way (cvt.f64.f32, add.rn.f64, cvt.rn.f32.f64).
 // Host and device therefore perform the same roundings on every lane whatever
 // the window. The window is kept because it also makes that f64 add EXACT, so
-// the result equals a single f32 rounding: that is what keeps this test green
-// when the f64 typing is perturbed away (the P4 perturbation of the slice-1
-// Task 3 report), and it leaves float_semantics as the check that observes the
+// the result equals a single f32 rounding. The consequence, stated so nobody
+// relies on this test for it: an emitter that typed `r + 1.5` as f32 would
+// still pass here. float_semantics is the check that observes the literal
 // typing on hardware.
 //
-// |x| >= 2 keeps 2x away from 0.5, so `y - half` cannot cancel down toward
-// zero and drag a later exponent far away from 1.5's. With |x| in [2, 2^13]:
-// |y| in [4, 2^14] (spread from 0.5 at most 15), |z| >= 3.5, |w| >= 1.75,
-// |s| >= 0.25 (spread from 1.5 at most 15), and s + s is exact. Every f64
-// intermediate is therefore exact and the single narrowing to f32 is the same
-// rounding an all-f32 evaluation would do.
+// Why that add is exact. y = x * 2, z = y - 0.5, w = z / 2 and the
+// negation r = 0 - w are f32 operations on host and device alike, so no
+// bound on them is needed for agreement. The one f64 add is s = r + 1.5: the
+// exact sum of two binary32 values spans at most d + 25 bits when their
+// exponents differ by d, so it fits binary64's 53 bits whenever d <= 28, and
+// only a bound on |r| is needed. With |x| in [2, 2^13): |y| is in [4, 2^14),
+// |z| in [3.5, 2^14 + 0.5] and |r| = |w| in [1.75, 2^13 + 0.25], give or take
+// an ulp of f32 rounding, which cannot move any of them across a power of two
+// that matters here. So r's exponent is in [0, 13] and 1.5's is 0: d <= 13,
+// the f64 sum is exact, and its narrowing to f32 is the same single rounding
+// an all-f32 `r + 1.5` would perform. s + s is a doubling, exact in f32 unless
+// it overflows, and |s| < 2^14 rules that out.
 fn gen_f32_ops_bits(u64 seed) -> u64 {
     u64 h = mix32(seed)
     u64 sign = (h >> 31) & 1
