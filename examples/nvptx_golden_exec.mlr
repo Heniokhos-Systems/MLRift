@@ -332,20 +332,26 @@ fn gen_double_bits(u64 seed) -> u64 {
     return (sign << 31) | (expo << 23) | mant
 }
 
-// Seeds for f32_ops. THE WINDOW IS [128,140] AND THAT IS LOAD-BEARING.
-// f32_ops computes ((2x - 0.5) / 2) negated, plus 1.5, plus itself. MLRift's
-// IR backend may evaluate an f32 + f32 as f64 and narrow, and a double
-// rounding can differ from the single rounding the GPU performs — but only
-// when the exact result needs more than 53 significand bits, i.e. when the two
-// addends' exponents differ by more than 29.
+// Seeds for f32_ops. THE WINDOW IS [128,140], and here is what it does and
+// does not protect. f32_ops computes ((2x - 0.5) / 2) negated, plus 1.5, plus
+// itself. An `f32 OP f32` is ONE f32 operation on the host -- src/ir.mlr's
+// BinOp takes the kind from its f32 operands and emits addss/subss/mulss/divss,
+// no f64 detour. The one f64 step is `r + 1.5`: 1.5 is a bare literal, so the
+// host widens r, adds in f64 and narrows at the declaration, and the emitter
+// now lowers that step the same way (cvt.f64.f32, add.rn.f64, cvt.rn.f32.f64).
+// Host and device therefore perform the same roundings on every lane whatever
+// the window. The window is kept because it also makes that f64 add EXACT, so
+// the result equals a single f32 rounding: that is what keeps this test green
+// when the f64 typing is perturbed away (the P4 perturbation of the slice-1
+// Task 3 report), and it leaves float_semantics as the check that observes the
+// typing on hardware.
 //
 // |x| >= 2 keeps 2x away from 0.5, so `y - half` cannot cancel down toward
 // zero and drag a later exponent far away from 1.5's. With |x| in [2, 2^13]:
 // |y| in [4, 2^14] (spread from 0.5 at most 15), |z| >= 3.5, |w| >= 1.75,
 // |s| >= 0.25 (spread from 1.5 at most 15), and s + s is exact. Every f64
 // intermediate is therefore exact and the single narrowing to f32 is the same
-// rounding the GPU does. Widen this window and the test starts reporting the
-// host's arithmetic rather than the kernel's.
+// rounding an all-f32 evaluation would do.
 fn gen_f32_ops_bits(u64 seed) -> u64 {
     u64 h = mix32(seed)
     u64 sign = (h >> 31) & 1

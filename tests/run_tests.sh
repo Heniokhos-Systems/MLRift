@@ -8535,6 +8535,28 @@ printf '%s\n' \
   '}' \
   'fn main() { exit(0) }' > "$NVR_SRC"
 nvptx_refuse_row nvptx_refuses_for_range "for-range loop (desugared \`for i in a..b\`; loops are not lowered in slice 1)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A bare float literal is f64-typed on the host (and in the emitter since the
+# float-kind typing), so a uint64 expression or an `if` comparison that meets
+# one must NAME f64, not f32: "f32" there sends the author looking for an f32
+# variable that does not exist. Genuine f32 operands keep the f32 wording.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    uint64 x = n + 0.5' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_u64_f64_mix "mixed uint64 and f64 operands in one binary expression (a bare float literal is f64 on the host)" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 a) {' \
+  '    if a < 0.5 {' \
+  '        uint64 y = a' \
+  '    }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_f64_compare "f64-typed comparison in an if condition (a bare float literal is f64 on the host; slice 1 compares uint64 only)" --arch=x86_64 --emit=pe --target=nvptx
 printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 
 # MINOR 3: ptx_path_buf is 1024 bytes. A >1019-char -o overflowed the stack
@@ -9618,8 +9640,8 @@ cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.ml
 # link cannot carry on its own.
 #
 # nvptx_golden_exec.mlr holds eight kernels in one module, so its sidecar cannot
-# be cmp'd against any single golden. Three checks instead, and all three have
-# to pass:
+# be cmp'd against any single golden. Six checks instead, and all six have
+# to pass (VERBATIM, PINNED, SOURCE, REFERENCE, PROBE, IMPORTS):
 #
 #   VERBATIM  each golden's `.visible .entry` block appears in the sidecar
 #             CONTIGUOUSLY and byte-for-byte (the emitter resets its register
@@ -9637,9 +9659,12 @@ cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.ml
 #             sidecar. Launching fill_b at 4 x 256 instead of 8 x 128 makes the
 #             %ntid.x claim unobserved, and giving nested_nontail G_N instead of
 #             4 makes the guard claim unobserved -- both with byte-identical
-#             sidecars and a green suite. So the .mlr is hashed as well, and
-#             so is examples/nvptx_golden_ref.mlr, the module holding the
-#             float_semantics references the launcher compares against.
+#             sidecars and a green suite. So the .mlr is hashed as well.
+#
+#   REFERENCE examples/nvptx_golden_ref.mlr, the module holding the
+#             float_semantics references the launcher compares against, is
+#             still the file that was run. It is host half too, and hashed for
+#             the same reason as the launcher source.
 #
 #   PROBE     int_ops_probe is still int_ops_u64 with only its threshold
 #             changed. That probe is the ONLY thing that observes the uint64
@@ -9650,6 +9675,10 @@ cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.ml
 #             moving the probe's 49 to 50 left every row green. So: take the
 #             probe's emitted block, rename it back and undo 49 -> 4096, and it
 #             must equal the golden block exactly.
+#
+#   IMPORTS   std/cuda.mlr, std/exe_path.mlr and std/io.mlr still match their
+#             pins (cuda_support_sources_drift): part of the host half lives
+#             in them.
 #
 # Byte-oriented throughout: LC_ALL=C, exact whole-line matches, diff and md5sum
 # over the same line counts.
