@@ -1,0 +1,55 @@
+// tests/golden/nvptx_float_semantics.mlr — golden fixture pinning the four
+// places where the PTX emitter has to reproduce the HOST's float semantics
+// rather than its own reading of them (spec: "Host semantics the PTX emitter
+// must match"). Kernel-only and imports nothing, like the other golden
+// fixtures. Operands are loaded from buffers so nothing is constant-folded.
+//
+//   o0  every f32 op carries `.rn`, so the driver may not contract a*b + c
+//       into an FMA. Hardware can only show "not fused on this driver"
+//       (contraction is permitted, not required); this golden's text is the
+//       permanent gate.
+//   o1  float negation is `0.0 - a` on the host (src/ir.mlr, UnaryOp), which
+//       differs from a negate on +0.0.
+//   o2  a bare literal is f64-typed on the host: a is widened, the add is done
+//       in f64, and the result is narrowed at the declaration.
+//   o3  an f-suffixed literal is f32-typed: the add stays f32.
+//
+// EXECUTED ON HARDWARE by examples/nvptx_golden_exec.mlr, which compares all
+// four outputs on every lane against the references in
+// examples/nvptx_golden_ref.mlr.
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+
+// Per lane, from three input buffers a, b, c, four results:
+//   o0 = a * b + c   -- FMA discriminator: .rn must prevent contraction
+//   o1 = -a          -- host lowers as 0.0 - a
+//   o2 = a + 0.2     -- bare non-dyadic literal: widen to f64, narrow at assign
+//   o3 = a + 0.2f    -- suffixed literal: stays f32
+@kernel
+fn float_semantics(uint64 ap, uint64 bp, uint64 cp, uint64 op, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 pa = ap + gid * 4
+        uint64 pb = bp + gid * 4
+        uint64 pc = cp + gid * 4
+        uint64 base = op + gid * 16
+        uint64 p1 = base + 4
+        uint64 p2 = base + 8
+        uint64 p3 = base + 12
+        f32 a = 0.0
+        f32 b = 0.0
+        f32 c = 0.0
+        unsafe { *(pa as f32) -> a }
+        unsafe { *(pb as f32) -> b }
+        unsafe { *(pc as f32) -> c }
+        f32 o0 = a * b + c
+        f32 o1 = -a
+        f32 o2 = a + 0.2
+        f32 o3 = a + 0.2f
+        unsafe { *(base as f32) = o0 }
+        unsafe { *(p1 as f32) = o1 }
+        unsafe { *(p2 as f32) = o2 }
+        unsafe { *(p3 as f32) = o3 }
+    }
+}
+fn main() { exit(0) }

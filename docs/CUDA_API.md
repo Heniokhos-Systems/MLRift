@@ -326,7 +326,7 @@ had to learn a second OS — `std/exe_path.mlr` owns it.
 
 | | GPU / driver | library | status |
 |---|---|---|---|
-| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (7/7)` |
+| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)` |
 | **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same two lines, same exit 0 |
 | **Native Linux** | — | — | ❌ **not run** |
 

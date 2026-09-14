@@ -33,7 +33,7 @@ cd "$REPO"
 # in the script that PRODUCES the next manifest entry is worse, because the
 # next entry is the one nobody else can reproduce.
 #
-# The suite's own rows check the same four files; this is not redundant with
+# The suite's own rows check the same files; this is not redundant with
 # them, because the person running this script on a USB-booted box is not
 # running `make test` first, and the failure it prevents is silent.
 echo "=== checkout vs the hardware manifest ==="
@@ -42,8 +42,10 @@ MAN_BAD=0
 for PAIR in \
     "source_nvptx_add_smoke:examples/nvptx_add_smoke.mlr" \
     "source_nvptx_golden_exec:examples/nvptx_golden_exec.mlr" \
+    "source_nvptx_golden_ref:examples/nvptx_golden_ref.mlr" \
     "source_std_cuda:std/cuda.mlr" \
-    "source_std_exe_path:std/exe_path.mlr"; do
+    "source_std_exe_path:std/exe_path.mlr" \
+    "source_std_io:std/io.mlr"; do
     KEY=${PAIR%%:*}
     REL=${PAIR#*:}
     WANT=$(LC_ALL=C awk -v k="$KEY" '$1==k{print $2}' "$MAN")

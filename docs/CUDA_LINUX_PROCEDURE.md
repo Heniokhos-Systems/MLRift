@@ -111,7 +111,11 @@ EXITCODE=0
   fill_b@128    : PASS (1000/1000 bit-identical, 24 canary lanes intact)
   nested_nontail: PASS (1000/1000 bit-identical, 24 canary lanes intact)
   nested@n=4    : PASS (1000/1000 bit-identical, 24 canary lanes intact)
-NVPTX GOLDEN EXEC: GREEN (7/7 checks bit-identical)
+  float_semantics: PASS (1016 lanes x 4 outputs: 4056 bitwise, 8 NaN by NaN-ness; 8 canary lanes intact)
+    (FMA discriminator: 8 of 8 lanes o0 = 0x00000000, i.e. not contracted on this driver)
+  fs_lane2_flip : PASS (1016 lanes x 4 outputs: 4056 bitwise, 8 NaN by NaN-ness; 8 canary lanes intact)
+    (lane 2, a = 1.5 -> -1.5: all 4 outputs and all 4 references changed)
+NVPTX GOLDEN EXEC: GREEN (9/9 checks; 15112 lanes bitwise, 16 NaN lanes by NaN-ness)
 EXITCODE=0
 ```
 
@@ -139,10 +143,11 @@ passed. `set -e` is what makes it a gate rather than a transcript: every
 command in it exits non-zero on failure, so the closing line is only ever
 reached after all of them succeeded.
 
-**It checks the checkout against the manifest before anything else.** The four
+**It checks the checkout against the manifest before anything else.** The six
 `source_*` hashes in `tests/golden/nvptx_hw_validated.md5` must match
 `examples/nvptx_add_smoke.mlr`, `examples/nvptx_golden_exec.mlr`,
-`std/cuda.mlr` and `std/exe_path.mlr`, or it stops with exit 1. Step 4 below
+`examples/nvptx_golden_ref.mlr`, `std/cuda.mlr`, `std/exe_path.mlr` and
+`std/io.mlr`, or it stops with exit 1. Step 4 below
 tells you to fill in the native block *without* re-seeding, and that is only
 sound if the sources that ran are the sources those hashes describe — otherwise
 a run on a locally modified tree gets recorded as validating bytes that never

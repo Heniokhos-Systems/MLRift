@@ -47,14 +47,22 @@
 # are hashed as well, and any edit to either half is red until a hardware run
 # re-seeds it.
 #
-# AND SO ARE THE TWO std MODULES THEY IMPORT, since the CUDA path became
+# AND SO ARE THE std MODULES THEY IMPORT, since the CUDA path became
 # dual-platform. Part of each launcher's HOST half moved out of examples/ and
 # into std/: std/exe_path.mlr finds the sidecar and validates its provenance
 # marker, and std/cuda.mlr picks the driver library and the resolver. An edit to
 # either changes what runs on the GPU while every other hash here stays put --
 # neither module has a @kernel, so the emitted PTX is unaffected, and the
 # launcher sources are untouched. They are hashed for exactly the reason the
-# launcher sources are.
+# launcher sources are. std/io.mlr, which both launchers also import and which
+# holds mlr_map_file (the reader of the sidecar bytes the JIT is handed), was
+# missed when those two were added and is pinned since 2026-09-14.
+#
+# AND SO IS THE REFERENCE MODULE. examples/nvptx_golden_ref.mlr holds the CPU
+# references for float_semantics, outside the launcher so a reference cannot
+# arrive as a copy of the device formula through the kernel's own file (slice-1
+# spec, mandate 3). It decides what the device output is compared against and
+# leaves no trace in the sidecar, so it is hashed like a launcher source.
 #
 # Everything is hashed under LC_ALL=C, byte-exactly:
 #   source_*   md5 of the .mlr source, whole file
@@ -63,7 +71,23 @@
 #              from the position it occupies in nvptx_golden_exec's sidecar
 #              (multi_kernel is both of its entries, contiguously)
 #
-# validated:  2026-09-08
+# validated:  2026-09-08 (slice 0), RE-VALIDATED 2026-09-14
+#
+# WHY THE 2026-09-14 RE-RUN. The slice-1 branch made the emitter reproduce the
+# host's float semantics: `.rn` on every f32 op (no FMA contraction), negation
+# as a subtraction from zero, and a bare float literal typed f64 (the f32
+# operand widened, the op done in f64, the result narrowed where the host
+# narrows). That moved every sidecar_* and block_* hash except multi_kernel's,
+# whose kernels do no float arithmetic. It also added the float_semantics
+# golden, its references in examples/nvptx_golden_ref.mlr, and the std/io.mlr
+# pin. Every hash below is from that run; the builds were
+#
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx <launcher>.mlr -o <launcher>.exe
+#   ./build/mlrc --arch=x86_64 --target=nvptx <launcher>.mlr -o <launcher>
+#
+# whose PE and ELF sidecars are byte-identical (add_smoke d18e68e6..., golden_exec
+# 00935f01...), with the md5 of every file checked before transfer and again as
+# read back on the host.
 #
 # TWO PLATFORMS, AND THEY ARE NOT THE SAME EVIDENCE. Both were run from the
 # sources hashed below, both printed GREEN and exited 0.
@@ -74,7 +98,8 @@
 #     driver:   610.62  (CUDA 13.3 driver API; no CUDA toolkit installed)
 #     library:  nvcuda.dll via LoadLibraryA
 #     evidence: NVPTX ADD: GREEN (65535/65535 bit-identical)
-#               NVPTX GOLDEN EXEC: GREEN (7/7 checks bit-identical)
+#               NVPTX GOLDEN EXEC: GREEN (9/9 checks; 15112 lanes bitwise, 16 NaN lanes by NaN-ness)
+#               (2026-09-08, before the re-run: GOLDEN EXEC GREEN 7/7)
 #
 #   Linux under WSL2 (NOT proof for a native Linux driver)
 #     host:     Ubuntu-24.04 on that same machine, kernel
@@ -82,7 +107,8 @@
 #     library:  libcuda.so.1 via dlopen(RTLD_NOW), resolved out of
 #               /usr/lib/wsl/lib by the distro's own loader path
 #     evidence: NVPTX ADD: GREEN (65535/65535 bit-identical)
-#               NVPTX GOLDEN EXEC: GREEN (7/7 checks bit-identical)
+#               NVPTX GOLDEN EXEC: GREEN (9/9 checks; 15112 lanes bitwise, 16 NaN lanes by NaN-ness)
+#               (2026-09-08, before the re-run: GOLDEN EXEC GREEN 7/7)
 #     CAVEAT:   WSL2's libcuda.so.1 is a passthrough shim over the WINDOWS
 #               kernel-mode driver. It is a real Driver API and a real GPU, and
 #               it does exercise the whole dlopen/dlsym/SysV-call path this
@@ -104,18 +130,21 @@
 #
 # PROVENANCE OF THE SOURCE HASHES, since the question is worth answering rather
 # than assuming. Every source hashed below was frozen BEFORE the runs quoted
-# above: the four .mlr files were built, copied, and run in that order, and no
+# above: the six .mlr files were built, copied, and run in that order, and no
 # .mlr file has been edited since. The hashes are therefore of text that has
 # executed on both platforms.
 
 source_nvptx_add_smoke   84a7d7c898b1914bd7598c6d8fc0e8b7
-source_nvptx_golden_exec 70805d9eecc6025d5f13db23926b2724
+source_nvptx_golden_exec 4d66a185cefcb21b7c80e90f3780e596
+source_nvptx_golden_ref  5b764679f7e0a6caedae0017a7417f16
 source_std_cuda          d50800af5c49646df96ef240bcdbea3f
 source_std_exe_path      9be6440299a80eead5c1a1ad4425a9e5
+source_std_io            c7a51d3e3983a25eab72a05468c076bd
 
-sidecar_nvptx_add_f32   ebdf38e25e390ce3da9034787e20835e
-block_int_ops_u64       db68834f66c86dc65bea38664bd63557
-block_int_ops_probe     45b28cca01629c1bcd499731bf3a20e3
-block_f32_ops           00822fab999bbd55936fce736c96ae91
+sidecar_nvptx_add_f32   d18e68e6a6b8861d8ba4c9a777624162
+block_int_ops_u64       44848b3c7dac109bed2f676d3a4df655
+block_int_ops_probe     4726eaacd64aa0b3c16d83a2c5de1a96
+block_f32_ops           92bf3d39e2220bacf5c612c20ef499af
 block_multi_kernel      3f33770d6202447d4b446f4cfa5e04d0
-block_nested_nontail    5f327acfd6975ec65ce04d1f69e2f9f0
+block_nested_nontail    e4ad0d9310d2f4b9c7e8a3e1b657c645
+block_float_semantics   ace9e9cdefd7ae12d3e5af26e9a50bc5

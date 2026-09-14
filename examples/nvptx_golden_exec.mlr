@@ -1,4 +1,4 @@
-// examples/nvptx_golden_exec.mlr — Tier-3 execution for the FOUR golden
+// examples/nvptx_golden_exec.mlr — Tier-3 execution for the FIVE golden
 // fixtures that examples/nvptx_add_smoke.mlr does not reach.
 //
 // WHY IT EXISTS. Task 2 seeded five golden .ptx fixtures from emitter output
@@ -8,7 +8,9 @@
 // happily accept a `rem.u64` that computes the wrong thing, and a join label
 // in the wrong place is legal PTX that silently drops a store. So this program
 // runs all four on the RTX 5080 and checks every lane BIT-FOR-BIT against a
-// CPU reference written in MLRift.
+// CPU reference written in MLRift. The fifth, float_semantics, was added with
+// the host-float-semantics work of the slice-1 branch; its references live in
+// examples/nvptx_golden_ref.mlr.
 //
 // THE KERNEL TEXT BELOW IS CHARACTER-FOR-CHARACTER THE FIXTURES' TEXT. That is
 // what makes a green run here evidence ABOUT those goldens: the emitter resets
@@ -19,7 +21,7 @@
 //   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
 //       examples/nvptx_golden_exec.mlr -o /tmp/ge.exe
 //   export LC_ALL=C
-//   for f in int_ops_u64 f32_ops multi_kernel nested_nontail; do
+//   for f in int_ops_u64 f32_ops multi_kernel nested_nontail float_semantics; do
 //     awk '/^\.visible \.entry/{p=1} p' tests/golden/nvptx_$f.ptx > /tmp/blk
 //     LN=$(grep -n -F -x "$(head -1 /tmp/blk)" /tmp/ge.exe.ptx | head -1 | cut -d: -f1)
 //     sed -n "${LN},$((LN + $(wc -l < /tmp/blk) - 1))p" /tmp/ge.exe.ptx > /tmp/sblk
@@ -27,7 +29,7 @@
 //   done
 //
 // LC_ALL=C because these are byte comparisons, and a UTF-8 locale makes grep
-// and diff reason about characters instead. All four blocks match today.
+// and diff reason about characters instead. All five blocks match today.
 //
 // WHAT EACH TEST CAN AND CANNOT SEE — stated here rather than discovered later:
 //
@@ -46,8 +48,9 @@
 //                 so a wrong operator anywhere in the chain moves lanes across
 //                 it; 4096 leaves every one of {48,50,52} on the same side.
 //
-//   f32_ops       Every operation feeds the stored result, so mul, sub, neg,
-//                 add and the hex-typed literals are observed. ONE RESIDUAL:
+//   f32_ops       Every operation feeds the stored result, so mul, sub, the
+//                 negation (a subtraction from zero), the f64-typed `+ 1.5`
+//                 and the hex-typed literals are observed. ONE RESIDUAL:
 //                 the divisor is the literal 2.0, so the quotient is exact
 //                 under every rounding mode and under div.approx/div.full
 //                 too — execution pins that a division HAPPENS and that its
@@ -78,6 +81,20 @@
 //                 back holding the sentinel, and an unguarded kernel would
 //                 double them instead.
 //
+//   float_semantics  All four outputs on all 1016 lanes, against references
+//                 that live in examples/nvptx_golden_ref.mlr (never in this
+//                 file). Lanes 0-7 are specials (signed zeros, +-1.5, +-inf,
+//                 two NaNs), 8-1007 an LCG, 1008-1015 the FMA discriminator.
+//                 NaN results compare by NaN-ness, everything else bitwise:
+//                 the device's f32 arithmetic returns the canonical NaN
+//                 0x7FFFFFFF where x86 keeps the input payload. The
+//                 discriminator shows only "not fused ON THIS DRIVER" --
+//                 contraction is permitted, not required -- so the `.rn` in
+//                 the golden text is the permanent gate. Run a SECOND time
+//                 with lane 2's `a` sign-flipped (1.5 -> -1.5): every output
+//                 and every reference on that lane must change, so each
+//                 output is shown to depend on its input (mandate 6).
+//
 // x86-64 WINDOWS AND x86-64 LINUX, like examples/nvptx_add_smoke.mlr: the
 // driver library and this image's own path are the only platform-specific
 // parts, and std/cuda.mlr and std/exe_path.mlr own both. Build and run:
@@ -98,6 +115,7 @@
 import "../std/cuda.mlr"
 import "../std/exe_path.mlr"
 import "../std/io.mlr"
+import "nvptx_golden_ref.mlr"
 
 fn block_idx_x() -> uint64 { return 0 }
 fn tid_local_x() -> uint64 { return 0 }
@@ -225,6 +243,35 @@ fn nested_nontail(uint64 out_ptr, uint64 n) {
     }
 }
 
+// --- verbatim from tests/golden/nvptx_float_semantics.mlr ------------------
+@kernel
+fn float_semantics(uint64 ap, uint64 bp, uint64 cp, uint64 op, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 pa = ap + gid * 4
+        uint64 pb = bp + gid * 4
+        uint64 pc = cp + gid * 4
+        uint64 base = op + gid * 16
+        uint64 p1 = base + 4
+        uint64 p2 = base + 8
+        uint64 p3 = base + 12
+        f32 a = 0.0
+        f32 b = 0.0
+        f32 c = 0.0
+        unsafe { *(pa as f32) -> a }
+        unsafe { *(pb as f32) -> b }
+        unsafe { *(pc as f32) -> c }
+        f32 o0 = a * b + c
+        f32 o1 = -a
+        f32 o2 = a + 0.2
+        f32 o3 = a + 0.2f
+        unsafe { *(base as f32) = o0 }
+        unsafe { *(p1 as f32) = o1 }
+        unsafe { *(p2 as f32) = o2 }
+        unsafe { *(p3 as f32) = o3 }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Diagnostics
 // ---------------------------------------------------------------------------
@@ -333,6 +380,14 @@ static u64 G_BYTES = 4096    // G_ELEM * 4
 
 static u64 g_fail = 0
 
+// What the verdict line reports. g_checks counts every check that ran;
+// g_bitwise and g_nanness count the individual comparisons behind them. A
+// "lane" here is one compared value: for the four-output float_semantics
+// kernel, each of a lane's outputs counts once.
+static u64 g_checks  = 0
+static u64 g_bitwise = 0
+static u64 g_nanness = 0
+
 // Compare [0, n) bitwise and require [n, G_ELEM) to still hold the sentinel.
 // Reports the first mismatch of each kind and counts the check as failed;
 // never exits, so one broken kernel does not hide the others.
@@ -341,6 +396,8 @@ static u64 g_fail = 0
 // launch with n = 4 to observe its outer guard at all (see the header), and a
 // verify hard-wired to G_N could not express it.
 fn verify(u64 name, u64 got, u64 want, u64 n) {
+    g_checks = g_checks + 1
+    g_bitwise = g_bitwise + n
     u64 bad = 0
     u64 fi = 0
     u64 fg = 0
@@ -457,6 +514,175 @@ fn launch3(u64 kf, u64 gx, u64 bx, u64 p0, u64 p1, u64 p2) {
     dealloc(s2)
 }
 
+fn launch5(u64 kf, u64 gx, u64 bx, u64 p0, u64 p1, u64 p2, u64 p3, u64 p4) {
+    u64 s0 = alloc(8)
+    u64 s1 = alloc(8)
+    u64 s2 = alloc(8)
+    u64 s3 = alloc(8)
+    u64 s4 = alloc(8)
+    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0 { die("out of memory allocating parameter slots") }
+    store64(s0, p0)
+    store64(s1, p1)
+    store64(s2, p2)
+    store64(s3, p3)
+    store64(s4, p4)
+    u64 pp = cuda_params_new(5)
+    cuda_params_set(pp, 0, s0)
+    cuda_params_set(pp, 1, s1)
+    cuda_params_set(pp, 2, s2)
+    cuda_params_set(pp, 3, s3)
+    cuda_params_set(pp, 4, s4)
+    cuda_launch(kf, gx, 1, 1, bx, 1, 1, 0, pp)
+    cuda_sync()
+    cuda_params_free(pp)
+    dealloc(s0)
+    dealloc(s1)
+    dealloc(s2)
+    dealloc(s3)
+    dealloc(s4)
+}
+
+// ---------------------------------------------------------------------------
+// float_semantics: data and the NaN-aware compare
+// ---------------------------------------------------------------------------
+
+static u64 FS_N     = 1016   // lanes the kernel covers
+static u64 FS_ELEM  = 1024   // lanes allocated; [FS_N, FS_ELEM) is canary
+
+// Lanes 0-7, in index order: +0.0, -0.0, 1.5, -1.5, +inf, -inf, and two NaNs
+// with a payload bit and either sign. b = c = 1.0f on these lanes.
+fn fs_special_a(u64 i) -> u64 {
+    if i == 0 { return 0x00000000 }
+    if i == 1 { return 0x80000000 }
+    if i == 2 { return 0x3FC00000 }
+    if i == 3 { return 0xBFC00000 }
+    if i == 4 { return 0x7F800000 }
+    if i == 5 { return 0xFF800000 }
+    if i == 6 { return 0x7FC00001 }
+    return 0xFFC00001
+}
+
+// 64-bit LCG (Knuth's MMIX constants); the high 32 bits are the pattern.
+// An exponent field of 0xFF has its top bit cleared, so every LCG lane is
+// finite -- NaN and infinity inputs are the special lanes' job.
+static u64 g_lcg = 0x2545F4914F6CDD1D
+
+fn fs_lcg_bits() -> u64 {
+    g_lcg = g_lcg * 6364136223846793005 + 1442695040888963407
+    u64 v = (g_lcg >> 32) & 0xFFFFFFFF
+    if ((v >> 23) & 0xFF) == 0xFF { v = v & 0xBFFFFFFF }
+    return v
+}
+
+fn fs_is_nan(u64 v) -> u64 {
+    if ((v >> 23) & 0xFF) != 0xFF { return 0 }
+    if (v & 0x7FFFFF) == 0 { return 0 }
+    return 1
+}
+
+// All four outputs of every lane in [0, n), and the canary lanes [n, FS_ELEM)
+// untouched in all four slots. A value that is NaN on BOTH sides counts as
+// equal and is counted separately; every other value compares bitwise, so a
+// NaN on one side only is a mismatch.
+fn verify_fs(u64 name, u64 got, u64 want, u64 n) {
+    g_checks = g_checks + 1
+    u64 bad = 0
+    u64 fi = 0
+    u64 fk = 0
+    u64 fg = 0
+    u64 fw = 0
+    u64 nbit = 0
+    u64 nnan = 0
+    u64 i = 0
+    while i < n {
+        u64 k = 0
+        while k < 4 {
+            u64 gv = load32(got + i * 16 + k * 4)
+            u64 wv = load32(want + i * 16 + k * 4)
+            if fs_is_nan(gv) != 0 && fs_is_nan(wv) != 0 {
+                nnan = nnan + 1
+            } else {
+                nbit = nbit + 1
+                if gv != wv {
+                    if bad == 0 {
+                        fi = i
+                        fk = k
+                        fg = gv
+                        fw = wv
+                    }
+                    bad = bad + 1
+                }
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    g_bitwise = g_bitwise + nbit
+    g_nanness = g_nanness + nnan
+
+    u64 clob = 0
+    u64 ci = 0
+    u64 cv = 0
+    i = n
+    while i < FS_ELEM {
+        u64 k2 = 0
+        while k2 < 4 {
+            u64 s = load32(got + i * 16 + k2 * 4)
+            if s != 0xFFFFFFFF {
+                if clob == 0 {
+                    ci = i
+                    cv = s
+                }
+                clob = clob + 1
+            }
+            k2 = k2 + 1
+        }
+        i = i + 1
+    }
+
+    if bad != 0 {
+        print("  ")
+        print_str(name)
+        print(": FAIL — ")
+        print(bad)
+        print(" of ")
+        print(nbit)
+        print(" bitwise values differ; first at lane ")
+        print(fi)
+        print(" o")
+        print(fk)
+        print(" gpu=")
+        print_hex32(fg)
+        print(" cpu=")
+        print_hex32(fw)
+        print("\n")
+        g_fail = g_fail + 1
+    } else if clob != 0 {
+        print("  ")
+        print_str(name)
+        print(": FAIL — ")
+        print(clob)
+        print(" canary values clobbered; first at lane ")
+        print(ci)
+        print(" = ")
+        print_hex32(cv)
+        print(" (expected 0xffffffff)\n")
+        g_fail = g_fail + 1
+    } else {
+        print("  ")
+        print_str(name)
+        print(": PASS (")
+        print(n)
+        print(" lanes x 4 outputs: ")
+        print(nbit)
+        print(" bitwise, ")
+        print(nnan)
+        print(" NaN by NaN-ness; ")
+        print(FS_ELEM - n)
+        print(" canary lanes intact)\n")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sidecar path -- std/exe_path.mlr, shared with examples/nvptx_add_smoke.mlr
 // ---------------------------------------------------------------------------
@@ -515,6 +741,7 @@ fn main() {
     u64 k_filla = cuda_get_function(mod, "fill_a")
     u64 k_fillb = cuda_get_function(mod, "fill_b")
     u64 k_nest  = cuda_get_function(mod, "nested_nontail")
+    u64 k_fs    = cuda_get_function(mod, "float_semantics")
 
     u64 hseed = alloc(nb)
     u64 hin   = alloc(nb)
@@ -719,6 +946,136 @@ fn main() {
     cuda_memcpy_d2h(hout, dout, nb)
     verify("nested@n=4    ", hout, href, G_N)
 
+    // ---- 6. float_semantics ----------------------------------------------
+    u64 fsb  = FS_ELEM * 4
+    u64 fsob = FS_ELEM * 16
+    u64 fha   = alloc(fsb)
+    u64 fhb   = alloc(fsb)
+    u64 fhc   = alloc(fsb)
+    u64 fhout = alloc(fsob)
+    u64 fhref = alloc(fsob)
+    u64 fha2  = alloc(fsb)
+    u64 fhdev0 = alloc(fsob)
+    u64 fhref0 = alloc(fsob)
+    if fha == 0 || fhb == 0 || fhc == 0 || fhout == 0 || fhref == 0 || fha2 == 0 || fhdev0 == 0 || fhref0 == 0 {
+        die("out of memory allocating float_semantics buffers")
+    }
+    // Inputs past FS_N are initialised (1.0f) so the H2D copies read defined
+    // memory; the kernel must never read them.
+    i = 0
+    while i < FS_ELEM {
+        u64 av = 0x3F800000
+        u64 bv = 0x3F800000
+        u64 cv = 0x3F800000
+        if i < 8 {
+            av = fs_special_a(i)
+        } else if i < 1008 {
+            av = fs_lcg_bits()
+            bv = fs_lcg_bits()
+            cv = fs_lcg_bits()
+        } else if i < FS_N {
+            // FMA discriminator: a = b = 1 + 2^-12, c = -(1 + 2^-11).
+            // (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24 and 2^-24 is half an ulp at
+            // 1 with an even mantissa below it, so unfused rounds the product
+            // to 1 + 2^-11 and the sum is 0; fused keeps the 2^-24.
+            av = 0x3F800800
+            bv = 0x3F800800
+            cv = 0xBF801000
+        }
+        store32(fha + i * 4, av)
+        store32(fhb + i * 4, bv)
+        store32(fhc + i * 4, cv)
+        i = i + 1
+    }
+    memset(fhref, 0xFF, fsob)
+    gref_float_semantics(fha, fhb, fhc, fhref, FS_N)
+
+    // The reference must say what the header says it says, or a wrong
+    // reference could agree with a wrong kernel on exactly these lanes.
+    i = 1008
+    while i < FS_N {
+        if load32(fhref + i * 16) != 0 {
+            print("[gexec] FMA-discriminator lane ")
+            print(i)
+            print(" reference o0 = ")
+            print_hex32(load32(fhref + i * 16))
+            print(", expected 0x00000000 (unfused)\n")
+            exit(1)
+        }
+        i = i + 1
+    }
+    if load32(fhref + 4) != 0 {
+        die("lane 0 reference o1 is not +0.0: 0.0f - (+0.0) must be +0.0")
+    }
+
+    u64 dfa = cuda_malloc(fsb)
+    u64 dfb = cuda_malloc(fsb)
+    u64 dfc = cuda_malloc(fsb)
+    u64 dfo = cuda_malloc(fsob)
+    cuda_memcpy_h2d(dfa, fha, fsb)
+    cuda_memcpy_h2d(dfb, fhb, fsb)
+    cuda_memcpy_h2d(dfc, fhc, fsb)
+    memset(fhout, 0xFF, fsob)
+    cuda_memcpy_h2d(dfo, fhout, fsob)
+    launch5(k_fs, 4, 256, dfa, dfb, dfc, dfo, FS_N)
+    cuda_memcpy_d2h(fhout, dfo, fsob)
+    verify_fs("float_semantics", fhout, fhref, FS_N)
+    u64 fma_fused = 0
+    i = 1008
+    while i < FS_N {
+        if load32(fhout + i * 16) != 0 { fma_fused = fma_fused + 1 }
+        i = i + 1
+    }
+    print("    (FMA discriminator: ")
+    print(8 - fma_fused)
+    print(" of 8 lanes o0 = 0x00000000, i.e. not contracted on this driver)\n")
+
+    // ---- 7. float_semantics, lane 2's sign flipped (mandate 6) ------------
+    memcpy(fhdev0, fhout, fsob)
+    memcpy(fhref0, fhref, fsob)
+    memcpy(fha2, fha, fsb)
+    store32(fha2 + 8, load32(fha + 8) ^ 0x80000000)
+    memset(fhref, 0xFF, fsob)
+    gref_float_semantics(fha2, fhb, fhc, fhref, FS_N)
+    cuda_memcpy_h2d(dfa, fha2, fsb)
+    memset(fhout, 0xFF, fsob)
+    cuda_memcpy_h2d(dfo, fhout, fsob)
+    launch5(k_fs, 4, 256, dfa, dfb, dfc, dfo, FS_N)
+    cuda_memcpy_d2h(fhout, dfo, fsob)
+    verify_fs("fs_lane2_flip ", fhout, fhref, FS_N)
+    u64 unmoved = 0
+    u64 k = 0
+    while k < 4 {
+        u64 d0 = load32(fhdev0 + 2 * 16 + k * 4)
+        u64 d1 = load32(fhout + 2 * 16 + k * 4)
+        u64 r0 = load32(fhref0 + 2 * 16 + k * 4)
+        u64 r1 = load32(fhref + 2 * 16 + k * 4)
+        if d0 == d1 || r0 == r1 {
+            print("  fs_lane2_flip : FAIL — o")
+            print(k)
+            print(" did not move with its input: gpu ")
+            print_hex32(d0)
+            print(" -> ")
+            print_hex32(d1)
+            print(", cpu ")
+            print_hex32(r0)
+            print(" -> ")
+            print_hex32(r1)
+            print("\n")
+            unmoved = unmoved + 1
+        }
+        k = k + 1
+    }
+    if unmoved != 0 {
+        g_fail = g_fail + 1
+    } else {
+        print("    (lane 2, a = 1.5 -> -1.5: all 4 outputs and all 4 references changed)\n")
+    }
+
+    cuda_free(dfa)
+    cuda_free(dfb)
+    cuda_free(dfc)
+    cuda_free(dfo)
     cuda_free(din)
     cuda_free(dout)
     cuda_shutdown()
@@ -726,9 +1083,19 @@ fn main() {
     if g_fail != 0 {
         print("NVPTX GOLDEN EXEC: FAIL (")
         print(g_fail)
-        print(" of 7 checks wrong)\n")
+        print(" of ")
+        print(g_checks)
+        print(" checks wrong)\n")
         exit(1)
     }
-    print("NVPTX GOLDEN EXEC: GREEN (7/7 checks bit-identical)\n")
+    print("NVPTX GOLDEN EXEC: GREEN (")
+    print(g_checks)
+    print("/")
+    print(g_checks)
+    print(" checks; ")
+    print(g_bitwise)
+    print(" lanes bitwise, ")
+    print(g_nanness)
+    print(" NaN lanes by NaN-ness)\n")
     exit(0)
 }

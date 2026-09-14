@@ -8636,6 +8636,51 @@ nvptx_golden_row multi_kernel
 # pins that an inner `if` followed by more work gets its OWN join label,
 # placed before the following statement, rather than sharing the parent's.
 nvptx_golden_row nested_nontail
+# float_semantics pins the host float semantics the emitter must reproduce:
+# `.rn` on every f32 op (no FMA contraction of a*b + c), negation as a
+# subtraction from zero, a bare literal widening its f32 operand to f64 and
+# narrowing at the declaration, and an f-suffixed literal staying f32.
+nvptx_golden_row float_semantics
+
+# nvptx_goldens_use_rn_and_no_neg: no golden may carry a float op without a
+# rounding modifier (the driver may contract those into an FMA) or a `neg`
+# (the host negates as 0.0 - x, which differs on +0.0). The file count is
+# EXACT, so deleting a golden -- the cheapest way to make a grep pass -- is red,
+# and each task that adds goldens bumps the number in the same commit.
+TOTAL=$((TOTAL + 1))
+NVRN_WANT=6
+NVRN_N=$(ls "$DIR"/golden/nvptx_*.ptx 2>/dev/null | wc -l)
+NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
+if [ "$NVRN_N" = "$NVRN_WANT" ] && [ -z "$NVRN_HITS" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_goldens_use_rn_and_no_neg: PASS ($NVRN_N goldens, no bare float op, no neg)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_goldens_use_rn_and_no_neg (goldens=$NVRN_N want exactly $NVRN_WANT; bare-op/neg lines follow)"
+    printf '%s\n' "$NVRN_HITS" | head -10 | sed 's/^/    /'
+fi
+
+# nvptx_ref_modules_have_no_kernel: a launcher's CPU references live in their
+# own module, never beside the kernel they check (spec mandate 3), so a
+# reference cannot arrive as a copy of the device formula through the same
+# file. Every examples/nvptx_*_ref.mlr must contain no `@kernel` line, and at
+# least the expected modules must exist -- zero files would otherwise pass.
+TOTAL=$((TOTAL + 1))
+NVREF_MIN=1
+NVREF_N=0
+NVREF_BAD=""
+for NVREF_F in "$RR"/examples/nvptx_*_ref.mlr; do
+    [ -f "$NVREF_F" ] || continue
+    NVREF_N=$((NVREF_N + 1))
+    if LC_ALL=C grep -qE '^[[:space:]]*@kernel' "$NVREF_F"; then
+        NVREF_BAD="$NVREF_BAD $(basename "$NVREF_F")"
+    fi
+done
+if [ "$NVREF_N" -ge "$NVREF_MIN" ] && [ -z "$NVREF_BAD" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_ref_modules_have_no_kernel: PASS ($NVREF_N reference module(s), none holds a @kernel)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_ref_modules_have_no_kernel (found $NVREF_N, want >= $NVREF_MIN; holding a @kernel:${NVREF_BAD:- none})"
+fi
 
 # The fused index form must be recognised in all FOUR spellings. Addition and
 # multiplication both commute, so `blk * N + tid`, `tid + blk * N`,
@@ -8974,13 +9019,18 @@ if [ "$RUN_ARCH" = "arm64" ]; then HOST_ELF_MACHINE=183; fi
 # So both are hashed here too, and either one drifting is red until a hardware
 # run re-seeds it.
 #
+# std/io.mlr is the third, and it was missed when the first two were added:
+# both launchers import it, and mlr_map_file -- which reads the sidecar bytes
+# the JIT is handed -- lives there. Mandate 8 of the slice-1 spec is "hash every
+# std module a launcher imports", so it is pinned with the other two.
+#
 # Echoes the empty string when every pinned module matches, or a description of
 # what drifted.
 cuda_support_sources_drift() {
     local MAN="$1"
     local PROB=""
     local PAIR KEY REL WANT GOT
-    for PAIR in "source_std_cuda:std/cuda.mlr" "source_std_exe_path:std/exe_path.mlr"; do
+    for PAIR in "source_std_cuda:std/cuda.mlr" "source_std_exe_path:std/exe_path.mlr" "source_std_io:std/io.mlr"; do
         KEY="${PAIR%%:*}"; REL="${PAIR#*:}"
         WANT=$(LC_ALL=C awk -v k="$KEY" '$1==k{print $2}' "$MAN" 2>/dev/null)
         GOT=$(LC_ALL=C md5sum < "$DIR/../$REL" 2>/dev/null | cut -d' ' -f1)
@@ -9546,7 +9596,7 @@ GEPE_N=0
 GEPE_MISS=""
 GEPE_TXT=/tmp/nvptx_gexec_pe_$$.txt
 tr '\0' '\001' < "$GEPE_BIN" > "$GEPE_TXT" 2>/dev/null
-for GEPE_SYM in int_ops_u64 int_ops_probe f32_ops fill_a fill_b nested_nontail; do
+for GEPE_SYM in int_ops_u64 int_ops_probe f32_ops fill_a fill_b nested_nontail float_semantics; do
     if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$GEPE_SYM")" "$GEPE_TXT" 2>/dev/null; then
         GEPE_N=$((GEPE_N + 1))
     else
@@ -9554,20 +9604,20 @@ for GEPE_SYM in int_ops_u64 int_ops_probe f32_ops fill_a fill_b nested_nontail; 
     fi
 done
 rm -f "$GEPE_TXT"
-if [ $GEPE_RC -eq 0 ] && [ "$GEPE_MZ" = "MZ" ] && [ "$GEPE_N" = "6" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_pe_builds: PASS (6/6 kernel names in the image)"
+if [ $GEPE_RC -eq 0 ] && [ "$GEPE_MZ" = "MZ" ] && [ "$GEPE_N" = "7" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_pe_builds: PASS (7/7 kernel names in the image)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_golden_exec_pe_builds (rc=$GEPE_RC magic='$GEPE_MZ' found=$GEPE_N/6 missing:$GEPE_MISS)"
+    echo "FAIL: nvptx_golden_exec_pe_builds (rc=$GEPE_RC magic='$GEPE_MZ' found=$GEPE_N/7 missing:$GEPE_MISS)"
 fi
 rm -f "$GEPE_BIN"
 
 cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.mlr
 
-# THE SAME EVIDENCE LINK FOR THE OTHER FOUR GOLDENS, plus the two things that
+# THE SAME EVIDENCE LINK FOR THE OTHER FIVE GOLDENS, plus the things that
 # link cannot carry on its own.
 #
-# nvptx_golden_exec.mlr holds seven kernels in one module, so its sidecar cannot
+# nvptx_golden_exec.mlr holds eight kernels in one module, so its sidecar cannot
 # be cmp'd against any single golden. Three checks instead, and all three have
 # to pass:
 #
@@ -9587,7 +9637,9 @@ cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.ml
 #             sidecar. Launching fill_b at 4 x 256 instead of 8 x 128 makes the
 #             %ntid.x claim unobserved, and giving nested_nontail G_N instead of
 #             4 makes the guard claim unobserved -- both with byte-identical
-#             sidecars and a green suite. So the .mlr is hashed as well.
+#             sidecars and a green suite. So the .mlr is hashed as well, and
+#             so is examples/nvptx_golden_ref.mlr, the module holding the
+#             float_semantics references the launcher compares against.
 #
 #   PROBE     int_ops_probe is still int_ops_u64 with only its threshold
 #             changed. That probe is the ONLY thing that observes the uint64
@@ -9612,7 +9664,7 @@ GESC_N=0
 GESC_MISS=""
 GESC_STALE=0
 if [ $GESC_RC -eq 0 ]; then
-    for GESC_F in int_ops_u64 f32_ops multi_kernel nested_nontail; do
+    for GESC_F in int_ops_u64 f32_ops multi_kernel nested_nontail float_semantics; do
         awk '/^\.visible \.entry/{p=1} p' "$DIR/golden/nvptx_$GESC_F.ptx" > /tmp/nvptx_gblk_$$
         GESC_FIRST=$(head -1 /tmp/nvptx_gblk_$$)
         GESC_NL=$(wc -l < /tmp/nvptx_gblk_$$)
@@ -9677,6 +9729,20 @@ else
     GESC_MISS="$GESC_MISS source(md5 $GESC_SGOT != pinned $GESC_SWANT)"
     GESC_STALE=1
 fi
+# The CPU references for float_semantics live in their own module (spec
+# mandate 3), which this launcher imports. It decides what the device output is
+# compared AGAINST and leaves no trace in the sidecar, so it is pinned exactly
+# like the launcher source. An absent manifest key is a failure.
+GESC_RWANT=$(LC_ALL=C awk '$1=="source_nvptx_golden_ref"{print $2}' "$GESC_MAN" 2>/dev/null)
+GESC_RGOT=""
+if [ -f "$DIR/../examples/nvptx_golden_ref.mlr" ]; then
+    GESC_RGOT=$(LC_ALL=C md5sum < "$DIR/../examples/nvptx_golden_ref.mlr" | cut -d' ' -f1)
+fi
+if [ -z "$GESC_RWANT" ] || [ "$GESC_RGOT" != "$GESC_RWANT" ]; then
+    GESC_SRC_OK=0
+    GESC_MISS="$GESC_MISS reference(md5 $GESC_RGOT != pinned ${GESC_RWANT:-<absent>})"
+    GESC_STALE=1
+fi
 # The imported half -- std/cuda.mlr and std/exe_path.mlr -- for the reason
 # cuda_support_sources_drift explains: part of this launcher's HOST half now
 # lives in those two files, and an edit to either changes what runs on the GPU
@@ -9687,11 +9753,11 @@ if [ -n "$GESC_SUP" ]; then
     GESC_MISS="$GESC_MISS imports:$GESC_SUP"
     GESC_STALE=1
 fi
-if [ $GESC_RC -eq 0 ] && [ "$GESC_N" = "5" ] && [ "$GESC_SRC_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_runs_the_goldens: PASS (4 golden blocks + the probe verbatim; blocks, launcher source and imported std modules match the hardware pin)"
+if [ $GESC_RC -eq 0 ] && [ "$GESC_N" = "6" ] && [ "$GESC_SRC_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_runs_the_goldens: PASS (5 golden blocks + the probe verbatim; blocks, launcher source, reference module and imported std modules match the hardware pin)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_golden_exec_runs_the_goldens (rc=$GESC_RC matched=$GESC_N/5 src_ok=$GESC_SRC_OK problems:$GESC_MISS)"
+    echo "FAIL: nvptx_golden_exec_runs_the_goldens (rc=$GESC_RC matched=$GESC_N/6 src_ok=$GESC_SRC_OK problems:$GESC_MISS)"
     if [ "$GESC_STALE" = "1" ]; then
         echo "      what runs on the GPU is no longer what was validated on one."
         echo "      RE-RUN examples/nvptx_golden_exec.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
@@ -9884,6 +9950,203 @@ else
     echo "FAIL: nvptx_clear_requires_provenance (foreign $NVP_BEFORE->$NVP_AFTER, ours->$NVP_OURS, mark='$NVP_MARK')"
 fi
 rm -f "$NVP_OUT" "$NVP_OUT.ptx"
+
+# nvptx_literal_bits_match_host: the bits the PTX emitter gives every float
+# literal must be the bits the HOST computes for it, or a kernel constant and
+# its CPU reference differ by an ulp and the bitwise gate reports the literal
+# conversion instead of the kernel. The host does not constant-fold a float
+# literal (src/ir.mlr FloatLit emits ITOF/FDIV/FADD/FMUL at run time), so the
+# only authority is a host program that actually runs.
+#
+# For every .mlr under examples/ and tests/golden/: extract the float literals
+# from CODE (comments and strings stripped), compile ONE host program that
+# stores each into a variable of the literal's own kind and prints its bits,
+# run it, and compare with `build/mlrc --arch=x86_64 --nvptx-dump-literals` on
+# the same file, as sets keyed by token text. The same build/mlrc builds the
+# host program and prints the dump, so no second compiler is involved. A text
+# in one set and not the other fails, as does any bit mismatch. A file with no
+# literals is skipped and counted; zero files compared fails, and so does not
+# having compared examples/nvptx_golden_exec.mlr, which imports std modules and
+# is what exercises the dump's primary-file filter. No python3 is a FAIL.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (python3 missing -- a missing prerequisite is not a pass)"
+elif [ ! -x "$RR/build/mlrc" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (no compiler at build/mlrc)"
+else
+    LB_PY=$(mktemp --suffix=.py)
+    cat > "$LB_PY" <<'PYEOF'
+import os, subprocess, sys, tempfile, concurrent.futures
+
+root, mlrc = sys.argv[1], sys.argv[2]
+
+def extract(text):
+    # Float literals in CODE: // comments, "strings" and 'chars' stripped;
+    # identifiers consumed whole so a digit inside a name is not a number.
+    # A float is digits.digits, and/or an e/E exponent with at least one digit,
+    # then an optional f -- the lexer's own definition, restated here from
+    # src/lexer.mlr rather than taken from the compiler.
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '/' and i + 1 < n and text[i + 1] == '/':
+            while i < n and text[i] != '\n':
+                i += 1
+            continue
+        if c == '"' or c == "'":
+            q = c
+            i += 1
+            while i < n and text[i] != q:
+                if text[i] == '\\':
+                    i += 1
+                i += 1
+            i += 1
+            continue
+        if c.isalpha() or c == '_':
+            while i < n and (text[i].isalnum() or text[i] == '_'):
+                i += 1
+            continue
+        if c.isdigit():
+            s = i
+            if c == '0' and i + 1 < n and text[i + 1] == 'x':
+                i += 2
+                while i < n and text[i] in '0123456789abcdefABCDEF':
+                    i += 1
+                continue
+            while i < n and text[i].isdigit():
+                i += 1
+            is_float = False
+            if i + 1 < n and text[i] == '.' and text[i + 1].isdigit():
+                i += 1
+                while i < n and text[i].isdigit():
+                    i += 1
+                is_float = True
+            if i < n and text[i] in 'eE':
+                j = i + 1
+                if j < n and text[j] in '+-':
+                    j += 1
+                if j < n and text[j].isdigit():
+                    i = j
+                    while i < n and text[i].isdigit():
+                        i += 1
+                    is_float = True
+            if is_float:
+                if i < n and text[i] == 'f':
+                    i += 1
+                out.append(text[s:i])
+            continue
+        i += 1
+    seen, uniq = set(), []
+    for t in out:
+        if t not in seen:
+            seen.add(t)
+            uniq.append(t)
+    return uniq
+
+def check(path):
+    rel = os.path.relpath(path, root)
+    with open(path, encoding='utf-8', errors='replace') as fh:
+        lits = extract(fh.read())
+    d = subprocess.run([mlrc, '--arch=x86_64', '--nvptx-dump-literals', path],
+                       capture_output=True, text=True)
+    if d.returncode != 0:
+        return (rel, 'fail', 'dump rc=%d: %s' % (d.returncode, d.stderr.strip()[:200]), 0)
+    dump = {}
+    for line in d.stdout.splitlines():
+        f = line.split('\t')
+        if len(f) != 3:
+            return (rel, 'fail', 'malformed dump line %r' % line, 0)
+        dump[f[0]] = (f[1], int(f[2], 16))
+    if not lits:
+        if dump:
+            return (rel, 'fail', 'dump has literals the extractor does not: %s' % sorted(dump)[:5], 0)
+        return (rel, 'skip', '', 0)
+    if set(lits) != set(dump):
+        return (rel, 'fail', 'literal sets differ: extractor-only %s, dump-only %s'
+                % (sorted(set(lits) - set(dump))[:5], sorted(set(dump) - set(lits))[:5]), 0)
+    with tempfile.TemporaryDirectory() as td:
+        prog = os.path.join(td, 'lits.mlr')
+        # Imports resolve relative to the importing file, so name std/fmt.mlr
+        # relative to the temporary directory.
+        fmt_rel = os.path.relpath(os.path.join(root, 'std', 'fmt.mlr'), td)
+        # Chunks of 16 literals per function: one function holding a few
+        # hundred locals trips the compiler's per-function local limit
+        # ("use of undeclared identifier 'w255'").
+        body = ['import "%s"' % fmt_rel]
+        nchunk = (len(lits) + 15) // 16
+        for ci in range(nchunk):
+            body += ['fn lits_%d() {' % ci, '    uint64 slot = alloc(8)']
+            for k, t in list(enumerate(lits))[ci * 16:(ci + 1) * 16]:
+                if 'f' in t:
+                    body += ['    f32 v%d = %s' % (k, t),
+                             '    uint64 z%d = 0' % k,
+                             '    unsafe { *(slot as uint64) = z%d }' % k,
+                             '    unsafe { *(slot as f32) = v%d }' % k,
+                             '    uint32 b%d = 0' % k,
+                             '    unsafe { *(slot as uint32) -> b%d }' % k,
+                             '    uint64 w%d = b%d' % (k, k)]
+                else:
+                    body += ['    f64 v%d = %s' % (k, t),
+                             '    unsafe { *(slot as f64) = v%d }' % k,
+                             '    uint64 w%d = 0' % k,
+                             '    unsafe { *(slot as uint64) -> w%d }' % k]
+                body += ['    print_str(fmt_hex(w%d))' % k, '    print_str("\\n")']
+            body += ['}']
+        body += ['fn main() {'] + ['    lits_%d()' % ci for ci in range(nchunk)] + ['    exit(0)', '}']
+        with open(prog, 'w') as fh:
+            fh.write('\n'.join(body) + '\n')
+        exe = os.path.join(td, 'lits')
+        c = subprocess.run([mlrc, '--arch=x86_64', prog, '-o', exe], capture_output=True, text=True)
+        if c.returncode != 0:
+            return (rel, 'fail', 'host program did not compile: %s' % c.stderr.strip()[-300:], 0)
+        r = subprocess.run([exe], capture_output=True, text=True)
+        if r.returncode != 0:
+            return (rel, 'fail', 'host program rc=%d' % r.returncode, 0)
+        got = r.stdout.split()
+        if len(got) != len(lits):
+            return (rel, 'fail', 'host program printed %d values for %d literals' % (len(got), len(lits)), 0)
+    bad = []
+    for t, hv in zip(lits, got):
+        want_kind = 'f32' if 'f' in t else 'f64'
+        hb = int(hv, 16)
+        dk, db = dump[t]
+        if dk != want_kind or db != hb:
+            bad.append('%s host=%s/%x dump=%s/%x' % (t, want_kind, hb, dk, db))
+    if bad:
+        return (rel, 'fail', '%d literal(s) differ: %s' % (len(bad), '; '.join(bad[:5])), len(lits))
+    return (rel, 'ok', '', len(lits))
+
+files = []
+for top in ('examples', os.path.join('tests', 'golden')):
+    for dp, dn, fn in os.walk(os.path.join(root, top)):
+        dn.sort()
+        for f in sorted(fn):
+            if f.endswith('.mlr'):
+                files.append(os.path.join(dp, f))
+with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, (os.cpu_count() or 2))) as ex:
+    res = list(ex.map(check, files))
+ok = [r for r in res if r[1] == 'ok']
+sk = [r for r in res if r[1] == 'skip']
+fl = [r for r in res if r[1] == 'fail']
+for r in fl:
+    print('  %s: %s' % (r[0], r[2]))
+imp_ok = [r for r in ok if r[0] == os.path.join('examples', 'nvptx_golden_exec.mlr')]
+print('SUMMARY files=%d compared=%d skipped=%d failed=%d literals=%d importing_file_compared=%d'
+      % (len(res), len(ok), len(sk), len(fl), sum(r[3] for r in ok), len(imp_ok)))
+sys.exit(0 if (not fl and ok and imp_ok) else 1)
+PYEOF
+    LB_OUT=$(cd "$RR" && LC_ALL=C python3 "$LB_PY" "$(pwd)" "$(pwd)/build/mlrc" 2>&1)
+    LB_RC=$?
+    LB_SUM=$(printf '%s\n' "$LB_OUT" | grep '^SUMMARY' | tail -1)
+    if [ $LB_RC -eq 0 ] && [ -n "$LB_SUM" ]; then
+        PASS=$((PASS + 1)); echo "  nvptx_literal_bits_match_host: PASS (${LB_SUM#SUMMARY })"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (rc=$LB_RC ${LB_SUM:-no summary})"
+        printf '%s\n' "$LB_OUT" | grep -v '^SUMMARY' | head -20 | cut -c1-400 | sed 's/^/    /'
+    fi
+    rm -f "$LB_PY"
+fi
 
 # nvptx_coverage_matches_pin: every @kernel's NVPTX status, from the REAL emitter
 # (one compile per kernel via --nvptx-kernel), must equal the pinned table. It
