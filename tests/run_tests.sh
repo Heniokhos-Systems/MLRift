@@ -9806,6 +9806,41 @@ else
     rm -f "$COV_TMP" "$COV_TMP.diff"
 fi
 
+# nvptx_kernel_filter_refusals: --nvptx-kernel=NAME is what the coverage tool
+# relies on, so its two refusals are pinned here. (1) A name that matches no
+# @kernel must exit 1 with the named message AND truncate a sidecar left by an
+# earlier good build -- the check sits before the rc==3 header-only path, and
+# without the truncation a stale module would survive the failure. Sequence
+# matters: good build first, then the misspelled one at the SAME -o. (2) The
+# flag without --target=nvptx must exit 1 rather than be silently ignored. A
+# missing source or a first build that leaves no non-empty .ptx is a FAIL.
+TOTAL=$((TOTAL + 1))
+NVK_OUT=/tmp/nvptx_kfilter_$$
+NVK_SRC=tests/golden/nvptx_add_f32.mlr
+rm -f "$NVK_OUT" "$NVK_OUT.ptx"
+NVK_FIRST=missing
+if [ -f "$RR/$NVK_SRC" ]; then
+    (cd "$RR" && $MLRC --emit=pe --target=nvptx "$NVK_SRC" -o "$NVK_OUT" >/dev/null 2>&1)
+    NVK_FIRST=$(wc -c < "$NVK_OUT.ptx" 2>/dev/null || echo missing)
+fi
+NVK_ERR=$( (cd "$RR" && $MLRC --emit=pe --target=nvptx --nvptx-kernel=no_such_kernel "$NVK_SRC" -o "$NVK_OUT" 2>&1 >/dev/null) )
+NVK_RC=$?
+NVK_AFTER=$(wc -c < "$NVK_OUT.ptx" 2>/dev/null || echo missing)
+rm -f "$NVK_OUT" "$NVK_OUT.ptx"
+NVK_ERR2=$( (cd "$RR" && $MLRC --emit=pe --nvptx-kernel=add_f32 "$NVK_SRC" -o "$NVK_OUT" 2>&1 >/dev/null) )
+NVK_RC2=$?
+if [ "$NVK_FIRST" != "missing" ] && [ "$NVK_FIRST" -gt 0 ] \
+   && [ $NVK_RC -eq 1 ] && [ "$NVK_AFTER" = "0" ] \
+   && printf '%s' "$NVK_ERR" | grep -qF "error: --nvptx-kernel=no_such_kernel: no @kernel with that name in this file" \
+   && [ $NVK_RC2 -eq 1 ] \
+   && printf '%s' "$NVK_ERR2" | grep -qF "error: --nvptx-kernel requires --target=nvptx"; then
+    PASS=$((PASS + 1)); echo "  nvptx_kernel_filter_refusals: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_kernel_filter_refusals (want first=>0 bytes, rc=1 + message + 0-byte sidecar, then rc=1 without --target=nvptx; got first=$NVK_FIRST rc=$NVK_RC after=$NVK_AFTER err='$NVK_ERR' rc2=$NVK_RC2 err2='$NVK_ERR2')"
+fi
+rm -f "$NVK_OUT" "$NVK_OUT.ptx"
+
 # --targets= with amdgpu-native emitted a fat binary and NO .co, at rc 0.
 TOTAL=$((TOTAL + 1))
 ANF_OUT=/tmp/amdfat_$$
