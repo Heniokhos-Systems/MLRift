@@ -8444,7 +8444,7 @@ nvptx_refuse_row nvptx_refuses_nonhost_arch "requires --arch=x86_64 or --arch=ar
 # definition fails the host compile before the emitter runs. Each fixture is the
 # smallest kernel whose FIRST refusal is the construct under test. They reuse
 # $NVR_SRC, so it is put back to its one-line `main` after the last one: the
-# fat-path and long-output rows below compile it and expect a kernel-free file.
+# long-output row below compiles it (the fat-path row above already ran).
 printf '%s\n' \
   'fn block_idx_x() -> uint64 { return 0 }' \
   'fn tid_local_x() -> uint64 { return 0 }' \
@@ -8523,6 +8523,18 @@ printf '%s\n' \
   '}' \
   'fn main() { exit(0) }' > "$NVR_SRC"
 nvptx_refuse_row nvptx_refusal_names_ptrloadexpr "(AST kind 56: pointer load in expression position)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A for-range desugars to { VarDecl i = START; while ... }, and that VarDecl is
+# the only one the parser builds without a type token (data1 = 0). Quoting
+# token 0 used to name the refusal "local of type `fn`"; it is refused as the
+# loop it is. Treating 0 as uint64 instead would misname it as the while.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    for _i in 0..p { }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_for_range "for-range loop (desugared \`for i in a..b\`; loops are not lowered in slice 1)" --arch=x86_64 --emit=pe --target=nvptx
 printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 
 # MINOR 3: ptx_path_buf is 1024 bytes. A >1019-char -o overflowed the stack
