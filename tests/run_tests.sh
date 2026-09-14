@@ -8435,6 +8435,96 @@ nvptx_refuse_row nvptx_refuses_emit_obj "needs a runnable host binary" --arch=x8
 # returns, which would silently skip the sidecar.
 nvptx_refuse_row nvptx_refuses_nonhost_arch "requires --arch=x86_64 or --arch=arm64" --arch=riscv32 --target=nvptx
 
+# Slice 1 non-goals are refused BY NAME. Before these rows, a megakernel's
+# `mega_barrier()` or phase marker, an f64 atomic, a signed local and an f16
+# pointer access each surfaced as a generic or slice-0-worded reason, which
+# says nothing about WHY the construct is out of scope. `mega_barrier` is a
+# 3-argument host builtin (analysis.mlr builtin_arg_count), so its fixture
+# calls it the way the megakernels do and does not define it -- a nullary
+# definition fails the host compile before the emitter runs. Each fixture is the
+# smallest kernel whose FIRST refusal is the construct under test. They reuse
+# $NVR_SRC, so it is put back to its one-line `main` after the last one: the
+# fat-path and long-output rows below compile it and expect a kernel-free file.
+printf '%s\n' \
+  'fn block_idx_x() -> uint64 { return 0 }' \
+  'fn tid_local_x() -> uint64 { return 0 }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    mega_barrier(p, 0, 512)' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_mega_barrier "mega_barrier (a grid barrier" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  'fn atomic_add_f64(uint64 ptr, f64 val) -> f64 { return val }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    atomic_add_f64(p, 1.0)' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_atomic_add_f64 "f64 atomic" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  'fn foo_marker() { }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    foo_marker()' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_marker_stmt "void marker statement (megakernel marker)" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    int32 _x = 0' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_signed_local "signed integer local or parameter" --arch=x86_64 --emit=pe --target=nvptx
+
+# The parameter half of the same refusal is a separate check in the emitter
+# (the parameter loop, not VarDecl), so it gets its own row.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(int64 p) {' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_signed_param "signed integer local or parameter" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    f32 _v = 0.0' \
+  '    unsafe { *(p as f16) -> _v }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_f16_pointer "f16 pointer type (out of scope in slice 1)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A store is a different AST node (kind 42) from a load (kind 41) with its
+# own type check, so the f16 store is pinned separately.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    f32 v = 0.0' \
+  '    unsafe { *(p as f16) = v }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_f16_pointer_store "f16 pointer type (out of scope in slice 1)" --arch=x86_64 --emit=pe --target=nvptx
+
+# AST kinds 55/56/57 (CompoundTemp, PtrLoadExpr, ForEndHoist) are named in
+# ptx_kind_name. Only 56 is reachable as a FIRST refusal today: an f32
+# compound store desugars to a store whose value reads the old f32 back
+# through a PtrLoadExpr. (55 is that PtrLoadExpr's own child, so 56 is refused
+# before it; 57 lives inside a for-range, whose desugared induction-variable
+# declaration is refused first.) The row pins the name, not just the number.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    unsafe { *(p as f32) += 1.0 }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refusal_names_ptrloadexpr "(AST kind 56: pointer load in expression position)" --arch=x86_64 --emit=pe --target=nvptx
+printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
+
 # MINOR 3: ptx_path_buf is 1024 bytes. A >1019-char -o overflowed the stack
 # buffer and mlrc still returned 0. Own row: the -o path is the thing under
 # test, so it cannot go through nvptx_refuse_row's fixed output path.
@@ -8638,7 +8728,7 @@ NVUERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVU" -
 NVURC=$?
 if [ $NVURC -ne 0 ] && [ ! -e /tmp/nvptx_uns_$$.ptx ] \
    && printf '%s' "$NVUERR" | grep -qF "unsupported construct in @kernel 'loopy': while loop (AST kind 14)" \
-   && printf '%s' "$NVUERR" | grep -qF "slice 0 emits uint64/f32 locals"; then
+   && printf '%s' "$NVUERR" | grep -qF "slice 1 emits uint64/f32 locals"; then
     PASS=$((PASS + 1)); echo "  nvptx_refuses_unsupported: PASS"
 else
     FAIL=$((FAIL + 1))

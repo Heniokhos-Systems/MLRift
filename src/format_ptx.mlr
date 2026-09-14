@@ -235,7 +235,7 @@ fn ptx_refuse_begin(uint64 what) {
 }
 
 fn ptx_refuse_end() {
-    uint64 m3 = "\nerror: --target=nvptx: slice 0 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), and the block_idx_x() * N + tid_local_x() index form\n"
+    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), and the block_idx_x() * N + tid_local_x() index form\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
@@ -286,6 +286,9 @@ fn ptx_kind_name(uint64 k) -> uint64 {
     if k == 49 { return "sizeof" }
     if k == 50 { return "f-string" }
     if k == 51 { return "defer" }
+    if k == 55 { return "compound-assignment temporary" }
+    if k == 56 { return "pointer load in expression position" }
+    if k == 57 { return "for-range end bound" }
     return 0
 }
 
@@ -1073,6 +1076,19 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
 // Statement lowering
 // ─────────────────────────────────────────────────────────────────────
 
+// Signed integer types -- int8/int16/int32/int64 and their i8..i64
+// spellings, token kinds 84..87 -- are a slice-1 non-goal, refused by that
+// name rather than by the generic "type other than" wording. Only VarDecl
+// and parameters carry a type TOKEN; pointer load/store nodes carry a size
+// and float kind instead, so a signed pointer access stays under the
+// "type other than f32" refusal.
+fn ptx_refuse_if_signed_type_tok(uint64 type_tok) {
+    uint64 tk = ptx_tok_kind(type_tok)
+    if tk >= 84 && tk <= 87 {
+        ptx_refuse("signed integer local or parameter")
+    }
+}
+
 // Type token kind -> register class, refusing every type slice 0 does not
 // model. uint64/u64 = 83, f32 = 95.
 fn ptx_class_of_type_tok(uint64 type_tok) -> uint64 {
@@ -1093,6 +1109,51 @@ fn ptx_inverted_setp(uint64 op_kind) -> uint64 {
     if op_kind == 35 { return "setp.ne.u64" }      // ==  -> !=
     if op_kind == 36 { return "setp.eq.u64" }      // !=  -> ==
     return 0
+}
+
+// Does this token's spelling end in `_marker`?
+fn ptx_tok_ends_marker(uint64 tok) -> uint64 {
+    uint64 suf = "_marker"
+    uint64 n = 7
+    uint64 tl = ptx_tok_len(tok)
+    if tl < n { return 0 }
+    uint64 i = 0
+    while i < n {
+        uint64 p = suf + i
+        uint64 c = 0
+        unsafe { *(p as uint8) -> c }
+        if ptx_tok_byte(tok, tl - n + i) != c { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// Expression statement (kind 16). Nothing is lowered here yet; a bare call
+// statement is refused naming the callee when it is one of slice 1's known
+// non-goals, so the megakernels and the f64 atomic kernels report WHY they
+// are out of scope instead of the generic "expression statement". Never
+// returns.
+fn ptx_refuse_expr_stmt(uint64 node) {
+    uint32 e = ast_child(node)
+    uint64 we = e
+    if we != 0 {
+        uint32 ek = ast_kind(we)
+        uint64 wek = ek
+        if wek == 35 {
+            uint32 ct = ast_data1(we)
+            uint64 wct = ct
+            if ptx_tok_is(wct, "mega_barrier", 12) != 0 {
+                ptx_refuse("mega_barrier (a grid barrier; needs cooperative launch)")
+            }
+            if ptx_tok_is(wct, "atomic_add_f64", 14) != 0 {
+                ptx_refuse("f64 atomic")
+            }
+            if ptx_call_is_nullary(we) != 0 && ptx_tok_ends_marker(wct) != 0 {
+                ptx_refuse("void marker statement (megakernel marker)")
+            }
+        }
+    }
+    ptx_refuse_kind("expression statement", 16)
 }
 
 // `tail_join` is the label number that will be placed IMMEDIATELY after this
@@ -1133,6 +1194,7 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         }
         uint32 tt = ast_data1(node)
         uint64 wtt = tt
+        ptx_refuse_if_signed_type_tok(wtt)
         uint64 cls = ptx_class_of_type_tok(wtt)
         uint32 nt = ast_data2(node)
         uint64 wnt = nt
@@ -1214,6 +1276,7 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 wts = ts
         uint32 fk = ast_data3(node)
         uint64 wfk = fk & 15
+        if wfk == 3 { ptx_refuse("f16 pointer type (out of scope in slice 1)") }
         if wts != 4 || wfk != 2 {
             ptx_refuse("unsafe pointer load of a type other than f32 (slice 0 lowers f32 global loads only)")
         }
@@ -1247,6 +1310,7 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 wts2 = ts2
         uint32 fk2 = ast_data3(node)
         uint64 wfk2 = fk2 & 15
+        if wfk2 == 3 { ptx_refuse("f16 pointer type (out of scope in slice 1)") }
         if wts2 != 4 || wfk2 != 2 {
             ptx_refuse("unsafe pointer store of a type other than f32 (slice 0 lowers f32 global stores only)")
         }
@@ -1339,7 +1403,7 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
     if wk == 36 { ptx_refuse_kind("struct field assignment", wk) }
     if wk == 14 { ptx_refuse_kind("while loop", wk) }
     if wk == 12 { ptx_refuse_kind("return statement", wk) }
-    if wk == 16 { ptx_refuse_kind("expression statement", wk) }
+    if wk == 16 { ptx_refuse_expr_stmt(node) }
     if wk == 19 { ptx_refuse_kind("match statement", wk) }
     if wk == 43 { ptx_refuse_kind("inline asm block", wk) }
     ptx_refuse_kind_named("statement", wk)
@@ -1398,6 +1462,7 @@ fn ptx_emit_kernel(uint64 fn_node) {
         }
         uint32 ptt = ast_data1(wp)
         uint64 wptt = ptt
+        ptx_refuse_if_signed_type_tok(wptt)
         if ptx_tok_kind(wptt) != 83 {
             ptx_refuse_tok("parameter of type ", wptt, " (slice 0 takes uint64 parameters only)")
         }
