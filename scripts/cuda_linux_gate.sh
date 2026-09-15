@@ -1,5 +1,6 @@
 #!/bin/sh
-# scripts/cuda_linux_gate.sh — the NVIDIA slice-0 gate, on native Linux.
+# scripts/cuda_linux_gate.sh — the NVIDIA Tier-3 gate (the two slice-0 launchers
+# and the stage-1 launcher), on native Linux.
 #
 # Builds the compiler and the three Tier-3 launchers, checks the smoke
 # launcher's emitted PTX against the checked-in golden, and runs all three on

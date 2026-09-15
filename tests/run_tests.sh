@@ -10012,7 +10012,8 @@ NVS1_KERNELS="extract_k_qwen3_f32:extract_k_qwen3_f32 extract_k_qwen3_f32_speck4
 # lookup, because this launcher also prints each kernel's name and that string
 # satisfies it -- demonstrated: `cuda_get_function(mod, "relx")` left the image
 # test green. So the source must also look each name up exactly once, in a
-# line `cuda_get_function(mod, "NAME")`, with no other cuda_get_function call.
+# line `cuda_get_function(mod, "NAME")`, with no other cuda_get_function call
+# (comments excluded).
 TOTAL=$((TOTAL + 1))
 S1PE_BIN=/tmp/nvptx_s1exec_pe_$$.exe
 rm -f "$S1PE_BIN" "$S1PE_BIN.ptx"
@@ -10024,6 +10025,10 @@ S1PE_E=0
 S1PE_MISS=""
 S1PE_TXT=/tmp/nvptx_s1exec_pe_$$.txt
 tr '\0' '\001' < "$S1PE_BIN" > "$S1PE_TXT" 2>/dev/null
+# The lookup checks read the source with `//` comments stripped, so a comment
+# that mentions a lookup cannot stand in for the call itself.
+S1PE_SRC=/tmp/nvptx_s1exec_src_$$.mlr
+LC_ALL=C sed 's#//.*##' "$DIR/../examples/nvptx_stage1_exec.mlr" > "$S1PE_SRC" 2>/dev/null
 for S1PE_PAIR in $NVS1_KERNELS; do
     S1PE_SYM=${S1PE_PAIR%%:*}
     if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$S1PE_SYM")" "$S1PE_TXT" 2>/dev/null; then
@@ -10031,7 +10036,7 @@ for S1PE_PAIR in $NVS1_KERNELS; do
     else
         S1PE_MISS="$S1PE_MISS $S1PE_SYM(image)"
     fi
-    if [ "$(LC_ALL=C grep -c -F "cuda_get_function(mod, \"$S1PE_SYM\")" "$DIR/../examples/nvptx_stage1_exec.mlr" 2>/dev/null)" != "1" ]; then
+    if [ "$(LC_ALL=C grep -c -F "cuda_get_function(mod, \"$S1PE_SYM\")" "$S1PE_SRC" 2>/dev/null)" != "1" ]; then
         S1PE_MISS="$S1PE_MISS $S1PE_SYM(lookup)"
     fi
     if [ "$(LC_ALL=C grep -c -F -x ".visible .entry $S1PE_SYM(" "$S1PE_BIN.ptx" 2>/dev/null)" = "1" ]; then
@@ -10041,8 +10046,8 @@ for S1PE_PAIR in $NVS1_KERNELS; do
     fi
 done
 S1PE_ALL=$(LC_ALL=C grep -c '^\.visible \.entry ' "$S1PE_BIN.ptx" 2>/dev/null)
-S1PE_LOOK=$(LC_ALL=C grep -c 'cuda_get_function(' "$DIR/../examples/nvptx_stage1_exec.mlr" 2>/dev/null)
-rm -f "$S1PE_TXT"
+S1PE_LOOK=$(LC_ALL=C grep -c 'cuda_get_function(' "$S1PE_SRC" 2>/dev/null)
+rm -f "$S1PE_TXT" "$S1PE_SRC"
 if [ $S1PE_RC -eq 0 ] && [ "$S1PE_MZ" = "MZ" ] && [ "$S1PE_N" = "8" ] && [ "$S1PE_E" = "8" ] && [ "$S1PE_ALL" = "8" ] \
    && [ "$S1PE_LOOK" = "8" ] && [ -z "$S1PE_MISS" ]; then
     PASS=$((PASS + 1)); echo "  nvptx_stage1_exec_pe_builds: PASS (8/8 kernel names in the image, 8/8 entries in the sidecar, 8/8 looked up by name)"
@@ -10585,7 +10590,11 @@ else
        && LC_ALL=C diff -u "$RR/tests/nvptx/coverage.tsv" "$COV_TMP" > "$COV_TMP.diff"; then
         NCOMP=$(LC_ALL=C awk -F'\t' '$3=="compiles"' "$COV_TMP" | wc -l)
         NALL=$(LC_ALL=C awk -F'\t' 'NR>1' "$COV_TMP" | wc -l)
-        PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile)"
+        # Launchers (examples/nvptx_*) hold verbatim copies of kernels counted
+        # elsewhere, so the count without them is printed as well.
+        NCOMP_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/ && $3=="compiles"' "$COV_TMP" | wc -l)
+        NALL_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/' "$COV_TMP" | wc -l)
+        PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile incl. launcher copies; $NCOMP_NL of $NALL_NL excluding examples/nvptx_*)"
     else
         FAIL=$((FAIL + 1)); echo "FAIL: nvptx_coverage_matches_pin (coverage changed or pin missing; update tests/nvptx/coverage.tsv deliberately)"
         head -40 "$COV_TMP.diff" 2>/dev/null
