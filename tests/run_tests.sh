@@ -10590,11 +10590,15 @@ else
        && LC_ALL=C diff -u "$RR/tests/nvptx/coverage.tsv" "$COV_TMP" > "$COV_TMP.diff"; then
         NCOMP=$(LC_ALL=C awk -F'\t' '$3=="compiles"' "$COV_TMP" | wc -l)
         NALL=$(LC_ALL=C awk -F'\t' 'NR>1' "$COV_TMP" | wc -l)
-        # Launchers (examples/nvptx_*) hold verbatim copies of kernels counted
-        # elsewhere, so the count without them is printed as well.
+        # The second count drops every row whose file is examples/nvptx_*. The
+        # only such files holding a @kernel are the Tier-3 launchers
+        # nvptx_add_smoke, nvptx_golden_exec and nvptx_stage1_exec (16 rows).
+        # Only nvptx_stage1_exec's eight kernels are copies, of examples/llm
+        # kernels that both figures also count, so the first figure counts
+        # those eight twice; the other two launchers hold kernels of their own.
         NCOMP_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/ && $3=="compiles"' "$COV_TMP" | wc -l)
         NALL_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/' "$COV_TMP" | wc -l)
-        PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile incl. launcher copies; $NCOMP_NL of $NALL_NL excluding examples/nvptx_*)"
+        PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile incl. the examples/nvptx_* launchers; $NCOMP_NL of $NALL_NL excluding them)"
     else
         FAIL=$((FAIL + 1)); echo "FAIL: nvptx_coverage_matches_pin (coverage changed or pin missing; update tests/nvptx/coverage.tsv deliberately)"
         head -40 "$COV_TMP.diff" 2>/dev/null
