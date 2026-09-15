@@ -8473,6 +8473,18 @@ printf '%s\n' \
   'fn main() { exit(0) }' > "$NVR_SRC"
 nvptx_refuse_row nvptx_refuses_marker_stmt "void marker statement (megakernel marker)" --arch=x86_64 --emit=pe --target=nvptx
 
+# A marker is lowered ONLY as the whole initializer of a uint64 local, where it
+# becomes the constant 0. Anywhere else -- here, an operand of `+` -- it is
+# refused by name rather than folded to 0.
+printf '%s\n' \
+  'fn foo_marker() -> uint64 { return 0 }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    uint64 _x = foo_marker() + 1' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_marker_in_expr "marker call outside a uint64 local initializer" --arch=x86_64 --emit=pe --target=nvptx
+
 printf '%s\n' \
   '@kernel' \
   'fn k(uint64 p) {' \
@@ -8705,6 +8717,15 @@ nvptx_golden_row nested_nontail
 # subtraction from zero, a bare literal widening its f32 operand to f64 and
 # narrowing at the declaration, and an f-suffixed literal staying f32.
 nvptx_golden_row float_semantics
+# The next two fixtures are NOT executed on hardware; unlike the rows above,
+# they pin emitter output only.
+# block_idx_y pins `block_idx_y()` as a %ctaid.y read widened by cvt.u64.u32,
+# and that a y-row stride goes through the generic u64 path (only
+# block_idx_x() fuses into mad.lo.u32).
+nvptx_golden_row block_idx_y
+# marker pins a megakernel marker as a uint64 local's initializer: the local
+# is the constant 0 (`mov.u64 %rd<n>, 0;`) and no call is emitted.
+nvptx_golden_row marker
 
 # nvptx_goldens_use_rn_and_no_neg: no golden may carry a float op without a
 # rounding modifier (the driver may contract those into an FMA) or a `neg`
@@ -8712,7 +8733,7 @@ nvptx_golden_row float_semantics
 # EXACT, so deleting a golden -- the cheapest way to make a grep pass -- is red,
 # and each task that adds goldens bumps the number in the same commit.
 TOTAL=$((TOTAL + 1))
-NVRN_WANT=6
+NVRN_WANT=8
 NVRN_N=$(ls "$DIR"/golden/nvptx_*.ptx 2>/dev/null | wc -l)
 NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
 if [ "$NVRN_N" = "$NVRN_WANT" ] && [ -z "$NVRN_HITS" ]; then

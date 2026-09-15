@@ -258,7 +258,7 @@ fn ptx_refuse_begin(uint64 what) {
 }
 
 fn ptx_refuse_end() {
-    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), and the block_idx_x() * N + tid_local_x() index form\n"
+    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), and uint64 marker locals\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
@@ -717,7 +717,11 @@ fn ptx_narrow_f64_bits(uint64 bits64) -> uint64 {
 //   1 = block_idx_x  (%ctaid.x)
 //   2 = tid_local_x  (%tid.x)
 //   3 = block_dim_x  (%ntid.x)
+//   4 = block_idx_y  (%ctaid.y)
 //   0 = something else
+//
+// ptx_index_mul_lit matches only 1, so block_idx_y() is never fused into the
+// mad.lo.u32 index form; `block_idx_y() * N` takes the generic u64 path.
 fn ptx_call_special(uint64 node) -> uint64 {
     uint32 k = ast_kind(node)
     uint64 wk = k
@@ -727,6 +731,7 @@ fn ptx_call_special(uint64 node) -> uint64 {
     if ptx_tok_is(tok, "block_idx_x", 11) != 0 { return 1 }
     if ptx_tok_is(tok, "tid_local_x", 11) != 0 { return 2 }
     if ptx_tok_is(tok, "block_dim_x", 11) != 0 { return 3 }
+    if ptx_tok_is(tok, "block_idx_y", 11) != 0 { return 4 }
     return 0
 }
 
@@ -734,6 +739,20 @@ fn ptx_call_is_nullary(uint64 node) -> uint64 {
     uint32 a = ast_child(node)
     if a != 0 { return 0 }
     return 1
+}
+
+// Is this node a megakernel marker: a nullary Call whose callee's spelling
+// ends in `_marker`? A marker is a discriminator for a name-based recognizer
+// and has no device-side meaning, so the only place it is lowered is the
+// whole initializer of a uint64 local (ptx_stmt, VarDecl), as the constant 0.
+fn ptx_call_is_marker(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk != 35 { return 0 }
+    if ptx_call_is_nullary(node) == 0 { return 0 }
+    uint32 ct = ast_data1(node)
+    uint64 tok = ct
+    return ptx_tok_ends_marker(tok)
 }
 
 // Read one 32-bit special register into a fresh %r and return its number.
@@ -744,6 +763,7 @@ fn ptx_read_special(uint64 which) -> uint64 {
     ptx_s(", ")
     if which == 1 { ptx_s("%ctaid.x") }
     else if which == 2 { ptx_s("%tid.x") }
+    else if which == 4 { ptx_s("%ctaid.y") }
     else { ptx_s("%ntid.x") }
     ptx_s(";\n")
     return r
@@ -798,7 +818,10 @@ fn ptx_class_of(uint64 node) -> uint64 {
     }
     if wk == 35 {
         if ptx_call_special(node) != 0 { return 0 }
-        ptx_refuse("call to a function other than block_idx_x/tid_local_x/block_dim_x (device-side calls are not lowered in slice 0)")
+        if ptx_call_is_marker(node) != 0 {
+            ptx_refuse("marker call outside a uint64 local initializer")
+        }
+        ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x (device-side calls are not lowered in slice 0)")
     }
     ptx_refuse_kind_named("expression", wk)
     return 0
@@ -976,11 +999,14 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
 
     if wk == 35 {
         uint64 sp = ptx_call_special(node)
+        if sp == 0 && ptx_call_is_marker(node) != 0 {
+            ptx_refuse("marker call outside a uint64 local initializer")
+        }
         if sp == 0 {
-            ptx_refuse("call to a function other than block_idx_x/tid_local_x/block_dim_x (device-side calls are not lowered in slice 0)")
+            ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x (device-side calls are not lowered in slice 0)")
         }
         if ptx_call_is_nullary(node) == 0 {
-            ptx_refuse("block_idx_x/tid_local_x/block_dim_x called with arguments")
+            ptx_refuse("block_idx_x/block_idx_y/tid_local_x/block_dim_x called with arguments")
         }
         uint64 r = ptx_read_special(sp)
         uint64 d2 = ptx_new_r64()
@@ -1440,7 +1466,7 @@ fn ptx_refuse_expr_stmt(uint64 node) {
             if ptx_tok_is(wct, "atomic_add_f64", 14) != 0 {
                 ptx_refuse("f64 atomic")
             }
-            if ptx_call_is_nullary(we) != 0 && ptx_tok_ends_marker(wct) != 0 {
+            if ptx_call_is_marker(we) != 0 {
                 ptx_refuse("void marker statement (megakernel marker)")
             }
         }
@@ -1513,6 +1539,18 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
                 ptx_s(", 0f00000000;\n")
             }
             ptx_var_add(wnt, cls, z)
+            return
+        }
+        // A megakernel marker as the whole initializer of a uint64 local is
+        // the constant 0 and emits no call. This runs before ptx_class_of,
+        // which (like ptx_eval_u64) refuses a marker inside any expression,
+        // and never calls ptx_eval, so ptx_last_fresh plays no part.
+        if cls == 0 && ptx_call_is_marker(wi) != 0 {
+            uint64 mz = ptx_new_r64()
+            ptx_s("    mov.u64 %rd")
+            ptx_dec(mz)
+            ptx_s(", 0;\n")
+            ptx_var_add(wnt, 0, mz)
             return
         }
         uint64 icls = ptx_class_of(wi)
