@@ -467,8 +467,9 @@ compares them **bit-identically** against a CPU reference with a sentinel
 canary proving the `gid < n` guard is present, and
 `examples/nvptx_golden_exec.mlr`, which executes six kernels covering uint64
 arithmetic, f32 arithmetic, multi-entry modules and nested control flow, and
-`examples/nvptx_stage1_exec.mlr`, which executes eight LLM kernels copied
-verbatim from `examples/llm` with whole-buffer comparison —
+`examples/nvptx_stage1_exec.mlr` and `examples/nvptx_stage1_silu_mul_exec.mlr`,
+which between them execute all eleven faithful stage-1 LLM kernels (ten and
+one) copied verbatim from `examples/llm` with whole-buffer comparison —
 print GREEN and exit 0 on:
 
 | | GPU / driver | library | status |

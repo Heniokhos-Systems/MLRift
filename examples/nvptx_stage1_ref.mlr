@@ -24,6 +24,18 @@
 // src/ir.mlr lowers an f32 op to one mulss/subss/addss (its FFMA peephole is
 // gated to f64).
 //
+// THE THREE silu REFERENCES are silu(x) = x / (1.0f + exp_f32_fast(0.0f - x)),
+// one host operation per statement, over a VERBATIM COPY of std/qwen3.mlr's
+// exp_f32_fast (from its `static u64 exp_f32_fast_bitbuf = 0` line through the
+// function's closing `}`). The copy, not an import: std/qwen3.mlr imports the
+// inference stack (inference.mlr, inference_gpu.mlr, safetensors.mlr,
+// thread.mlr, ...), none of which the launchers need or pin. The suite row
+// nvptx_stage1_ref_exp_copy_verbatim cmp's the copy against that range of
+// std/qwen3.mlr. This module is imported by BOTH stage-1 launchers
+// (nvptx_stage1_exec.mlr and nvptx_stage1_silu_mul_exec.mlr), so it defines no
+// function named like a kernel or an intrinsic stub of either (no silu,
+// silu_f32, exp_f32 or relu_f32).
+//
 // Every function writes ONLY the elements its kernel should write. The
 // launcher hands each one an output buffer already holding the same prefill
 // the device buffer was given, so everything else must come back unchanged.
@@ -194,5 +206,135 @@ fn sref_relu(u64 buf, u64 n) {
         }
         unsafe { *(p as f32) = r }
         i = i + 1
+    }
+}
+
+static u64 exp_f32_fast_bitbuf = 0
+
+fn exp_f32_fast(f32 x) -> f32 {
+    f32 zero_f = 0.0f
+    f32 max_x = 88.0f
+    f32 min_x = 0.0f - 87.0f
+    if x > max_x { x = max_x }
+    if x < min_x { x = min_x }
+
+    // r = x * log2(e) — how many "doublings" relative to 1.
+    f32 log2_e = 1.4426950408889634f
+    f32 r = x * log2_e
+
+    // Round-to-nearest of r, tracking sign separately.
+    f32 half = 0.5f
+    f32 r_abs = r
+    u64 neg = 0
+    if r < zero_f {
+        r_abs = zero_f - r
+        neg = 1
+    }
+    f32 r_rnd = r_abs + half
+    f64 r_rnd_d = f32_to_f64(r_rnd)
+    u64 n_abs = f64_to_int(r_rnd_d)     // |round(r)|
+    f32 n_abs_f = int_to_f32(n_abs)
+    f32 n_f = n_abs_f
+    if neg != 0 { n_f = zero_f - n_f }
+
+    // f = r - n, in [-0.5, 0.5]
+    f32 f = r - n_f
+
+    // 2^f ≈ ((((c5 f + c4) f + c3) f + c2) f + c1) f + 1  (minimax poly)
+    f32 c5 = 0.00133335f
+    f32 c4 = 0.00960802f
+    f32 c3 = 0.05550411f
+    f32 c2 = 0.24022651f
+    f32 c1 = 0.69314718f
+    f32 p = c5 * f + c4
+    p = p * f + c3
+    p = p * f + c2
+    p = p * f + c1
+    p = p * f + 1.0f
+
+    // 2^n via bit-injection into f32 exponent: biased_n = 127 ± |n|.
+    i64 biased = 127
+    if neg == 0 {
+        biased = 127 + n_abs
+    } else {
+        biased = 127 - n_abs
+    }
+    if biased < 0      { biased = 0   }
+    if biased > 254    { biased = 254 }
+    u64 twoN_bits = biased << 23
+
+    if exp_f32_fast_bitbuf == 0 {
+        exp_f32_fast_bitbuf = alloc(4)
+    }
+    u64 tnb = twoN_bits
+    unsafe { *(exp_f32_fast_bitbuf as u32) = tnb }
+    f32 twoN = 0.0f
+    unsafe { *(exp_f32_fast_bitbuf as f32) -> twoN }
+
+    return twoN * p
+}
+
+// silu of one f32, one host operation per statement.
+fn sref_silu1(f32 x) -> f32 {
+    f32 nx = 0.0f - x
+    f32 e = exp_f32_fast(nx)
+    f32 d = 1.0f + e
+    f32 r = x / d
+    return r
+}
+
+// silu_f32: out[i] = silu(in[i]) over elements [0, n).
+fn sref_silu_f32(u64 in_buf, u64 out_buf, u64 n) {
+    u64 i = 0
+    while i < n {
+        u64 pi = in_buf + i * 4
+        u64 po = out_buf + i * 4
+        f32 x = 0.0f
+        unsafe { *(pi as f32) -> x }
+        f32 r = sref_silu1(x)
+        unsafe { *(po as f32) = r }
+        i = i + 1
+    }
+}
+
+// silu_mul_f32: out[i] = silu(gate[i]) * up[i] over elements [0, n).
+fn sref_silu_mul_f32(u64 gate, u64 up, u64 out_buf, u64 n) {
+    u64 i = 0
+    while i < n {
+        u64 pg = gate + i * 4
+        u64 pu = up + i * 4
+        u64 po = out_buf + i * 4
+        f32 g = 0.0f
+        f32 u = 0.0f
+        unsafe { *(pg as f32) -> g }
+        unsafe { *(pu as f32) -> u }
+        f32 sg = sref_silu1(g)
+        f32 r = sg * u
+        unsafe { *(po as f32) = r }
+        i = i + 1
+    }
+}
+
+// silu_mul_f32_batched over rows r < rows and elements i < n of each row. A
+// row of gate and of up is 24576 floats; a row of out is 12288 floats.
+//   out[r*12288 + i] = silu(gate[r*24576 + i]) * up[r*24576 + i]
+fn sref_silu_mul_f32_batched(u64 gate, u64 up, u64 out_buf, u64 n, u64 rows) {
+    u64 r = 0
+    while r < rows {
+        u64 i = 0
+        while i < n {
+            u64 pg = gate + (r * 24576 + i) * 4
+            u64 pu = up + (r * 24576 + i) * 4
+            u64 po = out_buf + (r * 12288 + i) * 4
+            f32 g = 0.0f
+            f32 u = 0.0f
+            unsafe { *(pg as f32) -> g }
+            unsafe { *(pu as f32) -> u }
+            f32 sg = sref_silu1(g)
+            f32 rv = sg * u
+            unsafe { *(po as f32) = rv }
+            i = i + 1
+        }
+        r = r + 1
     }
 }

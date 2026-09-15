@@ -50,7 +50,7 @@ is fine.
 
 ---
 
-## 1. Build the compiler, then the three launchers
+## 1. Build the compiler, then the four launchers
 
 ```sh
 cd /path/to/MLRift
@@ -62,6 +62,8 @@ make build                                     # self-hosts build/mlrc
     examples/nvptx_golden_exec.mlr  -o /tmp/nvptx_golden_exec
 ./build/mlrc --arch=x86_64 --target=nvptx \
     examples/nvptx_stage1_exec.mlr  -o /tmp/nvptx_stage1_exec
+./build/mlrc --arch=x86_64 --target=nvptx \
+    examples/nvptx_stage1_silu_mul_exec.mlr -o /tmp/nvptx_stage1_silu_mul_exec
 ```
 
 Each build prints a line like
@@ -94,6 +96,7 @@ Expected: `sidecar == golden`, and nothing else.
 /tmp/nvptx_add_smoke;   echo "EXITCODE=$?"
 /tmp/nvptx_golden_exec; echo "EXITCODE=$?"
 /tmp/nvptx_stage1_exec; echo "EXITCODE=$?"
+/tmp/nvptx_stage1_silu_mul_exec; echo "EXITCODE=$?"
 ```
 
 Expected output, exactly:
@@ -153,15 +156,38 @@ EXITCODE=0
   relu base: PASS (2024 elements: 2024 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
   relu flip: PASS (2024 elements: 2024 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
   unlock-proof relu: 1/1 input buffers change the output
-  (device memory: 1109920 bytes allocated in total, freed after each kernel)
-NVPTX STAGE1 EXEC: GREEN (8/8 kernels; 456295 lanes bitwise, 361 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+  silu_f32 base: PASS (101590 elements: 101588 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  silu_f32 flip: PASS (101590 elements: 101588 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof silu_f32: 1/1 input buffers change the output
+  silu_mul_f32_batched base: PASS (37888 elements: 37886 bitwise, 2 NaN by NaN-ness; 1888 unwritten elements intact)
+  silu_mul_f32_batched flip gate: PASS (37888 elements: 37886 bitwise, 2 NaN by NaN-ness; 1888 unwritten elements intact)
+  silu_mul_f32_batched flip up: PASS (37888 elements: 37886 bitwise, 2 NaN by NaN-ness; 1888 unwritten elements intact)
+  unlock-proof silu_mul_f32_batched: 2/2 input buffers change the output
+  (device memory: 2672208 bytes allocated in total, freed after each kernel)
+NVPTX STAGE1 EXEC: GREEN (10/10 kernels; 773129 lanes bitwise, 371 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+EXITCODE=0
+```
+
+```
+[s1smexec] sidecar: /tmp/nvptx_stage1_silu_mul_exec.ptx
+  silu_mul_f32 base: PASS (101590 elements: 101588 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  silu_mul_f32 flip gate: PASS (101590 elements: 101588 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  silu_mul_f32 flip up: PASS (101590 elements: 101588 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof silu_mul_f32: 2/2 input buffers change the output
+  (device memory: 1219080 bytes allocated in total, freed after the kernel)
+NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; 304764 lanes bitwise, 6 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 EXITCODE=0
 ```
 
 The sidecar line will name wherever you put the binaries. Everything else is
 byte-for-byte what Windows and WSL2 printed.
 
-**There is no partial pass.** All three programs exit non-zero and say why on
+The two stage-1 launchers together run all eleven faithful stage-1 kernels:
+`silu_mul_f32` has its own launcher because its body calls the intrinsic
+`silu_f32(g)`, and `examples/llm/silu_f32.mlr` names its kernel `silu_f32`, so
+the host compiler cannot hold both in one file.
+
+**There is no partial pass.** All four programs exit non-zero and say why on
 any mismatch: a wrong lane prints the index and the two f32 bit patterns, a
 clobbered canary says the `gid < n` guard is missing, and a rejected PTX image
 is printed together with the driver's own JIT compile log.
@@ -176,18 +202,18 @@ Steps 0 through 2 are already a script:
 ./scripts/cuda_linux_gate.sh
 ```
 
-It checks the host, self-hosts the compiler, builds the three launchers,
-compares the smoke launcher's sidecar against the golden, runs all three, and
+It checks the host, self-hosts the compiler, builds the four launchers,
+compares the smoke launcher's sidecar against the golden, runs all four, and
 exits 0 only if all of that passed. `set -e` is what makes it a gate rather than a transcript: every
 command in it exits non-zero on failure, so the closing line is only ever
 reached after all of them succeeded.
 
-**It checks the checkout against the manifest before anything else.** The eight
+**It checks the checkout against the manifest before anything else.** The nine
 `source_*` hashes in `tests/golden/nvptx_hw_validated.md5` must match
 `examples/nvptx_add_smoke.mlr`, `examples/nvptx_golden_exec.mlr`,
 `examples/nvptx_golden_ref.mlr`, `examples/nvptx_stage1_exec.mlr`,
-`examples/nvptx_stage1_ref.mlr`, `std/cuda.mlr`, `std/exe_path.mlr` and
-`std/io.mlr`, or it stops with exit 1. Step 4 below
+`examples/nvptx_stage1_silu_mul_exec.mlr`, `examples/nvptx_stage1_ref.mlr`,
+`std/cuda.mlr`, `std/exe_path.mlr` and `std/io.mlr`, or it stops with exit 1. Step 4 below
 tells you to fill in the native block *without* re-seeding, and that is only
 sound if the sources that ran are the sources those hashes describe — otherwise
 a run on a locally modified tree gets recorded as validating bytes that never
@@ -214,7 +240,7 @@ change together:
 
 1. `tests/golden/nvptx_hw_validated.md5` — add a native-Linux block beside the
    Windows and WSL2 ones, with the kernel version, the distro, the driver
-   version and the three GREEN lines. **Do not touch the hashes**: a native run
+   version and the four GREEN lines. **Do not touch the hashes**: a native run
    from an unmodified checkout reproduces exactly the pinned bytes, and if it
    does not, the right response is to find out why, not to re-seed.
 2. `docs/CUDA_API.md` — the "What has actually been run" table.
@@ -222,9 +248,10 @@ change together:
 
 If any hash *did* move, something in `examples/`, `std/cuda.mlr`,
 `std/exe_path.mlr` or the emitter changed since the pin was written; the suite
-rows `nvptx_add_smoke_sidecar_is_golden`, `nvptx_golden_exec_runs_the_goldens`
-and `nvptx_stage1_exec_runs_the_goldens` print both the value they computed and
-the value they wanted.
+rows `nvptx_add_smoke_sidecar_is_golden`, `nvptx_golden_exec_runs_the_goldens`,
+`nvptx_stage1_exec_runs_the_goldens` and
+`nvptx_stage1_silu_mul_exec_runs_the_goldens` print both the value they computed
+and the value they wanted.
 
 ---
 

@@ -1,9 +1,9 @@
 #!/bin/sh
 # scripts/cuda_linux_gate.sh — the NVIDIA Tier-3 gate (the two slice-0 launchers
-# and the stage-1 launcher), on native Linux.
+# and the two stage-1 launchers), on native Linux.
 #
-# Builds the compiler and the three Tier-3 launchers, checks the smoke
-# launcher's emitted PTX against the checked-in golden, and runs all three on
+# Builds the compiler and the four Tier-3 launchers, checks the smoke
+# launcher's emitted PTX against the checked-in golden, and runs all four on
 # the GPU. Exits 0 only if everything passed. The full write-up, including
 # what each failure message means and what to update after a green run, is
 # docs/CUDA_LINUX_PROCEDURE.md.
@@ -46,6 +46,7 @@ for PAIR in \
     "source_nvptx_golden_exec:examples/nvptx_golden_exec.mlr" \
     "source_nvptx_golden_ref:examples/nvptx_golden_ref.mlr" \
     "source_nvptx_stage1_exec:examples/nvptx_stage1_exec.mlr" \
+    "source_nvptx_stage1_silu_mul_exec:examples/nvptx_stage1_silu_mul_exec.mlr" \
     "source_nvptx_stage1_ref:examples/nvptx_stage1_ref.mlr" \
     "source_std_cuda:std/cuda.mlr" \
     "source_std_exe_path:std/exe_path.mlr" \
@@ -122,7 +123,7 @@ nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null \
 echo "=== build ==="
 make build
 
-for f in nvptx_add_smoke nvptx_golden_exec nvptx_stage1_exec; do
+for f in nvptx_add_smoke nvptx_golden_exec nvptx_stage1_exec nvptx_stage1_silu_mul_exec; do
     ./build/mlrc --arch=x86_64 --target=nvptx "examples/$f.mlr" -o "/tmp/$f"
 done
 
@@ -136,10 +137,11 @@ echo "=== run ==="
 /tmp/nvptx_add_smoke
 /tmp/nvptx_golden_exec
 /tmp/nvptx_stage1_exec
+/tmp/nvptx_stage1_silu_mul_exec
 
 echo
 if [ "$IS_WSL" = "1" ]; then
-    echo "WSL2: all three launchers GREEN."
+    echo "WSL2: all four launchers GREEN."
     echo "  signals:$WSL_SIGNALS"
     echo "This is NOT native-Linux evidence. WSL2's libcuda.so.1 is a passthrough shim"
     echo "over the Windows kernel-mode driver. Run this on a booted Linux kernel with"
@@ -148,7 +150,7 @@ if [ "$IS_WSL" = "1" ]; then
     echo "block and a separate, still-empty native-Linux one."
     exit 0
 fi
-echo "NATIVE LINUX: all three launchers GREEN"
+echo "NATIVE LINUX: all four launchers GREEN"
 echo "  platform label for the record: $PLATFORM_LABEL"
 echo "Record it: tests/golden/nvptx_hw_validated.md5, docs/CUDA_API.md, README.md."
 echo "Do NOT re-seed the hashes -- an unmodified checkout reproduces the pinned bytes."

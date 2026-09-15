@@ -1,0 +1,44 @@
+// tests/golden/nvptx_exp_silu.mlr — golden fixture pinning the exp_f32, silu
+// and silu_f32 intrinsics, which are lowered by name and never from their host
+// stub bodies.
+//
+// exp_f32(x) is std/qwen3.mlr's exp_f32_fast, one PTX instruction group per
+// host operation in the host's order: the two f32 clamps, r = x * log2(e), the
+// sign split, r_rnd = |r| + 0.5 widened to f64 and truncated to a signed
+// integer (cvt.rzi.s64.f64), converted back with cvt.rn.f32.s64, the Horner
+// polynomial with a separate mul.rn.f32 and add.rn.f32 per coefficient, the
+// signed 127 +/- n exponent clamped to [0, 254], shifted left by 23, its low
+// 32 bits (cvt.u32.u64) reinterpreted as f32 bits (mov.b32), and the product.
+// Every f32 select is a compare that is false for a NaN, a mov of the value
+// that the host keeps when its `if` is not taken, and a predicated mov of the
+// value its `if` assigns.
+//
+// silu(x) and silu_f32(x) are both x / (1.0f + exp_f32(0.0f - x)).
+//
+// Kernel-only and imports nothing, like the other golden fixtures. Not
+// executed on hardware; this golden detects change only.
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+fn exp_f32(f32 x) -> f32 { return x }    // intrinsic stub, body ignored
+fn silu(f32 x) -> f32 { return x }       // intrinsic stub, body ignored
+fn silu_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
+
+@kernel
+fn exp_silu_golden(uint64 in_buf, uint64 out_buf, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 ip = in_buf + gid * 4
+        uint64 op = out_buf + gid * 12
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 e = exp_f32(x)
+        unsafe { *(op as f32) = e }
+        f32 s = silu(x)
+        uint64 op1 = op + 4
+        unsafe { *(op1 as f32) = s }
+        f32 t = silu_f32(x)
+        uint64 op2 = op + 8
+        unsafe { *(op2 as f32) = t }
+    }
+}
+fn main() { exit(0) }
