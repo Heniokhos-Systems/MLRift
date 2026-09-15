@@ -9101,7 +9101,7 @@ fi
 rm -f "$NVKN_SRC" /tmp/nvptx_kn_$$ /tmp/nvptx_kn_$$.ptx
 
 # The emitter's REFUSAL path had no suite coverage: it was verified by hand,
-# which does not survive the next refactor. A construct slice 0 cannot lower
+# which does not survive the next refactor. A construct the emitter cannot lower
 # must exit non-zero, write no .ptx, and print BOTH lines of the diagnostic
 # contract -- line 1 naming the kernel and the construct, line 2 restating
 # the supported subset. Asserting both lines is what stops a future edit from
