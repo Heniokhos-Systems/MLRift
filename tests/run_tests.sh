@@ -8485,6 +8485,46 @@ printf '%s\n' \
   'fn main() { exit(0) }' > "$NVR_SRC"
 nvptx_refuse_row nvptx_refuses_marker_in_expr "marker call outside a uint64 local initializer" --arch=x86_64 --emit=pe --target=nvptx
 
+# A marker local's register holds 0, a placeholder the emitter never checks
+# against the marker's host body, so the local is write-only: a read is
+# refused by name ...
+printf '%s\n' \
+  'fn foo_marker() -> uint64 { return 0 }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    uint64 _m = foo_marker()' \
+  '    uint64 _q = p + _m' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_marker_local_read "read of a uint64 marker local (a marker has no device value)" --arch=x86_64 --emit=pe --target=nvptx
+
+# ... and so is an assignment to it. (The alternative, clearing the flag on
+# assignment, would let a read after an assignment made under an `if` see
+# the placeholder 0 on the path where the `if` was not taken.)
+printf '%s\n' \
+  'fn foo_marker() -> uint64 { return 0 }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    uint64 _m = foo_marker()' \
+  '    _m = p' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_marker_local_assign "assignment to a uint64 marker local (a marker has no device value)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A pointer load into a marker local is a write too. Today the class test
+# ("unsafe f32 pointer load into a uint64 local") would also refuse it; this
+# row pins that the marker is named first, so the refusal survives uint64
+# pointer loads being lowered later.
+printf '%s\n' \
+  'fn foo_marker() -> uint64 { return 0 }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    uint64 _m = foo_marker()' \
+  '    unsafe { *(p as f32) -> _m }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_marker_local_ptrload "unsafe pointer load into a uint64 marker local (a marker has no device value)" --arch=x86_64 --emit=pe --target=nvptx
+
 printf '%s\n' \
   '@kernel' \
   'fn k(uint64 p) {' \
@@ -8720,11 +8760,12 @@ nvptx_golden_row float_semantics
 # The next two fixtures are NOT executed on hardware; unlike the rows above,
 # they pin emitter output only.
 # block_idx_y pins `block_idx_y()` as a %ctaid.y read widened by cvt.u64.u32,
-# and that a y-row stride goes through the generic u64 path (only
-# block_idx_x() fuses into mad.lo.u32).
+# and that `block_idx_y() * 64 + tid_local_x()` is NOT fused into mad.lo.u32
+# (only block_idx_x() fuses; the fused form always reads %ctaid.x).
 nvptx_golden_row block_idx_y
-# marker pins a megakernel marker as a uint64 local's initializer: the local
-# is the constant 0 (`mov.u64 %rd<n>, 0;`) and no call is emitted.
+# marker pins a megakernel marker as a uint64 local's initializer: its register
+# is set to 0 (`mov.u64 %rd<n>, 0;`), no call is emitted, and the local is
+# never read.
 nvptx_golden_row marker
 
 # nvptx_goldens_use_rn_and_no_neg: no golden may carry a float op without a

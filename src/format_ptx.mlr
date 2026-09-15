@@ -89,12 +89,15 @@ static uint64 ptx_n_r64 = 0
 static uint64 ptx_n_f32 = 0
 static uint64 ptx_n_f64 = 0
 
-// Local/parameter table: name token index -> (class, register number).
-// class 0 = uint64 (%rd), class 1 = f32 (%f). Class 2 (f64, %fd) is an
-// expression kind only: no local or parameter is ever class 2.
+// Local/parameter table: name token index -> (class, register number,
+// marker flag). class 0 = uint64 (%rd), class 1 = f32 (%f). Class 2 (f64,
+// %fd) is an expression kind only: no local or parameter is ever class 2.
+// The marker flag is 1 only for a uint64 local initialised by a marker call;
+// such a local is write-only (see ptx_refuse_if_marker_read).
 static uint64 ptx_var_tok = 0
 static uint64 ptx_var_cls = 0
 static uint64 ptx_var_reg = 0
+static uint64 ptx_var_mrk = 0
 static uint64 ptx_var_count = 0
 
 static uint64 ptx_label_seq = 0
@@ -480,6 +483,7 @@ fn ptx_var_tables_init() {
     ptx_var_tok = alloc(512 * 8)
     ptx_var_cls = alloc(512 * 8)
     ptx_var_reg = alloc(512 * 8)
+    ptx_var_mrk = alloc(512 * 8)
 }
 
 fn ptx_var_add(uint64 name_tok, uint64 cls, uint64 reg) {
@@ -492,6 +496,10 @@ fn ptx_var_add(uint64 name_tok, uint64 cls, uint64 reg) {
     unsafe { *(pc as uint64) = cls }
     uint64 pr = ptx_var_reg + ptx_var_count * 8
     unsafe { *(pr as uint64) = reg }
+    // Every slot starts unflagged, so a reused slot never inherits a flag
+    // from a local that went out of scope.
+    uint64 pm = ptx_var_mrk + ptx_var_count * 8
+    unsafe { *(pm as uint64) = 0 }
     ptx_var_count = ptx_var_count + 1
 }
 
@@ -521,6 +529,29 @@ fn ptx_var_reg_at(uint64 slot) -> uint64 {
     uint64 v = 0
     unsafe { *(p as uint64) -> v }
     return v
+}
+
+fn ptx_var_set_marker(uint64 slot) {
+    uint64 p = ptx_var_mrk + slot * 8
+    unsafe { *(p as uint64) = 1 }
+}
+
+fn ptx_var_is_marker(uint64 slot) -> uint64 {
+    uint64 p = ptx_var_mrk + slot * 8
+    uint64 v = 0
+    unsafe { *(p as uint64) -> v }
+    return v
+}
+
+// A marker local's register is set to 0, a placeholder that is never checked
+// against the marker's host body. So the local is write-only: every path that
+// reads a name (ptx_class_of, ptx_eval_u64, ptx_eval_f32) refuses a flagged
+// slot here, and ptx_stmt refuses every write after the declaration (Assign,
+// and an unsafe pointer load into the local).
+fn ptx_refuse_if_marker_read(uint64 slot) {
+    if ptx_var_is_marker(slot) != 0 {
+        ptx_refuse("read of a uint64 marker local (a marker has no device value)")
+    }
 }
 
 fn ptx_var_set_reg(uint64 slot, uint64 reg) {
@@ -744,7 +775,8 @@ fn ptx_call_is_nullary(uint64 node) -> uint64 {
 // Is this node a megakernel marker: a nullary Call whose callee's spelling
 // ends in `_marker`? A marker is a discriminator for a name-based recognizer
 // and has no device-side meaning, so the only place it is lowered is the
-// whole initializer of a uint64 local (ptx_stmt, VarDecl), as the constant 0.
+// whole initializer of a uint64 local (ptx_stmt, VarDecl): that local's
+// register is set to 0 and the local is write-only.
 fn ptx_call_is_marker(uint64 node) -> uint64 {
     uint32 k = ast_kind(node)
     uint64 wk = k
@@ -797,6 +829,7 @@ fn ptx_class_of(uint64 node) -> uint64 {
         if slot == 0xFFFFFFFF {
             ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
         }
+        ptx_refuse_if_marker_read(slot)
         return ptx_var_class_at(slot)
     }
     if wk == 33 {
@@ -821,7 +854,7 @@ fn ptx_class_of(uint64 node) -> uint64 {
         if ptx_call_is_marker(node) != 0 {
             ptx_refuse("marker call outside a uint64 local initializer")
         }
-        ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x (device-side calls are not lowered in slice 0)")
+        ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x (device-side calls are not lowered in slice 1)")
     }
     ptx_refuse_kind_named("expression", wk)
     return 0
@@ -990,6 +1023,7 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
         if slot == 0xFFFFFFFF {
             ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
         }
+        ptx_refuse_if_marker_read(slot)
         if ptx_var_class_at(slot) != 0 {
             ptx_refuse("f32 value used where a uint64 was required")
         }
@@ -1003,7 +1037,7 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
             ptx_refuse("marker call outside a uint64 local initializer")
         }
         if sp == 0 {
-            ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x (device-side calls are not lowered in slice 0)")
+            ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x (device-side calls are not lowered in slice 1)")
         }
         if ptx_call_is_nullary(node) == 0 {
             ptx_refuse("block_idx_x/block_idx_y/tid_local_x/block_dim_x called with arguments")
@@ -1162,6 +1196,7 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
         if slot == 0xFFFFFFFF {
             ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
         }
+        ptx_refuse_if_marker_read(slot)
         if ptx_var_class_at(slot) != 1 {
             ptx_refuse("uint64 value used where an f32 was required")
         }
@@ -1541,16 +1576,19 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
             ptx_var_add(wnt, cls, z)
             return
         }
-        // A megakernel marker as the whole initializer of a uint64 local is
-        // the constant 0 and emits no call. This runs before ptx_class_of,
-        // which (like ptx_eval_u64) refuses a marker inside any expression,
-        // and never calls ptx_eval, so ptx_last_fresh plays no part.
+        // A megakernel marker as the whole initializer of a uint64 local sets
+        // that local's register to 0 and emits no call. The slot is flagged,
+        // so the local is write-only (ptx_refuse_if_marker_read). This runs
+        // before ptx_class_of, which (like ptx_eval_u64) refuses a marker call
+        // inside any expression, and never calls ptx_eval, so ptx_last_fresh
+        // plays no part.
         if cls == 0 && ptx_call_is_marker(wi) != 0 {
             uint64 mz = ptx_new_r64()
             ptx_s("    mov.u64 %rd")
             ptx_dec(mz)
             ptx_s(", 0;\n")
             ptx_var_add(wnt, 0, mz)
+            ptx_var_set_marker(ptx_var_count - 1)
             return
         }
         uint64 icls = ptx_class_of(wi)
@@ -1594,6 +1632,12 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 slot = ptx_var_find(wnt2)
         if slot == 0xFFFFFFFF {
             ptx_refuse("assignment to a name that is not a kernel parameter or local")
+        }
+        // Refused rather than clearing the flag. Clearing it would let a read
+        // follow an assignment made under an `if`, and on the path where the
+        // `if` was not taken that read would see the placeholder 0.
+        if ptx_var_is_marker(slot) != 0 {
+            ptx_refuse("assignment to a uint64 marker local (a marker has no device value)")
         }
         uint64 cls2 = ptx_var_class_at(slot)
         uint32 rhs = ast_child(node)
@@ -1643,6 +1687,11 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 slot2 = ptx_var_find(wdt)
         if slot2 == 0xFFFFFFFF {
             ptx_refuse("unsafe pointer load into a name that is not a kernel local")
+        }
+        // Checked before the class test below so that the refusal still names
+        // the marker if uint64 pointer loads are ever lowered.
+        if ptx_var_is_marker(slot2) != 0 {
+            ptx_refuse("unsafe pointer load into a uint64 marker local (a marker has no device value)")
         }
         if ptx_var_class_at(slot2) != 1 {
             ptx_refuse("unsafe f32 pointer load into a uint64 local")
