@@ -324,7 +324,8 @@ from `examples/llm` (the K/Q extract and insert copies, `qkv_split_f32_14b`,
 `rope_qwen3_f32`, `relu`, `silu_f32` and `silu_mul_f32_batched`) with 2D
 launches, whole-buffer comparison against references in
 `examples/nvptx_stage1_ref.mlr`, and a sign flip per input buffer that must move
-the output. `examples/nvptx_stage1_silu_mul_exec.mlr` runs the eleventh,
+the output, plus a launcher-local `exp_f32_fixture` kernel that compares
+`exp_f32` directly. `examples/nvptx_stage1_silu_mul_exec.mlr` runs the eleventh,
 `silu_mul_f32`, the same way against the same reference module; it needs its
 own launcher because its body calls the intrinsic `silu_f32(g)`, and the kernel
 in `examples/llm/silu_f32.mlr` is also named `silu_f32`, which the host compiler
@@ -338,7 +339,7 @@ had to learn a second OS — `std/exe_path.mlr` owns it.
 
 | | GPU / driver | library | status |
 |---|---|---|---|
-| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)`, `NVPTX STAGE1 EXEC: GREEN (10/10 kernels)`, `NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels)` |
+| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)`, `NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture)`, `NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels)` |
 | **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same four lines, same exit 0 |
 | **Native Linux** | — | — | ❌ **not run** |
 

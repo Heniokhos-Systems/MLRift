@@ -7,15 +7,21 @@
 // on the RTX 5080, each compared against a CPU reference from
 // examples/nvptx_stage1_ref.mlr (never from this file: spec mandate 3).
 //
+// It also runs exp_f32_fixture, a launcher-local kernel (not from
+// examples/llm) that applies the exp_f32 intrinsic per lane, so the device
+// exp_f32 is compared directly and not only through silu. The verdict counts
+// it separately from the ten kernels.
+//
 // The eleventh, silu_mul_f32, runs in examples/nvptx_stage1_silu_mul_exec.mlr.
 // It cannot be here: the kernel silu_f32 above and silu_mul_f32's call to the
 // intrinsic silu_f32(g) share a name, and every kernel is also a host
 // function, so the host compiler refuses one file holding both.
 //
 // THE KERNEL TEXT BELOW IS CHARACTER-FOR-CHARACTER THE examples/llm TEXT, from
-// each `@kernel` line through the function's closing `}`. The suite row
-// nvptx_stage1_kernels_verbatim cmp's those ranges, so a green run here is
-// evidence about the kernels in examples/llm and not about a private copy.
+// each `@kernel` line through the function's closing `}`, for the ten kernels.
+// The suite row nvptx_stage1_kernels_verbatim cmp's those ranges, so a green
+// run here is evidence about the kernels in examples/llm and not about a
+// private copy. exp_f32_fixture is the one exception, excluded by name.
 //
 // ---------------------------------------------------------------------------
 // LAUNCH GEOMETRY, derived from the kernel bodies
@@ -98,6 +104,13 @@
 //     which 12000 per row (36000) are written and the other 288 per row are
 //     gaps that must come back untouched.
 //
+//   exp_f32_fixture
+//     The guarded index form again, in and out at gid*4: bx = 256, gy = 1.
+//     n = SILU_FIXED + EXP_SWEEP + SILU_LCG = 566 + 8192 + 100000 = 108758, so
+//     gx = 425 and 108800 threads run; the 42 threads with gid in
+//     [108758, 108800) must be turned away. in and out 108758 elements, all
+//     written.
+//
 // ---------------------------------------------------------------------------
 // BUFFERS, INPUTS AND THE WHOLE-BUFFER COMPARISON
 // ---------------------------------------------------------------------------
@@ -114,8 +127,8 @@
 // OUTPUT BUFFERS are prefilled, host and device alike, with element i holding
 // (4*i) XOR 0xDEADBEEF -- a byte-offset pattern that is never a NaN and never
 // zero at these sizes. relu works in place, so its buffer holds the inputs in
-// [0, 1000) and the pattern only in its tail; silu_f32's input buffer also
-// holds the pattern in its tail. The reference is handed the
+// [0, 1000) and the pattern only in its tail; the input buffers of silu_f32 and
+// exp_f32_fixture also hold the pattern in their tails. The reference is handed the
 // SAME prefill and writes only what the kernel should write. After the copy
 // back the ENTIRE buffer is compared, gaps and tail included: insert_k's
 // destination rows are 65536 elements apart with 1024 written, so a wrong gx
@@ -167,16 +180,32 @@
 //                          of up get the planted values below. Compared under
 //                          the NaN rule.
 //
-// exp_f32 itself is not observed directly here, only through silu: where
-// e = exp_f32(0.0f - x) is at most 2^-24, 1.0f + e rounds to 1.0f and silu(x)
-// is x whatever e was. So the lanes that put -87.0f and its neighbours in front
-// of exp_f32 check silu, not exp.
+//   exp_f32_fixture        silu_f32's 566 fixed lanes at elements 0-565 (the
+//                          specials, then each exp argument a and its negation
+//                          -a, which covers 88.0f and -87.0f with their
+//                          neighbours on both signs); then EXP_SWEEP = 8192
+//                          evenly spaced values k * 0.0234375f - 96.0f for k in
+//                          [0, 8192), i.e. [-96.0, 95.9765625] in steps of
+//                          3/128, at elements 566-8757, which runs through
+//                          both clamps and everything between them; then
+//                          SILU_LCG = 100000 finite LCG values at elements
+//                          8758-108757, of which element 1357 (a sweep lane)
+//                          is replaced by the planted 1.5 below. Compared
+//                          under the NaN rule.
 //
-// The references' special-lane results (copy kernels, relu and the silu
-// kernels), three exp_f32_fast values of the reference module's copy
-// (exp_f32_fast(0.0f) = 0x3F800000, exp_f32_fast(88.0f) = 0x7EF88299,
-// exp_f32_fast(-87.0f) = 0x00B3368B), and the planted lanes of rope and of the
-// silu kernels (below) are also checked against the values stated here before
+// Through silu alone exp_f32 is not always observable: where
+// e = exp_f32(0.0f - x) is at most 2^-24, 1.0f + e rounds to 1.0f and silu(x)
+// is x whatever e was, and silu of a NaN is a NaN whatever the clamps did. So
+// exp_f32_fixture compares exp_f32 itself: the lower clamp, small results, and
+// the NaN lanes (which must come back NaN, not the clamp constant's exp).
+//
+// The references' special-lane results (copy kernels, relu, the silu kernels
+// and exp_f32_fixture: +0.0, -0.0 and both subnormals to 1.0f = 0x3F800000,
+// +inf to 0x7EF88299, -inf to 0x00B3368B, both NaNs a NaN), three
+// exp_f32_fast values of the reference module's copy (exp_f32_fast(0.0f) =
+// 0x3F800000, exp_f32_fast(88.0f) = 0x7EF88299, exp_f32_fast(-87.0f) =
+// 0x00B3368B), and the planted lanes of rope, of the silu kernels and of
+// exp_f32_fixture (below) are also checked against the values stated here before
 // the device output is compared, so a reference that drifted cannot agree with
 // a kernel that drifted the same way. Those checks count as failures but do
 // not stop the run, so the device comparison is still printed.
@@ -205,6 +234,7 @@
 //   silu_f32                    in[1357]            -> out[1357]
 //   silu_mul_f32_batched        gate[2*24576 + 1357], up[2*24576 + 1357]
 //                                                   -> out[2*12288 + 1357]
+//   exp_f32_fixture             in[1357]            -> out[1357]
 //
 // Column 717 is block 5, lane 77 and column 1741 is block 13, lane 77, so the
 // copies are observed away from block 0. rope's row 5, dim 41 is PLANTED rather
@@ -218,7 +248,8 @@
 // silu(1.5) = 0x3F9CF96B, and the flip gives silu(-1.5) = 0xBE8C1A51.
 // silu_mul_f32_batched's gate and up at row 2, element 1357 are planted at 1.5
 // and 0.75: silu(1.5) * 0.75 = 0x3F6B7620, flipping gate gives 0xBE52277A and
-// flipping up gives 0xBF6B7620.
+// flipping up gives 0xBF6B7620. exp_f32_fixture's in[1357] is planted at 1.5:
+// exp_f32(1.5) = 0x408F69FF, and the flip gives exp_f32(-1.5) = 0x3E647C3C.
 //
 // ---------------------------------------------------------------------------
 // VERDICT
@@ -227,10 +258,12 @@
 // A kernel passes when every comparison and reference check it ran passed and
 // every one of its input buffers was load-bearing. Every compared 4-byte
 // element counts once in the verdict's lane totals, gaps and tail included,
-// across all 26 comparisons (two per copy kernel with one output, four for
+// across all 28 comparisons (two per copy kernel with one output, four for
 // qkv_split's two outputs over two launches, five for rope, two for relu, two
-// for silu_f32, three for silu_mul_f32_batched); a run that did not perform
-// exactly those 26 comparisons is a FAIL.
+// for silu_f32, three for silu_mul_f32_batched, two for exp_f32_fixture); a
+// run that did not perform exactly those 28 comparisons is a FAIL. The verdict
+// requires all ten kernels AND exp_f32_fixture to pass, and says so:
+// `GREEN (10/10 kernels + exp fixture; ...)`.
 // A failing comparison prints up to 16 mismatching elements (kernel, element
 // index, expected bits, actual bits) and the total count.
 //
@@ -264,6 +297,7 @@ fn qkv_split_14b_marker() -> uint64 { return 0 }
 fn rope_D128_marker() -> uint64 { return 0 }
 fn relu_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
 fn silu(f32 x) -> f32 { return x }       // intrinsic stub, body ignored
+fn exp_f32(f32 x) -> f32 { return x }    // intrinsic stub, body ignored
 fn silu_mul_batched_marker() -> uint64 { return 0 }
 
 // --- verbatim from examples/llm/extract_k_qwen3_f32.mlr --------------------
@@ -449,6 +483,24 @@ fn silu_mul_f32_batched(uint64 gate_ptr, uint64 up_ptr, uint64 out_ptr, uint64 n
     }
 }
 
+// --- launcher-local fixture: NOT from examples/llm -------------------------
+// exp_f32 has no examples/llm kernel of its own, and through silu it is not
+// observable wherever exp_f32(0.0f - x) is at most 2^-24. This kernel applies
+// it per lane so the device exp is compared directly. It is excluded from
+// nvptx_stage1_kernels_verbatim by name and pinned like every other block.
+@kernel
+fn exp_f32_fixture(uint64 in_ptr, uint64 out_ptr, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 ip = in_ptr + gid * 4
+        uint64 op = out_ptr + gid * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 e = exp_f32(x)
+        unsafe { *(op as f32) = e }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Diagnostics
 // ---------------------------------------------------------------------------
@@ -491,6 +543,7 @@ static u64 ROPE_M = 8      // rope rows, and rope's gx
 static u64 RELU_N = 1000   // relu elements; gx = 4 covers them in 1024 threads
 static u64 SILU_LCG = 100000  // LCG lanes after silu's fixed lanes
 static u64 SILU_FIXED = 566   // 8 specials + 2 * 279 exp-argument lanes
+static u64 EXP_SWEEP = 8192   // exp_f32_fixture's evenly spaced lanes
 static u64 SMB_ROWS = 3       // silu_mul_f32_batched rows (gy)
 static u64 SMB_N = 12000      // silu_mul_f32_batched n: gx = 47 covers it in 12032 threads per row
 
@@ -499,10 +552,11 @@ static u64 SMB_N = 12000      // silu_mul_f32_batched n: gx = 47 covers it in 12
 // ---------------------------------------------------------------------------
 
 static u64 g_fail     = 0   // failed comparisons, reference checks and load-bearing checks
-static u64 g_checks   = 0   // comparisons run; the verdict requires 26
+static u64 g_checks   = 0   // comparisons run; the verdict requires 28
 static u64 g_bitwise  = 0   // elements compared bitwise, over all comparisons
-static u64 g_nanness  = 0   // elements NaN on both sides (rope and the silu kernels)
+static u64 g_nanness  = 0   // elements NaN on both sides (rope, the silu kernels, exp_f32_fixture)
 static u64 g_kpass    = 0   // kernels with no failure of any kind
+static u64 g_fixpass  = 0   // 1 when exp_f32_fixture had no failure of any kind
 static u64 g_buf_all  = 0   // input buffers perturbed
 static u64 g_buf_live = 0   // input buffers whose perturbation moved the output
 
@@ -1513,6 +1567,99 @@ fn check_silu_mul_batched(u64 kf) {
 }
 
 // ---------------------------------------------------------------------------
+// exp_f32_fixture
+// ---------------------------------------------------------------------------
+
+// What exp_f32_fast must make of each special lane. The NaN lanes (4, 5) are
+// checked for NaN-ness instead.
+fn special_exp_bits(u64 s) -> u64 {
+    if s == 2 { return 0x7EF88299 }
+    if s == 3 { return 0x00B3368B }
+    return 0x3F800000
+}
+
+fn check_exp_fixture(u64 kf) {
+    u64 name = "exp_f32_fixture"
+    u64 fails = g_fail
+    u64 n = SILU_FIXED + EXP_SWEEP + SILU_LCG
+    u64 el = n + TAIL
+    u64 nb = el * 4
+    u64 gx = (n + 255) / 256
+    u64 hin = halloc(nb)
+    u64 hp  = halloc(nb)
+    u64 hr0 = halloc(nb)
+    u64 hr1 = halloc(nb)
+    u64 hd0 = halloc(nb)
+    u64 hd1 = halloc(nb)
+
+    // Inputs: silu_f32's fixed lanes, the sweep, SILU_LCG finite LCG lanes,
+    // then the prefill pattern in the tail (never read).
+    fill_prefill(hin, el)
+    if fill_silu_fixed(hin) != SILU_FIXED { die("exp_f32_fixture: the fixed lanes are not SILU_FIXED long") }
+    u64 k = 0
+    while k < EXP_SWEEP {
+        f32 kf32 = int_to_f32(k)
+        f32 step = kf32 * 0.0234375f
+        f32 xv = step - 96.0f
+        store32(hin + (SILU_FIXED + k) * 4, f32_bits(xv))
+        k = k + 1
+    }
+    lcg_seed(0x2545F4914F6CDD1D + 11)
+    fill_lcg(hin + (SILU_FIXED + EXP_SWEEP) * 4, SILU_LCG, 1)
+    store32(hin + 1357 * 4, 0x3FC00000)   // planted +1.5 for mandate 6
+    fill_prefill(hp, el)
+    memcpy(hr0, hp, nb)
+    sref_exp_f32(hin, hr0, n)
+    ref_is(name, "exp_f32_fast(+inf)", f32_bits(exp_f32_fast(bits_f32(0x7F800000))), 0x7EF88299)
+    ref_is(name, "exp_f32_fast(-inf)", f32_bits(exp_f32_fast(bits_f32(0xFF800000))), 0x00B3368B)
+    ref_is(name, "exp_f32_fast(0.0f)", f32_bits(exp_f32_fast(0.0f)), 0x3F800000)
+    ref_is(name, "exp_f32_fast(88.0f)", f32_bits(exp_f32_fast(88.0f)), 0x7EF88299)
+    ref_is(name, "exp_f32_fast(-87.0f)", f32_bits(exp_f32_fast(-87.0f)), 0x00B3368B)
+    u64 s = 0
+    while s < 8 {
+        u64 v = load32(hr0 + s * 4)
+        if s == 4 || s == 5 {
+            if is_nan(v) == 0 { ref_is(name, "special NaN lane (must be a NaN)", v, special_bits(s)) }
+        } else {
+            ref_is(name, "special lane", v, special_exp_bits(s))
+        }
+        s = s + 1
+    }
+    ref_is(name, "out[1357] (exp_f32(1.5))", load32(hr0 + 1357 * 4), 0x408F69FF)
+
+    u64 din  = dmalloc(nb)
+    u64 dout = dmalloc(nb)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch3(kf, gx, 1, 256, din, dout, n)
+    cuda_memcpy_d2h(hd0, dout, nb)
+    verify(name, " base", hd0, hr0, el, n, 1)
+
+    store32(hin + 1357 * 4, load32(hin + 1357 * 4) ^ 0x80000000)
+    memcpy(hr1, hp, nb)
+    sref_exp_f32(hin, hr1, n)
+    ref_is(name, "flipped out[1357] (exp_f32(-1.5))", load32(hr1 + 1357 * 4), 0x3E647C3C)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch3(kf, gx, 1, 256, din, dout, n)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    verify(name, " flip", hd1, hr1, el, n, 1)
+    u64 live = moved(name, "in", hd0, hd1, hr0, hr1, 1357)
+    if live == 0 { g_fail = g_fail + 1 }
+    unlock_proof(name, live, 1)
+
+    cuda_free(din)
+    cuda_free(dout)
+    dealloc(hin)
+    dealloc(hp)
+    dealloc(hr0)
+    dealloc(hr1)
+    dealloc(hd0)
+    dealloc(hd1)
+    if g_fail == fails { g_fixpass = 1 }
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -1563,6 +1710,7 @@ fn main() {
     u64 k_relu = cuda_get_function(mod, "relu")
     u64 k_silu = cuda_get_function(mod, "silu_f32")
     u64 k_smb  = cuda_get_function(mod, "silu_mul_f32_batched")
+    u64 k_exp  = cuda_get_function(mod, "exp_f32_fixture")
 
     //          kid  name                          kernel  gx  bx  src_row dst_row cols flip_src         flip_dst
     check_copy2(0, "extract_k_qwen3_f32",        k_ek,   8, 128, 4096, 1024,  1024, 2 * 4096 + 717,  2 * 1024 + 717)
@@ -1575,6 +1723,7 @@ fn main() {
     check_relu(k_relu)
     check_silu(k_silu)
     check_silu_mul_batched(k_smb)
+    check_exp_fixture(k_exp)
 
     cuda_shutdown()
 
@@ -1582,12 +1731,13 @@ fn main() {
     print(g_dev_bytes)
     print(" bytes allocated in total, freed after each kernel)\n")
 
-    if g_fail != 0 || g_kpass != 10 || g_buf_live != g_buf_all || g_checks != 26 {
+    if g_fail != 0 || g_kpass != 10 || g_fixpass != 1 || g_buf_live != g_buf_all || g_checks != 28 {
         print("NVPTX STAGE1 EXEC: FAIL (")
         print(g_kpass)
-        print("/10 kernels passed; ")
+        print("/10 kernels passed; exp fixture ")
+        if g_fixpass == 1 { print("passed; ") } else { print("FAILED; ") }
         print(g_checks)
-        print("/26 comparisons ran; ")
+        print("/28 comparisons ran; ")
         print(g_fail)
         print(" failures; ")
         print(g_buf_live)
@@ -1596,7 +1746,7 @@ fn main() {
         print(" input buffers load-bearing)\n")
         exit(1)
     }
-    print("NVPTX STAGE1 EXEC: GREEN (10/10 kernels; ")
+    print("NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture; ")
     print(g_bitwise)
     print(" lanes bitwise, ")
     print(g_nanness)

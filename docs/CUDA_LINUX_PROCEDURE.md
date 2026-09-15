@@ -163,8 +163,11 @@ EXITCODE=0
   silu_mul_f32_batched flip gate: PASS (37888 elements: 37886 bitwise, 2 NaN by NaN-ness; 1888 unwritten elements intact)
   silu_mul_f32_batched flip up: PASS (37888 elements: 37886 bitwise, 2 NaN by NaN-ness; 1888 unwritten elements intact)
   unlock-proof silu_mul_f32_batched: 2/2 input buffers change the output
-  (device memory: 2672208 bytes allocated in total, freed after each kernel)
-NVPTX STAGE1 EXEC: GREEN (10/10 kernels; 773129 lanes bitwise, 371 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+  exp_f32_fixture base: PASS (109782 elements: 109780 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  exp_f32_fixture flip: PASS (109782 elements: 109780 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof exp_f32_fixture: 1/1 input buffers change the output
+  (device memory: 3550464 bytes allocated in total, freed after each kernel)
+NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture; 992689 lanes bitwise, 375 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 EXITCODE=0
 ```
 
@@ -181,6 +184,11 @@ EXITCODE=0
 
 The sidecar line will name wherever you put the binaries. Everything else is
 byte-for-byte what Windows and WSL2 printed.
+
+`nvptx_stage1_exec` also runs `exp_f32_fixture`, a launcher-local kernel (not
+from `examples/llm`) that compares `exp_f32` directly, because through `silu`
+alone the lower clamp, small `exp` results and the NaN handling of the clamps
+are invisible; its verdict says `10/10 kernels + exp fixture`.
 
 The two stage-1 launchers together run all eleven faithful stage-1 kernels:
 `silu_mul_f32` has its own launcher because its body calls the intrinsic

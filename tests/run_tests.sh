@@ -10096,7 +10096,8 @@ rm -f "$GESC_OUT" "$GESC_OUT.ptx"
 
 # --- the stage-1 Tier-3 launchers -----------------------------------------
 #
-# examples/nvptx_stage1_exec.mlr runs ten faithful stage-1 kernels and
+# examples/nvptx_stage1_exec.mlr runs ten faithful stage-1 kernels (plus the
+# launcher-local exp_f32_fixture, which compares exp_f32 directly) and
 # examples/nvptx_stage1_silu_mul_exec.mlr runs the eleventh, silu_mul_f32, on
 # the RTX 5080, both against references in the shared
 # examples/nvptx_stage1_ref.mlr. silu_mul_f32 has its own launcher because the
@@ -10108,8 +10109,11 @@ rm -f "$GESC_OUT" "$GESC_OUT.ptx"
 # functions, and the reference module's copy of exp_f32_fast.
 
 # The kernel names each launcher looks up, each with the examples/llm file its
-# text is copied from. Shared by the rows below.
-NVS1_KERNELS="extract_k_qwen3_f32:extract_k_qwen3_f32 extract_k_qwen3_f32_speck4:extract_k_qwen3_f32_speck4 extract_q_qwen3_f32:extract_q_qwen3_f32 insert_k_qwen3_f32:insert_k_qwen3_f32 insert_k_qwen3_f32_speck4:insert_k_qwen3_f32_speck4 qkv_split_f32_14b:qkv_split_f32_14b rope_qwen3_f32:rope_qwen3_f32 relu:relu_f32 silu_f32:silu_f32 silu_mul_f32_batched:silu_mul_f32_batched"
+# text is copied from. Shared by the rows below. `-` in place of a file marks a
+# launcher-local kernel with no examples/llm original (exp_f32_fixture): it is
+# looked up, emitted and pinned like the others, and excluded from the
+# verbatim comparison.
+NVS1_KERNELS="extract_k_qwen3_f32:extract_k_qwen3_f32 extract_k_qwen3_f32_speck4:extract_k_qwen3_f32_speck4 extract_q_qwen3_f32:extract_q_qwen3_f32 insert_k_qwen3_f32:insert_k_qwen3_f32 insert_k_qwen3_f32_speck4:insert_k_qwen3_f32_speck4 qkv_split_f32_14b:qkv_split_f32_14b rope_qwen3_f32:rope_qwen3_f32 relu:relu_f32 silu_f32:silu_f32 silu_mul_f32_batched:silu_mul_f32_batched exp_f32_fixture:-"
 NVS1SM_KERNELS="silu_mul_f32:silu_mul_f32"
 
 # nvptx_stage1_exec_pe_builds / nvptx_stage1_silu_mul_exec_pe_builds: each
@@ -10167,11 +10171,13 @@ nvs1_pe_builds_row() {
     fi
     rm -f "$BIN" "$BIN.ptx"
 }
-nvs1_pe_builds_row nvptx_stage1_exec_pe_builds nvptx_stage1_exec "$NVS1_KERNELS" 10
+nvs1_pe_builds_row nvptx_stage1_exec_pe_builds nvptx_stage1_exec "$NVS1_KERNELS" 11
 nvs1_pe_builds_row nvptx_stage1_silu_mul_exec_pe_builds nvptx_stage1_silu_mul_exec "$NVS1SM_KERNELS" 1
 
 # nvptx_stage1_kernels_verbatim: the launchers' kernels ARE the examples/llm
-# kernels, all eleven across the two launchers. For each name, the range from a
+# kernels, all eleven across the two launchers. The launcher-local
+# exp_f32_fixture (marked `-`) has no original and is skipped by name; any other
+# `-` entry is a failure. For each remaining name, the range from a
 # line that is exactly `@kernel`, immediately followed by a line starting
 # `fn NAME(`, through the next line that is exactly `}` is taken from the
 # launcher and from the examples/llm file and cmp'd. A missing anchor, an empty
@@ -10188,11 +10194,20 @@ nvs1_kernel_range() {
 TOTAL=$((TOTAL + 1))
 S1VB_N=0
 S1VB_MISS=""
+S1VB_SKIP=""
 for S1VB_SET in "nvptx_stage1_exec|$NVS1_KERNELS" "nvptx_stage1_silu_mul_exec|$NVS1SM_KERNELS"; do
     S1VB_L=${S1VB_SET%%|*}
     for S1VB_PAIR in ${S1VB_SET#*|}; do
         S1VB_K=${S1VB_PAIR%%:*}
         S1VB_F=${S1VB_PAIR#*:}
+        if [ "$S1VB_F" = "-" ]; then
+            if [ "$S1VB_K" = "exp_f32_fixture" ]; then
+                S1VB_SKIP="$S1VB_SKIP $S1VB_K"
+            else
+                S1VB_MISS="$S1VB_MISS $S1VB_K(no examples/llm file and not the named fixture)"
+            fi
+            continue
+        fi
         nvs1_kernel_range "$S1VB_K" "$RR/examples/$S1VB_L.mlr" > /tmp/nvs1_vb_l_$$ 2>/dev/null
         S1VB_LRC=$?
         nvs1_kernel_range "$S1VB_K" "$RR/examples/llm/$S1VB_F.mlr" > /tmp/nvs1_vb_r_$$ 2>/dev/null
@@ -10209,11 +10224,11 @@ for S1VB_SET in "nvptx_stage1_exec|$NVS1_KERNELS" "nvptx_stage1_silu_mul_exec|$N
         rm -f /tmp/nvs1_vb_l_$$ /tmp/nvs1_vb_r_$$
     done
 done
-if [ "$S1VB_N" = "11" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_stage1_kernels_verbatim: PASS (11/11 launcher kernels byte-identical to examples/llm, across both stage-1 launchers)"
+if [ "$S1VB_N" = "11" ] && [ -z "$S1VB_MISS" ] && [ "$S1VB_SKIP" = " exp_f32_fixture" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_stage1_kernels_verbatim: PASS (11/11 launcher kernels byte-identical to examples/llm, across both stage-1 launchers; excluded by name: exp_f32_fixture)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_stage1_kernels_verbatim (matched=$S1VB_N/11 problems:$S1VB_MISS)"
+    echo "FAIL: nvptx_stage1_kernels_verbatim (matched=$S1VB_N/11 skipped:${S1VB_SKIP:- none} problems:$S1VB_MISS)"
 fi
 
 # nvptx_stage1_exec_runs_the_goldens / nvptx_stage1_silu_mul_exec_runs_the_goldens:
@@ -10312,7 +10327,7 @@ nvs1_goldens_row() {
     fi
     rm -f "$OUT" "$OUT.ptx"
 }
-nvs1_goldens_row nvptx_stage1_exec_runs_the_goldens nvptx_stage1_exec "$NVS1_KERNELS" 10
+nvs1_goldens_row nvptx_stage1_exec_runs_the_goldens nvptx_stage1_exec "$NVS1_KERNELS" 11
 nvs1_goldens_row nvptx_stage1_silu_mul_exec_runs_the_goldens nvptx_stage1_silu_mul_exec "$NVS1SM_KERNELS" 1
 
 # nvptx_stage1_launcher_helpers_identical: nvptx_stage1_silu_mul_exec.mlr
@@ -10791,10 +10806,11 @@ else
         # The second count drops every row whose file is examples/nvptx_*. The
         # only such files holding a @kernel are the Tier-3 launchers
         # nvptx_add_smoke, nvptx_golden_exec, nvptx_stage1_exec and
-        # nvptx_stage1_silu_mul_exec (19 rows). Only the two stage-1 launchers'
-        # eleven kernels are copies, of examples/llm kernels that both figures
-        # also count, so the first figure counts those eleven twice; the other
-        # two launchers hold kernels of their own.
+        # nvptx_stage1_silu_mul_exec (20 rows). Eleven of the two stage-1
+        # launchers' twelve kernels are copies, of examples/llm kernels that
+        # both figures also count, so the first figure counts those eleven
+        # twice; exp_f32_fixture and the other two launchers' kernels are
+        # their own.
         NCOMP_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/ && $3=="compiles"' "$COV_TMP" | wc -l)
         NALL_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/' "$COV_TMP" | wc -l)
         PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile incl. the examples/nvptx_* launchers; $NCOMP_NL of $NALL_NL excluding them)"
