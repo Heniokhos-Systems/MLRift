@@ -8884,8 +8884,10 @@ fi
 # reference cannot arrive as a copy of the device formula through the same
 # file. Every examples/nvptx_*_ref.mlr must contain no `@kernel` line, and at
 # least the expected modules must exist -- zero files would otherwise pass.
+# Two are expected: nvptx_golden_ref.mlr (nvptx_golden_exec) and
+# nvptx_stage1_ref.mlr (nvptx_stage1_exec).
 TOTAL=$((TOTAL + 1))
-NVREF_MIN=1
+NVREF_MIN=2
 NVREF_N=0
 NVREF_BAD=""
 for NVREF_F in "$RR"/examples/nvptx_*_ref.mlr; do
@@ -9991,6 +9993,199 @@ else
     fi
 fi
 rm -f "$GESC_OUT" "$GESC_OUT.ptx"
+
+# --- the stage-1 Tier-3 launcher ------------------------------------------
+#
+# examples/nvptx_stage1_exec.mlr runs the eight faithful stage-1 kernels on the
+# RTX 5080 against references in examples/nvptx_stage1_ref.mlr. Three rows,
+# following the slice-0 launchers' pattern above: it builds, its kernels are
+# the examples/llm kernels, and what it runs is what ran on hardware.
+
+# The eight kernel names the launcher looks up, each with the examples/llm file
+# its text is copied from. Shared by the three rows below.
+NVS1_KERNELS="extract_k_qwen3_f32:extract_k_qwen3_f32 extract_k_qwen3_f32_speck4:extract_k_qwen3_f32_speck4 extract_q_qwen3_f32:extract_q_qwen3_f32 insert_k_qwen3_f32:insert_k_qwen3_f32 insert_k_qwen3_f32_speck4:insert_k_qwen3_f32_speck4 qkv_split_f32_14b:qkv_split_f32_14b rope_qwen3_f32:rope_qwen3_f32 relu:relu_f32"
+
+# nvptx_stage1_exec_pe_builds: the launcher builds as PE with --target=nvptx,
+# all eight kernel names survive into the image (left-anchored and
+# NUL-terminated, as in nvptx_golden_exec_pe_builds), and the sidecar holds
+# exactly those eight entries. The image test alone cannot see a misspelled
+# lookup, because this launcher also prints each kernel's name and that string
+# satisfies it -- demonstrated: `cuda_get_function(mod, "relx")` left the image
+# test green. So the source must also look each name up exactly once, in a
+# line `cuda_get_function(mod, "NAME")`, with no other cuda_get_function call.
+TOTAL=$((TOTAL + 1))
+S1PE_BIN=/tmp/nvptx_s1exec_pe_$$.exe
+rm -f "$S1PE_BIN" "$S1PE_BIN.ptx"
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_stage1_exec.mlr -o "$S1PE_BIN" >/dev/null 2>&1)
+S1PE_RC=$?
+S1PE_MZ=$(head -c 2 "$S1PE_BIN" 2>/dev/null)
+S1PE_N=0
+S1PE_E=0
+S1PE_MISS=""
+S1PE_TXT=/tmp/nvptx_s1exec_pe_$$.txt
+tr '\0' '\001' < "$S1PE_BIN" > "$S1PE_TXT" 2>/dev/null
+for S1PE_PAIR in $NVS1_KERNELS; do
+    S1PE_SYM=${S1PE_PAIR%%:*}
+    if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$S1PE_SYM")" "$S1PE_TXT" 2>/dev/null; then
+        S1PE_N=$((S1PE_N + 1))
+    else
+        S1PE_MISS="$S1PE_MISS $S1PE_SYM(image)"
+    fi
+    if [ "$(LC_ALL=C grep -c -F "cuda_get_function(mod, \"$S1PE_SYM\")" "$DIR/../examples/nvptx_stage1_exec.mlr" 2>/dev/null)" != "1" ]; then
+        S1PE_MISS="$S1PE_MISS $S1PE_SYM(lookup)"
+    fi
+    if [ "$(LC_ALL=C grep -c -F -x ".visible .entry $S1PE_SYM(" "$S1PE_BIN.ptx" 2>/dev/null)" = "1" ]; then
+        S1PE_E=$((S1PE_E + 1))
+    else
+        S1PE_MISS="$S1PE_MISS $S1PE_SYM(sidecar)"
+    fi
+done
+S1PE_ALL=$(LC_ALL=C grep -c '^\.visible \.entry ' "$S1PE_BIN.ptx" 2>/dev/null)
+S1PE_LOOK=$(LC_ALL=C grep -c 'cuda_get_function(' "$DIR/../examples/nvptx_stage1_exec.mlr" 2>/dev/null)
+rm -f "$S1PE_TXT"
+if [ $S1PE_RC -eq 0 ] && [ "$S1PE_MZ" = "MZ" ] && [ "$S1PE_N" = "8" ] && [ "$S1PE_E" = "8" ] && [ "$S1PE_ALL" = "8" ] \
+   && [ "$S1PE_LOOK" = "8" ] && [ -z "$S1PE_MISS" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_stage1_exec_pe_builds: PASS (8/8 kernel names in the image, 8/8 entries in the sidecar, 8/8 looked up by name)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_stage1_exec_pe_builds (rc=$S1PE_RC magic='$S1PE_MZ' names=$S1PE_N/8 entries=$S1PE_E/8 total_entries=${S1PE_ALL:-none} lookups=${S1PE_LOOK:-none}/8 missing:$S1PE_MISS)"
+fi
+rm -f "$S1PE_BIN" "$S1PE_BIN.ptx"
+
+# nvptx_stage1_kernels_verbatim: the launcher's kernels ARE the examples/llm
+# kernels. For each name, the range from a line that is exactly `@kernel`,
+# immediately followed by a line starting `fn NAME(`, through the next line
+# that is exactly `}` is taken from both files and cmp'd. A missing anchor, an
+# empty range or a range with no closing `}` in either file is a failure.
+# Detects: an edited kernel in either copy (a swapped operand, a changed
+# stride), and a launcher kernel that drifted from the file it vouches for.
+nvs1_kernel_range() {
+    LC_ALL=C awk -v n="$1" '
+        p { print; if ($0 == "}") { closed = 1; exit } ; next }
+        prev == "@kernel" && index($0, "fn " n "(") == 1 { print prev; print; p = 1; next }
+        { prev = $0 }
+        END { if (!closed) exit 1 }' "$2"
+}
+TOTAL=$((TOTAL + 1))
+S1VB_N=0
+S1VB_MISS=""
+for S1VB_PAIR in $NVS1_KERNELS; do
+    S1VB_K=${S1VB_PAIR%%:*}
+    S1VB_F=${S1VB_PAIR#*:}
+    nvs1_kernel_range "$S1VB_K" "$RR/examples/nvptx_stage1_exec.mlr" > /tmp/nvs1_vb_l_$$ 2>/dev/null
+    S1VB_LRC=$?
+    nvs1_kernel_range "$S1VB_K" "$RR/examples/llm/$S1VB_F.mlr" > /tmp/nvs1_vb_r_$$ 2>/dev/null
+    S1VB_RRC=$?
+    if [ $S1VB_LRC -ne 0 ] || [ ! -s /tmp/nvs1_vb_l_$$ ]; then
+        S1VB_MISS="$S1VB_MISS $S1VB_K(no range in launcher)"
+    elif [ $S1VB_RRC -ne 0 ] || [ ! -s /tmp/nvs1_vb_r_$$ ]; then
+        S1VB_MISS="$S1VB_MISS $S1VB_K(no range in examples/llm/$S1VB_F.mlr)"
+    elif cmp -s /tmp/nvs1_vb_l_$$ /tmp/nvs1_vb_r_$$; then
+        S1VB_N=$((S1VB_N + 1))
+    else
+        S1VB_MISS="$S1VB_MISS $S1VB_K(differs from examples/llm/$S1VB_F.mlr)"
+    fi
+    rm -f /tmp/nvs1_vb_l_$$ /tmp/nvs1_vb_r_$$
+done
+if [ "$S1VB_N" = "8" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_stage1_kernels_verbatim: PASS (8/8 launcher kernels byte-identical to examples/llm)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_stage1_kernels_verbatim (matched=$S1VB_N/8 problems:$S1VB_MISS)"
+fi
+
+# nvptx_stage1_exec_runs_the_goldens: what runs on the GPU is what was validated
+# on one. Every check reads tests/golden/nvptx_hw_validated.md5, and an absent
+# key is a failure, never an empty string equal to another:
+#
+#   SIDECAR   the whole .ptx sidecar (sidecar_nvptx_stage1_exec, spec mandate 4:
+#             a per-block hash is blind to anything added between or around
+#             the blocks).
+#   BLOCKS    each kernel's `.visible .entry NAME(` through `}` run of lines
+#             (block_stage1_NAME), so a drifted entry is named.
+#   SOURCE    the launcher (source_nvptx_stage1_exec) and its reference module
+#             (source_nvptx_stage1_ref): the host half decides the geometry, the
+#             inputs and what the output is compared against, and leaves no
+#             trace in the sidecar.
+#   IMPORTS   the std modules, through cuda_support_sources_drift like the two
+#             slice-0 launchers, AND every `import "../std/X.mlr"` line in the
+#             launcher or the reference module must have its own
+#             source_std_X key that matches -- so a new import is red until it
+#             is pinned, not silently unpinned.
+TOTAL=$((TOTAL + 1))
+S1SC_OUT=/tmp/nvptx_s1exec_sc_$$
+S1SC_MAN="$DIR/golden/nvptx_hw_validated.md5"
+rm -f "$S1SC_OUT" "$S1SC_OUT.ptx"
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+    examples/nvptx_stage1_exec.mlr -o "$S1SC_OUT" >/dev/null 2>&1)
+S1SC_RC=$?
+S1SC_MISS=""
+S1SC_NB=0
+if [ $S1SC_RC -eq 0 ] && [ -s "$S1SC_OUT.ptx" ]; then
+    S1SC_WANT=$(LC_ALL=C awk '$1=="sidecar_nvptx_stage1_exec"{print $2}' "$S1SC_MAN" 2>/dev/null)
+    S1SC_GOT=$(LC_ALL=C md5sum < "$S1SC_OUT.ptx" | cut -d' ' -f1)
+    if [ -z "$S1SC_WANT" ] || [ "$S1SC_GOT" != "$S1SC_WANT" ]; then
+        S1SC_MISS="$S1SC_MISS sidecar(md5 $S1SC_GOT != pinned ${S1SC_WANT:-<absent>})"
+    fi
+    for S1SC_PAIR in $NVS1_KERNELS; do
+        S1SC_K=${S1SC_PAIR%%:*}
+        LC_ALL=C awk -v e=".visible .entry $S1SC_K(" \
+            'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
+            "$S1SC_OUT.ptx" > /tmp/nvs1_blk_$$
+        S1SC_BWANT=$(LC_ALL=C awk -v k="block_stage1_$S1SC_K" '$1==k{print $2}' "$S1SC_MAN" 2>/dev/null)
+        if [ ! -s /tmp/nvs1_blk_$$ ] || [ "$(tail -1 /tmp/nvs1_blk_$$)" != "}" ]; then
+            S1SC_MISS="$S1SC_MISS $S1SC_K(no block in the sidecar)"
+        else
+            S1SC_BGOT=$(LC_ALL=C md5sum < /tmp/nvs1_blk_$$ | cut -d' ' -f1)
+            if [ -n "$S1SC_BWANT" ] && [ "$S1SC_BGOT" = "$S1SC_BWANT" ]; then
+                S1SC_NB=$((S1SC_NB + 1))
+            else
+                S1SC_MISS="$S1SC_MISS $S1SC_K(md5 $S1SC_BGOT != pinned ${S1SC_BWANT:-<absent>})"
+            fi
+        fi
+        rm -f /tmp/nvs1_blk_$$
+    done
+else
+    S1SC_MISS="$S1SC_MISS build(rc=$S1SC_RC or empty sidecar)"
+fi
+for S1SC_PAIR in "source_nvptx_stage1_exec:examples/nvptx_stage1_exec.mlr" "source_nvptx_stage1_ref:examples/nvptx_stage1_ref.mlr"; do
+    S1SC_KEY=${S1SC_PAIR%%:*}; S1SC_REL=${S1SC_PAIR#*:}
+    S1SC_SWANT=$(LC_ALL=C awk -v k="$S1SC_KEY" '$1==k{print $2}' "$S1SC_MAN" 2>/dev/null)
+    S1SC_SGOT=""
+    if [ -f "$DIR/../$S1SC_REL" ]; then S1SC_SGOT=$(LC_ALL=C md5sum < "$DIR/../$S1SC_REL" | cut -d' ' -f1); fi
+    if [ -z "$S1SC_SWANT" ] || [ "$S1SC_SGOT" != "$S1SC_SWANT" ]; then
+        S1SC_MISS="$S1SC_MISS $S1SC_REL(md5 ${S1SC_SGOT:-<missing file>} != pinned ${S1SC_SWANT:-<absent>})"
+    fi
+done
+S1SC_SUP=$(cuda_support_sources_drift "$S1SC_MAN")
+if [ -n "$S1SC_SUP" ]; then S1SC_MISS="$S1SC_MISS imports:$S1SC_SUP"; fi
+S1SC_NIMP=0
+for S1SC_MOD in $(LC_ALL=C sed -n 's/^import "\.\.\/std\/\([A-Za-z0-9_]*\)\.mlr"$/\1/p' \
+        "$DIR/../examples/nvptx_stage1_exec.mlr" "$DIR/../examples/nvptx_stage1_ref.mlr" 2>/dev/null | sort -u); do
+    S1SC_NIMP=$((S1SC_NIMP + 1))
+    S1SC_IWANT=$(LC_ALL=C awk -v k="source_std_$S1SC_MOD" '$1==k{print $2}' "$S1SC_MAN" 2>/dev/null)
+    S1SC_IGOT=$(LC_ALL=C md5sum < "$DIR/../std/$S1SC_MOD.mlr" 2>/dev/null | cut -d' ' -f1)
+    # A module cuda_support_sources_drift already reported is not repeated.
+    if { [ -z "$S1SC_IWANT" ] || [ "$S1SC_IGOT" != "$S1SC_IWANT" ]; } \
+       && ! printf '%s' "$S1SC_SUP" | grep -qF " std/$S1SC_MOD.mlr("; then
+        S1SC_MISS="$S1SC_MISS std/$S1SC_MOD.mlr(md5 $S1SC_IGOT != pinned ${S1SC_IWANT:-<absent>})"
+    fi
+done
+# Any other import form (a std path spelled differently, or a module outside
+# examples/ and std/) would escape the loop above, so it is refused outright.
+S1SC_ODD=$(LC_ALL=C grep -h '^[[:space:]]*import ' "$DIR/../examples/nvptx_stage1_exec.mlr" "$DIR/../examples/nvptx_stage1_ref.mlr" 2>/dev/null \
+    | LC_ALL=C grep -v -x -E 'import "\.\./std/[A-Za-z0-9_]+\.mlr"|import "nvptx_stage1_ref\.mlr"')
+if [ -n "$S1SC_ODD" ]; then S1SC_MISS="$S1SC_MISS unpinnable-import($S1SC_ODD)"; fi
+if [ "$S1SC_NIMP" -lt 3 ]; then S1SC_MISS="$S1SC_MISS imports(found $S1SC_NIMP std imports, want >= 3)"; fi
+if [ $S1SC_RC -eq 0 ] && [ "$S1SC_NB" = "8" ] && [ -z "$S1SC_MISS" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_stage1_exec_runs_the_goldens: PASS (sidecar, 8/8 kernel blocks, launcher source, reference module and $S1SC_NIMP imported std modules match the hardware pin)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_stage1_exec_runs_the_goldens (rc=$S1SC_RC blocks=$S1SC_NB/8 problems:$S1SC_MISS)"
+    echo "      what runs on the GPU is no longer what was validated on one."
+    echo "      RE-RUN examples/nvptx_stage1_exec.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
+fi
+rm -f "$S1SC_OUT" "$S1SC_OUT.ptx"
 
 # --- PE byte-freeze for the Windows file-I/O shim --------------------------
 #

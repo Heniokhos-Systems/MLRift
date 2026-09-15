@@ -1,0 +1,198 @@
+// examples/nvptx_stage1_ref.mlr — CPU references for examples/nvptx_stage1_exec.mlr.
+//
+// WHY THE REFERENCES LIVE HERE AND NOT IN THE LAUNCHER. A reference written
+// beside the kernel it checks can arrive as a copy of the device formula
+// through the same file, and then a wrong answer shared by both sides passes
+// (spec mandate 3). So the launcher imports this module, this module never
+// holds a @kernel (the suite row nvptx_ref_modules_have_no_kernel enforces
+// that), and the manifest pins this file's md5 as source_nvptx_stage1_ref, so
+// an edit here is red until a hardware run re-seeds it.
+//
+// THE SIX COPY REFERENCES ARE NOT INDEPENDENT OF THEIR KERNELS, and cannot be.
+// A copy kernel's whole meaning is its address mapping, so any correct
+// reference is that same mapping written another way. Here it is written over
+// the buffers' layout -- (row, column), one f32 per column -- instead of the
+// kernel's (block_idx_y, block_idx_x, tid_local_x) launch coordinates. What
+// that buys: the launch geometry is not in this file, so a wrong bx or gx in
+// the launcher writes a different set of elements than these loops do and the
+// launcher's whole-buffer comparison sees it; and every special value (signed
+// zeros, infinities, NaN payloads, subnormals) has to arrive as an exact bit
+// copy.
+//
+// THE rope AND relu REFERENCES ARE THE HOST'S OWN SEMANTICS, one host
+// operation per f32 statement, so the host has nothing to contract or reorder:
+// src/ir.mlr lowers an f32 op to one mulss/subss/addss (its FFMA peephole is
+// gated to f64).
+//
+// Every function writes ONLY the elements its kernel should write. The
+// launcher hands each one an output buffer already holding the same prefill
+// the device buffer was given, so everything else must come back unchanged.
+
+// extract_k_qwen3_f32: source rows are 4096 floats (16384 B) apart and the
+// first 1024 floats of each row are read; destination rows are 1024 floats
+// (4096 B) apart.
+fn sref_extract_k_qwen3_f32(u64 src, u64 dst, u64 rows) {
+    u64 r = 0
+    while r < rows {
+        u64 c = 0
+        while c < 1024 {
+            u64 ps = src + (r * 4096 + c) * 4
+            u64 pd = dst + (r * 1024 + c) * 4
+            f32 v = 0.0f
+            unsafe { *(ps as f32) -> v }
+            unsafe { *(pd as f32) = v }
+            c = c + 1
+        }
+        r = r + 1
+    }
+}
+
+// extract_k_qwen3_f32_speck4: source and destination positions are both 1024
+// floats (4096 B) apart; the whole position is copied.
+fn sref_extract_k_qwen3_f32_speck4(u64 src, u64 dst, u64 positions) {
+    u64 p = 0
+    while p < positions {
+        u64 c = 0
+        while c < 1024 {
+            u64 ps = src + (p * 1024 + c) * 4
+            u64 pd = dst + (p * 1024 + c) * 4
+            f32 v = 0.0f
+            unsafe { *(ps as f32) -> v }
+            unsafe { *(pd as f32) = v }
+            c = c + 1
+        }
+        p = p + 1
+    }
+}
+
+// extract_q_qwen3_f32: source rows are 4096 floats (16384 B) apart and the
+// first 2048 floats of each row are read; destination rows are 2048 floats
+// (8192 B) apart.
+fn sref_extract_q_qwen3_f32(u64 src, u64 dst, u64 rows) {
+    u64 r = 0
+    while r < rows {
+        u64 c = 0
+        while c < 2048 {
+            u64 ps = src + (r * 4096 + c) * 4
+            u64 pd = dst + (r * 2048 + c) * 4
+            f32 v = 0.0f
+            unsafe { *(ps as f32) -> v }
+            unsafe { *(pd as f32) = v }
+            c = c + 1
+        }
+        r = r + 1
+    }
+}
+
+// insert_k_qwen3_f32: source rows are 1024 floats (4096 B) apart and copied
+// whole; destination rows are 65536 floats (262144 B) apart, and only the
+// first 1024 floats of each are written.
+fn sref_insert_k_qwen3_f32(u64 src, u64 dst, u64 rows) {
+    u64 r = 0
+    while r < rows {
+        u64 c = 0
+        while c < 1024 {
+            u64 ps = src + (r * 1024 + c) * 4
+            u64 pd = dst + (r * 65536 + c) * 4
+            f32 v = 0.0f
+            unsafe { *(ps as f32) -> v }
+            unsafe { *(pd as f32) = v }
+            c = c + 1
+        }
+        r = r + 1
+    }
+}
+
+// insert_k_qwen3_f32_speck4: the same layout as extract_k_qwen3_f32_speck4,
+// kept as its own function so each kernel has its own reference.
+fn sref_insert_k_qwen3_f32_speck4(u64 src, u64 dst, u64 positions) {
+    u64 p = 0
+    while p < positions {
+        u64 c = 0
+        while c < 1024 {
+            u64 ps = src + (p * 1024 + c) * 4
+            u64 pd = dst + (p * 1024 + c) * 4
+            f32 v = 0.0f
+            unsafe { *(ps as f32) -> v }
+            unsafe { *(pd as f32) = v }
+            c = c + 1
+        }
+        p = p + 1
+    }
+}
+
+// qkv_split_f32_14b: one fused row of 7168 floats, Q in [0, 5120), K in
+// [5120, 6144) and V in [6144, 7168). K goes to the 1024-float K slot and V to
+// the 1024-float V slot; Q is not read.
+fn sref_qkv_split_f32_14b(u64 qkv, u64 k_slot, u64 v_slot) {
+    u64 c = 0
+    while c < 1024 {
+        u64 pk = qkv + (5120 + c) * 4
+        u64 pv = qkv + (6144 + c) * 4
+        u64 dk = k_slot + c * 4
+        u64 dv = v_slot + c * 4
+        f32 kv = 0.0f
+        f32 vv = 0.0f
+        unsafe { *(pk as f32) -> kv }
+        unsafe { *(pv as f32) -> vv }
+        unsafe { *(dk as f32) = kv }
+        unsafe { *(dv as f32) = vv }
+        c = c + 1
+    }
+}
+
+// rope_qwen3_f32 over rows i < m, dims j < 64. A row of in/out is 128 floats;
+// a row of cos/sin is 64 floats.
+//   ra = in[i*128+j] * cos[i*64+j] - in[i*128+j+64] * sin[i*64+j]  -> out[i*128+j]
+//   rb = in[i*128+j] * sin[i*64+j] + in[i*128+j+64] * cos[i*64+j]  -> out[i*128+j+64]
+fn sref_rope_qwen3_f32(u64 in_buf, u64 cos_buf, u64 sin_buf, u64 out_buf, u64 m) {
+    u64 i = 0
+    while i < m {
+        u64 j = 0
+        while j < 64 {
+            u64 pa = in_buf + (i * 128 + j) * 4
+            u64 pb = in_buf + (i * 128 + j + 64) * 4
+            u64 pc = cos_buf + (i * 64 + j) * 4
+            u64 ps = sin_buf + (i * 64 + j) * 4
+            f32 a = 0.0f
+            f32 b = 0.0f
+            f32 c = 0.0f
+            f32 s = 0.0f
+            unsafe { *(pa as f32) -> a }
+            unsafe { *(pb as f32) -> b }
+            unsafe { *(pc as f32) -> c }
+            unsafe { *(ps as f32) -> s }
+            f32 t1 = a * c
+            f32 t2 = b * s
+            f32 ra = t1 - t2
+            f32 t3 = a * s
+            f32 t4 = b * c
+            f32 rb = t3 + t4
+            u64 qa = out_buf + (i * 128 + j) * 4
+            u64 qb = out_buf + (i * 128 + j + 64) * 4
+            unsafe { *(qa as f32) = ra }
+            unsafe { *(qb as f32) = rb }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// relu, in place over elements [0, n): r = x, then r = 0 when x < 0. The
+// compare is false for a NaN and for -0.0, so both come back unchanged, and
+// -inf and every negative value (the subnormal 0x80000001 included) become
+// +0.0.
+fn sref_relu(u64 buf, u64 n) {
+    u64 i = 0
+    while i < n {
+        u64 p = buf + i * 4
+        f32 x = 0.0f
+        unsafe { *(p as f32) -> x }
+        f32 r = x
+        if x < 0.0f {
+            r = 0.0f
+        }
+        unsafe { *(p as f32) = r }
+        i = i + 1
+    }
+}

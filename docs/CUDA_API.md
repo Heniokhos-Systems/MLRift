@@ -319,15 +319,21 @@ sentinel canary in element `n` proving the kernel's `gid < n` guard is present.
 `examples/nvptx_golden_exec.mlr` executes six kernels covering uint64
 arithmetic, f32 arithmetic, multi-entry modules and nested control flow.
 
-Both are dual-platform, and the sidecar discovery is the only part of them that
+`examples/nvptx_stage1_exec.mlr` executes eight LLM kernels copied verbatim
+from `examples/llm` (the K/Q extract and insert copies, `qkv_split_f32_14b`,
+`rope_qwen3_f32` and `relu`) with 2D launches, whole-buffer comparison against
+references in `examples/nvptx_stage1_ref.mlr`, and a sign flip per input
+buffer that must move the output.
+
+All three are dual-platform, and the sidecar discovery is the only part of them that
 had to learn a second OS — `std/exe_path.mlr` owns it.
 
 ### What has actually been run
 
 | | GPU / driver | library | status |
 |---|---|---|---|
-| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)` |
-| **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same two lines, same exit 0 |
+| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)`, `NVPTX STAGE1 EXEC: GREEN (8/8 kernels)` |
+| **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same three lines, same exit 0 |
 | **Native Linux** | — | — | ❌ **not run** |
 
 > ⚠️ **WSL2 is not native Linux.** Its `libcuda.so.1` is a passthrough shim

@@ -461,12 +461,14 @@ implementation, and the call itself needs no seam at all, because MLRift's
 Every other target is refused by name at `cuda_init()`, including arm64 Linux,
 which would probably work and has never been tried.
 
-**What has actually been run, and where.** Both Tier-3 launchers —
+**What has actually been run, and where.** The Tier-3 launchers —
 `examples/nvptx_add_smoke.mlr`, which computes 65 535 lanes on the GPU and
 compares them **bit-identically** against a CPU reference with a sentinel
 canary proving the `gid < n` guard is present, and
 `examples/nvptx_golden_exec.mlr`, which executes six kernels covering uint64
-arithmetic, f32 arithmetic, multi-entry modules and nested control flow —
+arithmetic, f32 arithmetic, multi-entry modules and nested control flow, and
+`examples/nvptx_stage1_exec.mlr`, which executes eight LLM kernels copied
+verbatim from `examples/llm` with whole-buffer comparison —
 print GREEN and exit 0 on:
 
 | | GPU / driver | library | status |
@@ -484,9 +486,9 @@ copy-pasteable procedure for confirming it on a native Linux box; it takes
 about five minutes and states the exact expected output.
 
 The exact bytes that ran are pinned in `tests/golden/nvptx_hw_validated.md5`,
-so editing either launcher, either std module it imports, or the emitter turns
-the suite red with "re-run on hardware" rather than silently re-certifying
-itself.
+so editing any launcher, reference module or std module a launcher imports, or
+the emitter, turns the suite red with "re-run on hardware" rather than silently
+re-certifying itself.
 
 **Scope, plainly.** Slice 0 lowers one kernel shape — the elementwise
 `block_idx_x() * N + tid_local_x()` form with uint64/f32 locals, integer and
