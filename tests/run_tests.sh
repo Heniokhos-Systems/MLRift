@@ -8825,7 +8825,7 @@ nvptx_golden_row relu
 # asserted to have happened, and a failed compile of either file, or a missing
 # or empty sidecar, is a FAIL.
 TOTAL=$((TOTAL + 1))
-NVSTUB_SRC="$DIR/../test_tmp_nvptxstub_$$.mlr"
+NVSTUB_SRC="/tmp/nvstub_src_$$.mlr"
 NVSTUB_OK=0
 NVSTUB_WHY="golden fixture tests/golden/nvptx_relu.mlr missing"
 rm -f /tmp/nvstub_a_$$ /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$ /tmp/nvstub_b_$$.ptx
