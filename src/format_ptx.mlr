@@ -261,7 +261,7 @@ fn ptx_refuse_begin(uint64 what) {
 }
 
 fn ptx_refuse_end() {
-    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), and uint64 marker locals\n"
+    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, and relu_f32() on an f32 argument\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
@@ -787,6 +787,41 @@ fn ptx_call_is_marker(uint64 node) -> uint64 {
     return ptx_tok_ends_marker(tok)
 }
 
+// Is this node a call to the relu_f32 intrinsic? Like the index builtins it is
+// recognised by the callee's spelling and lowered by name (ptx_eval_f32); the
+// host stub's body is never read.
+fn ptx_call_is_relu(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk != 35 { return 0 }
+    uint32 ct = ast_data1(node)
+    uint64 tok = ct
+    return ptx_tok_is(tok, "relu_f32", 8)
+}
+
+// The single argument of a relu_f32 call, refused by name unless there is
+// exactly one and it is f32-typed (class 1). The emitter types the argument
+// itself, because the host stub's parameter type says nothing about the
+// device: the host accepts an f64-typed `v + 1.5` for an f32 parameter.
+fn ptx_relu_arg(uint64 node) -> uint64 {
+    uint32 a = ast_child(node)
+    uint64 wa = a
+    if wa == 0 {
+        ptx_refuse("relu_f32 called with other than exactly one argument")
+    }
+    uint32 nx = ast_next(wa)
+    uint64 wnx = nx
+    if wnx != 0 {
+        ptx_refuse("relu_f32 called with other than exactly one argument")
+    }
+    uint64 ac = ptx_class_of(wa)
+    if ac == 0 { ptx_refuse("uint64 argument to relu_f32") }
+    if ac == 2 {
+        ptx_refuse("f64-typed argument to relu_f32 (write the literal with an f suffix)")
+    }
+    return wa
+}
+
 // Read one 32-bit special register into a fresh %r and return its number.
 fn ptx_read_special(uint64 which) -> uint64 {
     uint64 r = ptx_new_r32()
@@ -851,10 +886,14 @@ fn ptx_class_of(uint64 node) -> uint64 {
     }
     if wk == 35 {
         if ptx_call_special(node) != 0 { return 0 }
+        if ptx_call_is_relu(node) != 0 {
+            ptx_relu_arg(node)
+            return 1
+        }
         if ptx_call_is_marker(node) != 0 {
             ptx_refuse("marker call outside a uint64 local initializer")
         }
-        ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x (device-side calls are not lowered in slice 1)")
+        ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32 (device-side calls are not lowered in slice 1)")
     }
     ptx_refuse_kind_named("expression", wk)
     return 0
@@ -1036,8 +1075,19 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
         if sp == 0 && ptx_call_is_marker(node) != 0 {
             ptx_refuse("marker call outside a uint64 local initializer")
         }
+        // relu_f32 is f32-typed, so it should never get here: every caller
+        // runs ptx_class_of first and refuses a class-1 value by name. (The
+        // binary-operator case below checks its right operand itself; a left
+        // operand is covered by the check on the enclosing expression, which
+        // ptx_class_of never classes uint64 when its left operand is a
+        // float.) This is a
+        // backstop: without it the call would fall to the generic refusal
+        // below, which lists relu_f32 among the calls that ARE lowered.
+        if sp == 0 && ptx_call_is_relu(node) != 0 {
+            ptx_refuse("f32 value used where a uint64 was required")
+        }
         if sp == 0 {
-            ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x (device-side calls are not lowered in slice 1)")
+            ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32 (device-side calls are not lowered in slice 1)")
         }
         if ptx_call_is_nullary(node) == 0 {
             ptx_refuse("block_idx_x/block_idx_y/tid_local_x/block_dim_x called with arguments")
@@ -1188,6 +1238,53 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
 
     if wk == 30 {
         ptx_refuse("integer literal used where an f32 was required (write it as a decimal, e.g. 1.0)")
+    }
+
+    // relu_f32(x) = x < 0 ? 0 : x, lowered by name:
+    //     mov.f32     %fZ, 0f00000000;
+    //     setp.lt.f32 %pN, %fX, %fZ;
+    //     mov.f32     %fR, %fX;
+    //     @%pN mov.f32 %fR, %fZ;
+    // A compare and two moves, no arithmetic. setp.lt is false for a NaN and
+    // for -0.0, so both pass through bit for bit (the payload included), and
+    // -inf becomes +0.0. The result goes to a fresh register so the argument's
+    // register -- possibly a local that is read again -- is never written.
+    //
+    // Measured on the driver JIT (610.62, Windows native): this sequence
+    // keeps NaN payloads and -0.0. The JIT does NOT always run a predicated
+    // mov literally, though: the same sequence with setp.le.f32 returned
+    // 0x7FFFFFFF for NaN inputs, which neither move can produce. Changing the
+    // predicate or the operand order here needs a hardware re-run, not just a
+    // new golden.
+    if wk == 35 && ptx_call_is_relu(node) != 0 {
+        uint64 xv = ptx_eval_f32(ptx_relu_arg(node))
+        uint64 zr = ptx_new_f32()
+        ptx_s("    mov.f32 %f")
+        ptx_dec(zr)
+        ptx_s(", 0f00000000;\n")
+        uint64 pr = ptx_new_pred()
+        ptx_s("    setp.lt.f32 %p")
+        ptx_dec(pr)
+        ptx_s(", %f")
+        ptx_dec(xv)
+        ptx_s(", %f")
+        ptx_dec(zr)
+        ptx_s(";\n")
+        uint64 rr = ptx_new_f32()
+        ptx_s("    mov.f32 %f")
+        ptx_dec(rr)
+        ptx_s(", %f")
+        ptx_dec(xv)
+        ptx_s(";\n")
+        ptx_s("    @%p")
+        ptx_dec(pr)
+        ptx_s(" mov.f32 %f")
+        ptx_dec(rr)
+        ptx_s(", %f")
+        ptx_dec(zr)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return rr
     }
 
     if wk == 32 {

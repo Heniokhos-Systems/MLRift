@@ -8651,6 +8651,53 @@ printf '%s\n' \
   '}' \
   'fn main() { exit(0) }' > "$NVR_SRC"
 nvptx_refuse_row nvptx_refuses_u64_assign_f32 "assignment between a uint64 and an f32" --arch=x86_64 --emit=pe --target=nvptx
+
+# relu_f32 is lowered by name, so its argument is typed by the emitter, not by
+# the host stub. `v + 1.5` is f64 on the host (a bare literal widens the f32
+# side), and the host accepts it for the f32 stub parameter; the emitter
+# refuses it by name rather than narrowing it silently.
+printf '%s\n' \
+  'fn relu_f32(f32 x) -> f32 { return x }' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 v = 0.0f' \
+  '    f32 _w = relu_f32(v + 1.5)' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_relu_f64_arg "f64-typed argument to relu_f32 (write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A uint64 argument is refused by name too; the host accepts it for the f32
+# stub parameter, so the emitter is what refuses.
+printf '%s\n' \
+  'fn relu_f32(f32 x) -> f32 { return x }' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 _w = relu_f32(n)' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_relu_u64_arg "uint64 argument to relu_f32" --arch=x86_64 --emit=pe --target=nvptx
+
+# The argument count is the emitter's check as well: each stub below matches
+# its call, so the host compiles it and only the emitter can refuse it. One row
+# for too many arguments and one for none.
+printf '%s\n' \
+  'fn relu_f32(f32 x, f32 y) -> f32 { return x }' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 v = 0.0f' \
+  '    f32 _w = relu_f32(v, v)' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_relu_two_args "relu_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  'fn relu_f32() -> f32 { return 0.0f }' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 _w = relu_f32()' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_relu_no_args "relu_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
 printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 
 # MINOR 3: ptx_path_buf is 1024 bytes. A >1019-char -o overflowed the stack
@@ -8767,6 +8814,53 @@ nvptx_golden_row block_idx_y
 # is set to 0 (`mov.u64 %rd<n>, 0;`), no call is emitted, and the local is
 # never read.
 nvptx_golden_row marker
+# relu pins relu_f32(x) lowered by name as `x < 0 ? 0 : x`: setp.lt.f32 against
+# a fresh zero register, mov.f32 of x into a fresh result register, and the
+# predicated `@%p mov.f32` of the zero over it. Not executed on hardware.
+nvptx_golden_row relu
+
+# nvptx_intrinsic_ignores_stub_body: an intrinsic is lowered by name, never from
+# its host stub body. Changing relu_f32's stub from `return x` to
+# `return x * 2.0f` must leave the sidecar byte-identical. The rewrite is
+# asserted to have happened, and a failed compile of either file, or a missing
+# or empty sidecar, is a FAIL.
+TOTAL=$((TOTAL + 1))
+NVSTUB_SRC="$DIR/../test_tmp_nvptxstub_$$.mlr"
+NVSTUB_OK=0
+NVSTUB_WHY="golden fixture tests/golden/nvptx_relu.mlr missing"
+rm -f /tmp/nvstub_a_$$ /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$ /tmp/nvstub_b_$$.ptx
+if [ -f "$DIR/golden/nvptx_relu.mlr" ]; then
+    sed 's/^fn relu_f32(f32 x) -> f32 { return x }/fn relu_f32(f32 x) -> f32 { return x * 2.0f }/' \
+        "$DIR/golden/nvptx_relu.mlr" > "$NVSTUB_SRC"
+    if cmp -s "$DIR/golden/nvptx_relu.mlr" "$NVSTUB_SRC" \
+       || ! grep -qF 'fn relu_f32(f32 x) -> f32 { return x * 2.0f }' "$NVSTUB_SRC"; then
+        NVSTUB_WHY="the stub rewrite did not change the fixture"
+    else
+        (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+            tests/golden/nvptx_relu.mlr -o /tmp/nvstub_a_$$ >/dev/null 2>&1)
+        NVSTUB_RCA=$?
+        (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+            "$NVSTUB_SRC" -o /tmp/nvstub_b_$$ >/dev/null 2>&1)
+        NVSTUB_RCB=$?
+        if [ $NVSTUB_RCA -ne 0 ] || [ $NVSTUB_RCB -ne 0 ] \
+           || [ ! -s /tmp/nvstub_a_$$.ptx ] || [ ! -s /tmp/nvstub_b_$$.ptx ]; then
+            NVSTUB_WHY="a compile failed or wrote no sidecar (rc original=$NVSTUB_RCA, rewritten=$NVSTUB_RCB)"
+        elif cmp -s /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$.ptx; then
+            NVSTUB_OK=1
+        else
+            NVSTUB_WHY="the sidecar changed with the stub body"
+        fi
+    fi
+fi
+if [ $NVSTUB_OK -eq 1 ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_intrinsic_ignores_stub_body: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_intrinsic_ignores_stub_body ($NVSTUB_WHY)"
+    if [ -s /tmp/nvstub_a_$$.ptx ] && [ -s /tmp/nvstub_b_$$.ptx ]; then
+        diff -u /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$.ptx | head -20 | sed 's/^/    /'
+    fi
+fi
+rm -f "$NVSTUB_SRC" /tmp/nvstub_a_$$ /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$ /tmp/nvstub_b_$$.ptx
 
 # nvptx_goldens_use_rn_and_no_neg: no golden may carry a float op without a
 # rounding modifier (the driver may contract those into an FMA) or a `neg`
@@ -8774,7 +8868,7 @@ nvptx_golden_row marker
 # EXACT, so deleting a golden -- the cheapest way to make a grep pass -- is red,
 # and each task that adds goldens bumps the number in the same commit.
 TOTAL=$((TOTAL + 1))
-NVRN_WANT=8
+NVRN_WANT=9
 NVRN_N=$(ls "$DIR"/golden/nvptx_*.ptx 2>/dev/null | wc -l)
 NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
 if [ "$NVRN_N" = "$NVRN_WANT" ] && [ -z "$NVRN_HITS" ]; then
