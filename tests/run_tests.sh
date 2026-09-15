@@ -8319,7 +8319,12 @@ done
 # The message match is load-bearing: without it a compiler that does not know
 # --target=nvptx at all also exits non-zero with no .ptx, and every row would
 # pass vacuously. Fix round 1: MAJOR 1 / MINOR 3 / MINOR 4 / NIT 5.
-NVR_SRC="$DIR/../test_tmp_nvptxr_$$.mlr"
+# The source lives in /tmp, not the repo root, and an EXIT trap removes it, so
+# an aborted run cannot leave a stray test_tmp_*.mlr in the tree (the same
+# convention as the nw_coupling_guard rows). No refusal WANT below names the
+# source path, and the compile still runs from the repo root.
+NVR_SRC="/tmp/nvptx_refuse_src_$$.mlr"
+trap 'rm -f "$NVR_SRC"' EXIT
 printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 
 # $1 = row name, $2 = expected stderr substring, $3.. = mlrc flags.
@@ -8792,6 +8797,7 @@ else
 fi
 rm -f "$NVBAD" /tmp/nvptx_bad_$$ /tmp/nvptx_bad_$$.ptx
 rm -f "$NVR_SRC"
+trap - EXIT
 
 # Tier 1: golden PTX over the kernel-only fixture. Detects CHANGE, not
 # correctness -- reseeded from hardware-validated output in Task 4.
@@ -8867,7 +8873,8 @@ nvptx_golden_row relu
 # PTX instruction group per host operation, and silu(x) and silu_f32(x) as
 # x / (1.0f + exp_f32(0.0f - x)). This fixture is not executed on hardware;
 # the two stage-1 launchers run the same lowering through their three silu
-# kernels.
+# kernels, and nvptx_stage1_exec.mlr's launcher-local exp_f32_fixture kernel
+# observes exp_f32 directly.
 nvptx_golden_row exp_silu
 
 # nvptx_intrinsic_ignores_stub_body: an intrinsic is lowered by name, never from
@@ -9939,7 +9946,7 @@ cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.ml
 # THE SAME EVIDENCE LINK FOR THE OTHER FIVE GOLDENS, plus the things that
 # link cannot carry on its own.
 #
-# nvptx_golden_exec.mlr holds eight kernels in one module, so its sidecar cannot
+# nvptx_golden_exec.mlr holds seven kernels in one module, so its sidecar cannot
 # be cmp'd against any single golden. Six checks instead, and all six have
 # to pass (VERBATIM, PINNED, SOURCE, REFERENCE, PROBE, IMPORTS):
 #

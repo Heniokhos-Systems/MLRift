@@ -13,21 +13,30 @@
 // So there is nothing to hand-schedule here and no reason to pattern-match
 // kernel names: this file walks statements and expressions.
 //
-// WHAT SLICE 0 SUPPORTS
+// WHAT SLICE 1 SUPPORTS
+// (ptx_refuse_end() prints the same subset as the second line of every
+// refusal; keep the two in step.)
 //   - `@kernel` functions whose parameters are all `uint64`, no return type
 //   - `uint64` and `f32` locals (with or without an initialiser)
-//   - integer arithmetic / bitwise ops / shifts on `uint64`
+//   - integer arithmetic / bitwise ops / constant shifts on `uint64`
 //   - `+ - * /` on `f32`, and unary `-`, every op with the `.rn` rounding
 //     modifier and negation as a subtraction from zero (see HOST FLOAT
 //     SEMANTICS below)
 //   - f64 INTERMEDIATES produced by host float typing (a bare float literal
 //     meeting an f32), narrowed back to f32 where the host narrows
 //   - `unsafe { *(p as f32) -> v }` / `unsafe { *(p as f32) = v }`
-//   - `if <u64 compare> { ... }` (no `else`)
-//   - `block_idx_x()`, `tid_local_x()`, `block_dim_x()`
+//   - `if <u64 compare> { ... }` (no `else`), including nested ones
+//   - `block_idx_x()`, `tid_local_x()`, `block_dim_x()`, `block_idx_y()`
+//   - a megakernel MARKER call (nullary, callee spelled `*_marker`) as the
+//     whole initialiser of a `uint64` local; that local is write-only (see
+//     ptx_refuse_if_marker_read) and a marker anywhere else is refused
+//   - the intrinsics `relu_f32(x)`, `exp_f32(x)`, `silu(x)` and `silu_f32(x)`,
+//     each on exactly one f32-typed argument and lowered by name, never from
+//     the host stub's body (see ptx_emit_exp_f32 and ptx_emit_silu)
 //
 // The `block_idx_x() * N + tid_local_x()` index form fuses to mad.lo.u32 with
 // N as a LITERAL operand, never `%ntid.x` -- see ptx_emit_index_form().
+// `block_idx_y()` is never fused; see ptx_call_special().
 //
 // EVERYTHING ELSE IS REFUSED, LOUDLY, NAMING THE CONSTRUCT. A silently
 // skipped statement would yield PTX that JITs cleanly and computes the wrong
@@ -552,11 +561,6 @@ fn ptx_refuse_if_marker_read(uint64 slot) {
     if ptx_var_is_marker(slot) != 0 {
         ptx_refuse("read of a uint64 marker local (a marker has no device value)")
     }
-}
-
-fn ptx_var_set_reg(uint64 slot, uint64 reg) {
-    uint64 p = ptx_var_reg + slot * 8
-    unsafe { *(p as uint64) = reg }
 }
 
 // ─────────────────────────────────────────────────────────────────────

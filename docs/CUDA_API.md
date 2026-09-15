@@ -316,8 +316,9 @@ uploads two f32 arrays, launches 256×256 threads over 65 535 elements, and
 compares the result **bit-identically** against a CPU reference — with a
 sentinel canary in element `n` proving the kernel's `gid < n` guard is present.
 
-`examples/nvptx_golden_exec.mlr` executes six kernels covering uint64
-arithmetic, f32 arithmetic, multi-entry modules and nested control flow.
+`examples/nvptx_golden_exec.mlr` executes seven kernels covering uint64
+arithmetic, f32 arithmetic, multi-entry modules, nested control flow and the
+host's float semantics.
 
 `examples/nvptx_stage1_exec.mlr` executes ten LLM kernels copied verbatim
 from `examples/llm` (the K/Q extract and insert copies, `qkv_split_f32_14b`,
