@@ -537,8 +537,11 @@ fn ptx_var_add(uint64 name_tok, uint64 cls, uint64 reg) {
     // unsafe direction is the other one: a slot wrongly marked uniform admits
     // a barrier under a per-lane condition, which hangs the block at run
     // time, whereas a slot wrongly left non-uniform only refuses a kernel
-    // that could have compiled. So every caller that knows better says so
-    // (ptx_var_set_uniform); nobody has to remember to clear it.
+    // that could have compiled. The default costs nobody a clear at creation
+    // time -- but it is not the whole rule. The two sites that write an
+    // EXISTING local in place, Assign and an unsafe pointer load, must clear
+    // the flag themselves, and forgetting either one is the hole S8a
+    // describes; see the comments there.
     uint64 pu = ptx_var_uni + ptx_var_count * 8
     unsafe { *(pu as uint64) = 0 }
     ptx_var_count = ptx_var_count + 1
@@ -1111,14 +1114,15 @@ fn ptx_class_text(uint64 cls) -> uint64 {
     return "f64-typed"
 }
 
-// Refuse a wrong argument count. `spelled` is the count as a word, because
-// that is how stage 1's arity refusals read ("other than exactly one
-// argument"). Never returns.
-fn ptx_refuse_arity(uint64 name, uint64 spelled) {
+// Refuse a wrong argument count. `phrase` is the whole count phrase -- "one
+// argument", "two arguments", "three arguments" -- and not just the number,
+// because a shared " arguments" suffix printed "other than exactly one
+// arguments" for every one-argument signature. Stage 1's own wording is
+// "other than exactly one argument". Never returns.
+fn ptx_refuse_arity(uint64 name, uint64 phrase) {
     ptx_refuse_begin(name)
     ptx_err(" called with other than exactly ")
-    ptx_err(spelled)
-    ptx_err(" arguments")
+    ptx_err(phrase)
     ptx_refuse_end()
 }
 
@@ -1134,7 +1138,11 @@ fn ptx_refuse_arg_class(uint64 name, uint64 ord, uint64 got, uint64 want) {
     ptx_err(ptx_class_text(got))
     ptx_err(" (that position takes ")
     ptx_err(ptx_class_text(want))
-    if got == 2 {
+    // The f-suffix hint is the repair ONLY when the position wants an f32 and
+    // the author wrote a bare float literal. In a uint64 position an
+    // f-suffixed literal is just as wrong, so suggesting it there would send
+    // the author round a loop.
+    if got == 2 && want == 1 {
         ptx_err("; write the literal with an f suffix")
     }
     ptx_err(")")
@@ -1180,7 +1188,7 @@ fn ptx_call_arg(uint64 node, uint64 i) -> uint64 {
 // one-argument refusal has no ordinal to name.
 fn ptx_intrinsic_arg_u64(uint64 node, uint64 name, uint64 hint) -> uint64 {
     if ptx_call_argc(node) != 1 {
-        ptx_refuse_arity(name, "one")
+        ptx_refuse_arity(name, "one argument")
     }
     uint64 a0 = ptx_call_arg(node, 0)
     uint64 c0 = ptx_class_of(a0)
@@ -1208,7 +1216,7 @@ fn ptx_intrinsic_no_args(uint64 node, uint64 name) {
 // row indices (S12).
 fn ptx_intrinsic_args3(uint64 node, uint64 name) {
     if ptx_call_argc(node) != 3 {
-        ptx_refuse_arity(name, "three")
+        ptx_refuse_arity(name, "three arguments")
     }
     uint64 c0 = ptx_class_of(ptx_call_arg(node, 0))
     if c0 != 1 { ptx_refuse_arg_class(name, "first", c0, 1) }
@@ -1221,7 +1229,7 @@ fn ptx_intrinsic_args3(uint64 node, uint64 name) {
 // lds_store_f32(uint64, f32) -- the shared-memory index, then the value.
 fn ptx_intrinsic_args2_u64_f32(uint64 node, uint64 name) {
     if ptx_call_argc(node) != 2 {
-        ptx_refuse_arity(name, "two")
+        ptx_refuse_arity(name, "two arguments")
     }
     uint64 c0 = ptx_class_of(ptx_call_arg(node, 0))
     if c0 != 0 { ptx_refuse_arg_class(name, "first", c0, 0) }
@@ -1232,7 +1240,7 @@ fn ptx_intrinsic_args2_u64_f32(uint64 node, uint64 name) {
 // atomic_add_u64(uint64, uint64) -- the global address, then the addend (S13).
 fn ptx_intrinsic_args2_u64_u64(uint64 node, uint64 name) {
     if ptx_call_argc(node) != 2 {
-        ptx_refuse_arity(name, "two")
+        ptx_refuse_arity(name, "two arguments")
     }
     uint64 c0 = ptx_class_of(ptx_call_arg(node, 0))
     if c0 != 0 { ptx_refuse_arg_class(name, "first", c0, 0) }
@@ -1267,18 +1275,28 @@ fn ptx_refuse_stage2_interim(uint64 s) {
     ptx_refuse_end()
 }
 
-// The gate every stage-2 call passes through, from both positions. Returns
-// normally only when the callee is not a stage-2 name.
+// THE GATE every stage-2 call passes through, from both positions, BEFORE any
+// decision about lowering it. Returns the stage-2 index, or 0 when the callee
+// is not a stage-2 name; refuses, and so never returns, on a call that is not
+// admissible.
+//
+// It is a separate function from the refusal below because the statement path
+// LOWERS three of these names from Task 5 on. If the argument and uniformity
+// checks lived only on the refusal path, a lowered `lds_barrier()` under a
+// per-lane `if` would reach the emitter without ever meeting the uniformity
+// rule -- the exact deadlock this task exists to prevent. Both callers run the
+// gate first and only then decide what to do with the call.
 //
 // Order is load-bearing. Arguments first, so a miswritten call is named for
 // its arguments rather than for the position it sits in. Then the uniformity
-// rule, which must come BEFORE the interim refusal: otherwise a reduce under a
-// per-lane condition reports "not yet lowered" and the uniformity rule has no
-// row that can show it working. Then the three value-position refusals, and
-// last the interim one.
-fn ptx_refuse_stage2(uint64 node, uint64 value_position) {
+// rule, which must come BEFORE anything that reports the call as merely
+// pending: otherwise a reduce under a per-lane condition says "not yet
+// lowered" and the uniformity rule has no row that can show it working. Then
+// the three value-position refusals, which are a property of the call site and
+// not of the lowering, so they belong here too.
+fn ptx_stage2_gate(uint64 node, uint64 value_position) -> uint64 {
     uint64 s = ptx_call_stage2(node)
-    if s == 0 { return }
+    if s == 0 { return 0 }
     ptx_stage2_check_args(node, s)
     if ptx_nonuniform_depth != 0 && ptx_stage2_has_barrier(s) != 0 {
         ptx_refuse("barrier-bearing intrinsic under a non-uniform condition")
@@ -1298,6 +1316,15 @@ fn ptx_refuse_stage2(uint64 node, uint64 value_position) {
             ptx_refuse("result of atomic_add_u64 is not available (lowered as a reduction; use it as a statement)")
         }
     }
+    return s
+}
+
+// Gate, then refuse: the value-position path, where nothing is lowered in this
+// task and nothing is lowered from ptx_class_of ever (emission lives in
+// ptx_eval_f32). Returns normally only when the callee is not a stage-2 name.
+fn ptx_refuse_stage2(uint64 node, uint64 value_position) {
+    uint64 s = ptx_stage2_gate(node, value_position)
+    if s == 0 { return }
     ptx_refuse_stage2_interim(s)
 }
 
@@ -2337,8 +2364,15 @@ fn ptx_tok_ends_marker(uint64 tok) -> uint64 {
 // Statement position becomes a lowering path in stage 2 (S18): lds_barrier(),
 // lds_store_f32(...) and atomic_add_u64(...) are expression statements, which
 // stage 1 refused wholesale. This task adds no lowering, so every call returns
-// 0 and the refusal below is unchanged apart from its new named reasons;
-// Tasks 5 and 6 add the three cases.
+// 0; Tasks 5 and 6 add the three cases.
+//
+// MUST: every case added here is reached only AFTER ptx_stage2_gate has run
+// on the call -- its sole caller, ptx_refuse_expr_stmt, gates first and
+// dispatches second. So a case may assume its arguments are the right count
+// and class, and that a barrier-bearing name is not under a per-lane `if`.
+// Calling the dispatch from anywhere that has not gated the call would let a
+// lowered lds_barrier() emit `bar.sync` inside a divergent branch, which
+// hangs the block; do not move this call in front of the gate.
 fn ptx_stmt_call_dispatch(uint64 node) -> uint64 {
     return 0
 }
@@ -2352,7 +2386,6 @@ fn ptx_stmt_call_dispatch(uint64 node) -> uint64 {
 // Returns only when ptx_stmt_call_dispatch lowered the call, which nothing
 // does in this task.
 fn ptx_refuse_expr_stmt(uint64 node) {
-    if ptx_stmt_call_dispatch(node) != 0 { return }
     uint32 e = ast_child(node)
     uint64 we = e
     if we != 0 {
@@ -2373,9 +2406,18 @@ fn ptx_refuse_expr_stmt(uint64 node) {
             // Statement position, so value_position is 0: sync_block() gets
             // its deferral reason rather than the value-position one, and the
             // three intrinsics that produce nothing are not complained about
-            // for producing nothing. Neither call returns for a name it knows.
+            // for producing nothing. ptx_refuse_deferred does not return for
+            // a name it knows.
             ptx_refuse_deferred(we, 0)
-            ptx_refuse_stage2(we, 0)
+            // GATE FIRST, DISPATCH SECOND. The gate validates the arguments
+            // and applies the uniformity rule, and it does so whether or not
+            // the name is lowered, so the three names Tasks 5 and 6 emit here
+            // cannot slip past it. Reversing these two lines would let a
+            // lowered lds_barrier() under a per-lane `if` emit a barrier in a
+            // divergent branch.
+            uint64 s = ptx_stage2_gate(we, 0)
+            if ptx_stmt_call_dispatch(node) != 0 { return }
+            if s != 0 { ptx_refuse_stage2_interim(s) }
         }
     }
     ptx_refuse_kind("expression statement", 16)

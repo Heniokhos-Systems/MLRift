@@ -8345,6 +8345,34 @@ nvptx_refuse_row() {
     rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
 }
 
+# Same contract as nvptx_refuse_row, but the first stderr line must be EXACTLY
+# the refusal: the kernel prefix, the WANT, and nothing after it. Every fixture
+# that uses this names its kernel `k`.
+#
+# The arity refusals need the stricter form. "...exactly one argument" is a
+# SUBSTRING of the buggy "...exactly one arguments", so a substring row cannot
+# tell a correct singular from a plural-suffix regression, and the row passed
+# while the emitter printed the wrong word. Fix round 1, MINOR 2.
+# $1 = row name, $2 = expected construct text, $3.. = mlrc flags.
+nvptx_refuse_row_exact() {
+    local NAME="$1"; local WANT="$2"; shift 2
+    TOTAL=$((TOTAL + 1))
+    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+    local ERR
+    ERR=$( (cd "$DIR/.." && $MLRC "$@" "$NVR_SRC" -o /tmp/nvptx_r_$$ 2>&1 >/dev/null) )
+    local RC=$?
+    local FIRST
+    FIRST=$(printf '%s' "$ERR" | head -1)
+    local FULL="error: --target=nvptx: unsupported construct in @kernel 'k': $WANT"
+    if [ $RC -ne 0 ] && [ ! -e /tmp/nvptx_r_$$.ptx ] && [ "$FIRST" = "$FULL" ]; then
+        PASS=$((PASS + 1)); echo "  $NAME: PASS"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $NAME (want rc!=0, no .ptx, first stderr line exactly '$FULL'; got rc=$RC first='$FIRST')"
+    fi
+    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+}
+
 # MAJOR 1: no --arch/--emit takes the fat-binary path, which never calls
 # compile() and so never wrote a .ptx -- it emitted an 8-slice MLRB at rc=0.
 #
@@ -8762,15 +8790,17 @@ done
 # the row would pass for the wrong reason -- the trap the relu_f32 rows above
 # record.
 
-# lds_reduce_sum_f32 takes exactly one f32 (S19). A bare float literal is f64,
-# and the host's own type check rejects one passed straight to an f32
-# parameter, so the stub here takes f64 to keep the host out of the way: the
-# emitter types the argument itself and refuses the class it finds.
+# lds_reduce_sum_f32 takes exactly one f32 (S19). The stub is the real one
+# from the tree, and `v * 0.5` is what a kernel author actually writes: a bare
+# float literal is f64 on the host, so the product is f64-typed, and the host
+# accepts it for the f32 parameter. Only the emitter, which types the argument
+# itself, can refuse it.
 cat > "$NVR_SRC" <<'EOF'
-fn lds_reduce_sum_f32(f64 x) -> f32 { return 0.0f }
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }
 @kernel
 fn k(uint64 n) {
-    f32 _s = lds_reduce_sum_f32(0.5)
+    f32 v = 2.0f
+    f32 _s = lds_reduce_sum_f32(v * 0.5)
 }
 fn main() { exit(0) }
 EOF
@@ -8896,7 +8926,7 @@ fn k(uint64 n) {
 }
 fn main() { exit(0) }
 EOF
-nvptx_refuse_row nvptx_refuses_lds_load_two_args "lds_load_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+nvptx_refuse_row_exact nvptx_refuses_lds_load_two_args "lds_load_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
 
 cat > "$NVR_SRC" <<'EOF'
 fn lds_load_f32(f32 i) -> f32 { return i }
@@ -8919,7 +8949,7 @@ fn k(uint64 n) {
 }
 fn main() { exit(0) }
 EOF
-nvptx_refuse_row nvptx_refuses_lds_store_one_arg "lds_store_f32 called with other than exactly two arguments" --arch=x86_64 --emit=pe --target=nvptx
+nvptx_refuse_row_exact nvptx_refuses_lds_store_one_arg "lds_store_f32 called with other than exactly two arguments" --arch=x86_64 --emit=pe --target=nvptx
 
 cat > "$NVR_SRC" <<'EOF'
 fn lds_store_f32(f32 i, f32 v) { }
@@ -8990,7 +9020,7 @@ fn k(uint64 n) {
 }
 fn main() { exit(0) }
 EOF
-nvptx_refuse_row nvptx_refuses_causal_mask_two_args "causal_mask_f32 called with other than exactly three arguments" --arch=x86_64 --emit=pe --target=nvptx
+nvptx_refuse_row_exact nvptx_refuses_causal_mask_two_args "causal_mask_f32 called with other than exactly three arguments" --arch=x86_64 --emit=pe --target=nvptx
 
 cat > "$NVR_SRC" <<'EOF'
 fn causal_mask_f32(uint64 x, uint64 lane, uint64 row) -> f32 { return 0.0f }
@@ -9024,6 +9054,33 @@ fn main() { exit(0) }
 EOF
 nvptx_refuse_row nvptx_refuses_causal_mask_f32_row "third argument to causal_mask_f32 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
 
+# The f-suffix hint is repair advice, and it is only repair advice where the
+# position wants an f32. These two rows pin both halves of that condition, so
+# neither dropping the hint nor printing it everywhere can pass. Fix round 1,
+# MINOR 3: an f64-typed value in the uint64 row position used to be told to
+# write an f suffix, which produces an f32 -- still the wrong class.
+cat > "$NVR_SRC" <<'EOF'
+fn causal_mask_f32(f32 x, uint64 lane, f32 row) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 x = 4.0f
+    f32 _r = causal_mask_f32(x, n, x * 0.5)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_f64_row_no_suffix_hint "third argument to causal_mask_f32 is f64-typed (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn causal_mask_f32(f32 x, uint64 lane, uint64 row) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 x = 4.0f
+    f32 _r = causal_mask_f32(x * 0.5, n, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_f64_value_suffix_hint "first argument to causal_mask_f32 is f64-typed (that position takes f32; write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
 # atomic_add_u64(uint64, uint64) is statement-only (S13).
 cat > "$NVR_SRC" <<'EOF'
 fn atomic_add_u64(uint64 p) { }
@@ -9033,7 +9090,7 @@ fn k(uint64 p) {
 }
 fn main() { exit(0) }
 EOF
-nvptx_refuse_row nvptx_refuses_atomic_add_u64_one_arg "atomic_add_u64 called with other than exactly two arguments" --arch=x86_64 --emit=pe --target=nvptx
+nvptx_refuse_row_exact nvptx_refuses_atomic_add_u64_one_arg "atomic_add_u64 called with other than exactly two arguments" --arch=x86_64 --emit=pe --target=nvptx
 
 cat > "$NVR_SRC" <<'EOF'
 fn atomic_add_u64(f32 p, uint64 v) { }
@@ -9107,6 +9164,26 @@ fn k(uint64 p) {
 fn main() { exit(0) }
 EOF
 nvptx_refuse_row nvptx_refuses_reduce_under_poisoned_assignment "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
+
+# The uniformity rule must hold in STATEMENT position too, and this row is the
+# one that keeps it holding once Tasks 5 and 6 turn lds_barrier() into a
+# lowering. The statement path gates before it dispatches, so a lowered
+# lds_barrier() still meets the rule; if the two are ever reversed, this row
+# is what goes red instead of a kernel hanging on the device. Fix round 1,
+# IMPORTANT 1.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_barrier() { }
+@kernel
+fn k(uint64 p) {
+    uint64 lane = tid_local_x()
+    if lane < 64 {
+        lds_barrier()
+    }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_stmt_barrier_under_nonuniform_if "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
 
 # S14's four deferrals. Each is refused with its OWN reason rather than being
 # swept into the generic unknown-call message, so a kernel author learns why
