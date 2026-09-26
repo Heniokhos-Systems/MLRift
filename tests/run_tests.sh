@@ -8748,6 +8748,421 @@ for NVI_FN in exp_f32 silu silu_f32; do
       'fn main() { exit(0) }' > "$NVR_SRC"
     nvptx_refuse_row "nvptx_refuses_${NVI_FN}_no_args" "$NVI_FN called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
 done
+# ── Stage 2, Task 2: the named refusals for every stage-2 intrinsic ───
+#
+# NOTHING below is lowered yet. Stage 2 recognises nine intrinsic names plus
+# four deferred ones, validates each call's arguments, applies the uniformity
+# rule, and then refuses. These rows pin the validation and its wording now,
+# so the lowering tasks that follow cannot quietly drop a check: a lowering
+# added later still has to keep every row below red-for-the-right-reason.
+#
+# Every fixture is a standalone file whose host stubs MATCH its calls, so the
+# host always accepts the file and the emitter is the only thing that can
+# refuse it. A stub that disagreed with its call would fail on the host and
+# the row would pass for the wrong reason -- the trap the relu_f32 rows above
+# record.
+
+# lds_reduce_sum_f32 takes exactly one f32 (S19). A bare float literal is f64,
+# and the host's own type check rejects one passed straight to an f32
+# parameter, so the stub here takes f64 to keep the host out of the way: the
+# emitter types the argument itself and refuses the class it finds.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_sum_f32(f64 x) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = lds_reduce_sum_f32(0.5)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_reduce_sum_f64_arg "f64-typed argument to lds_reduce_sum_f32 (write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_sum_f32(f32 x, f32 y) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 a = 0.0f
+    f32 b = 1.0f
+    f32 _s = lds_reduce_sum_f32(a, b)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_reduce_sum_two_args "lds_reduce_sum_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_reduce_sum_f32(uint64 x) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    uint64 lane = tid_local_x()
+    f32 _s = lds_reduce_sum_f32(lane)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_reduce_sum_u64_arg "uint64 argument to lds_reduce_sum_f32" --arch=x86_64 --emit=pe --target=nvptx
+
+# lds_reduce_max_f32 has the same signature, so it gets the same two shapes.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_max_f32() -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = lds_reduce_max_f32()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_reduce_max_no_args "lds_reduce_max_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_max_f32(uint64 x) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = lds_reduce_max_f32(n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_reduce_max_u64_arg "uint64 argument to lds_reduce_max_f32" --arch=x86_64 --emit=pe --target=nvptx
+
+# rsqrt_f32 and rcp_f32 are one-f32 intrinsics too (S10, S11): a wrong count,
+# a uint64 argument and an f64-typed one each get their own reason.
+cat > "$NVR_SRC" <<'EOF'
+fn rsqrt_f32(f32 x, f32 y) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 1.0f
+    f32 _s = rsqrt_f32(v, v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rsqrt_two_args "rsqrt_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rsqrt_f32(uint64 x) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = rsqrt_f32(n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rsqrt_u64_arg "uint64 argument to rsqrt_f32" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rsqrt_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 1.0f
+    f32 _s = rsqrt_f32(v + 1.5)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rsqrt_f64_arg "f64-typed argument to rsqrt_f32 (write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rcp_f32() -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = rcp_f32()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rcp_no_args "rcp_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rcp_f32(uint64 x) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = rcp_f32(n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rcp_u64_arg "uint64 argument to rcp_f32" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rcp_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 1.0f
+    f32 _s = rcp_f32(v + 1.5)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rcp_f64_arg "f64-typed argument to rcp_f32 (write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
+# lds_load_f32(uint64) -> f32: the index is an integer, so an f32 index is a
+# class refusal and not a narrowing.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_load_f32(uint64 i, uint64 j) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = lds_load_f32(n, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_load_two_args "lds_load_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_load_f32(f32 i) -> f32 { return i }
+@kernel
+fn k(uint64 n) {
+    f32 v = 2.0f
+    f32 _s = lds_load_f32(v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_load_f32_index "f32 argument to lds_load_f32 (the shared-memory index is uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+# lds_store_f32(uint64, f32) is a STATEMENT (S18), so its arity and class
+# refusals are reached through the statement path, not through ptx_class_of.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_store_f32(uint64 i) { }
+@kernel
+fn k(uint64 n) {
+    lds_store_f32(n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_store_one_arg "lds_store_f32 called with other than exactly two arguments" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_store_f32(f32 i, f32 v) { }
+@kernel
+fn k(uint64 n) {
+    f32 v = 3.0f
+    lds_store_f32(v, v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_store_f32_index "first argument to lds_store_f32 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_store_f32(uint64 i, uint64 v) { }
+@kernel
+fn k(uint64 n) {
+    lds_store_f32(n, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_store_u64_value "second argument to lds_store_f32 is uint64 (that position takes f32)" --arch=x86_64 --emit=pe --target=nvptx
+
+# The tree carries a second stub shape, lds_store_f32(uint64, f32) -> uint64
+# (the two stage-3 gemm files). The device store produces nothing, so reading
+# the result is refused by name (S19).
+cat > "$NVR_SRC" <<'EOF'
+fn lds_store_f32(uint64 i, f32 v) -> uint64 { return 0 }
+@kernel
+fn k(uint64 n) {
+    f32 v = 3.0f
+    uint64 _r = lds_store_f32(n, v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_store_value_position "result of lds_store_f32 is not available (the store returns nothing on the device; use it as a statement)" --arch=x86_64 --emit=pe --target=nvptx
+
+# lds_barrier() takes no arguments and produces no value.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_barrier(uint64 p) { }
+@kernel
+fn k(uint64 p) {
+    lds_barrier(p)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_barrier_with_args "lds_barrier called with arguments" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_barrier() -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _y = lds_barrier()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_barrier_value_position "lds_barrier() used in value position (it returns nothing on the device)" --arch=x86_64 --emit=pe --target=nvptx
+
+# causal_mask_f32(f32, uint64, uint64) (S12): one arity refusal and one per
+# position, so a swapped argument list is named for the position it got wrong.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn causal_mask_f32(f32 x, uint64 lane) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    uint64 lane = tid_local_x()
+    f32 x = 4.0f
+    f32 _r = causal_mask_f32(x, lane)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_two_args "causal_mask_f32 called with other than exactly three arguments" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn causal_mask_f32(uint64 x, uint64 lane, uint64 row) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _r = causal_mask_f32(n, n, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_u64_value "first argument to causal_mask_f32 is uint64 (that position takes f32)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn causal_mask_f32(f32 x, f32 lane, uint64 row) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 x = 4.0f
+    f32 _r = causal_mask_f32(x, x, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_f32_lane "second argument to causal_mask_f32 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn causal_mask_f32(f32 x, uint64 lane, f32 row) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 x = 4.0f
+    f32 _r = causal_mask_f32(x, n, x)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_f32_row "third argument to causal_mask_f32 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+# atomic_add_u64(uint64, uint64) is statement-only (S13).
+cat > "$NVR_SRC" <<'EOF'
+fn atomic_add_u64(uint64 p) { }
+@kernel
+fn k(uint64 p) {
+    atomic_add_u64(p)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_atomic_add_u64_one_arg "atomic_add_u64 called with other than exactly two arguments" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn atomic_add_u64(f32 p, uint64 v) { }
+@kernel
+fn k(uint64 p) {
+    f32 x = 5.0f
+    atomic_add_u64(x, p)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_atomic_add_u64_f32_addr "first argument to atomic_add_u64 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn atomic_add_u64(uint64 p, f32 v) { }
+@kernel
+fn k(uint64 p) {
+    f32 x = 5.0f
+    atomic_add_u64(p, x)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_atomic_add_u64_f32_value "second argument to atomic_add_u64 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn atomic_add_u64(uint64 p, uint64 v) -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _v = atomic_add_u64(p, 1)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_atomic_add_u64_value_position "result of atomic_add_u64 is not available (lowered as a reduction; use it as a statement)" --arch=x86_64 --emit=pe --target=nvptx
+
+# S8a, the uniformity rule. `if lane < 64` is per-lane, the `if` is a
+# branch-around, so the lanes that fail the guard never reach the reduction's
+# barriers and the block hangs. Refused rather than emitted.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 p) {
+    uint64 lane = tid_local_x()
+    f32 v = 6.0f
+    if lane < 64 {
+        f32 _s = lds_reduce_sum_f32(v)
+    }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_reduce_under_nonuniform_if "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
+
+# The hole S8a closes: `flag` is a uniform 0 until an assignment UNDER a
+# per-lane guard makes it per-lane. Without the flag-clearing at the Assign
+# site this compiles and deadlocks, because the second condition reads a
+# variable whose declaration looked uniform.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 p) {
+    uint64 lane = tid_local_x()
+    uint64 flag = 0
+    f32 v = 7.0f
+    if lane < 64 {
+        flag = 1
+    }
+    if flag == 1 {
+        f32 _s = lds_reduce_sum_f32(v)
+    }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_reduce_under_poisoned_assignment "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
+
+# S14's four deferrals. Each is refused with its OWN reason rather than being
+# swept into the generic unknown-call message, so a kernel author learns why
+# the name is out of scope instead of only that it is.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_x() -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _i = tid_x()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_tid_x "tid_x (three incompatible AMD lowerings; deferred until one is chosen)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn block_id_x() -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _i = block_id_x()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_block_id_x "block_id_x (no lowering exists on any backend)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_y() -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _i = tid_local_y()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_tid_local_y "tid_local_y (deferred to stage 3, where its callers arrive)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn sync_block() { }
+@kernel
+fn k(uint64 p) {
+    sync_block()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_sync_block_stmt "sync_block (deferred to stage 3, where its callers arrive)" --arch=x86_64 --emit=pe --target=nvptx
+
+# sync_block's host stub returns uint64 in the two gemm files that call it, so
+# a value-position use is a second, distinct mistake and gets its own reason.
+cat > "$NVR_SRC" <<'EOF'
+fn sync_block() -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _y = sync_block()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_sync_block_value_position "sync_block() used in value position (it returns nothing on the device)" --arch=x86_64 --emit=pe --target=nvptx
+
 printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 
 # MINOR 3: ptx_path_buf is 1024 bytes. A >1019-char -o overflowed the stack

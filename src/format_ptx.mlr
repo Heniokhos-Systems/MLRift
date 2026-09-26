@@ -100,17 +100,30 @@ static uint64 ptx_n_f32 = 0
 static uint64 ptx_n_f64 = 0
 
 // Local/parameter table: name token index -> (class, register number,
-// marker flag). class 0 = uint64 (%rd), class 1 = f32 (%f). Class 2 (f64,
-// %fd) is an expression kind only: no local or parameter is ever class 2.
+// marker flag, uniform flag). class 0 = uint64 (%rd), class 1 = f32 (%f).
+// Class 2 (f64, %fd) is an expression kind only: no local or parameter is
+// ever class 2.
 // The marker flag is 1 only for a uint64 local initialised by a marker call;
 // such a local is write-only (see ptx_refuse_if_marker_read).
+// The uniform flag is 1 when every lane of the block holds the same bits in
+// that local (see ptx_expr_is_uniform); it gates the barrier-bearing
+// intrinsics.
 static uint64 ptx_var_tok = 0
 static uint64 ptx_var_cls = 0
 static uint64 ptx_var_reg = 0
 static uint64 ptx_var_mrk = 0
+static uint64 ptx_var_uni = 0
 static uint64 ptx_var_count = 0
 
 static uint64 ptx_label_seq = 0
+
+// How many enclosing `if` bodies have a condition that is NOT lane-uniform.
+// A barrier-bearing intrinsic at depth > 0 is refused (S8a): an `if` is
+// emitted as a branch-around, so the lanes that fail the guard never reach
+// the barrier and the whole block hangs on the ones that do. Reset per
+// kernel in ptx_emit_kernel, so a refusal in one kernel cannot leak into the
+// next.
+static uint64 ptx_nonuniform_depth = 0
 
 // Set by every ptx_eval_* on return: 1 when the returned register is a fresh
 // temporary that a VarDecl may adopt, 0 when it is a live named local/param
@@ -257,6 +270,14 @@ fn ptx_write_kernel_name() {
     write(2, ptx_src + ptx_tok_start(ptx_kernel_tok), ptx_tok_len(ptx_kernel_tok))
 }
 
+// One string to stderr. The refusals that assemble a message from several
+// pieces use this instead of repeating `write(2, s, str_len(s))` at every
+// fragment; they still open with ptx_refuse_begin and close with
+// ptx_refuse_end, so the two-line contract below holds for them too.
+fn ptx_err(uint64 s) {
+    write(2, s, str_len(s))
+}
+
 // EVERY refusal goes through this pair, so the two-line contract -- line 1
 // names the kernel and the construct, line 2 restates the supported subset --
 // cannot drift between call sites. An earlier revision hand-assembled the
@@ -271,7 +292,7 @@ fn ptx_refuse_begin(uint64 what) {
 }
 
 fn ptx_refuse_end() {
-    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument\n"
+    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument; the stage-2 intrinsics lds_reduce_sum_f32(), lds_reduce_max_f32(), rsqrt_f32(), rcp_f32(), causal_mask_f32(), lds_load_f32(), lds_store_f32(), lds_barrier() and atomic_add_u64() are recognised and argument-checked but not yet lowered\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
@@ -494,6 +515,7 @@ fn ptx_var_tables_init() {
     ptx_var_cls = alloc(512 * 8)
     ptx_var_reg = alloc(512 * 8)
     ptx_var_mrk = alloc(512 * 8)
+    ptx_var_uni = alloc(512 * 8)
 }
 
 fn ptx_var_add(uint64 name_tok, uint64 cls, uint64 reg) {
@@ -510,6 +532,15 @@ fn ptx_var_add(uint64 name_tok, uint64 cls, uint64 reg) {
     // from a local that went out of scope.
     uint64 pm = ptx_var_mrk + ptx_var_count * 8
     unsafe { *(pm as uint64) = 0 }
+    // NON-uniform is the safe default for the uniform flag, and the caller
+    // raises it only where it can show every lane holds the same bits. The
+    // unsafe direction is the other one: a slot wrongly marked uniform admits
+    // a barrier under a per-lane condition, which hangs the block at run
+    // time, whereas a slot wrongly left non-uniform only refuses a kernel
+    // that could have compiled. So every caller that knows better says so
+    // (ptx_var_set_uniform); nobody has to remember to clear it.
+    uint64 pu = ptx_var_uni + ptx_var_count * 8
+    unsafe { *(pu as uint64) = 0 }
     ptx_var_count = ptx_var_count + 1
 }
 
@@ -548,6 +579,23 @@ fn ptx_var_set_marker(uint64 slot) {
 
 fn ptx_var_is_marker(uint64 slot) -> uint64 {
     uint64 p = ptx_var_mrk + slot * 8
+    uint64 v = 0
+    unsafe { *(p as uint64) -> v }
+    return v
+}
+
+fn ptx_var_set_uniform(uint64 slot) {
+    uint64 p = ptx_var_uni + slot * 8
+    unsafe { *(p as uint64) = 1 }
+}
+
+fn ptx_var_clear_uniform(uint64 slot) {
+    uint64 p = ptx_var_uni + slot * 8
+    unsafe { *(p as uint64) = 0 }
+}
+
+fn ptx_var_is_uniform(uint64 slot) -> uint64 {
+    uint64 p = ptx_var_uni + slot * 8
     uint64 v = 0
     unsafe { *(p as uint64) -> v }
     return v
@@ -894,6 +942,366 @@ fn ptx_read_special(uint64 which) -> uint64 {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Lane uniformity (S8a, S8b)
+// ─────────────────────────────────────────────────────────────────────
+
+// A value is lane-uniform when every lane of the block computes the same bits.
+// Conservative: anything this walk does not recognise is non-uniform.
+//
+// This is what decides whether a barrier is legal under an `if`. Getting it
+// wrong in the permissive direction hangs the device, so the fall-through at
+// the bottom returns 0 and every uniform answer is one this walk can justify.
+fn ptx_expr_is_uniform(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk == 30 { return 1 }                       // IntLit
+    if wk == 46 { return 1 }                       // FloatLit
+    if wk == 32 {                                  // identifier
+        uint32 nt = ast_data1(node)
+        uint64 slot = ptx_var_find(nt)
+        if slot == 0xFFFFFFFF { return 0 }
+        return ptx_var_is_uniform(slot)
+    }
+    // BinOp = 33 and UnaryOp = 34: uniform iff every operand is. A BinOp's
+    // RIGHT operand is data2, NOT ast_next(lhs) -- src/ast.mlr:43 -- and
+    // ast_next of an operand is 0, so reading the sibling would make every
+    // expression non-uniform and refuse every reduce.
+    if wk == 33 {
+        uint32 l32 = ast_child(node)
+        uint64 l = l32
+        if l == 0 { return 0 }
+        if ptx_expr_is_uniform(l) == 0 { return 0 }
+        uint32 r32 = ast_data2(node)
+        uint64 r = r32
+        if r == 0 { return 0 }
+        return ptx_expr_is_uniform(r)
+    }
+    if wk == 34 {
+        uint32 o32 = ast_child(node)
+        uint64 o = o32
+        if o == 0 { return 0 }
+        return ptx_expr_is_uniform(o)
+    }
+    // A call is uniform only for the three block-wide builtins. tid_local_x()
+    // is per-lane, and so is the fused index form
+    // `block_idx_x() * N + tid_local_x()`: the emitter recognises that as one
+    // construct, but it arrives here as a BinOp and the tid_local_x() leaf
+    // takes it to 0.
+    if wk == 35 {
+        uint32 t32 = ast_data1(node)
+        uint64 tok = t32
+        if ptx_tok_is(tok, "block_idx_x", 11) != 0 { return 1 }
+        if ptx_tok_is(tok, "block_idx_y", 11) != 0 { return 1 }
+        if ptx_tok_is(tok, "block_dim_x", 11) != 0 { return 1 }
+        return 0                                   // tid_local_x and every other call
+    }
+    return 0
+}
+
+// An `if` condition is lane-uniform when both compare operands are.
+// If = 13: child = condition. Compare = 38: child = lhs, data2 = rhs
+// (src/ast.mlr:30,48) -- the same two reads ptx_stmt's `if` arm makes.
+fn ptx_cond_is_uniform(uint64 if_node) -> uint64 {
+    uint32 c32 = ast_child(if_node)
+    uint64 c = c32
+    if c == 0 { return 0 }
+    uint32 l32 = ast_child(c)
+    uint64 l = l32
+    if l == 0 { return 0 }
+    if ptx_expr_is_uniform(l) == 0 { return 0 }
+    uint32 r32 = ast_data2(c)
+    uint64 r = r32
+    if r == 0 { return 0 }
+    return ptx_expr_is_uniform(r)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Stage-2 intrinsics: recognition, argument validation, refusal
+// ─────────────────────────────────────────────────────────────────────
+
+// Which stage-2 intrinsic does this Call node name? Recognised by the
+// callee's spelling and lowered by name, like every other intrinsic here; the
+// host stub's body is never read.
+//   1 lds_reduce_sum_f32   2 lds_reduce_max_f32   3 rsqrt_f32
+//   4 rcp_f32              5 causal_mask_f32      6 lds_store_f32
+//   7 lds_load_f32         8 lds_barrier          9 atomic_add_u64
+//   0 = something else
+fn ptx_call_stage2(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk != 35 { return 0 }
+    uint32 ct = ast_data1(node)
+    uint64 tok = ct
+    if ptx_tok_is(tok, "lds_reduce_sum_f32", 18) != 0 { return 1 }
+    if ptx_tok_is(tok, "lds_reduce_max_f32", 18) != 0 { return 2 }
+    if ptx_tok_is(tok, "rsqrt_f32", 9) != 0 { return 3 }
+    if ptx_tok_is(tok, "rcp_f32", 7) != 0 { return 4 }
+    if ptx_tok_is(tok, "causal_mask_f32", 15) != 0 { return 5 }
+    if ptx_tok_is(tok, "lds_store_f32", 13) != 0 { return 6 }
+    if ptx_tok_is(tok, "lds_load_f32", 12) != 0 { return 7 }
+    if ptx_tok_is(tok, "lds_barrier", 11) != 0 { return 8 }
+    if ptx_tok_is(tok, "atomic_add_u64", 14) != 0 { return 9 }
+    return 0
+}
+
+fn ptx_stage2_name(uint64 s) -> uint64 {
+    if s == 1 { return "lds_reduce_sum_f32" }
+    if s == 2 { return "lds_reduce_max_f32" }
+    if s == 3 { return "rsqrt_f32" }
+    if s == 4 { return "rcp_f32" }
+    if s == 5 { return "causal_mask_f32" }
+    if s == 6 { return "lds_store_f32" }
+    if s == 7 { return "lds_load_f32" }
+    if s == 8 { return "lds_barrier" }
+    return "atomic_add_u64"
+}
+
+// Does this intrinsic execute a barrier? Only these three, and only they are
+// subject to the uniformity rule; rsqrt_f32, rcp_f32, causal_mask_f32,
+// lds_load_f32, lds_store_f32 and atomic_add_u64 are per-lane and are legal
+// under any condition.
+fn ptx_stage2_has_barrier(uint64 s) -> uint64 {
+    if s == 1 { return 1 }
+    if s == 2 { return 1 }
+    if s == 8 { return 1 }
+    return 0
+}
+
+// Which stage-2 DEFERRAL does this Call node name (S14)?
+//   1 tid_x   2 block_id_x   3 tid_local_y   4 sync_block   0 = something else
+//
+// ptx_tok_is compares the length first, so `tid_x` does not match
+// `tid_local_x`, which ptx_call_special has already claimed by the time
+// anything asks this.
+fn ptx_call_deferred(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk != 35 { return 0 }
+    uint32 ct = ast_data1(node)
+    uint64 tok = ct
+    if ptx_tok_is(tok, "tid_x", 5) != 0 { return 1 }
+    if ptx_tok_is(tok, "block_id_x", 10) != 0 { return 2 }
+    if ptx_tok_is(tok, "tid_local_y", 11) != 0 { return 3 }
+    if ptx_tok_is(tok, "sync_block", 10) != 0 { return 4 }
+    return 0
+}
+
+// Refuse one of S14's four deferred names with its OWN reason, so a kernel
+// author learns WHY the name is out of scope instead of only reading it off
+// the generic unknown-call list. Returns normally when the callee is not one
+// of the four. `value_position` is 1 at the sites that want a value: only
+// sync_block cares, because its host stub in the two gemm files returns
+// uint64, so using its result is a second, distinct mistake.
+fn ptx_refuse_deferred(uint64 node, uint64 value_position) {
+    uint64 d = ptx_call_deferred(node)
+    if d == 0 { return }
+    if d == 1 { ptx_refuse("tid_x (three incompatible AMD lowerings; deferred until one is chosen)") }
+    if d == 2 { ptx_refuse("block_id_x (no lowering exists on any backend)") }
+    if d == 3 { ptx_refuse("tid_local_y (deferred to stage 3, where its callers arrive)") }
+    if value_position != 0 {
+        ptx_refuse("sync_block() used in value position (it returns nothing on the device)")
+    }
+    ptx_refuse("sync_block (deferred to stage 3, where its callers arrive)")
+}
+
+// `uint64`, `f32` or `f64-typed`, for a refusal that names the class it found.
+fn ptx_class_text(uint64 cls) -> uint64 {
+    if cls == 0 { return "uint64" }
+    if cls == 1 { return "f32" }
+    return "f64-typed"
+}
+
+// Refuse a wrong argument count. `spelled` is the count as a word, because
+// that is how stage 1's arity refusals read ("other than exactly one
+// argument"). Never returns.
+fn ptx_refuse_arity(uint64 name, uint64 spelled) {
+    ptx_refuse_begin(name)
+    ptx_err(" called with other than exactly ")
+    ptx_err(spelled)
+    ptx_err(" arguments")
+    ptx_refuse_end()
+}
+
+// Refuse argument number `ord` ("first", "second", "third") of a call to
+// `name`, naming both the class the emitter found and the class that position
+// takes. One function, so the wording cannot drift across the multi-argument
+// signatures. Never returns.
+fn ptx_refuse_arg_class(uint64 name, uint64 ord, uint64 got, uint64 want) {
+    ptx_refuse_begin(ord)
+    ptx_err(" argument to ")
+    ptx_err(name)
+    ptx_err(" is ")
+    ptx_err(ptx_class_text(got))
+    ptx_err(" (that position takes ")
+    ptx_err(ptx_class_text(want))
+    if got == 2 {
+        ptx_err("; write the literal with an f suffix")
+    }
+    ptx_err(")")
+    ptx_refuse_end()
+}
+
+// The number of arguments of a Call node, and argument number `i` (0-based),
+// or 0 when there are fewer. Arguments are a sibling chain from the Call's
+// child, which is how ptx_intrinsic_arg reads the one-argument case.
+fn ptx_call_argc(uint64 node) -> uint64 {
+    uint32 a = ast_child(node)
+    uint64 wa = a
+    uint64 n = 0
+    while wa != 0 {
+        n = n + 1
+        uint32 nx = ast_next(wa)
+        wa = nx
+    }
+    return n
+}
+
+fn ptx_call_arg(uint64 node, uint64 i) -> uint64 {
+    uint32 a = ast_child(node)
+    uint64 wa = a
+    uint64 n = 0
+    while wa != 0 {
+        if n == i { return wa }
+        n = n + 1
+        uint32 nx = ast_next(wa)
+        wa = nx
+    }
+    return 0
+}
+
+// ptx_intrinsic_arg's siblings, one per remaining stage-2 signature. Each
+// refuses a wrong count first and then each argument whose class is wrong,
+// left to right, so the message names the first mistake rather than the last.
+// The emitter types every argument itself (ptx_class_of): the host stub's
+// parameter types say nothing about the device, and the tree carries more than
+// one stub shape for some of these names.
+
+// lds_load_f32(uint64) -> f32. `hint` says what the integer means, since a
+// one-argument refusal has no ordinal to name.
+fn ptx_intrinsic_arg_u64(uint64 node, uint64 name, uint64 hint) -> uint64 {
+    if ptx_call_argc(node) != 1 {
+        ptx_refuse_arity(name, "one")
+    }
+    uint64 a0 = ptx_call_arg(node, 0)
+    uint64 c0 = ptx_class_of(a0)
+    if c0 != 0 {
+        ptx_refuse_begin(ptx_class_text(c0))
+        ptx_err(" argument to ")
+        ptx_err(name)
+        ptx_err(" (")
+        ptx_err(hint)
+        ptx_err(")")
+        ptx_refuse_end()
+    }
+    return a0
+}
+
+// lds_barrier(). A nullary intrinsic: any argument at all is the mistake.
+fn ptx_intrinsic_no_args(uint64 node, uint64 name) {
+    if ptx_call_argc(node) == 0 { return }
+    ptx_refuse_begin(name)
+    ptx_err(" called with arguments")
+    ptx_refuse_end()
+}
+
+// causal_mask_f32(f32, uint64, uint64) -- the masked value, then the lane and
+// row indices (S12).
+fn ptx_intrinsic_args3(uint64 node, uint64 name) {
+    if ptx_call_argc(node) != 3 {
+        ptx_refuse_arity(name, "three")
+    }
+    uint64 c0 = ptx_class_of(ptx_call_arg(node, 0))
+    if c0 != 1 { ptx_refuse_arg_class(name, "first", c0, 1) }
+    uint64 c1 = ptx_class_of(ptx_call_arg(node, 1))
+    if c1 != 0 { ptx_refuse_arg_class(name, "second", c1, 0) }
+    uint64 c2 = ptx_class_of(ptx_call_arg(node, 2))
+    if c2 != 0 { ptx_refuse_arg_class(name, "third", c2, 0) }
+}
+
+// lds_store_f32(uint64, f32) -- the shared-memory index, then the value.
+fn ptx_intrinsic_args2_u64_f32(uint64 node, uint64 name) {
+    if ptx_call_argc(node) != 2 {
+        ptx_refuse_arity(name, "two")
+    }
+    uint64 c0 = ptx_class_of(ptx_call_arg(node, 0))
+    if c0 != 0 { ptx_refuse_arg_class(name, "first", c0, 0) }
+    uint64 c1 = ptx_class_of(ptx_call_arg(node, 1))
+    if c1 != 1 { ptx_refuse_arg_class(name, "second", c1, 1) }
+}
+
+// atomic_add_u64(uint64, uint64) -- the global address, then the addend (S13).
+fn ptx_intrinsic_args2_u64_u64(uint64 node, uint64 name) {
+    if ptx_call_argc(node) != 2 {
+        ptx_refuse_arity(name, "two")
+    }
+    uint64 c0 = ptx_class_of(ptx_call_arg(node, 0))
+    if c0 != 0 { ptx_refuse_arg_class(name, "first", c0, 0) }
+    uint64 c1 = ptx_class_of(ptx_call_arg(node, 1))
+    if c1 != 0 { ptx_refuse_arg_class(name, "second", c1, 0) }
+}
+
+// Every stage-2 call's arguments, by name. Shared by the value-position gate
+// (ptx_class_of) and the statement-position gate (ptx_refuse_expr_stmt), so
+// the two cannot come to disagree about what a call's arguments must be.
+fn ptx_stage2_check_args(uint64 node, uint64 s) {
+    uint64 nm = ptx_stage2_name(s)
+    if s == 1 || s == 2 || s == 3 || s == 4 {
+        ptx_intrinsic_arg(node, nm)
+        return
+    }
+    if s == 5 { ptx_intrinsic_args3(node, nm) return }
+    if s == 6 { ptx_intrinsic_args2_u64_f32(node, nm) return }
+    if s == 7 { ptx_intrinsic_arg_u64(node, nm, "the shared-memory index is uint64") return }
+    if s == 8 { ptx_intrinsic_no_args(node, nm) return }
+    ptx_intrinsic_args2_u64_u64(node, nm)
+}
+
+// `<name> (stage-2 intrinsic; not yet lowered)`. The interim refusal for a
+// name whose arguments and uniformity have been checked but whose emission
+// lands in a later task. It keeps the coverage table honest while the stage
+// is being built: the reason a kernel reports changes wording, its status does
+// not. Never returns.
+fn ptx_refuse_stage2_interim(uint64 s) {
+    ptx_refuse_begin(ptx_stage2_name(s))
+    ptx_err(" (stage-2 intrinsic; not yet lowered)")
+    ptx_refuse_end()
+}
+
+// The gate every stage-2 call passes through, from both positions. Returns
+// normally only when the callee is not a stage-2 name.
+//
+// Order is load-bearing. Arguments first, so a miswritten call is named for
+// its arguments rather than for the position it sits in. Then the uniformity
+// rule, which must come BEFORE the interim refusal: otherwise a reduce under a
+// per-lane condition reports "not yet lowered" and the uniformity rule has no
+// row that can show it working. Then the three value-position refusals, and
+// last the interim one.
+fn ptx_refuse_stage2(uint64 node, uint64 value_position) {
+    uint64 s = ptx_call_stage2(node)
+    if s == 0 { return }
+    ptx_stage2_check_args(node, s)
+    if ptx_nonuniform_depth != 0 && ptx_stage2_has_barrier(s) != 0 {
+        ptx_refuse("barrier-bearing intrinsic under a non-uniform condition")
+    }
+    if value_position != 0 {
+        // Three of the nine produce nothing on the device, whatever their
+        // host stub returns: lds_store_f32 has a `-> uint64` stub shape in the
+        // two gemm files, lds_barrier is a bare barrier, and atomic_add_u64
+        // lowers to `red`, which has no destination (S13, S19).
+        if s == 6 {
+            ptx_refuse("result of lds_store_f32 is not available (the store returns nothing on the device; use it as a statement)")
+        }
+        if s == 8 {
+            ptx_refuse("lds_barrier() used in value position (it returns nothing on the device)")
+        }
+        if s == 9 {
+            ptx_refuse("result of atomic_add_u64 is not available (lowered as a reduction; use it as a statement)")
+        }
+    }
+    ptx_refuse_stage2_interim(s)
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Expression type classification
 // ─────────────────────────────────────────────────────────────────────
 
@@ -954,7 +1362,18 @@ fn ptx_class_of(uint64 node) -> uint64 {
         if ptx_call_is_marker(node) != 0 {
             ptx_refuse("marker call outside a uint64 local initializer")
         }
-        ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32 (device-side calls are not lowered in slice 1)")
+        // THIS is the arm that gates every value-position call, so it is where
+        // the stage-2 refusals live. A call in a value position is CLASSIFIED
+        // before it is evaluated -- VarDecl, Assign, ptx_intrinsic_arg, the
+        // `if` condition, ptx_eval_as_f64 and ptx_eval_to_f32 all call
+        // ptx_class_of first -- and the generic refusal below fires for any
+        // callee outside the known set. A refusal placed in ptx_eval_f32
+        // instead would never be reached, and the emission Tasks 3-6 add there
+        // will only ever see calls this arm has already admitted.
+        // Neither of these two returns for a name it recognises.
+        ptx_refuse_deferred(node, 1)
+        ptx_refuse_stage2(node, 1)
+        ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32/lds_reduce_sum_f32/lds_reduce_max_f32/rsqrt_f32/rcp_f32/causal_mask_f32/lds_load_f32/lds_store_f32/lds_barrier/atomic_add_u64 (device-side calls are not lowered in slice 1)")
     }
     ptx_refuse_kind_named("expression", wk)
     return 0
@@ -1150,8 +1569,15 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
         if sp == 0 && ptx_call_exp_kind(node) != 0 {
             ptx_refuse("f32 value used where a uint64 was required")
         }
+        // Same backstop for the stage-2 names and S14's deferrals: every
+        // caller runs ptx_class_of first, so these are refused there and never
+        // arrive here. Without these two the call would fall to the generic
+        // refusal below, which now LISTS the stage-2 names among the ones it
+        // does not complain about, and the message would contradict itself.
+        if sp == 0 { ptx_refuse_deferred(node, 1) }
+        if sp == 0 { ptx_refuse_stage2(node, 1) }
         if sp == 0 {
-            ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32 (device-side calls are not lowered in slice 1)")
+            ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32/lds_reduce_sum_f32/lds_reduce_max_f32/rsqrt_f32/rcp_f32/causal_mask_f32/lds_load_f32/lds_store_f32/lds_barrier/atomic_add_u64 (device-side calls are not lowered in slice 1)")
         }
         if ptx_call_is_nullary(node) == 0 {
             ptx_refuse("block_idx_x/block_idx_y/tid_local_x/block_dim_x called with arguments")
@@ -1904,12 +2330,29 @@ fn ptx_tok_ends_marker(uint64 tok) -> uint64 {
     return 1
 }
 
-// Expression statement (kind 16). Nothing is lowered here yet; a bare call
-// statement is refused naming the callee when it is one of slice 1's known
-// non-goals, so the megakernels and the f64 atomic kernels report WHY they
-// are out of scope instead of the generic "expression statement". Never
-// returns.
+// Lower a statement-position call. Returns 1 when the call was emitted here
+// and 0 when the caller must refuse it. `node` is the ExprStmt (kind 16), and
+// a statement that is not a call at all returns 0 too.
+//
+// Statement position becomes a lowering path in stage 2 (S18): lds_barrier(),
+// lds_store_f32(...) and atomic_add_u64(...) are expression statements, which
+// stage 1 refused wholesale. This task adds no lowering, so every call returns
+// 0 and the refusal below is unchanged apart from its new named reasons;
+// Tasks 5 and 6 add the three cases.
+fn ptx_stmt_call_dispatch(uint64 node) -> uint64 {
+    return 0
+}
+
+// Expression statement (kind 16). A bare call statement is refused naming the
+// callee whenever the emitter recognises it -- slice 1's known non-goals, the
+// nine stage-2 intrinsics and S14's four deferrals -- so the megakernels, the
+// f64 atomic kernels and every stage-2 caller report WHY they are out of scope
+// instead of the generic "expression statement".
+//
+// Returns only when ptx_stmt_call_dispatch lowered the call, which nothing
+// does in this task.
 fn ptx_refuse_expr_stmt(uint64 node) {
+    if ptx_stmt_call_dispatch(node) != 0 { return }
     uint32 e = ast_child(node)
     uint64 we = e
     if we != 0 {
@@ -1927,6 +2370,12 @@ fn ptx_refuse_expr_stmt(uint64 node) {
             if ptx_call_is_marker(we) != 0 {
                 ptx_refuse("void marker statement (megakernel marker)")
             }
+            // Statement position, so value_position is 0: sync_block() gets
+            // its deferral reason rather than the value-position one, and the
+            // three intrinsics that produce nothing are not complained about
+            // for producing nothing. Neither call returns for a name it knows.
+            ptx_refuse_deferred(we, 0)
+            ptx_refuse_stage2(we, 0)
         }
     }
     ptx_refuse_kind("expression statement", 16)
@@ -1997,6 +2446,8 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
                 ptx_s(", 0f00000000;\n")
             }
             ptx_var_add(wnt, cls, z)
+            // A bare declaration is the constant 0 in every lane.
+            ptx_var_set_uniform(ptx_var_count - 1)
             return
         }
         // A megakernel marker as the whole initializer of a uint64 local sets
@@ -2012,6 +2463,12 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
             ptx_s(", 0;\n")
             ptx_var_add(wnt, 0, mz)
             ptx_var_set_marker(ptx_var_count - 1)
+            // The uniform flag is left at its non-uniform default, and no
+            // reader ever consults it: every site that walks an expression for
+            // uniformity classifies it first, and ptx_class_of refuses a read
+            // of a marker local by name (ptx_refuse_if_marker_read). So a
+            // marker can never appear in a condition or an initializer that
+            // reaches ptx_expr_is_uniform.
             return
         }
         uint64 icls = ptx_class_of(wi)
@@ -2026,9 +2483,17 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         }
         uint64 sv = 0
         if cls == 1 { sv = ptx_eval_to_f32(wi) } else { sv = ptx_eval(wi, cls) }
+        // The local is lane-uniform exactly when its initializer is. Both
+        // register paths below take the same answer, and it is computed
+        // BEFORE ptx_var_add so the walk resolves the initializer's names
+        // against the same table ptx_class_of just used: adding the slot
+        // first would make `uint64 row = row` -- a declaration shadowing an
+        // outer one -- read its own flag instead of the outer local's.
+        uint64 init_uni = ptx_expr_is_uniform(wi)
         if ptx_last_fresh != 0 {
             // Adopt the temporary as this local's register — no copy.
             ptx_var_add(wnt, cls, sv)
+            if init_uni != 0 { ptx_var_set_uniform(ptx_var_count - 1) }
             return
         }
         uint64 d = ptx_new_reg(cls)
@@ -2038,6 +2503,7 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         ptx_reg(cls, sv)
         ptx_s(";\n")
         ptx_var_add(wnt, cls, d)
+        if init_uni != 0 { ptx_var_set_uniform(ptx_var_count - 1) }
         return
     }
 
@@ -2075,6 +2541,24 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         }
         if cls2 == 1 && rcls == 0 {
             ptx_refuse("assignment between a uint64 and an f32")
+        }
+        // An in-place write can reach a local declared OUTSIDE this `if`, so
+        // this is one of the two sites where the uniformity of an existing
+        // slot changes (the other is the pointer load below).
+        //
+        // Under a non-uniform guard the flag is CLEARED regardless of the
+        // right-hand side: the lanes that fail the guard keep the old value
+        // and the lanes that pass take the new one, so the local is per-lane
+        // even when the value assigned is a constant. This is the hole S8a
+        // closes -- `uint64 k = 0; if lane < 64 { k = 1 }; if k == 1 { reduce }`
+        // would otherwise reach the reduce under a condition the walk still
+        // believed uniform, and the block would hang.
+        if ptx_nonuniform_depth != 0 {
+            ptx_var_clear_uniform(slot)
+        } else if ptx_expr_is_uniform(wrhs) != 0 {
+            ptx_var_set_uniform(slot)
+        } else {
+            ptx_var_clear_uniform(slot)
         }
         uint64 sv2 = 0
         if cls2 == 1 { sv2 = ptx_eval_to_f32(wrhs) } else { sv2 = ptx_eval(wrhs, cls2) }
@@ -2119,6 +2603,15 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         if ptx_var_class_at(slot2) != 1 {
             ptx_refuse("unsafe f32 pointer load into a uint64 local")
         }
+        // A pointer-loaded value is per-lane WHATEVER its address: two lanes
+        // that compute the same address still read memory the emitter knows
+        // nothing about, and a uniform address is not a uniform value. So the
+        // flag is cleared unconditionally, which also covers the depth > 0
+        // case. In stage 2 this is closed by the grammar as well -- these
+        // loads are f32 and an f32 comparison in a condition is refused -- but
+        // the rule is written here so a later typed-load stage does not
+        // inherit a hole.
+        ptx_var_clear_uniform(slot2)
         ptx_s("    ld.global.f32 %f")
         ptx_dec(ptx_var_reg_at(slot2))
         ptx_s(", [%rd")
@@ -2221,7 +2714,17 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         ptx_s(";\n")
         uint32 tb = ast_data1(node)
         uint64 wtb = tb
+        // Barrier-bearing intrinsics are legal under a guard only when every
+        // lane makes the same decision about it (S8a). The `if` above is a
+        // branch-around, so a non-uniform condition means some lanes skip the
+        // body entirely; a barrier inside it would then be reached by only
+        // part of the block. The depth is a counter, not a flag, so a uniform
+        // `if` nested inside a non-uniform one stays refused. Stage 2 has no
+        // loops, so this single forward pass is exact.
+        uint64 cond_uni = ptx_cond_is_uniform(node)
+        if cond_uni == 0 { ptx_nonuniform_depth = ptx_nonuniform_depth + 1 }
         if wtb != 0 { ptx_stmt(wtb, lbl) }
+        if cond_uni == 0 { ptx_nonuniform_depth = ptx_nonuniform_depth - 1 }
         if place_here != 0 {
             ptx_s("$L")
             ptx_dec(lbl)
@@ -2270,6 +2773,12 @@ fn ptx_emit_kernel(uint64 fn_node) {
     ptx_var_count = 0
     ptx_label_seq = 0
     ptx_body_len = 0
+    // Reset with the rest of the per-kernel state. The `if` arm decrements
+    // what it incremented and a refusal exits the process, so the depth is
+    // already 0 here; this makes that a property of the kernel's own walk
+    // rather than of the previous kernel's balance, exactly as ptx_var_count
+    // and ptx_label_seq above do.
+    ptx_nonuniform_depth = 0
 
     // Signature. `.visible .entry <name>` is UNMANGLED so
     // cuModuleGetFunction(..., "<name>") resolves it.
@@ -2316,6 +2825,13 @@ fn ptx_emit_kernel(uint64 fn_node) {
         ptx_s("];\n")
         ptx_to_body = 0
         ptx_var_add(wpnt, 0, reg)
+        // A kernel parameter is ONE value for the whole launch: every lane
+        // reads the same .param slot, so it is lane-uniform. Missing this is
+        // not a conservative error but a trap -- `if row < m` compares a
+        // parameter, so every reducing kernel in the tree would refuse, and the
+        // tempting repair is to flip ptx_var_add's default to uniform, which is
+        // exactly the unsafe direction (S8b).
+        ptx_var_set_uniform(ptx_var_count - 1)
 
         np = np + 1
         uint32 pn = ast_next(wp)
