@@ -1,0 +1,56 @@
+// examples/nvptx_golden_ref.mlr — CPU references for examples/nvptx_golden_exec.mlr.
+//
+// WHY THE REFERENCES LIVE HERE AND NOT IN THE LAUNCHER. A reference written
+// beside the kernel it checks can arrive as a copy of the device formula
+// through the same file, and then a wrong answer shared by both sides passes
+// (spec mandate 3). So the launcher imports this module, this module never
+// holds a @kernel (the suite row nvptx_ref_modules_have_no_kernel enforces
+// that), and the manifest pins this file's md5 as source_nvptx_golden_ref, so
+// an edit here is red until a hardware run re-seeds it.
+//
+// FROZEN after Task 3 of the nvptx slice-1 branch. Later tasks put their
+// references in examples/nvptx_stage1_ref.mlr instead, so a new kernel never
+// forces a re-run of the slice-0 goldens.
+//
+// THE REFERENCE IS THE HOST'S OWN SEMANTICS, statement by statement. Each
+// operation is its own f32 statement so the host has nothing to contract or
+// reorder: src/ir.mlr lowers an f32 op to one addss/subss/mulss (no FMA; its
+// FFMA peephole is f64-only and is not a hardware FMA either).
+//
+//   r0 = a * b + c    as   t = a * b ; r0 = t + c
+//   r1 = -a           as   z = 0.0f  ; r1 = z - a      (the host's negation)
+//   r2 = a + 0.2      the bare literal is f64: a widens, the add is f64, and
+//                     the declaration narrows (cvtss2sd, addsd, cvtsd2ss)
+//   r3 = a + 0.2f     the suffixed literal is f32: one addss
+
+// Per lane i < n: read a, b, c (4-byte f32 lanes) and write r0..r3 at
+// out + i*16, +4, +8, +12 -- the layout the float_semantics kernel writes.
+fn gref_float_semantics(u64 a_buf, u64 b_buf, u64 c_buf, u64 out_buf, u64 n) {
+    u64 i = 0
+    while i < n {
+        u64 pa = a_buf + i * 4
+        u64 pb = b_buf + i * 4
+        u64 pc = c_buf + i * 4
+        f32 a = 0.0f
+        f32 b = 0.0f
+        f32 c = 0.0f
+        unsafe { *(pa as f32) -> a }
+        unsafe { *(pb as f32) -> b }
+        unsafe { *(pc as f32) -> c }
+        f32 t = a * b
+        f32 r0 = t + c
+        f32 z = 0.0f
+        f32 r1 = z - a
+        f32 r2 = a + 0.2
+        f32 r3 = a + 0.2f
+        u64 q = out_buf + i * 16
+        unsafe { *(q as f32) = r0 }
+        u64 q1 = q + 4
+        unsafe { *(q1 as f32) = r1 }
+        u64 q2 = q + 8
+        unsafe { *(q2 as f32) = r2 }
+        u64 q3 = q + 12
+        unsafe { *(q3 as f32) = r3 }
+        i = i + 1
+    }
+}

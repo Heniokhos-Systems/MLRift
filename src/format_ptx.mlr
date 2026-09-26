@@ -13,22 +13,53 @@
 // So there is nothing to hand-schedule here and no reason to pattern-match
 // kernel names: this file walks statements and expressions.
 //
-// WHAT SLICE 0 SUPPORTS
+// WHAT SLICE 1 SUPPORTS
+// (ptx_refuse_end() prints the same subset as the second line of every
+// refusal; keep the two in step.)
 //   - `@kernel` functions whose parameters are all `uint64`, no return type
 //   - `uint64` and `f32` locals (with or without an initialiser)
-//   - integer arithmetic / bitwise ops / shifts on `uint64`
-//   - `+ - * /` on `f32`, and unary `-`
+//   - integer arithmetic / bitwise ops / constant shifts on `uint64`
+//   - `+ - * /` on `f32`, and unary `-`, every op with the `.rn` rounding
+//     modifier and negation as a subtraction from zero (see HOST FLOAT
+//     SEMANTICS below)
+//   - f64 INTERMEDIATES produced by host float typing (a bare float literal
+//     meeting an f32), narrowed back to f32 where the host narrows
 //   - `unsafe { *(p as f32) -> v }` / `unsafe { *(p as f32) = v }`
-//   - `if <u64 compare> { ... }` (no `else`)
-//   - `block_idx_x()`, `tid_local_x()`, `block_dim_x()`
+//   - `if <u64 compare> { ... }` (no `else`), including nested ones
+//   - `block_idx_x()`, `tid_local_x()`, `block_dim_x()`, `block_idx_y()`
+//   - a megakernel MARKER call (nullary, callee spelled `*_marker`) as the
+//     whole initialiser of a `uint64` local; that local is write-only (see
+//     ptx_refuse_if_marker_read) and a marker anywhere else is refused
+//   - the intrinsics `relu_f32(x)`, `exp_f32(x)`, `silu(x)` and `silu_f32(x)`,
+//     each on exactly one f32-typed argument and lowered by name, never from
+//     the host stub's body (see ptx_emit_exp_f32 and ptx_emit_silu)
 //
 // The `block_idx_x() * N + tid_local_x()` index form fuses to mad.lo.u32 with
 // N as a LITERAL operand, never `%ntid.x` -- see ptx_emit_index_form().
+// `block_idx_y()` is never fused; see ptx_call_special().
 //
 // EVERYTHING ELSE IS REFUSED, LOUDLY, NAMING THE CONSTRUCT. A silently
 // skipped statement would yield PTX that JITs cleanly and computes the wrong
 // thing — the worst possible failure mode, and the exact defect class
 // ("vacuous gate") this project has already paid for once.
+//
+// HOST FLOAT SEMANTICS
+// The kernel's CPU reference is the same source compiled by src/ir.mlr, and
+// the launchers' rule is bitwise equality with it (a NaN result matches by
+// NaN-ness), so this emitter reproduces the host's float semantics instead of
+// its own reading of them:
+//   - A float literal WITHOUT an `f` suffix is f64-typed; with one, f32-typed
+//     (ir.mlr FloatLit). `f32 OP bare-literal` widens the f32 operand, computes
+//     in f64 and narrows only at an f32 declaration, assignment or pointer
+//     store (ir.mlr BinOp, VarDecl, Assign, ir_coerce_float_store). Class 2
+//     below is that f64 kind; it lives in `%fd` registers.
+//   - Literal bits come from ptx_float_lit_bits, which runs the host's own
+//     literal sequence (ITOF, FDIV, FADD, the 10^e FMUL/FDIV, F64TOF32 for the
+//     suffix) in this process, so the bits are the host's bits.
+//   - Every float op carries `.rn`. Without a rounding modifier the driver may
+//     contract a*b + c into an FMA, which the host never does.
+//   - Negation is `0.0 - x` in the operand's own kind (ir.mlr UnaryOp); a
+//     negate differs from it on +0.0.
 //
 // REGISTER MODEL
 // One PTX register per MLRift local, reassigned in place — NOT SSA. So
@@ -66,12 +97,17 @@ static uint64 ptx_n_pred = 0
 static uint64 ptx_n_r32 = 0
 static uint64 ptx_n_r64 = 0
 static uint64 ptx_n_f32 = 0
+static uint64 ptx_n_f64 = 0
 
-// Local/parameter table: name token index -> (class, register number).
-// class 0 = uint64 (%rd), class 1 = f32 (%f).
+// Local/parameter table: name token index -> (class, register number,
+// marker flag). class 0 = uint64 (%rd), class 1 = f32 (%f). Class 2 (f64,
+// %fd) is an expression kind only: no local or parameter is ever class 2.
+// The marker flag is 1 only for a uint64 local initialised by a marker call;
+// such a local is write-only (see ptx_refuse_if_marker_read).
 static uint64 ptx_var_tok = 0
 static uint64 ptx_var_cls = 0
 static uint64 ptx_var_reg = 0
+static uint64 ptx_var_mrk = 0
 static uint64 ptx_var_count = 0
 
 static uint64 ptx_label_seq = 0
@@ -81,7 +117,7 @@ static uint64 ptx_label_seq = 0
 // whose register must not be aliased.
 static uint64 ptx_last_fresh = 0
 
-// Scratch slot for reinterpreting an f32 as its IEEE-754 bit pattern.
+// Scratch slot for reinterpreting an f32/f64 as its IEEE-754 bit pattern.
 static uint64 ptx_bits_slot = 0
 
 // Path of the sidecar this emitter is producing, or 0. Set by
@@ -92,6 +128,10 @@ static uint64 ptx_bits_slot = 0
 // an already-existing file is touched — a refusal must never CREATE a .ptx,
 // which is the invariant emit_nvptx_sidecar's call position exists to keep.
 static uint64 ptx_stale_path = 0
+
+// --nvptx-kernel=NAME: when non-zero, a pointer to a NUL-terminated name.
+// Only the @kernel with that exact name is emitted. Set by src/main.mlr.
+static uint64 ptx_only_kernel = 0
 
 // The pinned three-directive header. Single source of truth: main.mlr's
 // rc==3 (no @kernel) path writes this same string, so the two cannot drift.
@@ -183,6 +223,14 @@ fn ptx_tok_is(uint64 tok, uint64 s, uint64 n) -> uint64 {
     return 1
 }
 
+fn ptx_kernel_selected(uint64 fn_node) -> uint64 {
+    if ptx_only_kernel == 0 { return 1 }
+    uint32 nt = ast_data1(fn_node)
+    uint64 wnt = nt
+    if ptx_tok_is(wnt, ptx_only_kernel, str_len(ptx_only_kernel)) != 0 { return 1 }
+    return 0
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Diagnostics
 // ─────────────────────────────────────────────────────────────────────
@@ -223,7 +271,7 @@ fn ptx_refuse_begin(uint64 what) {
 }
 
 fn ptx_refuse_end() {
-    uint64 m3 = "\nerror: --target=nvptx: slice 0 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), and the block_idx_x() * N + tid_local_x() index form\n"
+    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
@@ -274,6 +322,9 @@ fn ptx_kind_name(uint64 k) -> uint64 {
     if k == 49 { return "sizeof" }
     if k == 50 { return "f-string" }
     if k == 51 { return "defer" }
+    if k == 55 { return "compound-assignment temporary" }
+    if k == 56 { return "pointer load in expression position" }
+    if k == 57 { return "for-range end bound" }
     return 0
 }
 
@@ -380,13 +431,23 @@ fn ptx_hex8(uint64 v) {
     ptx_put(hbuf, 8)
 }
 
+// 16 uppercase hex digits for a PTX f64 immediate (`0d3FC999999999999A`).
+// Verified on the driver JIT (610.62): a shorter `0d` immediate is a parse
+// error, so the width is part of the syntax, not formatting.
+fn ptx_hex16(uint64 v) {
+    ptx_hex8(v >> 32)
+    ptx_hex8(v & 0xFFFFFFFF)
+}
+
 fn ptx_tok_text(uint64 tok) {
     ptx_put(ptx_src + ptx_tok_start(tok), ptx_tok_len(tok))
 }
 
-// Emit `%rdN` / `%fN` for (class, register).
+// Emit `%rdN` / `%fN` / `%fdN` for (class, register).
 fn ptx_reg(uint64 cls, uint64 n) {
-    if cls == 0 { ptx_s("%rd") } else { ptx_s("%f") }
+    if cls == 0 { ptx_s("%rd") }
+    else if cls == 1 { ptx_s("%f") }
+    else { ptx_s("%fd") }
     ptx_dec(n)
 }
 
@@ -414,8 +475,14 @@ fn ptx_new_f32() -> uint64 {
     return ptx_n_f32
 }
 
+fn ptx_new_f64() -> uint64 {
+    ptx_n_f64 = ptx_n_f64 + 1
+    return ptx_n_f64
+}
+
 fn ptx_new_reg(uint64 cls) -> uint64 {
     if cls == 0 { return ptx_new_r64() }
+    if cls == 2 { return ptx_new_f64() }
     return ptx_new_f32()
 }
 
@@ -426,6 +493,7 @@ fn ptx_var_tables_init() {
     ptx_var_tok = alloc(512 * 8)
     ptx_var_cls = alloc(512 * 8)
     ptx_var_reg = alloc(512 * 8)
+    ptx_var_mrk = alloc(512 * 8)
 }
 
 fn ptx_var_add(uint64 name_tok, uint64 cls, uint64 reg) {
@@ -438,6 +506,10 @@ fn ptx_var_add(uint64 name_tok, uint64 cls, uint64 reg) {
     unsafe { *(pc as uint64) = cls }
     uint64 pr = ptx_var_reg + ptx_var_count * 8
     unsafe { *(pr as uint64) = reg }
+    // Every slot starts unflagged, so a reused slot never inherits a flag
+    // from a local that went out of scope.
+    uint64 pm = ptx_var_mrk + ptx_var_count * 8
+    unsafe { *(pm as uint64) = 0 }
     ptx_var_count = ptx_var_count + 1
 }
 
@@ -469,9 +541,27 @@ fn ptx_var_reg_at(uint64 slot) -> uint64 {
     return v
 }
 
-fn ptx_var_set_reg(uint64 slot, uint64 reg) {
-    uint64 p = ptx_var_reg + slot * 8
-    unsafe { *(p as uint64) = reg }
+fn ptx_var_set_marker(uint64 slot) {
+    uint64 p = ptx_var_mrk + slot * 8
+    unsafe { *(p as uint64) = 1 }
+}
+
+fn ptx_var_is_marker(uint64 slot) -> uint64 {
+    uint64 p = ptx_var_mrk + slot * 8
+    uint64 v = 0
+    unsafe { *(p as uint64) -> v }
+    return v
+}
+
+// A marker local's register is set to 0, a placeholder that is never checked
+// against the marker's host body. So the local is write-only: every path that
+// reads a name (ptx_class_of, ptx_eval_u64, ptx_eval_f32) refuses a flagged
+// slot here, and ptx_stmt refuses every write after the declaration (Assign,
+// and an unsafe pointer load into the local).
+fn ptx_refuse_if_marker_read(uint64 slot) {
+    if ptx_var_is_marker(slot) != 0 {
+        ptx_refuse("read of a uint64 marker local (a marker has no device value)")
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -520,78 +610,147 @@ fn ptx_int_lit_value(uint64 tok) -> uint64 {
     return val
 }
 
-// Float literal token -> IEEE-754 binary32 bit pattern.
-//
-// The decimal is parsed into an integer part and a fraction over a power of
-// ten, evaluated in the HOST's f64 and narrowed with f64_to_f32, then
-// reinterpreted through memory. The host FPU does the arithmetic rather than
-// hand-rolled bit twiddling, which is the right shape -- but be precise about
-// what it buys, because an earlier version of this comment claimed it made
-// the rounding "correct for the general case" and it does not.
-//
-// THE RESIDUAL: this is int + frac/10^k in f64, then f64 -> f32. That is up to
-// THREE roundings (the division, the addition, the narrowing) where a
-// correctly-rounded decimal-to-binary32 conversion has one, so a decimal
-// sitting within about 2^-29 of an f32 tie can double-round to the neighbour.
-// It is exact for every literal currently in the tree -- 0.0, 0.5, 1.0, 1.5,
-// 2.0, all of which are dyadic and land exactly at every step -- and the
-// HOST's own float-literal path has the same shape, so the two agree and a
-// kernel constant matches its CPU reference either way. The case to watch for
-// is a slice-1 kernel writing something like 0.1, where "the emitter and the
-// host are consistently off by an ulp" would be true and still wrong.
-//
-// Exponent notation is REFUSED, not approximated: codegen.mlr's own float
-// parser silently drops the exponent, and a `1e-5` that emitted 0f3F800000
-// would be exactly the "JITs cleanly, computes the wrong thing" failure this
-// file exists to prevent.
-fn ptx_f32_lit_bits(uint64 tok) -> uint64 {
+// Does this float-literal token carry the `f` suffix? The host's literal
+// parse (src/ir.mlr, FloatLit) sets is_f32 on an `f` ANYWHERE in the token,
+// so this does too: the kind has to be the host's kind, not the lexer's.
+fn ptx_float_lit_is_f32(uint64 tok) -> uint64 {
     uint64 n = ptx_tok_len(tok)
-    uint64 int_val = 0
-    uint64 frac_val = 0
-    uint64 frac_div = 1
-    uint64 frac_digits = 0
-    uint64 past_dot = 0
     uint64 i = 0
     while i < n {
-        uint64 c = ptx_tok_byte(tok, i)
-        if c == 101 || c == 69 {
-            ptx_refuse("float literal with an exponent (e/E)")
+        if ptx_tok_byte(tok, i) == 102 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// Float literal token -> the IEEE-754 bits THE HOST computes for it: binary64
+// bits for a bare literal, binary32 bits (zero-extended) for an f-suffixed one.
+//
+// WHY THIS MIRRORS src/ir.mlr STATEMENT FOR STATEMENT. The host does not
+// constant-fold a float literal. ir.mlr's FloatLit lowering emits a run-time
+// sequence -- ITOF of the integer part, ITOF of the fraction digits and of
+// 10^k, FDIV, FADD, then FMUL or FDIV by 10^e for an exponent, then F64TOF32
+// only for the `f` suffix -- and ir_opt_const_fold folds integer ops only, so
+// the host binary really executes those SSE ops. That sequence is up to four
+// roundings, not a correctly-rounded decimal conversion, and the CPU reference
+// of every kernel inherits whatever it produces. Running the SAME sequence in
+// this process (whose f64 ops are the same SSE ops) gives the same bits, which
+// is the only thing that matters for bitwise equality with the reference. A
+// "better" conversion would be one ulp away from the reference on exactly the
+// literals where it is better.
+//
+// So the parse rules are the host's too, including the odd ones: the first 15
+// fraction digits count and the rest are dropped, `f` is accepted anywhere,
+// every other byte is ignored, and an exponent above 18 is refused (the host
+// exits with "float exponent too large (max 1e18)"). The suite row
+// nvptx_literal_bits_match_host compares this function, through
+// --nvptx-dump-literals, with a host program for every float literal in
+// examples/ and tests/golden/.
+fn ptx_float_lit_bits(uint64 tok) -> uint64 {
+    return ptx_float_text_bits(ptx_src + ptx_tok_start(tok), ptx_tok_len(tok))
+}
+
+// The same conversion over literal TEXT at `text` (`tlen` bytes) rather than a
+// token, for the constants an intrinsic lowering spells itself (ptx_f32_lit):
+// the same bytes give the same bits as the literal token would.
+fn ptx_float_text_bits(uint64 text, uint64 tlen) -> uint64 {
+    uint64 int_val = 0
+    uint64 frac_val = 0
+    uint64 frac_divisor = 1
+    uint64 past_dot = 0
+    uint64 is_f32 = 0
+    uint64 in_exp = 0
+    uint64 exp_neg = 0
+    uint64 exp_val = 0
+    uint64 frac_digits = 0
+    uint64 fi = 0
+    while fi < tlen {
+        uint64 ch = 0
+        unsafe { *((text + fi) as uint8) -> ch }
+        if ch == 46 { past_dot = 1; fi = fi + 1; continue }
+        if ch == 102 { is_f32 = 1; fi = fi + 1; continue }
+        if ch == 101 || ch == 69 {
+            in_exp = 1
+            fi = fi + 1
+            if fi < tlen {
+                uint64 sign_ch = 0
+                unsafe { *((text + fi) as uint8) -> sign_ch }
+                if sign_ch == 45 { exp_neg = 1; fi = fi + 1 }
+                else if sign_ch == 43 { fi = fi + 1 }
+            }
+            continue
         }
-        if c == 46 {
-            past_dot = 1
-        } else if c == 102 {
-            // trailing `f` suffix — the value is f32 either way here
-        } else if c == 95 {
-            // digit separator
-        } else if c >= 48 && c <= 57 {
-            if past_dot == 0 {
-                int_val = int_val * 10 + (c - 48)
+        if ch >= 48 && ch <= 57 {
+            if in_exp != 0 {
+                exp_val = exp_val * 10 + (ch - 48)
+            } else if past_dot == 0 {
+                int_val = int_val * 10 + (ch - 48)
             } else {
-                // f64 carries ~15-16 significant digits, and beyond 18 the
-                // divisor would overflow u64; extra digits are noise.
                 if frac_digits < 15 {
-                    frac_val = frac_val * 10 + (c - 48)
-                    frac_div = frac_div * 10
+                    frac_val = frac_val * 10 + (ch - 48)
+                    frac_divisor = frac_divisor * 10
                     frac_digits = frac_digits + 1
                 }
             }
-        } else {
-            ptx_refuse("malformed float literal")
         }
-        i = i + 1
+        fi = fi + 1
     }
-    f64 v = int_to_f64(int_val)
+    f64 result = int_to_f64(int_val)
     if frac_val != 0 {
-        f64 fv = int_to_f64(frac_val)
-        f64 dv = int_to_f64(frac_div)
-        v = v + fv / dv
+        f64 frac_f = int_to_f64(frac_val)
+        f64 div_f = int_to_f64(frac_divisor)
+        f64 frac_r = frac_f / div_f
+        result = result + frac_r
     }
-    f32 f = f64_to_f32(v)
+    if exp_val != 0 {
+        if exp_val > 18 {
+            ptx_refuse("float literal with an exponent above 18 (the host refuses it too: float exponent too large (max 1e18))")
+        }
+        uint64 pow10_u = 1
+        uint64 ei = 0
+        while ei < exp_val {
+            pow10_u = pow10_u * 10
+            ei = ei + 1
+        }
+        f64 pow10_f = int_to_f64(pow10_u)
+        if exp_neg != 0 {
+            result = result / pow10_f
+        } else {
+            result = result * pow10_f
+        }
+    }
     if ptx_bits_slot == 0 { ptx_bits_slot = alloc(8) }
+    if is_f32 != 0 {
+        f32 f = f64_to_f32(result)
+        uint64 clear32 = 0
+        unsafe { *(ptx_bits_slot as uint64) = clear32 }
+        unsafe { *(ptx_bits_slot as f32) = f }
+        uint64 bits32 = 0
+        unsafe { *(ptx_bits_slot as uint32) -> bits32 }
+        return bits32
+    }
+    unsafe { *(ptx_bits_slot as f64) = result }
+    uint64 bits64 = 0
+    unsafe { *(ptx_bits_slot as uint64) -> bits64 }
+    return bits64
+}
+
+// binary64 bits -> binary32 bits, narrowed by this process's f64_to_f32 --
+// the same cvtsd2ss, under the same default rounding, that the host's
+// F64TOF32 executes at run time. Used ONLY where the host narrows (the fold
+// rule in ptx_eval_to_f32), so the folded constant is the host's value.
+fn ptx_narrow_f64_bits(uint64 bits64) -> uint64 {
+    if ptx_bits_slot == 0 { ptx_bits_slot = alloc(8) }
+    unsafe { *(ptx_bits_slot as uint64) = bits64 }
+    f64 v = 0.0
+    unsafe { *(ptx_bits_slot as f64) -> v }
+    f32 f = f64_to_f32(v)
+    uint64 clear = 0
+    unsafe { *(ptx_bits_slot as uint64) = clear }
     unsafe { *(ptx_bits_slot as f32) = f }
-    uint64 bits = 0
-    unsafe { *(ptx_bits_slot as uint32) -> bits }
-    return bits
+    uint64 bits32 = 0
+    unsafe { *(ptx_bits_slot as uint32) -> bits32 }
+    return bits32
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -602,7 +761,11 @@ fn ptx_f32_lit_bits(uint64 tok) -> uint64 {
 //   1 = block_idx_x  (%ctaid.x)
 //   2 = tid_local_x  (%tid.x)
 //   3 = block_dim_x  (%ntid.x)
+//   4 = block_idx_y  (%ctaid.y)
 //   0 = something else
+//
+// ptx_index_mul_lit matches only 1, so block_idx_y() is never fused into the
+// mad.lo.u32 index form; `block_idx_y() * N` takes the generic u64 path.
 fn ptx_call_special(uint64 node) -> uint64 {
     uint32 k = ast_kind(node)
     uint64 wk = k
@@ -612,6 +775,7 @@ fn ptx_call_special(uint64 node) -> uint64 {
     if ptx_tok_is(tok, "block_idx_x", 11) != 0 { return 1 }
     if ptx_tok_is(tok, "tid_local_x", 11) != 0 { return 2 }
     if ptx_tok_is(tok, "block_dim_x", 11) != 0 { return 3 }
+    if ptx_tok_is(tok, "block_idx_y", 11) != 0 { return 4 }
     return 0
 }
 
@@ -619,6 +783,100 @@ fn ptx_call_is_nullary(uint64 node) -> uint64 {
     uint32 a = ast_child(node)
     if a != 0 { return 0 }
     return 1
+}
+
+// Is this node a megakernel marker: a nullary Call whose callee's spelling
+// ends in `_marker`? A marker is a discriminator for a name-based recognizer
+// and has no device-side meaning, so the only place it is lowered is the
+// whole initializer of a uint64 local (ptx_stmt, VarDecl): that local's
+// register is set to 0 and the local is write-only.
+fn ptx_call_is_marker(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk != 35 { return 0 }
+    if ptx_call_is_nullary(node) == 0 { return 0 }
+    uint32 ct = ast_data1(node)
+    uint64 tok = ct
+    return ptx_tok_ends_marker(tok)
+}
+
+// Is this node a call to the relu_f32 intrinsic? Like the index builtins it is
+// recognised by the callee's spelling and lowered by name (ptx_eval_f32); the
+// host stub's body is never read.
+fn ptx_call_is_relu(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk != 35 { return 0 }
+    uint32 ct = ast_data1(node)
+    uint64 tok = ct
+    return ptx_tok_is(tok, "relu_f32", 8)
+}
+
+// Is this node a call to one of the exp intrinsics? Returns 1 for exp_f32,
+// 2 for silu or silu_f32 (the same function under two names), 0 otherwise.
+// Recognised by the callee's spelling and lowered by name (ptx_eval_f32), like
+// relu_f32; the host stub's body is never read.
+fn ptx_call_exp_kind(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk != 35 { return 0 }
+    uint32 ct = ast_data1(node)
+    uint64 tok = ct
+    if ptx_tok_is(tok, "exp_f32", 7) != 0 { return 1 }
+    if ptx_tok_is(tok, "silu", 4) != 0 { return 2 }
+    if ptx_tok_is(tok, "silu_f32", 8) != 0 { return 2 }
+    return 0
+}
+
+// The single argument of a call to the intrinsic spelled `name`, refused by
+// name unless there is exactly one and it is f32-typed (class 1). The emitter
+// types the argument itself, because the host stub's parameter type says
+// nothing about the device: the host accepts an f64-typed `v + 1.5` for an f32
+// parameter.
+fn ptx_intrinsic_arg(uint64 node, uint64 name) -> uint64 {
+    uint32 a = ast_child(node)
+    uint64 wa = a
+    uint64 count_ok = 1
+    if wa == 0 { count_ok = 0 }
+    if wa != 0 {
+        uint32 nx = ast_next(wa)
+        uint64 wnx = nx
+        if wnx != 0 { count_ok = 0 }
+    }
+    if count_ok == 0 {
+        ptx_refuse_begin(name)
+        uint64 m1 = " called with other than exactly one argument"
+        write(2, m1, str_len(m1))
+        ptx_refuse_end()
+    }
+    uint64 ac = ptx_class_of(wa)
+    if ac == 0 {
+        ptx_refuse_begin("uint64 argument to ")
+        write(2, name, str_len(name))
+        ptx_refuse_end()
+    }
+    if ac == 2 {
+        ptx_refuse_begin("f64-typed argument to ")
+        write(2, name, str_len(name))
+        uint64 m2 = " (write the literal with an f suffix)"
+        write(2, m2, str_len(m2))
+        ptx_refuse_end()
+    }
+    return wa
+}
+
+fn ptx_relu_arg(uint64 node) -> uint64 {
+    return ptx_intrinsic_arg(node, "relu_f32")
+}
+
+// The argument of an exp_f32, silu or silu_f32 call, checked as above under
+// the name the call actually spells.
+fn ptx_exp_arg(uint64 node) -> uint64 {
+    uint32 ct = ast_data1(node)
+    uint64 tok = ct
+    if ptx_tok_is(tok, "exp_f32", 7) != 0 { return ptx_intrinsic_arg(node, "exp_f32") }
+    if ptx_tok_is(tok, "silu", 4) != 0 { return ptx_intrinsic_arg(node, "silu") }
+    return ptx_intrinsic_arg(node, "silu_f32")
 }
 
 // Read one 32-bit special register into a fresh %r and return its number.
@@ -629,6 +887,7 @@ fn ptx_read_special(uint64 which) -> uint64 {
     ptx_s(", ")
     if which == 1 { ptx_s("%ctaid.x") }
     else if which == 2 { ptx_s("%tid.x") }
+    else if which == 4 { ptx_s("%ctaid.y") }
     else { ptx_s("%ntid.x") }
     ptx_s(";\n")
     return r
@@ -638,24 +897,44 @@ fn ptx_read_special(uint64 which) -> uint64 {
 // Expression type classification
 // ─────────────────────────────────────────────────────────────────────
 
-// 0 = uint64 (%rd), 1 = f32 (%f). Refuses anything it cannot classify.
+// 0 = uint64 (%rd), 1 = f32 (%f), 2 = f64 (%fd) -- the kind src/ir.mlr gives
+// the same expression. Refuses anything it cannot classify.
+//
+// A bare float literal is class 2 and an f-suffixed one class 1 (ir.mlr
+// FloatLit). A binary operator whose operands are one f32 and one f64 is f64,
+// because the host widens the f32 side (ir.mlr BinOp); otherwise it has its
+// LEFT operand's class, as the host takes the op kind from the left operand.
+// So `a * b + 0.2` is class 2 with a class-1 product inside it.
 fn ptx_class_of(uint64 node) -> uint64 {
     uint32 k = ast_kind(node)
     uint64 wk = k
     if wk == 30 { return 0 }
-    if wk == 46 { return 1 }
+    if wk == 46 {
+        uint32 lt = ast_data1(node)
+        uint64 wlt = lt
+        if ptx_float_lit_is_f32(wlt) != 0 { return 1 }
+        return 2
+    }
     if wk == 32 {
         uint32 t = ast_data1(node)
         uint64 slot = ptx_var_find(t)
         if slot == 0xFFFFFFFF {
             ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
         }
+        ptx_refuse_if_marker_read(slot)
         return ptx_var_class_at(slot)
     }
     if wk == 33 {
         uint32 l = ast_child(node)
         uint64 wl = l
-        return ptx_class_of(wl)
+        uint32 r = ast_data2(node)
+        uint64 wr = r
+        uint64 lc = ptx_class_of(wl)
+        if wr == 0 { return lc }
+        uint64 rc = ptx_class_of(wr)
+        if lc == 1 && rc == 2 { return 2 }
+        if lc == 2 && rc == 1 { return 2 }
+        return lc
     }
     if wk == 34 {
         uint32 o = ast_child(node)
@@ -664,7 +943,18 @@ fn ptx_class_of(uint64 node) -> uint64 {
     }
     if wk == 35 {
         if ptx_call_special(node) != 0 { return 0 }
-        ptx_refuse("call to a function other than block_idx_x/tid_local_x/block_dim_x (device-side calls are not lowered in slice 0)")
+        if ptx_call_is_relu(node) != 0 {
+            ptx_relu_arg(node)
+            return 1
+        }
+        if ptx_call_exp_kind(node) != 0 {
+            ptx_exp_arg(node)
+            return 1
+        }
+        if ptx_call_is_marker(node) != 0 {
+            ptx_refuse("marker call outside a uint64 local initializer")
+        }
+        ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32 (device-side calls are not lowered in slice 1)")
     }
     ptx_refuse_kind_named("expression", wk)
     return 0
@@ -676,6 +966,7 @@ fn ptx_class_of(uint64 node) -> uint64 {
 
 fn ptx_eval(uint64 node, uint64 cls) -> uint64 {
     if cls == 0 { return ptx_eval_u64(node) }
+    if cls == 2 { return ptx_eval_f64(node) }
     return ptx_eval_f32(node)
 }
 
@@ -832,6 +1123,7 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
         if slot == 0xFFFFFFFF {
             ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
         }
+        ptx_refuse_if_marker_read(slot)
         if ptx_var_class_at(slot) != 0 {
             ptx_refuse("f32 value used where a uint64 was required")
         }
@@ -841,11 +1133,28 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
 
     if wk == 35 {
         uint64 sp = ptx_call_special(node)
+        if sp == 0 && ptx_call_is_marker(node) != 0 {
+            ptx_refuse("marker call outside a uint64 local initializer")
+        }
+        // relu_f32, exp_f32, silu and silu_f32 are f32-typed, so they should
+        // never get here: every caller runs ptx_class_of first and refuses a
+        // class-1 value by name. The binary-operator case below checks its
+        // right operand itself, and a left operand is covered by the check on
+        // the enclosing expression: ptx_class_of never classes a binary
+        // expression uint64 when its left operand is a float. This is a
+        // backstop: without it the call would fall to the generic refusal
+        // below, which lists these calls among the ones that ARE lowered.
+        if sp == 0 && ptx_call_is_relu(node) != 0 {
+            ptx_refuse("f32 value used where a uint64 was required")
+        }
+        if sp == 0 && ptx_call_exp_kind(node) != 0 {
+            ptx_refuse("f32 value used where a uint64 was required")
+        }
         if sp == 0 {
-            ptx_refuse("call to a function other than block_idx_x/tid_local_x/block_dim_x (device-side calls are not lowered in slice 0)")
+            ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32 (device-side calls are not lowered in slice 1)")
         }
         if ptx_call_is_nullary(node) == 0 {
-            ptx_refuse("block_idx_x/tid_local_x/block_dim_x called with arguments")
+            ptx_refuse("block_idx_x/block_idx_y/tid_local_x/block_dim_x called with arguments")
         }
         uint64 r = ptx_read_special(sp)
         uint64 d2 = ptx_new_r64()
@@ -869,8 +1178,12 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
         uint32 r2 = ast_data2(node)
         uint64 wr = r2
         if wl == 0 || wr == 0 { ptx_refuse("malformed binary expression") }
-        if ptx_class_of(wr) != 0 {
+        uint64 rcls = ptx_class_of(wr)
+        if rcls == 1 {
             ptx_refuse("mixed uint64 and f32 operands in one binary expression")
+        }
+        if rcls == 2 {
+            ptx_refuse("mixed uint64 and f64 operands in one binary expression (a bare float literal is f64 on the host)")
         }
 
         uint64 mn = 0
@@ -901,7 +1214,7 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
         // variable one is refused rather than silently narrowed.
         if ok == 43 || ok == 44 {
             if rhs_is_lit == 0 {
-                ptx_refuse("variable shift amount on uint64 (slice 0 lowers constant shifts only)")
+                ptx_refuse("variable shift amount on uint64 (slice 1 lowers constant shifts only)")
             }
             uint64 as1 = ptx_eval_u64(wl)
             uint64 ds1 = ptx_new_r64()
@@ -963,13 +1276,271 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
     return 0
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// exp_f32 / silu / silu_f32 lowering
+// ─────────────────────────────────────────────────────────────────────
+
+// A fresh f32 register loaded with the host's bits for the f-suffixed literal
+// TEXT, through the same conversion a literal token gets (ptx_float_text_bits).
+fn ptx_f32_lit(uint64 text) -> uint64 {
+    uint64 bits = ptx_float_text_bits(text, str_len(text))
+    uint64 d = ptx_new_f32()
+    ptx_s("    mov.f32 %f")
+    ptx_dec(d)
+    ptx_s(", 0f")
+    ptx_hex8(bits)
+    ptx_s(";\n")
+    return d
+}
+
+// A fresh uint64 register holding `v`.
+fn ptx_u64_lit(uint64 v) -> uint64 {
+    uint64 d = ptx_new_r64()
+    ptx_s("    mov.u64 %rd")
+    ptx_dec(d)
+    ptx_s(", ")
+    ptx_dec(v)
+    ptx_s(";\n")
+    return d
+}
+
+// `    <mn> %f<d>, %f<a>, %f<b>;` into a fresh %f<d>, which is returned.
+fn ptx_f32_op(uint64 mn, uint64 a, uint64 b) -> uint64 {
+    uint64 d = ptx_new_f32()
+    ptx_s("    ")
+    ptx_s(mn)
+    ptx_s(" %f")
+    ptx_dec(d)
+    ptx_s(", %f")
+    ptx_dec(a)
+    ptx_s(", %f")
+    ptx_dec(b)
+    ptx_s(";\n")
+    return d
+}
+
+// `    <mn> %p<p>, <a>, <b>;` over two registers of class `cls` (0 = %rd,
+// 1 = %f) into a fresh predicate, which is returned.
+fn ptx_setp(uint64 mn, uint64 cls, uint64 a, uint64 b) -> uint64 {
+    uint64 p = ptx_new_pred()
+    ptx_s("    ")
+    ptx_s(mn)
+    ptx_s(" %p")
+    ptx_dec(p)
+    ptx_s(", ")
+    ptx_reg(cls, a)
+    ptx_s(", ")
+    ptx_reg(cls, b)
+    ptx_s(";\n")
+    return p
+}
+
+// `    mov.<t> <d>, <s>;`, prefixed `@%p<p> ` when p != 0. cls 0 = u64, 1 = f32.
+fn ptx_mov(uint64 p, uint64 cls, uint64 d, uint64 src) {
+    ptx_s("    ")
+    if p != 0 {
+        ptx_s("@%p")
+        ptx_dec(p)
+        ptx_s(" ")
+    }
+    if cls == 0 { ptx_s("mov.u64 ") } else { ptx_s("mov.f32 ") }
+    ptx_reg(cls, d)
+    ptx_s(", ")
+    ptx_reg(cls, src)
+    ptx_s(";\n")
+}
+
+// exp_f32(x): std/qwen3.mlr's exp_f32_fast, bit for bit on every finite f32,
+// and a NaN for a NaN. Returns a fresh %f register; the argument register `x`
+// is only ever read.
+//
+// ONE PTX INSTRUCTION GROUP PER HOST OPERATION, in the host's order, with the
+// host's lowering of each (src/ir.mlr): f32 arithmetic is one mulss/subss/
+// addss, so each is one `.rn` op (no FMA contraction of the Horner steps);
+// f32_to_f64 is cvtss2sd (cvt.f64.f32); f64_to_int is cvttsd2si, a signed
+// truncation (cvt.rzi.s64.f64); int_to_f32 is cvtsi2ss from a signed 64-bit
+// integer (cvt.rn.f32.s64); `biased` is int64, so its `< 0` and `> 254` are
+// signed compares (setp.lt.s64 / setp.gt.s64); and storing `biased << 23` as
+// a u32 and reloading it as f32 keeps the low 32 bits (cvt.u32.u64) as the
+// f32's bits (mov.b32). The literals are the host's own spellings, converted
+// by ptx_float_text_bits, so 1.4426950408889634f loses its 16th fraction digit
+// here exactly as it does on the host.
+//
+// SELECT SHAPE. Every host `if` is a compare into a predicate, an unpredicated
+// mov of the value the variable holds when the `if` is not taken, and a
+// predicated mov of the value the `if` assigns. The f32 compares (`x > 88`,
+// `x < -87`, `r < 0`) are all false for a NaN, so a NaN keeps the unpredicated
+// value, as it does on the host; and the two clamps' constants appear only in
+// the predicated mov. The driver JIT folds such selects into a min/max
+// (measured on 610.62: relu's setp.le form in Task 5, and these clamps, which
+// return 0x7FFFFFFF rather than the input payload for a NaN); in this shape the
+// folded clamp still yields a NaN for a NaN, which the stage-1 NaN rule
+// accepts. The inverted shape (setp.le / setp.ge, the constant unpredicated,
+// x predicated) was measured returning exp(88) = 0x7EF88299 for a NaN. Changing
+// any compare, operand order or mov order here needs a hardware re-run, not
+// only a new golden: the change moves the pinned exp_f32_fixture block of
+// examples/nvptx_stage1_exec.mlr, and that launcher compares exp_f32 directly
+// on NaN, clamp-boundary and sweep lanes (the silu kernels alone cannot see a
+// NaN-shape change, since silu of a NaN is a NaN either way).
+//
+// For a finite x the integer clamps never fire (|round(r)| <= 127 after the
+// f32 clamps), and signed and unsigned truncation agree (r_rnd is in
+// [0.5, 127.5]); both are emitted in their signed form anyway, as the host has
+// them. For a NaN x the truncated integer is whatever the driver's cvt gives,
+// but f and hence p are NaN, so the product is NaN regardless.
+fn ptx_emit_exp_f32(uint64 x) -> uint64 {
+    // f32 zero_f = 0.0f; f32 max_x = 88.0f; f32 min_x = 0.0f - 87.0f
+    uint64 zero = ptx_f32_lit("0.0f")
+    uint64 max_x = ptx_f32_lit("88.0f")
+    uint64 c87 = ptx_f32_lit("87.0f")
+    uint64 min_x = ptx_f32_op("sub.rn.f32", zero, c87)
+    // if x > max_x { x = max_x }
+    uint64 p = ptx_setp("setp.gt.f32", 1, x, max_x)
+    uint64 x1 = ptx_new_f32()
+    ptx_mov(0, 1, x1, x)
+    ptx_mov(p, 1, x1, max_x)
+    // if x < min_x { x = min_x }
+    p = ptx_setp("setp.lt.f32", 1, x1, min_x)
+    uint64 x2 = ptx_new_f32()
+    ptx_mov(0, 1, x2, x1)
+    ptx_mov(p, 1, x2, min_x)
+    // f32 r = x * log2_e
+    uint64 log2_e = ptx_f32_lit("1.4426950408889634f")
+    uint64 r = ptx_f32_op("mul.rn.f32", x2, log2_e)
+    // f32 half = 0.5f; f32 r_abs = r; u64 neg = 0
+    uint64 half = ptx_f32_lit("0.5f")
+    uint64 r_abs = ptx_new_f32()
+    ptx_mov(0, 1, r_abs, r)
+    uint64 neg = ptx_u64_lit(0)
+    // if r < zero_f { r_abs = zero_f - r; neg = 1 }
+    p = ptx_setp("setp.lt.f32", 1, r, zero)
+    uint64 negr = ptx_f32_op("sub.rn.f32", zero, r)
+    ptx_mov(p, 1, r_abs, negr)
+    uint64 one_u = ptx_u64_lit(1)
+    ptx_mov(p, 0, neg, one_u)
+    // f32 r_rnd = r_abs + half
+    uint64 r_rnd = ptx_f32_op("add.rn.f32", r_abs, half)
+    // f64 r_rnd_d = f32_to_f64(r_rnd)
+    uint64 r_rnd_d = ptx_new_f64()
+    ptx_s("    cvt.f64.f32 %fd")
+    ptx_dec(r_rnd_d)
+    ptx_s(", %f")
+    ptx_dec(r_rnd)
+    ptx_s(";\n")
+    // u64 n_abs = f64_to_int(r_rnd_d)
+    uint64 n_abs = ptx_new_r64()
+    ptx_s("    cvt.rzi.s64.f64 %rd")
+    ptx_dec(n_abs)
+    ptx_s(", %fd")
+    ptx_dec(r_rnd_d)
+    ptx_s(";\n")
+    // f32 n_abs_f = int_to_f32(n_abs)
+    uint64 n_abs_f = ptx_new_f32()
+    ptx_s("    cvt.rn.f32.s64 %f")
+    ptx_dec(n_abs_f)
+    ptx_s(", %rd")
+    ptx_dec(n_abs)
+    ptx_s(";\n")
+    // f32 n_f = n_abs_f; if neg != 0 { n_f = zero_f - n_f }
+    uint64 n_f = ptx_new_f32()
+    ptx_mov(0, 1, n_f, n_abs_f)
+    uint64 zero_u = ptx_u64_lit(0)
+    p = ptx_setp("setp.ne.u64", 0, neg, zero_u)
+    uint64 negn = ptx_f32_op("sub.rn.f32", zero, n_f)
+    ptx_mov(p, 1, n_f, negn)
+    // f32 f = r - n_f
+    uint64 f = ptx_f32_op("sub.rn.f32", r, n_f)
+    // c5..c1, then p = c5 * f + c4; p = p * f + c3; ... p = p * f + 1.0f
+    uint64 c5 = ptx_f32_lit("0.00133335f")
+    uint64 c4 = ptx_f32_lit("0.00960802f")
+    uint64 c3 = ptx_f32_lit("0.05550411f")
+    uint64 c2 = ptx_f32_lit("0.24022651f")
+    uint64 c1 = ptx_f32_lit("0.69314718f")
+    uint64 poly = ptx_f32_op("add.rn.f32", ptx_f32_op("mul.rn.f32", c5, f), c4)
+    poly = ptx_f32_op("add.rn.f32", ptx_f32_op("mul.rn.f32", poly, f), c3)
+    poly = ptx_f32_op("add.rn.f32", ptx_f32_op("mul.rn.f32", poly, f), c2)
+    poly = ptx_f32_op("add.rn.f32", ptx_f32_op("mul.rn.f32", poly, f), c1)
+    uint64 one_f = ptx_f32_lit("1.0f")
+    poly = ptx_f32_op("add.rn.f32", ptx_f32_op("mul.rn.f32", poly, f), one_f)
+    // if neg == 0 { biased = 127 + n_abs } else { biased = 127 - n_abs }
+    // (`i64 biased = 127` before it is overwritten on both paths, so it is
+    // not emitted.)
+    uint64 k127 = ptx_u64_lit(127)
+    uint64 b_pos = ptx_new_r64()
+    ptx_s("    add.u64 %rd")
+    ptx_dec(b_pos)
+    ptx_s(", %rd")
+    ptx_dec(k127)
+    ptx_s(", %rd")
+    ptx_dec(n_abs)
+    ptx_s(";\n")
+    uint64 b_neg = ptx_new_r64()
+    ptx_s("    sub.u64 %rd")
+    ptx_dec(b_neg)
+    ptx_s(", %rd")
+    ptx_dec(k127)
+    ptx_s(", %rd")
+    ptx_dec(n_abs)
+    ptx_s(";\n")
+    p = ptx_setp("setp.eq.u64", 0, neg, zero_u)
+    uint64 biased = ptx_new_r64()
+    ptx_mov(0, 0, biased, b_neg)
+    ptx_mov(p, 0, biased, b_pos)
+    // if biased < 0 { biased = 0 }   (int64: signed)
+    p = ptx_setp("setp.lt.s64", 0, biased, zero_u)
+    ptx_mov(p, 0, biased, zero_u)
+    // if biased > 254 { biased = 254 }
+    uint64 k254 = ptx_u64_lit(254)
+    p = ptx_setp("setp.gt.s64", 0, biased, k254)
+    ptx_mov(p, 0, biased, k254)
+    // u64 twoN_bits = biased << 23; stored as u32, reloaded as f32
+    uint64 bits = ptx_new_r64()
+    ptx_s("    shl.b64 %rd")
+    ptx_dec(bits)
+    ptx_s(", %rd")
+    ptx_dec(biased)
+    ptx_s(", 23;\n")
+    uint64 lo = ptx_new_r32()
+    ptx_s("    cvt.u32.u64 %r")
+    ptx_dec(lo)
+    ptx_s(", %rd")
+    ptx_dec(bits)
+    ptx_s(";\n")
+    uint64 two_n = ptx_new_f32()
+    ptx_s("    mov.b32 %f")
+    ptx_dec(two_n)
+    ptx_s(", %r")
+    ptx_dec(lo)
+    ptx_s(";\n")
+    // return twoN * p
+    return ptx_f32_op("mul.rn.f32", two_n, poly)
+}
+
+// silu(x) = silu_f32(x) = x / (1.0f + exp_f32(0.0f - x)), matching the AMD
+// definition (src/format_amdgpu.mlr). Returns a fresh %f register.
+fn ptx_emit_silu(uint64 x) -> uint64 {
+    uint64 zero = ptx_f32_lit("0.0f")
+    uint64 nx = ptx_f32_op("sub.rn.f32", zero, x)
+    uint64 e = ptx_emit_exp_f32(nx)
+    uint64 one = ptx_f32_lit("1.0f")
+    uint64 d = ptx_f32_op("add.rn.f32", one, e)
+    return ptx_f32_op("div.rn.f32", x, d)
+}
+
 fn ptx_eval_f32(uint64 node) -> uint64 {
     uint32 k = ast_kind(node)
     uint64 wk = k
 
     if wk == 46 {
         uint32 t = ast_data1(node)
-        uint64 bits = ptx_f32_lit_bits(t)
+        uint64 wt = t
+        // Only an f-suffixed literal is f32-typed. A bare one reaching here
+        // would mean a caller skipped its class check; narrowing it silently
+        // is the bug this file's float typing exists to remove.
+        if ptx_float_lit_is_f32(wt) == 0 {
+            ptx_refuse("f64-typed float literal where an f32 was required (write the literal with an f suffix)")
+        }
+        uint64 bits = ptx_float_lit_bits(wt)
         uint64 d = ptx_new_f32()
         ptx_s("    mov.f32 %f")
         ptx_dec(d)
@@ -984,12 +1555,71 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
         ptx_refuse("integer literal used where an f32 was required (write it as a decimal, e.g. 1.0)")
     }
 
+    // relu_f32(x) = x < 0 ? 0 : x, lowered by name:
+    //     mov.f32     %fZ, 0f00000000;
+    //     setp.lt.f32 %pN, %fX, %fZ;
+    //     mov.f32     %fR, %fX;
+    //     @%pN mov.f32 %fR, %fZ;
+    // A compare and two moves, no arithmetic. setp.lt is false for a NaN and
+    // for -0.0, so both pass through bit for bit (the payload included), and
+    // -inf becomes +0.0. The result goes to a fresh register so the argument's
+    // register -- possibly a local that is read again -- is never written.
+    //
+    // Measured on the driver JIT (610.62, Windows native): this sequence
+    // keeps NaN payloads and -0.0. The JIT does NOT always run a predicated
+    // mov literally, though: the same sequence with setp.le.f32 returned
+    // 0x7FFFFFFF for NaN inputs, which neither move can produce. Changing the
+    // predicate or the operand order here needs a hardware re-run, not just a
+    // new golden.
+    if wk == 35 && ptx_call_is_relu(node) != 0 {
+        uint64 xv = ptx_eval_f32(ptx_relu_arg(node))
+        uint64 zr = ptx_new_f32()
+        ptx_s("    mov.f32 %f")
+        ptx_dec(zr)
+        ptx_s(", 0f00000000;\n")
+        uint64 pr = ptx_new_pred()
+        ptx_s("    setp.lt.f32 %p")
+        ptx_dec(pr)
+        ptx_s(", %f")
+        ptx_dec(xv)
+        ptx_s(", %f")
+        ptx_dec(zr)
+        ptx_s(";\n")
+        uint64 rr = ptx_new_f32()
+        ptx_s("    mov.f32 %f")
+        ptx_dec(rr)
+        ptx_s(", %f")
+        ptx_dec(xv)
+        ptx_s(";\n")
+        ptx_s("    @%p")
+        ptx_dec(pr)
+        ptx_s(" mov.f32 %f")
+        ptx_dec(rr)
+        ptx_s(", %f")
+        ptx_dec(zr)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return rr
+    }
+
+    // exp_f32(x), silu(x) and silu_f32(x), lowered by name: see
+    // ptx_emit_exp_f32 and ptx_emit_silu.
+    if wk == 35 && ptx_call_exp_kind(node) != 0 {
+        uint64 ek = ptx_call_exp_kind(node)
+        uint64 ev = ptx_eval_f32(ptx_exp_arg(node))
+        uint64 er = 0
+        if ek == 1 { er = ptx_emit_exp_f32(ev) } else { er = ptx_emit_silu(ev) }
+        ptx_last_fresh = 1
+        return er
+    }
+
     if wk == 32 {
         uint32 t2 = ast_data1(node)
         uint64 slot = ptx_var_find(t2)
         if slot == 0xFFFFFFFF {
             ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
         }
+        ptx_refuse_if_marker_read(slot)
         if ptx_var_class_at(slot) != 1 {
             ptx_refuse("uint64 value used where an f32 was required")
         }
@@ -1006,10 +1636,19 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
         uint32 o = ast_child(node)
         uint64 wo = o
         if wo == 0 { ptx_refuse("malformed unary expression") }
+        // The host lowers float negation as FSUB(0.0, x) in the operand's
+        // own kind (src/ir.mlr, UnaryOp), NOT as a negate: the two differ on
+        // +0.0, where 0.0 - (+0.0) is +0.0 and a negate gives -0.0.
         uint64 sv = ptx_eval_f32(wo)
+        uint64 z = ptx_new_f32()
+        ptx_s("    mov.f32 %f")
+        ptx_dec(z)
+        ptx_s(", 0f00000000;\n")
         uint64 d2 = ptx_new_f32()
-        ptx_s("    neg.f32 %f")
+        ptx_s("    sub.rn.f32 %f")
         ptx_dec(d2)
+        ptx_s(", %f")
+        ptx_dec(z)
         ptx_s(", %f")
         ptx_dec(sv)
         ptx_s(";\n")
@@ -1030,11 +1669,12 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
             ptx_refuse("mixed f32 and uint64 operands in one binary expression")
         }
         uint64 mn = 0
-        // .rn = round-to-nearest-even, IEEE-754 default. Naming it keeps the
-        // driver from picking an approximate form for div.
-        if ok == 30 { mn = "add.f32" }
-        else if ok == 31 { mn = "sub.f32" }
-        else if ok == 22 { mn = "mul.f32" }
+        // .rn = round-to-nearest-even, IEEE-754 default, on EVERY op. Without
+        // a rounding modifier the driver may contract `a * b + c` into an FMA
+        // (and pick an approximate form for div); the host never does either.
+        if ok == 30 { mn = "add.rn.f32" }
+        else if ok == 31 { mn = "sub.rn.f32" }
+        else if ok == 22 { mn = "mul.rn.f32" }
         else if ok == 32 { mn = "div.rn.f32" }
         else { ptx_refuse_tok("binary operator ", wopt2, " on f32 operands") }
         uint64 av = ptx_eval_f32(wl)
@@ -1057,17 +1697,181 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
     return 0
 }
 
+// Lower an f32 (class 1) or f64 (class 2) expression into an f64 register:
+// class 2 directly, class 1 widened. The widen is `cvt.f64.f32`, the host's
+// cvtss2sd; the driver JIT REJECTS a rounding modifier on it ("Illegal
+// rounding modifier for instruction 'cvt'"), since a widening is exact.
+fn ptx_eval_as_f64(uint64 node) -> uint64 {
+    uint64 cls = ptx_class_of(node)
+    if cls == 2 { return ptx_eval_f64(node) }
+    if cls == 0 {
+        ptx_refuse("mixed f64 and uint64 operands in one binary expression")
+    }
+    uint64 sv = ptx_eval_f32(node)
+    uint64 d = ptx_new_f64()
+    ptx_s("    cvt.f64.f32 %fd")
+    ptx_dec(d)
+    ptx_s(", %f")
+    ptx_dec(sv)
+    ptx_s(";\n")
+    ptx_last_fresh = 1
+    return d
+}
+
+// A class-2 expression. These registers exist only for intermediates the
+// host types as f64; there are no f64 locals or parameters in slice 1.
+fn ptx_eval_f64(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+
+    if wk == 46 {
+        uint32 t = ast_data1(node)
+        uint64 wt = t
+        if ptx_float_lit_is_f32(wt) != 0 {
+            // f-suffixed: f32-typed, widened like any other f32 operand.
+            return ptx_eval_as_f64(node)
+        }
+        uint64 bits = ptx_float_lit_bits(wt)
+        uint64 d = ptx_new_f64()
+        ptx_s("    mov.f64 %fd")
+        ptx_dec(d)
+        ptx_s(", 0d")
+        ptx_hex16(bits)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return d
+    }
+
+    if wk == 34 {
+        uint32 opt = ast_data1(node)
+        uint64 wopt = opt
+        if ptx_tok_kind(wopt) != 31 {
+            ptx_refuse("unary operator other than negation on an f64 value")
+        }
+        uint32 o = ast_child(node)
+        uint64 wo = o
+        if wo == 0 { ptx_refuse("malformed unary expression") }
+        // 0.0 - x in the OPERAND's kind, as the host does (ir.mlr UnaryOp).
+        uint64 sv = ptx_eval_as_f64(wo)
+        uint64 z = ptx_new_f64()
+        ptx_s("    mov.f64 %fd")
+        ptx_dec(z)
+        ptx_s(", 0d0000000000000000;\n")
+        uint64 d2 = ptx_new_f64()
+        ptx_s("    sub.rn.f64 %fd")
+        ptx_dec(d2)
+        ptx_s(", %fd")
+        ptx_dec(z)
+        ptx_s(", %fd")
+        ptx_dec(sv)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return d2
+    }
+
+    if wk == 33 {
+        uint32 opt2 = ast_data1(node)
+        uint64 wopt2 = opt2
+        uint64 ok = ptx_tok_kind(wopt2)
+        uint32 l = ast_child(node)
+        uint64 wl = l
+        uint32 r2 = ast_data2(node)
+        uint64 wr = r2
+        if wl == 0 || wr == 0 { ptx_refuse("malformed binary expression") }
+        uint64 mn = 0
+        if ok == 30 { mn = "add.rn.f64" }
+        else if ok == 31 { mn = "sub.rn.f64" }
+        else if ok == 22 { mn = "mul.rn.f64" }
+        else if ok == 32 { mn = "div.rn.f64" }
+        else { ptx_refuse_tok("binary operator ", wopt2, " on f64 operands") }
+        uint64 av = ptx_eval_as_f64(wl)
+        uint64 bv = ptx_eval_as_f64(wr)
+        uint64 d3 = ptx_new_f64()
+        ptx_s("    ")
+        ptx_s(mn)
+        ptx_s(" %fd")
+        ptx_dec(d3)
+        ptx_s(", %fd")
+        ptx_dec(av)
+        ptx_s(", %fd")
+        ptx_dec(bv)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return d3
+    }
+
+    ptx_refuse_kind_named("expression in f64 position", wk)
+    return 0
+}
+
+// Lower a class-1 or class-2 expression into an f32 register, for the three
+// positions where the host narrows an f64 value to f32: an f32 declaration
+// (ir.mlr VarDecl), an f32 assignment (Assign) and a store through
+// `(p as f32)` (ir_coerce_float_store). Nowhere else.
+//
+// FOLD RULE. A bare literal that is the ENTIRE value is narrowed here, at
+// compile time, by ptx_narrow_f64_bits -- the host's own cvtsd2ss on the host's
+// own f64 bits -- and emitted as one `mov.f32`. That is bit-identical to the
+// host narrowing at run time, and it keeps `f32 x = 2.0` from growing an f64
+// register and a `cvt` it does not need.
+//
+// Every other class-2 value is narrowed with `cvt.rn.f32.f64`; the driver JIT
+// requires the rounding modifier on a narrowing ("Rounding modifier required
+// for instruction 'cvt'"), and `.rn` is cvtsd2ss's default rounding.
+fn ptx_eval_to_f32(uint64 node) -> uint64 {
+    uint64 cls = ptx_class_of(node)
+    if cls == 1 { return ptx_eval_f32(node) }
+    if cls != 2 { ptx_refuse("uint64 value used where an f32 was required") }
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk == 46 {
+        uint32 t = ast_data1(node)
+        uint64 wt = t
+        uint64 nb = ptx_narrow_f64_bits(ptx_float_lit_bits(wt))
+        uint64 d = ptx_new_f32()
+        ptx_s("    mov.f32 %f")
+        ptx_dec(d)
+        ptx_s(", 0f")
+        ptx_hex8(nb)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return d
+    }
+    uint64 sv = ptx_eval_f64(node)
+    uint64 d2 = ptx_new_f32()
+    ptx_s("    cvt.rn.f32.f64 %f")
+    ptx_dec(d2)
+    ptx_s(", %fd")
+    ptx_dec(sv)
+    ptx_s(";\n")
+    ptx_last_fresh = 1
+    return d2
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Statement lowering
 // ─────────────────────────────────────────────────────────────────────
 
-// Type token kind -> register class, refusing every type slice 0 does not
+// Signed integer types -- int8/int16/int32/int64 and their i8..i64
+// spellings, token kinds 84..87 -- are a slice-1 non-goal, refused by that
+// name rather than by the generic "type other than" wording. Only VarDecl
+// and parameters carry a type TOKEN; pointer load/store nodes carry a size
+// and float kind instead, so a signed pointer access stays under the
+// "type other than f32" refusal.
+fn ptx_refuse_if_signed_type_tok(uint64 type_tok) {
+    uint64 tk = ptx_tok_kind(type_tok)
+    if tk >= 84 && tk <= 87 {
+        ptx_refuse("signed integer local or parameter")
+    }
+}
+
+// Type token kind -> register class, refusing every type slice 1 does not
 // model. uint64/u64 = 83, f32 = 95.
 fn ptx_class_of_type_tok(uint64 type_tok) -> uint64 {
     uint64 tk = ptx_tok_kind(type_tok)
     if tk == 83 { return 0 }
     if tk == 95 { return 1 }
-    ptx_refuse_tok("local of type ", type_tok, " (slice 0 models uint64 and f32 only)")
+    ptx_refuse_tok("local of type ", type_tok, " (slice 1 models uint64 and f32 only)")
     return 0
 }
 
@@ -1081,6 +1885,51 @@ fn ptx_inverted_setp(uint64 op_kind) -> uint64 {
     if op_kind == 35 { return "setp.ne.u64" }      // ==  -> !=
     if op_kind == 36 { return "setp.eq.u64" }      // !=  -> ==
     return 0
+}
+
+// Does this token's spelling end in `_marker`?
+fn ptx_tok_ends_marker(uint64 tok) -> uint64 {
+    uint64 suf = "_marker"
+    uint64 n = 7
+    uint64 tl = ptx_tok_len(tok)
+    if tl < n { return 0 }
+    uint64 i = 0
+    while i < n {
+        uint64 p = suf + i
+        uint64 c = 0
+        unsafe { *(p as uint8) -> c }
+        if ptx_tok_byte(tok, tl - n + i) != c { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// Expression statement (kind 16). Nothing is lowered here yet; a bare call
+// statement is refused naming the callee when it is one of slice 1's known
+// non-goals, so the megakernels and the f64 atomic kernels report WHY they
+// are out of scope instead of the generic "expression statement". Never
+// returns.
+fn ptx_refuse_expr_stmt(uint64 node) {
+    uint32 e = ast_child(node)
+    uint64 we = e
+    if we != 0 {
+        uint32 ek = ast_kind(we)
+        uint64 wek = ek
+        if wek == 35 {
+            uint32 ct = ast_data1(we)
+            uint64 wct = ct
+            if ptx_tok_is(wct, "mega_barrier", 12) != 0 {
+                ptx_refuse("mega_barrier (a grid barrier; needs cooperative launch)")
+            }
+            if ptx_tok_is(wct, "atomic_add_f64", 14) != 0 {
+                ptx_refuse("f64 atomic")
+            }
+            if ptx_call_is_marker(we) != 0 {
+                ptx_refuse("void marker statement (megakernel marker)")
+            }
+        }
+    }
+    ptx_refuse_kind("expression statement", 16)
 }
 
 // `tail_join` is the label number that will be placed IMMEDIATELY after this
@@ -1117,10 +1966,19 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
     // VarDecl
     if wk == 10 {
         if ast_data3(node) != 0 {
-            ptx_refuse("local array declaration (no shared or local memory in slice 0)")
+            ptx_refuse("local array declaration (no shared or local memory in slice 1)")
         }
         uint32 tt = ast_data1(node)
         uint64 wtt = tt
+        // The for-range desugar (parser.mlr, `for i in a..b` -> VarDecl +
+        // While) is the only VarDecl built without a type token, so data1 == 0
+        // identifies it exactly. Quoting token 0 would name whatever the file
+        // starts with (`fn`, `@`), and treating 0 as uint64 would misname the
+        // refusal as the desugared while.
+        if wtt == 0 {
+            ptx_refuse("for-range loop (desugared `for i in a..b`; loops are not lowered in slice 1)")
+        }
+        ptx_refuse_if_signed_type_tok(wtt)
         uint64 cls = ptx_class_of_type_tok(wtt)
         uint32 nt = ast_data2(node)
         uint64 wnt = nt
@@ -1141,13 +1999,33 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
             ptx_var_add(wnt, cls, z)
             return
         }
-        if ptx_class_of(wi) != cls {
-            if cls == 0 {
-                ptx_refuse("f32 initialiser for a uint64 local")
-            }
+        // A megakernel marker as the whole initializer of a uint64 local sets
+        // that local's register to 0 and emits no call. The slot is flagged,
+        // so the local is write-only (ptx_refuse_if_marker_read). This runs
+        // before ptx_class_of, which (like ptx_eval_u64) refuses a marker call
+        // inside any expression, and never calls ptx_eval, so ptx_last_fresh
+        // plays no part.
+        if cls == 0 && ptx_call_is_marker(wi) != 0 {
+            uint64 mz = ptx_new_r64()
+            ptx_s("    mov.u64 %rd")
+            ptx_dec(mz)
+            ptx_s(", 0;\n")
+            ptx_var_add(wnt, 0, mz)
+            ptx_var_set_marker(ptx_var_count - 1)
+            return
+        }
+        uint64 icls = ptx_class_of(wi)
+        if cls == 0 && icls == 1 {
+            ptx_refuse("f32 initialiser for a uint64 local")
+        }
+        if cls == 0 && icls == 2 {
+            ptx_refuse("f64-typed initialiser for a uint64 local (a bare float literal is f64 on the host)")
+        }
+        if cls == 1 && icls == 0 {
             ptx_refuse("uint64 initialiser for an f32 local")
         }
-        uint64 sv = ptx_eval(wi, cls)
+        uint64 sv = 0
+        if cls == 1 { sv = ptx_eval_to_f32(wi) } else { sv = ptx_eval(wi, cls) }
         if ptx_last_fresh != 0 {
             // Adopt the temporary as this local's register — no copy.
             ptx_var_add(wnt, cls, sv)
@@ -1178,14 +2056,28 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         if slot == 0xFFFFFFFF {
             ptx_refuse("assignment to a name that is not a kernel parameter or local")
         }
+        // Refused rather than clearing the flag. Clearing it would let a read
+        // follow an assignment made under an `if`, and on the path where the
+        // `if` was not taken that read would see the placeholder 0.
+        if ptx_var_is_marker(slot) != 0 {
+            ptx_refuse("assignment to a uint64 marker local (a marker has no device value)")
+        }
         uint64 cls2 = ptx_var_class_at(slot)
         uint32 rhs = ast_child(node)
         uint64 wrhs = rhs
         if wrhs == 0 { ptx_refuse("malformed assignment") }
-        if ptx_class_of(wrhs) != cls2 {
+        uint64 rcls = ptx_class_of(wrhs)
+        if cls2 == 0 && rcls == 1 {
             ptx_refuse("assignment between a uint64 and an f32")
         }
-        uint64 sv2 = ptx_eval(wrhs, cls2)
+        if cls2 == 0 && rcls == 2 {
+            ptx_refuse("assignment of an f64-typed value to a uint64 local (a bare float literal is f64 on the host)")
+        }
+        if cls2 == 1 && rcls == 0 {
+            ptx_refuse("assignment between a uint64 and an f32")
+        }
+        uint64 sv2 = 0
+        if cls2 == 1 { sv2 = ptx_eval_to_f32(wrhs) } else { sv2 = ptx_eval(wrhs, cls2) }
         uint64 dst = ptx_var_reg_at(slot)
         if sv2 == dst { return }
         if cls2 == 0 { ptx_s("    mov.u64 ") } else { ptx_s("    mov.f32 ") }
@@ -1202,8 +2094,9 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 wts = ts
         uint32 fk = ast_data3(node)
         uint64 wfk = fk & 15
+        if wfk == 3 { ptx_refuse("f16 pointer type (out of scope in slice 1)") }
         if wts != 4 || wfk != 2 {
-            ptx_refuse("unsafe pointer load of a type other than f32 (slice 0 lowers f32 global loads only)")
+            ptx_refuse("unsafe pointer load of a type other than f32 (slice 1 lowers f32 global loads only)")
         }
         uint32 ae = ast_child(node)
         uint64 wae = ae
@@ -1217,6 +2110,11 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 slot2 = ptx_var_find(wdt)
         if slot2 == 0xFFFFFFFF {
             ptx_refuse("unsafe pointer load into a name that is not a kernel local")
+        }
+        // Checked before the class test below so that the refusal still names
+        // the marker if uint64 pointer loads are ever lowered.
+        if ptx_var_is_marker(slot2) != 0 {
+            ptx_refuse("unsafe pointer load into a uint64 marker local (a marker has no device value)")
         }
         if ptx_var_class_at(slot2) != 1 {
             ptx_refuse("unsafe f32 pointer load into a uint64 local")
@@ -1235,8 +2133,9 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 wts2 = ts2
         uint32 fk2 = ast_data3(node)
         uint64 wfk2 = fk2 & 15
+        if wfk2 == 3 { ptx_refuse("f16 pointer type (out of scope in slice 1)") }
         if wts2 != 4 || wfk2 != 2 {
-            ptx_refuse("unsafe pointer store of a type other than f32 (slice 0 lowers f32 global stores only)")
+            ptx_refuse("unsafe pointer store of a type other than f32 (slice 1 lowers f32 global stores only)")
         }
         uint32 ae2 = ast_child(node)
         uint64 wae2 = ae2
@@ -1248,10 +2147,10 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint32 ve = ast_data2(node)
         uint64 wve = ve
         if wve == 0 { ptx_refuse("malformed unsafe pointer store") }
-        if ptx_class_of(wve) != 1 {
+        if ptx_class_of(wve) == 0 {
             ptx_refuse("unsafe f32 pointer store of a uint64 value")
         }
-        uint64 vr = ptx_eval_f32(wve)
+        uint64 vr = ptx_eval_to_f32(wve)
         ptx_s("    st.global.f32 [%rd")
         ptx_dec(ar2)
         ptx_s("], %f")
@@ -1263,7 +2162,7 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
     // If guard, without else.
     if wk == 13 {
         if ast_data2(node) != 0 {
-            ptx_refuse("`else` branch (slice 0 lowers a bare `if` guard only)")
+            ptx_refuse("`else` branch (slice 1 lowers a bare `if` guard only)")
         }
         uint32 cond = ast_child(node)
         uint64 wcond = cond
@@ -1285,8 +2184,15 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         // f32 compares are refused rather than inverted: inverting an
         // ordered float compare is not a mechanical opcode swap once NaN is
         // in play, and getting it wrong is a silent wrong answer.
-        if ptx_class_of(wcl) != 0 || ptx_class_of(wcr) != 0 {
-            ptx_refuse("f32 comparison in an if condition (slice 0 compares uint64 only)")
+        // A genuine f32 operand keeps the f32 wording; one typed f64 by a
+        // bare float literal is named f64, like the VarDecl refusal.
+        uint64 lcc = ptx_class_of(wcl)
+        uint64 rcc = ptx_class_of(wcr)
+        if lcc == 1 || rcc == 1 {
+            ptx_refuse("f32 comparison in an if condition (slice 1 compares uint64 only)")
+        }
+        if lcc == 2 || rcc == 2 {
+            ptx_refuse("f64-typed comparison in an if condition (a bare float literal is f64 on the host; slice 1 compares uint64 only)")
         }
         uint64 lv = ptx_eval_u64(wcl)
         uint64 rv = ptx_eval_u64(wcr)
@@ -1327,7 +2233,7 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
     if wk == 36 { ptx_refuse_kind("struct field assignment", wk) }
     if wk == 14 { ptx_refuse_kind("while loop", wk) }
     if wk == 12 { ptx_refuse_kind("return statement", wk) }
-    if wk == 16 { ptx_refuse_kind("expression statement", wk) }
+    if wk == 16 { ptx_refuse_expr_stmt(node) }
     if wk == 19 { ptx_refuse_kind("match statement", wk) }
     if wk == 43 { ptx_refuse_kind("inline asm block", wk) }
     ptx_refuse_kind_named("statement", wk)
@@ -1360,6 +2266,7 @@ fn ptx_emit_kernel(uint64 fn_node) {
     ptx_n_r32 = 0
     ptx_n_r64 = 0
     ptx_n_f32 = 0
+    ptx_n_f64 = 0
     ptx_var_count = 0
     ptx_label_seq = 0
     ptx_body_len = 0
@@ -1386,8 +2293,9 @@ fn ptx_emit_kernel(uint64 fn_node) {
         }
         uint32 ptt = ast_data1(wp)
         uint64 wptt = ptt
+        ptx_refuse_if_signed_type_tok(wptt)
         if ptx_tok_kind(wptt) != 83 {
-            ptx_refuse_tok("parameter of type ", wptt, " (slice 0 takes uint64 parameters only)")
+            ptx_refuse_tok("parameter of type ", wptt, " (slice 1 takes uint64 parameters only)")
         }
         if np != 0 { ptx_s(",\n") }
         ptx_s("    .param .u64 ")
@@ -1430,7 +2338,10 @@ fn ptx_emit_kernel(uint64 fn_node) {
     ptx_emit_reg_decl("u32", "  ", "%r", ptx_n_r32)
     ptx_emit_reg_decl("u64", "  ", "%rd", ptx_n_r64)
     ptx_emit_reg_decl("f32", "  ", "%f", ptx_n_f32)
-    uint64 any_reg = ptx_n_pred + ptx_n_r32 + ptx_n_r64 + ptx_n_f32
+    // Only a kernel that really has an f64 intermediate gets this line, so a
+    // kernel whose literals all fold keeps its .reg block unchanged.
+    ptx_emit_reg_decl("f64", "  ", "%fd", ptx_n_f64)
+    uint64 any_reg = ptx_n_pred + ptx_n_r32 + ptx_n_r64 + ptx_n_f32 + ptx_n_f64
     if any_reg != 0 { ptx_s("\n") }
     ptx_put(ptx_body_buf, ptx_body_len)
     ptx_s("}\n")
@@ -1449,7 +2360,7 @@ fn ptx_emit_kernel(uint64 fn_node) {
 // and asserts a non-empty .ptx, so "no kernel, no sidecar" would break it.
 //
 // Exits non-zero, with a diagnostic, when out_cap is too small or the module
-// contains a construct slice 0 does not lower.
+// contains a construct slice 1 does not lower.
 fn ptx_emit_from_module(uint64 root, uint64 source, uint64 out_buf, uint64 out_cap) -> uint64 {
     ptx_src = source
     ptx_out_buf = out_buf
@@ -1475,10 +2386,23 @@ fn ptx_emit_from_module(uint64 root, uint64 source, uint64 out_buf, uint64 out_c
         uint32 k = ast_kind(wc)
         uint64 wk = k
         if wk == 2 {
-            if ast_fn_is_kernel(wc) != 0 { kernels = kernels + 1 }
+            if ast_fn_is_kernel(wc) != 0 && ptx_kernel_selected(wc) != 0 { kernels = kernels + 1 }
         }
         uint32 nx = ast_next(wc)
         wc = nx
+    }
+    // Before the rc==3 return: a misspelled name must not fall through to the
+    // header-only sidecar and an exit status of 0.
+    if kernels == 0 && ptx_only_kernel != 0 {
+        // main.mlr sets ptx_stale_path before calling us (main.mlr:2781);
+        // exiting without this would leave a previous build's sidecar behind.
+        ptx_drop_stale_sidecar()
+        uint64 m = "error: --nvptx-kernel="
+        write(2, m, str_len(m))
+        write(2, ptx_only_kernel, str_len(ptx_only_kernel))
+        uint64 m2 = ": no @kernel with that name in this file\n"
+        write(2, m2, str_len(m2))
+        exit(1)
     }
     if kernels == 0 { return 3 }
 
@@ -1489,7 +2413,7 @@ fn ptx_emit_from_module(uint64 root, uint64 source, uint64 out_buf, uint64 out_c
         uint32 k2 = ast_kind(wc2)
         uint64 wk2 = k2
         if wk2 == 2 {
-            if ast_fn_is_kernel(wc2) != 0 { ptx_emit_kernel(wc2) }
+            if ast_fn_is_kernel(wc2) != 0 && ptx_kernel_selected(wc2) != 0 { ptx_emit_kernel(wc2) }
         }
         uint32 nx2 = ast_next(wc2)
         wc2 = nx2

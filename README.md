@@ -11,7 +11,7 @@ DSO dependencies on Linux.
 **v1.1.0 highlights**
 
 - Self-hosted (`build/mlrc` is built from `src/*.mlr` by `build/mlrc`).
-- 769/769 tests pass, self-host fixed point holds.
+- 832/832 tests pass, self-host fixed point holds.
 - 8-target fat binary (`.mlrbo`) — Linux/macOS/Windows/Android × x86_64/arm64.
 - Native AMDGCN backend for gfx1100 + gfx1030; 31 LLM kernels reachable.
 - Four-platform benchmark report — see `benchmarks/BENCHMARKS.md`
@@ -442,7 +442,7 @@ all in MLRift's `_emit_gemv_coop_bf16_padded_strided_inline`
 (`src/format_amdgpu_megakernel.mlr:991-1170`).  Full per-slice notes
 in `docs/bench_2026-05-13.md`.
 
-## NVIDIA GPU backend (slice 0)
+## NVIDIA GPU backend (slice 1)
 
 `--target=nvptx` emits a **PTX sidecar** next to the host binary — build
 `x.mlr -o x` and you also get `x.ptx` — which the host program JITs at run
@@ -461,13 +461,22 @@ implementation, and the call itself needs no seam at all, because MLRift's
 Every other target is refused by name at `cuda_init()`, including arm64 Linux,
 which would probably work and has never been tried.
 
-**What has actually been run, and where.** Both Tier-3 launchers —
-`examples/nvptx_add_smoke.mlr`, which computes 65 535 lanes on the GPU and
-compares them **bit-identically** against a CPU reference with a sentinel
-canary proving the `gid < n` guard is present, and
-`examples/nvptx_golden_exec.mlr`, which executes six kernels covering uint64
-arithmetic, f32 arithmetic, multi-entry modules and nested control flow —
-print GREEN and exit 0 on:
+**What has actually been run, and where.** Four Tier-3 launchers:
+
+- `examples/nvptx_add_smoke.mlr` computes 65 535 lanes on the GPU and
+  compares them **bit-identically** against a CPU reference, with a sentinel
+  canary proving the `gid < n` guard is present.
+- `examples/nvptx_golden_exec.mlr` executes seven kernels covering uint64
+  arithmetic, f32 arithmetic, multi-entry modules, nested control flow and the
+  host's float semantics.
+- `examples/nvptx_stage1_exec.mlr` executes ten of the eleven faithful stage-1
+  LLM kernels, copied verbatim from `examples/llm`, with whole-buffer
+  comparison, plus a launcher-local `exp_f32_fixture` kernel that compares
+  `exp_f32` directly.
+- `examples/nvptx_stage1_silu_mul_exec.mlr` executes the eleventh,
+  `silu_mul_f32`, the same way.
+
+All four print GREEN and exit 0 on:
 
 | | GPU / driver | library | status |
 |---|---|---|---|
@@ -484,16 +493,26 @@ copy-pasteable procedure for confirming it on a native Linux box; it takes
 about five minutes and states the exact expected output.
 
 The exact bytes that ran are pinned in `tests/golden/nvptx_hw_validated.md5`,
-so editing either launcher, either std module it imports, or the emitter turns
-the suite red with "re-run on hardware" rather than silently re-certifying
-itself.
+so editing any launcher, reference module or std module a launcher imports, or
+the emitter, turns the suite red with "re-run on hardware" rather than silently
+re-certifying itself.
 
-**Scope, plainly.** Slice 0 lowers one kernel shape — the elementwise
-`block_idx_x() * N + tid_local_x()` form with uint64/f32 locals, integer and
-f32 arithmetic, unsafe f32 load/store and `if` guards. Anything else is
-**refused at compile time with a named reason**, not silently miscompiled.
-The emitter is host-agnostic and emits the same PTX on every platform; only
-the runtime shim knows which OS it is on.
+**Scope, plainly.** Slice 1 lowers `@kernel` functions with uint64
+parameters and no return type, built from: uint64/f32 locals, integer and f32
+arithmetic, unsafe f32 load/store, `if` guards (no `else`) including nested
+ones, `block_idx_x()` / `tid_local_x()` / `block_dim_x()`, the
+`block_idx_x() * N + tid_local_x()` index form, `block_idx_y()`, uint64
+marker locals, `relu_f32()` on an f32 argument, and `exp_f32()`, `silu()` and
+`silu_f32()` on an f32 argument. Float arithmetic follows the host
+compiler's float semantics (HOST FLOAT SEMANTICS in `src/format_ptx.mlr`) —
+f64 intermediates where a bare float literal meets an f32, and `.rn` on every
+float op so the driver cannot contract to an FMA. Anything else (loops,
+`else`, float compares in an `if`, other calls, f64 locals, f16 pointers,
+signed integers, ...) is **refused at compile time with a named reason**, not
+silently miscompiled. The emitter is host-agnostic and emits the same PTX on
+every platform; only the runtime shim knows which OS it is on. What has run on
+hardware is exactly the table above: Windows 11 native and Ubuntu 24.04 under
+WSL2 on one RTX 5080 Laptop, not native Linux.
 
 ```
 mlrc --arch=x86_64 --emit=pe --target=nvptx prog.mlr -o prog   # prog.exe + prog.exe.ptx  (Windows)
@@ -509,7 +528,7 @@ Full runtime API reference: **[`docs/CUDA_API.md`](docs/CUDA_API.md)**.
 
 ```
 make build    # self-compiles build/mlrc (bootstrap committed)
-make test     # 769/769
+make test     # 832/832
 make bootstrap   # verify stage3 == stage4
 mlrc --version
 ```

@@ -50,7 +50,7 @@ is fine.
 
 ---
 
-## 1. Build the compiler, then the two launchers
+## 1. Build the compiler, then the four launchers
 
 ```sh
 cd /path/to/MLRift
@@ -60,6 +60,10 @@ make build                                     # self-hosts build/mlrc
     examples/nvptx_add_smoke.mlr    -o /tmp/nvptx_add_smoke
 ./build/mlrc --arch=x86_64 --target=nvptx \
     examples/nvptx_golden_exec.mlr  -o /tmp/nvptx_golden_exec
+./build/mlrc --arch=x86_64 --target=nvptx \
+    examples/nvptx_stage1_exec.mlr  -o /tmp/nvptx_stage1_exec
+./build/mlrc --arch=x86_64 --target=nvptx \
+    examples/nvptx_stage1_silu_mul_exec.mlr -o /tmp/nvptx_stage1_silu_mul_exec
 ```
 
 Each build prints a line like
@@ -69,9 +73,9 @@ wrote /tmp/nvptx_add_smoke.ptx (nvptx module)
 ```
 
 Note the **`.ptx` is appended to `-o`**, not substituted for an extension, and
-the launcher finds it by appending `.ptx` to its own `/proc/self/exe`. The two
-files must stay side by side. If you copy the binary somewhere, copy the
-sidecar too.
+the launcher finds it by appending `.ptx` to its own `/proc/self/exe`. Each
+binary and its sidecar must stay side by side. If you copy a binary somewhere,
+copy its sidecar too.
 
 Confirm the emitted PTX is the same bytes the goldens pin — this is what makes
 a green run below say something about the checked-in fixtures rather than only
@@ -91,6 +95,8 @@ Expected: `sidecar == golden`, and nothing else.
 ```sh
 /tmp/nvptx_add_smoke;   echo "EXITCODE=$?"
 /tmp/nvptx_golden_exec; echo "EXITCODE=$?"
+/tmp/nvptx_stage1_exec; echo "EXITCODE=$?"
+/tmp/nvptx_stage1_silu_mul_exec; echo "EXITCODE=$?"
 ```
 
 Expected output, exactly:
@@ -111,15 +117,86 @@ EXITCODE=0
   fill_b@128    : PASS (1000/1000 bit-identical, 24 canary lanes intact)
   nested_nontail: PASS (1000/1000 bit-identical, 24 canary lanes intact)
   nested@n=4    : PASS (1000/1000 bit-identical, 24 canary lanes intact)
-NVPTX GOLDEN EXEC: GREEN (7/7 checks bit-identical)
+  float_semantics: PASS (1016 lanes x 4 outputs: 4056 bitwise, 8 NaN by NaN-ness; 8 canary lanes intact)
+    (FMA discriminator: 8 of 8 lanes o0 = 0x00000000, i.e. not contracted on this driver)
+  fs_lane2_flip : PASS (1016 lanes x 4 outputs: 4056 bitwise, 8 NaN by NaN-ness; 8 canary lanes intact)
+    (lane 2, a = 1.5 -> -1.5: all 4 outputs and all 4 references changed)
+NVPTX GOLDEN EXEC: GREEN (9/9 checks; 15112 lanes bitwise, 16 NaN lanes by NaN-ness)
+EXITCODE=0
+```
+
+```
+[s1exec] sidecar: /tmp/nvptx_stage1_exec.ptx
+  extract_k_qwen3_f32 base: PASS (4096 elements: 4096 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  extract_k_qwen3_f32 flip: PASS (4096 elements: 4096 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof extract_k_qwen3_f32: 1/1 input buffers change the output
+  extract_k_qwen3_f32_speck4 base: PASS (4096 elements: 4096 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  extract_k_qwen3_f32_speck4 flip: PASS (4096 elements: 4096 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof extract_k_qwen3_f32_speck4: 1/1 input buffers change the output
+  extract_q_qwen3_f32 base: PASS (7168 elements: 7168 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  extract_q_qwen3_f32 flip: PASS (7168 elements: 7168 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof extract_q_qwen3_f32: 1/1 input buffers change the output
+  insert_k_qwen3_f32 base: PASS (197632 elements: 197632 bitwise, 0 NaN by NaN-ness; 194560 unwritten elements intact)
+  insert_k_qwen3_f32 flip: PASS (197632 elements: 197632 bitwise, 0 NaN by NaN-ness; 194560 unwritten elements intact)
+  unlock-proof insert_k_qwen3_f32: 1/1 input buffers change the output
+  insert_k_qwen3_f32_speck4 base: PASS (4096 elements: 4096 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  insert_k_qwen3_f32_speck4 flip: PASS (4096 elements: 4096 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof insert_k_qwen3_f32_speck4: 1/1 input buffers change the output
+  qkv_split_f32_14b K base: PASS (2048 elements: 2048 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  qkv_split_f32_14b V base: PASS (2048 elements: 2048 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  qkv_split_f32_14b K flip: PASS (2048 elements: 2048 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  qkv_split_f32_14b V flip: PASS (2048 elements: 2048 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof qkv_split_f32_14b: 1/1 input buffers change the output
+  rope_qwen3_f32 base: PASS (2048 elements: 1974 bitwise, 74 NaN by NaN-ness; 1024 unwritten elements intact)
+  rope_qwen3_f32 m=7: PASS (2048 elements: 1983 bitwise, 65 NaN by NaN-ness; 1152 unwritten elements intact)
+  rope_qwen3_f32 flip in: PASS (2048 elements: 1974 bitwise, 74 NaN by NaN-ness; 1024 unwritten elements intact)
+  rope_qwen3_f32 flip cos: PASS (2048 elements: 1974 bitwise, 74 NaN by NaN-ness; 1024 unwritten elements intact)
+  rope_qwen3_f32 flip sin: PASS (2048 elements: 1974 bitwise, 74 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof rope_qwen3_f32: 3/3 input buffers change the output
+  relu base: PASS (2024 elements: 2024 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  relu flip: PASS (2024 elements: 2024 bitwise, 0 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof relu: 1/1 input buffers change the output
+  silu_f32 base: PASS (101590 elements: 101588 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  silu_f32 flip: PASS (101590 elements: 101588 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof silu_f32: 1/1 input buffers change the output
+  silu_mul_f32_batched base: PASS (37888 elements: 37886 bitwise, 2 NaN by NaN-ness; 1888 unwritten elements intact)
+  silu_mul_f32_batched flip gate: PASS (37888 elements: 37886 bitwise, 2 NaN by NaN-ness; 1888 unwritten elements intact)
+  silu_mul_f32_batched flip up: PASS (37888 elements: 37886 bitwise, 2 NaN by NaN-ness; 1888 unwritten elements intact)
+  unlock-proof silu_mul_f32_batched: 2/2 input buffers change the output
+  exp_f32_fixture base: PASS (109782 elements: 109780 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  exp_f32_fixture flip: PASS (109782 elements: 109780 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof exp_f32_fixture: 1/1 input buffers change the output
+  (device memory: 3550464 bytes allocated in total, freed after each kernel)
+NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture; 992689 lanes bitwise, 375 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+EXITCODE=0
+```
+
+```
+[s1smexec] sidecar: /tmp/nvptx_stage1_silu_mul_exec.ptx
+  silu_mul_f32 base: PASS (101590 elements: 101588 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  silu_mul_f32 flip gate: PASS (101590 elements: 101588 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  silu_mul_f32 flip up: PASS (101590 elements: 101588 bitwise, 2 NaN by NaN-ness; 1024 unwritten elements intact)
+  unlock-proof silu_mul_f32: 2/2 input buffers change the output
+  (device memory: 1219080 bytes allocated in total, freed after the kernel)
+NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; 304764 lanes bitwise, 6 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 EXITCODE=0
 ```
 
 The sidecar line will name wherever you put the binaries. Everything else is
 byte-for-byte what Windows and WSL2 printed.
 
-**There is no partial pass.** Both programs exit non-zero and say why on any
-mismatch: a wrong lane prints the index and the two f32 bit patterns, a
+`nvptx_stage1_exec` also runs `exp_f32_fixture`, a launcher-local kernel (not
+from `examples/llm`) that compares `exp_f32` directly, because through `silu`
+alone the lower clamp, small `exp` results and the NaN handling of the clamps
+are invisible; its verdict says `10/10 kernels + exp fixture`.
+
+The two stage-1 launchers together run all eleven faithful stage-1 kernels:
+`silu_mul_f32` has its own launcher because its body calls the intrinsic
+`silu_f32(g)`, and `examples/llm/silu_f32.mlr` names its kernel `silu_f32`, so
+the host compiler cannot hold both in one file.
+
+**There is no partial pass.** All four programs exit non-zero and say why on
+any mismatch: a wrong lane prints the index and the two f32 bit patterns, a
 clobbered canary says the `gid < n` guard is missing, and a rejected PTX image
 is printed together with the driver's own JIT compile log.
 
@@ -133,16 +210,18 @@ Steps 0 through 2 are already a script:
 ./scripts/cuda_linux_gate.sh
 ```
 
-It checks the host, self-hosts the compiler, builds both launchers, compares
-the sidecar against the golden, runs both, and exits 0 only if all of that
-passed. `set -e` is what makes it a gate rather than a transcript: every
+It checks the host, self-hosts the compiler, builds the four launchers,
+compares the smoke launcher's sidecar against the golden, runs all four, and
+exits 0 only if all of that passed. `set -e` is what makes it a gate rather than a transcript: every
 command in it exits non-zero on failure, so the closing line is only ever
 reached after all of them succeeded.
 
-**It checks the checkout against the manifest before anything else.** The four
+**It checks the checkout against the manifest before anything else.** The nine
 `source_*` hashes in `tests/golden/nvptx_hw_validated.md5` must match
 `examples/nvptx_add_smoke.mlr`, `examples/nvptx_golden_exec.mlr`,
-`std/cuda.mlr` and `std/exe_path.mlr`, or it stops with exit 1. Step 4 below
+`examples/nvptx_golden_ref.mlr`, `examples/nvptx_stage1_exec.mlr`,
+`examples/nvptx_stage1_silu_mul_exec.mlr`, `examples/nvptx_stage1_ref.mlr`,
+`std/cuda.mlr`, `std/exe_path.mlr` and `std/io.mlr`, or it stops with exit 1. Step 4 below
 tells you to fill in the native block *without* re-seeding, and that is only
 sound if the sources that ran are the sources those hashes describe — otherwise
 a run on a locally modified tree gets recorded as validating bytes that never
@@ -150,9 +229,10 @@ executed.
 
 **It detects WSL2 and refuses to claim native Linux there.** That is not
 decoration: the first run of this script was under WSL2 and it printed
-"NATIVE LINUX: both launchers GREEN", a claim it had no way to support. It now
-says WSL2 out loud at the top and at the bottom, and prints the native line
-only when **none** of three independent signals fires —
+"NATIVE LINUX: both launchers GREEN" (there were two launchers then), a claim
+it had no way to support. It now says WSL2 out loud at the top and at the
+bottom, and prints the native line only when **none** of three independent
+signals fires —
 `/proc/sys/fs/binfmt_misc/WSLInterop`, `microsoft` in `/proc/version`, and
 `/usr/lib/wsl/lib` — naming the ones that did. Any single signal is enough to
 refuse; that asymmetry is deliberate, because the failure that matters is
@@ -168,7 +248,7 @@ change together:
 
 1. `tests/golden/nvptx_hw_validated.md5` — add a native-Linux block beside the
    Windows and WSL2 ones, with the kernel version, the distro, the driver
-   version and the two GREEN lines. **Do not touch the hashes**: a native run
+   version and the four GREEN lines. **Do not touch the hashes**: a native run
    from an unmodified checkout reproduces exactly the pinned bytes, and if it
    does not, the right response is to find out why, not to re-seed.
 2. `docs/CUDA_API.md` — the "What has actually been run" table.
@@ -176,8 +256,10 @@ change together:
 
 If any hash *did* move, something in `examples/`, `std/cuda.mlr`,
 `std/exe_path.mlr` or the emitter changed since the pin was written; the suite
-rows `nvptx_add_smoke_sidecar_is_golden` and `nvptx_golden_exec_runs_the_goldens`
-print both the value they computed and the value they wanted.
+rows `nvptx_add_smoke_sidecar_is_golden`, `nvptx_golden_exec_runs_the_goldens`,
+`nvptx_stage1_exec_runs_the_goldens` and
+`nvptx_stage1_silu_mul_exec_runs_the_goldens` print both the value they computed
+and the value they wanted.
 
 ---
 

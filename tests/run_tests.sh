@@ -8319,7 +8319,12 @@ done
 # The message match is load-bearing: without it a compiler that does not know
 # --target=nvptx at all also exits non-zero with no .ptx, and every row would
 # pass vacuously. Fix round 1: MAJOR 1 / MINOR 3 / MINOR 4 / NIT 5.
-NVR_SRC="$DIR/../test_tmp_nvptxr_$$.mlr"
+# The source lives in /tmp, not the repo root, and an EXIT trap removes it, so
+# an aborted run cannot leave a stray test_tmp_*.mlr in the tree (the same
+# convention as the nw_coupling_guard rows). No refusal WANT below names the
+# source path, and the compile still runs from the repo root.
+NVR_SRC="/tmp/nvptx_refuse_src_$$.mlr"
+trap 'rm -f "$NVR_SRC"' EXIT
 printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 
 # $1 = row name, $2 = expected stderr substring, $3.. = mlrc flags.
@@ -8435,6 +8440,316 @@ nvptx_refuse_row nvptx_refuses_emit_obj "needs a runnable host binary" --arch=x8
 # returns, which would silently skip the sidecar.
 nvptx_refuse_row nvptx_refuses_nonhost_arch "requires --arch=x86_64 or --arch=arm64" --arch=riscv32 --target=nvptx
 
+# Slice 1 non-goals are refused BY NAME. Before these rows, a megakernel's
+# `mega_barrier()` or phase marker, an f64 atomic, a signed local and an f16
+# pointer access each surfaced as a generic or slice-0-worded reason, which
+# says nothing about WHY the construct is out of scope. `mega_barrier` is a
+# 3-argument host builtin (analysis.mlr builtin_arg_count), so its fixture
+# calls it the way the megakernels do and does not define it -- a nullary
+# definition fails the host compile before the emitter runs. Each fixture is the
+# smallest kernel whose FIRST refusal is the construct under test. They reuse
+# $NVR_SRC, so it is put back to its one-line `main` after the last one: the
+# long-output row below compiles it (the fat-path row above already ran).
+printf '%s\n' \
+  'fn block_idx_x() -> uint64 { return 0 }' \
+  'fn tid_local_x() -> uint64 { return 0 }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    mega_barrier(p, 0, 512)' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_mega_barrier "mega_barrier (a grid barrier" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  'fn atomic_add_f64(uint64 ptr, f64 val) -> f64 { return val }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    atomic_add_f64(p, 1.0)' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_atomic_add_f64 "f64 atomic" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  'fn foo_marker() { }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    foo_marker()' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_marker_stmt "void marker statement (megakernel marker)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A marker is lowered ONLY as the whole initializer of a uint64 local, where it
+# becomes the constant 0. Anywhere else -- here, an operand of `+` -- it is
+# refused by name rather than folded to 0.
+printf '%s\n' \
+  'fn foo_marker() -> uint64 { return 0 }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    uint64 _x = foo_marker() + 1' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_marker_in_expr "marker call outside a uint64 local initializer" --arch=x86_64 --emit=pe --target=nvptx
+
+# A marker local's register holds 0, a placeholder the emitter never checks
+# against the marker's host body, so the local is write-only: a read is
+# refused by name ...
+printf '%s\n' \
+  'fn foo_marker() -> uint64 { return 0 }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    uint64 _m = foo_marker()' \
+  '    uint64 _q = p + _m' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_marker_local_read "read of a uint64 marker local (a marker has no device value)" --arch=x86_64 --emit=pe --target=nvptx
+
+# ... and so is an assignment to it. (The alternative, clearing the flag on
+# assignment, would let a read after an assignment made under an `if` see
+# the placeholder 0 on the path where the `if` was not taken.)
+printf '%s\n' \
+  'fn foo_marker() -> uint64 { return 0 }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    uint64 _m = foo_marker()' \
+  '    _m = p' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_marker_local_assign "assignment to a uint64 marker local (a marker has no device value)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A pointer load into a marker local is a write too. Today the class test
+# ("unsafe f32 pointer load into a uint64 local") would also refuse it; this
+# row pins that the marker is named first, so the refusal survives uint64
+# pointer loads being lowered later.
+printf '%s\n' \
+  'fn foo_marker() -> uint64 { return 0 }' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    uint64 _m = foo_marker()' \
+  '    unsafe { *(p as f32) -> _m }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_marker_local_ptrload "unsafe pointer load into a uint64 marker local (a marker has no device value)" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    int32 _x = 0' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_signed_local "signed integer local or parameter" --arch=x86_64 --emit=pe --target=nvptx
+
+# The parameter half of the same refusal is a separate check in the emitter
+# (the parameter loop, not VarDecl), so it gets its own row.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(int64 p) {' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_signed_param "signed integer local or parameter" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    f32 _v = 0.0' \
+  '    unsafe { *(p as f16) -> _v }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_f16_pointer "f16 pointer type (out of scope in slice 1)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A store is a different AST node (kind 42) from a load (kind 41) with its
+# own type check, so the f16 store is pinned separately.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    f32 v = 0.0' \
+  '    unsafe { *(p as f16) = v }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_f16_pointer_store "f16 pointer type (out of scope in slice 1)" --arch=x86_64 --emit=pe --target=nvptx
+
+# AST kinds 55/56/57 (CompoundTemp, PtrLoadExpr, ForEndHoist) are named in
+# ptx_kind_name. Only 56 is reachable as a FIRST refusal today: an f32
+# compound store desugars to a store whose value reads the old f32 back
+# through a PtrLoadExpr. (55 is that PtrLoadExpr's own child, so 56 is refused
+# before it; 57 lives inside a for-range, whose desugared induction-variable
+# declaration is refused first.) The row pins the name, not just the number.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    unsafe { *(p as f32) += 1.0 }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refusal_names_ptrloadexpr "(AST kind 56: pointer load in expression position)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A for-range desugars to { VarDecl i = START; while ... }, and that VarDecl is
+# the only one the parser builds without a type token (data1 = 0). Quoting
+# token 0 used to name the refusal "local of type `fn`"; it is refused as the
+# loop it is. Treating 0 as uint64 instead would misname it as the while.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 p) {' \
+  '    for _i in 0..p { }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_for_range "for-range loop (desugared \`for i in a..b\`; loops are not lowered in slice 1)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A bare float literal is f64-typed on the host (and in the emitter since the
+# float-kind typing), so a uint64 expression or an `if` comparison that meets
+# one must NAME f64, not f32: "f32" there sends the author looking for an f32
+# variable that does not exist. Genuine f32 operands keep the f32 wording.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    uint64 x = n + 0.5' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_u64_f64_mix "mixed uint64 and f64 operands in one binary expression (a bare float literal is f64 on the host)" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 a) {' \
+  '    if a < 0.5 {' \
+  '        uint64 y = a' \
+  '    }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_f64_compare "f64-typed comparison in an if condition (a bare float literal is f64 on the host; slice 1 compares uint64 only)" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    uint64 x = 0' \
+  '    x = 0.5' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_u64_assign_f64 "assignment of an f64-typed value to a uint64 local (a bare float literal is f64 on the host)" --arch=x86_64 --emit=pe --target=nvptx
+
+# The other half of the same three sites: an operand that really IS an f32
+# local keeps the f32 wording. Without these, reordering the class checks or
+# merging the two classes into one message would leave every row green.
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 v = 0.0f' \
+  '    uint64 x = n + v' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_u64_f32_mix "mixed uint64 and f32 operands in one binary expression" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 v = 0.0f' \
+  '    if n < v {' \
+  '        uint64 y = n' \
+  '    }' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_f32_compare "f32 comparison in an if condition (slice 1 compares uint64 only)" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    uint64 x = 0' \
+  '    f32 v = 0.0f' \
+  '    x = v' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_u64_assign_f32 "assignment between a uint64 and an f32" --arch=x86_64 --emit=pe --target=nvptx
+
+# relu_f32 is lowered by name, so its argument is typed by the emitter, not by
+# the host stub. `v + 1.5` is f64 on the host (a bare literal widens the f32
+# side), and the host accepts it for the f32 stub parameter; the emitter
+# refuses it by name rather than narrowing it silently.
+printf '%s\n' \
+  'fn relu_f32(f32 x) -> f32 { return x }' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 v = 0.0f' \
+  '    f32 _w = relu_f32(v + 1.5)' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_relu_f64_arg "f64-typed argument to relu_f32 (write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
+# A uint64 argument is refused by name too; the host accepts it for the f32
+# stub parameter, so the emitter is what refuses.
+printf '%s\n' \
+  'fn relu_f32(f32 x) -> f32 { return x }' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 _w = relu_f32(n)' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_relu_u64_arg "uint64 argument to relu_f32" --arch=x86_64 --emit=pe --target=nvptx
+
+# The argument count is the emitter's check as well: each stub below matches
+# its call, so the host compiles it and only the emitter can refuse it. One row
+# for too many arguments and one for none.
+printf '%s\n' \
+  'fn relu_f32(f32 x, f32 y) -> f32 { return x }' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 v = 0.0f' \
+  '    f32 _w = relu_f32(v, v)' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_relu_two_args "relu_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+printf '%s\n' \
+  'fn relu_f32() -> f32 { return 0.0f }' \
+  '@kernel' \
+  'fn k(uint64 n) {' \
+  '    f32 _w = relu_f32()' \
+  '}' \
+  'fn main() { exit(0) }' > "$NVR_SRC"
+nvptx_refuse_row nvptx_refuses_relu_no_args "relu_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+# exp_f32, silu and silu_f32 are lowered by name as well, so the same four
+# refusals exist for each of them, with the same wording: an f64-typed
+# argument, a uint64 argument, two arguments and none. Each fixture's stub
+# matches its call, so the host accepts every one of them and only the emitter
+# refuses.
+for NVI_FN in exp_f32 silu silu_f32; do
+    printf '%s\n' \
+      "fn $NVI_FN(f32 x) -> f32 { return x }" \
+      '@kernel' \
+      'fn k(uint64 n) {' \
+      '    f32 v = 0.0f' \
+      "    f32 _w = $NVI_FN(v + 1.5)" \
+      '}' \
+      'fn main() { exit(0) }' > "$NVR_SRC"
+    nvptx_refuse_row "nvptx_refuses_${NVI_FN}_f64_arg" "f64-typed argument to $NVI_FN (write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
+    printf '%s\n' \
+      "fn $NVI_FN(f32 x) -> f32 { return x }" \
+      '@kernel' \
+      'fn k(uint64 n) {' \
+      "    f32 _w = $NVI_FN(n)" \
+      '}' \
+      'fn main() { exit(0) }' > "$NVR_SRC"
+    nvptx_refuse_row "nvptx_refuses_${NVI_FN}_u64_arg" "uint64 argument to $NVI_FN" --arch=x86_64 --emit=pe --target=nvptx
+
+    printf '%s\n' \
+      "fn $NVI_FN(f32 x, f32 y) -> f32 { return x }" \
+      '@kernel' \
+      'fn k(uint64 n) {' \
+      '    f32 v = 0.0f' \
+      "    f32 _w = $NVI_FN(v, v)" \
+      '}' \
+      'fn main() { exit(0) }' > "$NVR_SRC"
+    nvptx_refuse_row "nvptx_refuses_${NVI_FN}_two_args" "$NVI_FN called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+    printf '%s\n' \
+      "fn $NVI_FN() -> f32 { return 0.0f }" \
+      '@kernel' \
+      'fn k(uint64 n) {' \
+      "    f32 _w = $NVI_FN()" \
+      '}' \
+      'fn main() { exit(0) }' > "$NVR_SRC"
+    nvptx_refuse_row "nvptx_refuses_${NVI_FN}_no_args" "$NVI_FN called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+done
+printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
+
 # MINOR 3: ptx_path_buf is 1024 bytes. A >1019-char -o overflowed the stack
 # buffer and mlrc still returned 0. Own row: the -o path is the thing under
 # test, so it cannot go through nvptx_refuse_row's fixed output path.
@@ -8482,6 +8797,7 @@ else
 fi
 rm -f "$NVBAD" /tmp/nvptx_bad_$$ /tmp/nvptx_bad_$$.ptx
 rm -f "$NVR_SRC"
+trap - EXIT
 
 # Tier 1: golden PTX over the kernel-only fixture. Detects CHANGE, not
 # correctness -- reseeded from hardware-validated output in Task 4.
@@ -8534,6 +8850,166 @@ nvptx_golden_row multi_kernel
 # pins that an inner `if` followed by more work gets its OWN join label,
 # placed before the following statement, rather than sharing the parent's.
 nvptx_golden_row nested_nontail
+# float_semantics pins the host float semantics the emitter must reproduce:
+# `.rn` on every f32 op (no FMA contraction of a*b + c), negation as a
+# subtraction from zero, a bare literal widening its f32 operand to f64 and
+# narrowing at the declaration, and an f-suffixed literal staying f32.
+nvptx_golden_row float_semantics
+# The next two fixtures are NOT executed on hardware; unlike the rows above,
+# they pin emitter output only.
+# block_idx_y pins `block_idx_y()` as a %ctaid.y read widened by cvt.u64.u32,
+# and that `block_idx_y() * 64 + tid_local_x()` is NOT fused into mad.lo.u32
+# (only block_idx_x() fuses; the fused form always reads %ctaid.x).
+nvptx_golden_row block_idx_y
+# marker pins a megakernel marker as a uint64 local's initializer: its register
+# is set to 0 (`mov.u64 %rd<n>, 0;`), no call is emitted, and the local is
+# never read.
+nvptx_golden_row marker
+# relu pins relu_f32(x) lowered by name as `x < 0 ? 0 : x`: setp.lt.f32 against
+# a fresh zero register, mov.f32 of x into a fresh result register, and the
+# predicated `@%p mov.f32` of the zero over it. Not executed on hardware.
+nvptx_golden_row relu
+# exp_silu pins exp_f32(x) lowered by name as std/qwen3.mlr's exp_f32_fast, one
+# PTX instruction group per host operation, and silu(x) and silu_f32(x) as
+# x / (1.0f + exp_f32(0.0f - x)). This fixture is not executed on hardware;
+# the two stage-1 launchers run the same lowering through their three silu
+# kernels, and nvptx_stage1_exec.mlr's launcher-local exp_f32_fixture kernel
+# observes exp_f32 directly.
+nvptx_golden_row exp_silu
+
+# nvptx_intrinsic_ignores_stub_body: an intrinsic is lowered by name, never from
+# its host stub body. Changing relu_f32's stub from `return x` to
+# `return x * 2.0f` must leave the sidecar byte-identical. The rewrite is
+# asserted to have happened, and a failed compile of either file, or a missing
+# or empty sidecar, is a FAIL.
+TOTAL=$((TOTAL + 1))
+NVSTUB_SRC="/tmp/nvstub_src_$$.mlr"
+NVSTUB_OK=0
+NVSTUB_WHY="golden fixture tests/golden/nvptx_relu.mlr missing"
+rm -f /tmp/nvstub_a_$$ /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$ /tmp/nvstub_b_$$.ptx
+if [ -f "$DIR/golden/nvptx_relu.mlr" ]; then
+    sed 's/^fn relu_f32(f32 x) -> f32 { return x }/fn relu_f32(f32 x) -> f32 { return x * 2.0f }/' \
+        "$DIR/golden/nvptx_relu.mlr" > "$NVSTUB_SRC"
+    if cmp -s "$DIR/golden/nvptx_relu.mlr" "$NVSTUB_SRC" \
+       || ! grep -qF 'fn relu_f32(f32 x) -> f32 { return x * 2.0f }' "$NVSTUB_SRC"; then
+        NVSTUB_WHY="the stub rewrite did not change the fixture"
+    else
+        (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+            tests/golden/nvptx_relu.mlr -o /tmp/nvstub_a_$$ >/dev/null 2>&1)
+        NVSTUB_RCA=$?
+        (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+            "$NVSTUB_SRC" -o /tmp/nvstub_b_$$ >/dev/null 2>&1)
+        NVSTUB_RCB=$?
+        if [ $NVSTUB_RCA -ne 0 ] || [ $NVSTUB_RCB -ne 0 ] \
+           || [ ! -s /tmp/nvstub_a_$$.ptx ] || [ ! -s /tmp/nvstub_b_$$.ptx ]; then
+            NVSTUB_WHY="a compile failed or wrote no sidecar (rc original=$NVSTUB_RCA, rewritten=$NVSTUB_RCB)"
+        elif cmp -s /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$.ptx; then
+            NVSTUB_OK=1
+        else
+            NVSTUB_WHY="the sidecar changed with the stub body"
+        fi
+    fi
+fi
+if [ $NVSTUB_OK -eq 1 ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_intrinsic_ignores_stub_body: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_intrinsic_ignores_stub_body ($NVSTUB_WHY)"
+    if [ -s /tmp/nvstub_a_$$.ptx ] && [ -s /tmp/nvstub_b_$$.ptx ]; then
+        diff -u /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$.ptx | head -20 | sed 's/^/    /'
+    fi
+fi
+rm -f "$NVSTUB_SRC" /tmp/nvstub_a_$$ /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$ /tmp/nvstub_b_$$.ptx
+
+# nvptx_exp_silu_ignore_stub_bodies: the same property for exp_f32, silu and
+# silu_f32. All three stubs in tests/golden/nvptx_exp_silu.mlr are rewritten
+# from `return x` to `return x * 2.0f`, each rewrite is asserted to have
+# happened, and the two sidecars must be byte-identical. A failed compile of
+# either file, or a missing or empty sidecar, is a FAIL.
+TOTAL=$((TOTAL + 1))
+NVES_SRC="/tmp/nvstub_es_src_$$.mlr"
+NVES_OK=0
+NVES_WHY="golden fixture tests/golden/nvptx_exp_silu.mlr missing"
+rm -f /tmp/nvstub_es_a_$$ /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$$ /tmp/nvstub_es_b_$$.ptx
+if [ -f "$DIR/golden/nvptx_exp_silu.mlr" ]; then
+    sed -e 's/^fn exp_f32(f32 x) -> f32 { return x }/fn exp_f32(f32 x) -> f32 { return x * 2.0f }/' \
+        -e 's/^fn silu(f32 x) -> f32 { return x }/fn silu(f32 x) -> f32 { return x * 2.0f }/' \
+        -e 's/^fn silu_f32(f32 x) -> f32 { return x }/fn silu_f32(f32 x) -> f32 { return x * 2.0f }/' \
+        "$DIR/golden/nvptx_exp_silu.mlr" > "$NVES_SRC"
+    NVES_MISSING=""
+    for NVES_FN in exp_f32 silu silu_f32; do
+        grep -qF "fn $NVES_FN(f32 x) -> f32 { return x * 2.0f }" "$NVES_SRC" || NVES_MISSING="$NVES_MISSING $NVES_FN"
+    done
+    if [ -n "$NVES_MISSING" ]; then
+        NVES_WHY="the stub rewrite did not change:$NVES_MISSING"
+    else
+        (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+            tests/golden/nvptx_exp_silu.mlr -o /tmp/nvstub_es_a_$$ >/dev/null 2>&1)
+        NVES_RCA=$?
+        (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+            "$NVES_SRC" -o /tmp/nvstub_es_b_$$ >/dev/null 2>&1)
+        NVES_RCB=$?
+        if [ $NVES_RCA -ne 0 ] || [ $NVES_RCB -ne 0 ] \
+           || [ ! -s /tmp/nvstub_es_a_$$.ptx ] || [ ! -s /tmp/nvstub_es_b_$$.ptx ]; then
+            NVES_WHY="a compile failed or wrote no sidecar (rc original=$NVES_RCA, rewritten=$NVES_RCB)"
+        elif cmp -s /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$$.ptx; then
+            NVES_OK=1
+        else
+            NVES_WHY="the sidecar changed with the stub bodies"
+        fi
+    fi
+fi
+if [ $NVES_OK -eq 1 ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_exp_silu_ignore_stub_bodies: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_exp_silu_ignore_stub_bodies ($NVES_WHY)"
+    if [ -s /tmp/nvstub_es_a_$$.ptx ] && [ -s /tmp/nvstub_es_b_$$.ptx ]; then
+        diff -u /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$$.ptx | head -20 | sed 's/^/    /'
+    fi
+fi
+rm -f "$NVES_SRC" /tmp/nvstub_es_a_$$ /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$$ /tmp/nvstub_es_b_$$.ptx
+
+# nvptx_goldens_use_rn_and_no_neg: no golden may carry a float op without a
+# rounding modifier (the driver may contract those into an FMA) or a `neg`
+# (the host negates as 0.0 - x, which differs on +0.0). The file count is
+# EXACT, so deleting a golden -- the cheapest way to make a grep pass -- is red,
+# and each task that adds goldens bumps the number in the same commit.
+TOTAL=$((TOTAL + 1))
+NVRN_WANT=10
+NVRN_N=$(ls "$DIR"/golden/nvptx_*.ptx 2>/dev/null | wc -l)
+NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
+if [ "$NVRN_N" = "$NVRN_WANT" ] && [ -z "$NVRN_HITS" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_goldens_use_rn_and_no_neg: PASS ($NVRN_N goldens, no bare float op, no neg)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_goldens_use_rn_and_no_neg (goldens=$NVRN_N want exactly $NVRN_WANT; bare-op/neg lines follow)"
+    printf '%s\n' "$NVRN_HITS" | head -10 | sed 's/^/    /'
+fi
+
+# nvptx_ref_modules_have_no_kernel: a launcher's CPU references live in their
+# own module, never beside the kernel they check (spec mandate 3), so a
+# reference cannot arrive as a copy of the device formula through the same
+# file. Every examples/nvptx_*_ref.mlr must contain no `@kernel` line, and at
+# least the expected modules must exist -- zero files would otherwise pass.
+# Two are expected: nvptx_golden_ref.mlr (nvptx_golden_exec) and
+# nvptx_stage1_ref.mlr (shared by nvptx_stage1_exec and
+# nvptx_stage1_silu_mul_exec).
+TOTAL=$((TOTAL + 1))
+NVREF_MIN=2
+NVREF_N=0
+NVREF_BAD=""
+for NVREF_F in "$RR"/examples/nvptx_*_ref.mlr; do
+    [ -f "$NVREF_F" ] || continue
+    NVREF_N=$((NVREF_N + 1))
+    if LC_ALL=C grep -qE '^[[:space:]]*@kernel' "$NVREF_F"; then
+        NVREF_BAD="$NVREF_BAD $(basename "$NVREF_F")"
+    fi
+done
+if [ "$NVREF_N" -ge "$NVREF_MIN" ] && [ -z "$NVREF_BAD" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_ref_modules_have_no_kernel: PASS ($NVREF_N reference module(s), none holds a @kernel)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_ref_modules_have_no_kernel (found $NVREF_N, want >= $NVREF_MIN; holding a @kernel:${NVREF_BAD:- none})"
+fi
 
 # The fused index form must be recognised in all FOUR spellings. Addition and
 # multiplication both commute, so `blk * N + tid`, `tid + blk * N`,
@@ -8625,7 +9101,7 @@ fi
 rm -f "$NVKN_SRC" /tmp/nvptx_kn_$$ /tmp/nvptx_kn_$$.ptx
 
 # The emitter's REFUSAL path had no suite coverage: it was verified by hand,
-# which does not survive the next refactor. A construct slice 0 cannot lower
+# which does not survive the next refactor. A construct the emitter cannot lower
 # must exit non-zero, write no .ptx, and print BOTH lines of the diagnostic
 # contract -- line 1 naming the kernel and the construct, line 2 restating
 # the supported subset. Asserting both lines is what stops a future edit from
@@ -8638,7 +9114,7 @@ NVUERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVU" -
 NVURC=$?
 if [ $NVURC -ne 0 ] && [ ! -e /tmp/nvptx_uns_$$.ptx ] \
    && printf '%s' "$NVUERR" | grep -qF "unsupported construct in @kernel 'loopy': while loop (AST kind 14)" \
-   && printf '%s' "$NVUERR" | grep -qF "slice 0 emits uint64/f32 locals"; then
+   && printf '%s' "$NVUERR" | grep -qF "slice 1 emits uint64/f32 locals"; then
     PASS=$((PASS + 1)); echo "  nvptx_refuses_unsupported: PASS"
 else
     FAIL=$((FAIL + 1))
@@ -8872,13 +9348,18 @@ if [ "$RUN_ARCH" = "arm64" ]; then HOST_ELF_MACHINE=183; fi
 # So both are hashed here too, and either one drifting is red until a hardware
 # run re-seeds it.
 #
+# std/io.mlr is the third, and it was missed when the first two were added:
+# both launchers import it, and mlr_map_file -- which reads the sidecar bytes
+# the JIT is handed -- lives there. Mandate 8 of the slice-1 spec is "hash every
+# std module a launcher imports", so it is pinned with the other two.
+#
 # Echoes the empty string when every pinned module matches, or a description of
 # what drifted.
 cuda_support_sources_drift() {
     local MAN="$1"
     local PROB=""
     local PAIR KEY REL WANT GOT
-    for PAIR in "source_std_cuda:std/cuda.mlr" "source_std_exe_path:std/exe_path.mlr"; do
+    for PAIR in "source_std_cuda:std/cuda.mlr" "source_std_exe_path:std/exe_path.mlr" "source_std_io:std/io.mlr"; do
         KEY="${PAIR%%:*}"; REL="${PAIR#*:}"
         WANT=$(LC_ALL=C awk -v k="$KEY" '$1==k{print $2}' "$MAN" 2>/dev/null)
         GOT=$(LC_ALL=C md5sum < "$DIR/../$REL" 2>/dev/null | cut -d' ' -f1)
@@ -9444,7 +9925,7 @@ GEPE_N=0
 GEPE_MISS=""
 GEPE_TXT=/tmp/nvptx_gexec_pe_$$.txt
 tr '\0' '\001' < "$GEPE_BIN" > "$GEPE_TXT" 2>/dev/null
-for GEPE_SYM in int_ops_u64 int_ops_probe f32_ops fill_a fill_b nested_nontail; do
+for GEPE_SYM in int_ops_u64 int_ops_probe f32_ops fill_a fill_b nested_nontail float_semantics; do
     if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$GEPE_SYM")" "$GEPE_TXT" 2>/dev/null; then
         GEPE_N=$((GEPE_N + 1))
     else
@@ -9452,22 +9933,22 @@ for GEPE_SYM in int_ops_u64 int_ops_probe f32_ops fill_a fill_b nested_nontail; 
     fi
 done
 rm -f "$GEPE_TXT"
-if [ $GEPE_RC -eq 0 ] && [ "$GEPE_MZ" = "MZ" ] && [ "$GEPE_N" = "6" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_pe_builds: PASS (6/6 kernel names in the image)"
+if [ $GEPE_RC -eq 0 ] && [ "$GEPE_MZ" = "MZ" ] && [ "$GEPE_N" = "7" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_pe_builds: PASS (7/7 kernel names in the image)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_golden_exec_pe_builds (rc=$GEPE_RC magic='$GEPE_MZ' found=$GEPE_N/6 missing:$GEPE_MISS)"
+    echo "FAIL: nvptx_golden_exec_pe_builds (rc=$GEPE_RC magic='$GEPE_MZ' found=$GEPE_N/7 missing:$GEPE_MISS)"
 fi
 rm -f "$GEPE_BIN"
 
 cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.mlr
 
-# THE SAME EVIDENCE LINK FOR THE OTHER FOUR GOLDENS, plus the two things that
+# THE SAME EVIDENCE LINK FOR THE OTHER FIVE GOLDENS, plus the things that
 # link cannot carry on its own.
 #
 # nvptx_golden_exec.mlr holds seven kernels in one module, so its sidecar cannot
-# be cmp'd against any single golden. Three checks instead, and all three have
-# to pass:
+# be cmp'd against any single golden. Six checks instead, and all six have
+# to pass (VERBATIM, PINNED, SOURCE, REFERENCE, PROBE, IMPORTS):
 #
 #   VERBATIM  each golden's `.visible .entry` block appears in the sidecar
 #             CONTIGUOUSLY and byte-for-byte (the emitter resets its register
@@ -9487,6 +9968,11 @@ cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.ml
 #             4 makes the guard claim unobserved -- both with byte-identical
 #             sidecars and a green suite. So the .mlr is hashed as well.
 #
+#   REFERENCE examples/nvptx_golden_ref.mlr, the module holding the
+#             float_semantics references the launcher compares against, is
+#             still the file that was run. It is host half too, and hashed for
+#             the same reason as the launcher source.
+#
 #   PROBE     int_ops_probe is still int_ops_u64 with only its threshold
 #             changed. That probe is the ONLY thing that observes the uint64
 #             arithmetic at all (the golden's own `j < 4096` is true for every
@@ -9496,6 +9982,10 @@ cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.ml
 #             moving the probe's 49 to 50 left every row green. So: take the
 #             probe's emitted block, rename it back and undo 49 -> 4096, and it
 #             must equal the golden block exactly.
+#
+#   IMPORTS   std/cuda.mlr, std/exe_path.mlr and std/io.mlr still match their
+#             pins (cuda_support_sources_drift): part of the host half lives
+#             in them.
 #
 # Byte-oriented throughout: LC_ALL=C, exact whole-line matches, diff and md5sum
 # over the same line counts.
@@ -9510,7 +10000,7 @@ GESC_N=0
 GESC_MISS=""
 GESC_STALE=0
 if [ $GESC_RC -eq 0 ]; then
-    for GESC_F in int_ops_u64 f32_ops multi_kernel nested_nontail; do
+    for GESC_F in int_ops_u64 f32_ops multi_kernel nested_nontail float_semantics; do
         awk '/^\.visible \.entry/{p=1} p' "$DIR/golden/nvptx_$GESC_F.ptx" > /tmp/nvptx_gblk_$$
         GESC_FIRST=$(head -1 /tmp/nvptx_gblk_$$)
         GESC_NL=$(wc -l < /tmp/nvptx_gblk_$$)
@@ -9575,27 +10065,352 @@ else
     GESC_MISS="$GESC_MISS source(md5 $GESC_SGOT != pinned $GESC_SWANT)"
     GESC_STALE=1
 fi
-# The imported half -- std/cuda.mlr and std/exe_path.mlr -- for the reason
-# cuda_support_sources_drift explains: part of this launcher's HOST half now
-# lives in those two files, and an edit to either changes what runs on the GPU
-# without moving a byte of anything else the manifest pins.
+# The CPU references for float_semantics live in their own module (spec
+# mandate 3), which this launcher imports. It decides what the device output is
+# compared AGAINST and leaves no trace in the sidecar, so it is pinned exactly
+# like the launcher source. An absent manifest key is a failure.
+GESC_RWANT=$(LC_ALL=C awk '$1=="source_nvptx_golden_ref"{print $2}' "$GESC_MAN" 2>/dev/null)
+GESC_RGOT=""
+if [ -f "$DIR/../examples/nvptx_golden_ref.mlr" ]; then
+    GESC_RGOT=$(LC_ALL=C md5sum < "$DIR/../examples/nvptx_golden_ref.mlr" | cut -d' ' -f1)
+fi
+if [ -z "$GESC_RWANT" ] || [ "$GESC_RGOT" != "$GESC_RWANT" ]; then
+    GESC_SRC_OK=0
+    GESC_MISS="$GESC_MISS reference(md5 $GESC_RGOT != pinned ${GESC_RWANT:-<absent>})"
+    GESC_STALE=1
+fi
+# The imported half -- std/cuda.mlr, std/exe_path.mlr and std/io.mlr -- for the
+# reason cuda_support_sources_drift explains: part of this launcher's HOST half
+# now lives in those three files, and an edit to any of them changes what runs
+# on the GPU without moving a byte of anything else the manifest pins.
 GESC_SUP=$(cuda_support_sources_drift "$GESC_MAN")
 if [ -n "$GESC_SUP" ]; then
     GESC_SRC_OK=0
     GESC_MISS="$GESC_MISS imports:$GESC_SUP"
     GESC_STALE=1
 fi
-if [ $GESC_RC -eq 0 ] && [ "$GESC_N" = "5" ] && [ "$GESC_SRC_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_runs_the_goldens: PASS (4 golden blocks + the probe verbatim; blocks, launcher source and imported std modules match the hardware pin)"
+if [ $GESC_RC -eq 0 ] && [ "$GESC_N" = "6" ] && [ "$GESC_SRC_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_golden_exec_runs_the_goldens: PASS (5 golden blocks + the probe verbatim; blocks, launcher source, reference module and imported std modules match the hardware pin)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_golden_exec_runs_the_goldens (rc=$GESC_RC matched=$GESC_N/5 src_ok=$GESC_SRC_OK problems:$GESC_MISS)"
+    echo "FAIL: nvptx_golden_exec_runs_the_goldens (rc=$GESC_RC matched=$GESC_N/6 src_ok=$GESC_SRC_OK problems:$GESC_MISS)"
     if [ "$GESC_STALE" = "1" ]; then
         echo "      what runs on the GPU is no longer what was validated on one."
         echo "      RE-RUN examples/nvptx_golden_exec.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
     fi
 fi
 rm -f "$GESC_OUT" "$GESC_OUT.ptx"
+
+# --- the stage-1 Tier-3 launchers -----------------------------------------
+#
+# examples/nvptx_stage1_exec.mlr runs ten faithful stage-1 kernels (plus the
+# launcher-local exp_f32_fixture, which compares exp_f32 directly) and
+# examples/nvptx_stage1_silu_mul_exec.mlr runs the eleventh, silu_mul_f32, on
+# the RTX 5080, both against references in the shared
+# examples/nvptx_stage1_ref.mlr. silu_mul_f32 has its own launcher because the
+# kernel silu_f32 and silu_mul_f32's call to the intrinsic silu_f32(g) share a
+# name, and the host compiler refuses one file holding both. The rows follow
+# the slice-0 launchers' pattern above: each launcher builds, their kernels are
+# the examples/llm kernels, and what they run is what ran on hardware. Two more
+# rows pin what the second launcher shares with the first by copy: its helper
+# functions, and the reference module's copy of exp_f32_fast.
+
+# The kernel names each launcher looks up, each with the examples/llm file its
+# text is copied from. Shared by the rows below. `-` in place of a file marks a
+# launcher-local kernel with no examples/llm original (exp_f32_fixture): it is
+# looked up, emitted and pinned like the others, and excluded from the
+# verbatim comparison.
+NVS1_KERNELS="extract_k_qwen3_f32:extract_k_qwen3_f32 extract_k_qwen3_f32_speck4:extract_k_qwen3_f32_speck4 extract_q_qwen3_f32:extract_q_qwen3_f32 insert_k_qwen3_f32:insert_k_qwen3_f32 insert_k_qwen3_f32_speck4:insert_k_qwen3_f32_speck4 qkv_split_f32_14b:qkv_split_f32_14b rope_qwen3_f32:rope_qwen3_f32 relu:relu_f32 silu_f32:silu_f32 silu_mul_f32_batched:silu_mul_f32_batched exp_f32_fixture:-"
+NVS1SM_KERNELS="silu_mul_f32:silu_mul_f32"
+
+# nvptx_stage1_exec_pe_builds / nvptx_stage1_silu_mul_exec_pe_builds: each
+# launcher builds as PE with --target=nvptx, all its kernel names survive into
+# the image (left-anchored and NUL-terminated, as in
+# nvptx_golden_exec_pe_builds), and the sidecar holds exactly those entries.
+# The image test alone cannot see a misspelled lookup, because the launchers
+# also print each kernel's name and that string satisfies it -- demonstrated:
+# `cuda_get_function(mod, "relx")` left the image test green. So the source
+# must also look each name up exactly once, in a line
+# `cuda_get_function(mod, "NAME")`, with no other cuda_get_function call
+# (comments excluded).
+# $1 = row name, $2 = launcher basename (examples/$2.mlr), $3 = kernel list,
+# $4 = the number of kernels in $3.
+nvs1_pe_builds_row() {
+    local ROW="$1" L="$2" KS="$3" WANT="$4"
+    TOTAL=$((TOTAL + 1))
+    local BIN=/tmp/nvptx_s1pe_${L}_$$.exe
+    rm -f "$BIN" "$BIN.ptx"
+    (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "examples/$L.mlr" -o "$BIN" >/dev/null 2>&1)
+    local RC=$?
+    local MZ; MZ=$(head -c 2 "$BIN" 2>/dev/null)
+    local N=0 E=0 MISS="" PAIR SYM
+    local TXT=/tmp/nvptx_s1pe_${L}_$$.txt
+    tr '\0' '\001' < "$BIN" > "$TXT" 2>/dev/null
+    # The lookup checks read the source with `//` comments stripped, so a
+    # comment that mentions a lookup cannot stand in for the call itself.
+    local SRC=/tmp/nvptx_s1pe_${L}_src_$$.mlr
+    LC_ALL=C sed 's#//.*##' "$DIR/../examples/$L.mlr" > "$SRC" 2>/dev/null
+    for PAIR in $KS; do
+        SYM=${PAIR%%:*}
+        if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$SYM")" "$TXT" 2>/dev/null; then
+            N=$((N + 1))
+        else
+            MISS="$MISS $SYM(image)"
+        fi
+        if [ "$(LC_ALL=C grep -c -F "cuda_get_function(mod, \"$SYM\")" "$SRC" 2>/dev/null)" != "1" ]; then
+            MISS="$MISS $SYM(lookup)"
+        fi
+        if [ "$(LC_ALL=C grep -c -F -x ".visible .entry $SYM(" "$BIN.ptx" 2>/dev/null)" = "1" ]; then
+            E=$((E + 1))
+        else
+            MISS="$MISS $SYM(sidecar)"
+        fi
+    done
+    local ALL; ALL=$(LC_ALL=C grep -c '^\.visible \.entry ' "$BIN.ptx" 2>/dev/null)
+    local LOOK; LOOK=$(LC_ALL=C grep -c 'cuda_get_function(' "$SRC" 2>/dev/null)
+    rm -f "$TXT" "$SRC"
+    if [ $RC -eq 0 ] && [ "$MZ" = "MZ" ] && [ "$N" = "$WANT" ] && [ "$E" = "$WANT" ] && [ "$ALL" = "$WANT" ] \
+       && [ "$LOOK" = "$WANT" ] && [ -z "$MISS" ]; then
+        PASS=$((PASS + 1)); echo "  $ROW: PASS ($WANT/$WANT kernel names in the image, $WANT/$WANT entries in the sidecar, $WANT/$WANT looked up by name)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $ROW (rc=$RC magic='$MZ' names=$N/$WANT entries=$E/$WANT total_entries=${ALL:-none} lookups=${LOOK:-none}/$WANT missing:$MISS)"
+    fi
+    rm -f "$BIN" "$BIN.ptx"
+}
+nvs1_pe_builds_row nvptx_stage1_exec_pe_builds nvptx_stage1_exec "$NVS1_KERNELS" 11
+nvs1_pe_builds_row nvptx_stage1_silu_mul_exec_pe_builds nvptx_stage1_silu_mul_exec "$NVS1SM_KERNELS" 1
+
+# nvptx_stage1_kernels_verbatim: the launchers' kernels ARE the examples/llm
+# kernels, all eleven across the two launchers. The launcher-local
+# exp_f32_fixture (marked `-`) has no original and is skipped by name; any other
+# `-` entry is a failure. For each remaining name, the range from a
+# line that is exactly `@kernel`, immediately followed by a line starting
+# `fn NAME(`, through the next line that is exactly `}` is taken from the
+# launcher and from the examples/llm file and cmp'd. A missing anchor, an empty
+# range or a range with no closing `}` in either file is a failure. Detects: an
+# edited kernel in either copy (a swapped operand, a changed stride), and a
+# launcher kernel that drifted from the file it vouches for.
+nvs1_kernel_range() {
+    LC_ALL=C awk -v n="$1" '
+        p { print; if ($0 == "}") { closed = 1; exit } ; next }
+        prev == "@kernel" && index($0, "fn " n "(") == 1 { print prev; print; p = 1; next }
+        { prev = $0 }
+        END { if (!closed) exit 1 }' "$2"
+}
+TOTAL=$((TOTAL + 1))
+S1VB_N=0
+S1VB_MISS=""
+S1VB_SKIP=""
+for S1VB_SET in "nvptx_stage1_exec|$NVS1_KERNELS" "nvptx_stage1_silu_mul_exec|$NVS1SM_KERNELS"; do
+    S1VB_L=${S1VB_SET%%|*}
+    for S1VB_PAIR in ${S1VB_SET#*|}; do
+        S1VB_K=${S1VB_PAIR%%:*}
+        S1VB_F=${S1VB_PAIR#*:}
+        if [ "$S1VB_F" = "-" ]; then
+            if [ "$S1VB_K" = "exp_f32_fixture" ]; then
+                S1VB_SKIP="$S1VB_SKIP $S1VB_K"
+            else
+                S1VB_MISS="$S1VB_MISS $S1VB_K(no examples/llm file and not the named fixture)"
+            fi
+            continue
+        fi
+        nvs1_kernel_range "$S1VB_K" "$RR/examples/$S1VB_L.mlr" > /tmp/nvs1_vb_l_$$ 2>/dev/null
+        S1VB_LRC=$?
+        nvs1_kernel_range "$S1VB_K" "$RR/examples/llm/$S1VB_F.mlr" > /tmp/nvs1_vb_r_$$ 2>/dev/null
+        S1VB_RRC=$?
+        if [ $S1VB_LRC -ne 0 ] || [ ! -s /tmp/nvs1_vb_l_$$ ]; then
+            S1VB_MISS="$S1VB_MISS $S1VB_K(no range in $S1VB_L.mlr)"
+        elif [ $S1VB_RRC -ne 0 ] || [ ! -s /tmp/nvs1_vb_r_$$ ]; then
+            S1VB_MISS="$S1VB_MISS $S1VB_K(no range in examples/llm/$S1VB_F.mlr)"
+        elif cmp -s /tmp/nvs1_vb_l_$$ /tmp/nvs1_vb_r_$$; then
+            S1VB_N=$((S1VB_N + 1))
+        else
+            S1VB_MISS="$S1VB_MISS $S1VB_K(differs from examples/llm/$S1VB_F.mlr)"
+        fi
+        rm -f /tmp/nvs1_vb_l_$$ /tmp/nvs1_vb_r_$$
+    done
+done
+if [ "$S1VB_N" = "11" ] && [ -z "$S1VB_MISS" ] && [ "$S1VB_SKIP" = " exp_f32_fixture" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_stage1_kernels_verbatim: PASS (11/11 launcher kernels byte-identical to examples/llm, across both stage-1 launchers; excluded by name: exp_f32_fixture)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_stage1_kernels_verbatim (matched=$S1VB_N/11 skipped:${S1VB_SKIP:- none} problems:$S1VB_MISS)"
+fi
+
+# nvptx_stage1_exec_runs_the_goldens / nvptx_stage1_silu_mul_exec_runs_the_goldens:
+# what runs on the GPU is what was validated on one. Every check reads
+# tests/golden/nvptx_hw_validated.md5, and an absent key is a failure, never an
+# empty string equal to another:
+#
+#   SIDECAR   the launcher's whole .ptx sidecar (sidecar_<launcher>, spec
+#             mandate 4: a per-block hash is blind to anything added between or
+#             around the blocks).
+#   BLOCKS    each kernel's `.visible .entry NAME(` through `}` run of lines
+#             (block_stage1_NAME), so a drifted entry is named.
+#   SOURCE    the launcher (source_<launcher>) and the shared reference module
+#             (source_nvptx_stage1_ref): the host half decides the geometry,
+#             the inputs and what the output is compared against, and leaves no
+#             trace in the sidecar.
+#   IMPORTS   the std modules, through cuda_support_sources_drift like the two
+#             slice-0 launchers, AND every `import "../std/X.mlr"` line in the
+#             launcher or the reference module must have its own
+#             source_std_X key that matches -- so a new import is red until it
+#             is pinned, not silently unpinned.
+# $1 = row name, $2 = launcher basename, $3 = kernel list, $4 = its count.
+nvs1_goldens_row() {
+    local ROW="$1" L="$2" KS="$3" WANT="$4"
+    TOTAL=$((TOTAL + 1))
+    local OUT=/tmp/nvptx_s1sc_${L}_$$
+    local MAN="$DIR/golden/nvptx_hw_validated.md5"
+    rm -f "$OUT" "$OUT.ptx"
+    (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+        "examples/$L.mlr" -o "$OUT" >/dev/null 2>&1)
+    local RC=$?
+    local MISS="" NB=0 PAIR K SWANT SGOT BWANT BGOT KEY REL
+    if [ $RC -eq 0 ] && [ -s "$OUT.ptx" ]; then
+        SWANT=$(LC_ALL=C awk -v k="sidecar_$L" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        SGOT=$(LC_ALL=C md5sum < "$OUT.ptx" | cut -d' ' -f1)
+        if [ -z "$SWANT" ] || [ "$SGOT" != "$SWANT" ]; then
+            MISS="$MISS sidecar(md5 $SGOT != pinned ${SWANT:-<absent>})"
+        fi
+        for PAIR in $KS; do
+            K=${PAIR%%:*}
+            LC_ALL=C awk -v e=".visible .entry $K(" \
+                'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
+                "$OUT.ptx" > /tmp/nvs1_blk_$$
+            BWANT=$(LC_ALL=C awk -v k="block_stage1_$K" '$1==k{print $2}' "$MAN" 2>/dev/null)
+            if [ ! -s /tmp/nvs1_blk_$$ ] || [ "$(tail -1 /tmp/nvs1_blk_$$)" != "}" ]; then
+                MISS="$MISS $K(no block in the sidecar)"
+            else
+                BGOT=$(LC_ALL=C md5sum < /tmp/nvs1_blk_$$ | cut -d' ' -f1)
+                if [ -n "$BWANT" ] && [ "$BGOT" = "$BWANT" ]; then
+                    NB=$((NB + 1))
+                else
+                    MISS="$MISS $K(md5 $BGOT != pinned ${BWANT:-<absent>})"
+                fi
+            fi
+            rm -f /tmp/nvs1_blk_$$
+        done
+    else
+        MISS="$MISS build(rc=$RC or empty sidecar)"
+    fi
+    for PAIR in "source_$L:examples/$L.mlr" "source_nvptx_stage1_ref:examples/nvptx_stage1_ref.mlr"; do
+        KEY=${PAIR%%:*}; REL=${PAIR#*:}
+        SWANT=$(LC_ALL=C awk -v k="$KEY" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        SGOT=""
+        if [ -f "$DIR/../$REL" ]; then SGOT=$(LC_ALL=C md5sum < "$DIR/../$REL" | cut -d' ' -f1); fi
+        if [ -z "$SWANT" ] || [ "$SGOT" != "$SWANT" ]; then
+            MISS="$MISS $REL(md5 ${SGOT:-<missing file>} != pinned ${SWANT:-<absent>})"
+        fi
+    done
+    local SUP; SUP=$(cuda_support_sources_drift "$MAN")
+    if [ -n "$SUP" ]; then MISS="$MISS imports:$SUP"; fi
+    local NIMP=0 MOD IWANT IGOT
+    for MOD in $(LC_ALL=C sed -n 's/^import "\.\.\/std\/\([A-Za-z0-9_]*\)\.mlr"$/\1/p' \
+            "$DIR/../examples/$L.mlr" "$DIR/../examples/nvptx_stage1_ref.mlr" 2>/dev/null | sort -u); do
+        NIMP=$((NIMP + 1))
+        IWANT=$(LC_ALL=C awk -v k="source_std_$MOD" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        IGOT=$(LC_ALL=C md5sum < "$DIR/../std/$MOD.mlr" 2>/dev/null | cut -d' ' -f1)
+        # A module cuda_support_sources_drift already reported is not repeated.
+        if { [ -z "$IWANT" ] || [ "$IGOT" != "$IWANT" ]; } \
+           && ! printf '%s' "$SUP" | grep -qF " std/$MOD.mlr("; then
+            MISS="$MISS std/$MOD.mlr(md5 $IGOT != pinned ${IWANT:-<absent>})"
+        fi
+    done
+    # Any other import form (a std path spelled differently, or a module outside
+    # examples/ and std/) would escape the loop above, so it is refused outright.
+    local ODD; ODD=$(LC_ALL=C grep -h '^[[:space:]]*import ' "$DIR/../examples/$L.mlr" "$DIR/../examples/nvptx_stage1_ref.mlr" 2>/dev/null \
+        | LC_ALL=C grep -v -x -E 'import "\.\./std/[A-Za-z0-9_]+\.mlr"|import "nvptx_stage1_ref\.mlr"')
+    if [ -n "$ODD" ]; then MISS="$MISS unpinnable-import($ODD)"; fi
+    if [ "$NIMP" -lt 3 ]; then MISS="$MISS imports(found $NIMP std imports, want >= 3)"; fi
+    if [ $RC -eq 0 ] && [ "$NB" = "$WANT" ] && [ -z "$MISS" ]; then
+        PASS=$((PASS + 1)); echo "  $ROW: PASS (sidecar, $WANT/$WANT kernel blocks, launcher source, reference module and $NIMP imported std modules match the hardware pin)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $ROW (rc=$RC blocks=$NB/$WANT problems:$MISS)"
+        echo "      what runs on the GPU is no longer what was validated on one."
+        echo "      RE-RUN examples/$L.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
+    fi
+    rm -f "$OUT" "$OUT.ptx"
+}
+nvs1_goldens_row nvptx_stage1_exec_runs_the_goldens nvptx_stage1_exec "$NVS1_KERNELS" 11
+nvs1_goldens_row nvptx_stage1_silu_mul_exec_runs_the_goldens nvptx_stage1_silu_mul_exec "$NVS1SM_KERNELS" 1
+
+# nvptx_stage1_launcher_helpers_identical: nvptx_stage1_silu_mul_exec.mlr
+# copies its helper functions from nvptx_stage1_exec.mlr rather than importing
+# them (a shared module would be a new unpinned import), so each copy must stay
+# byte-identical: for each name, the range from the line starting `fn NAME(`
+# through the next line that is exactly `}` is cmp'd between the two files, and
+# the size constants the silu input helpers share must be the same lines. A
+# missing or unclosed range in either file is a failure. die is not listed: it
+# prints each launcher's own tag.
+TOTAL=$((TOTAL + 1))
+S1HI_N=0
+S1HI_MISS=""
+S1HI_NAMES="print_hex32 lcg_seed lcg_bits fill_lcg pat fill_prefill special_bits is_nan halloc verify ref_is moved unlock_proof launch4 dmalloc bits_f32 f32_bits f32_up f32_down is_tie add_unique exp_args fill_silu_fixed special_silu_bits silu_ref_checks"
+nvs1_fn_range() {
+    LC_ALL=C awk -v n="$1" '
+        p { print; if ($0 == "}") { closed = 1; exit } ; next }
+        index($0, "fn " n "(") == 1 { print; p = 1 }
+        END { if (!closed) exit 1 }' "$2"
+}
+for S1HI_F in $S1HI_NAMES; do
+    nvs1_fn_range "$S1HI_F" "$RR/examples/nvptx_stage1_exec.mlr" > /tmp/nvs1_hi_a_$$ 2>/dev/null
+    S1HI_RA=$?
+    nvs1_fn_range "$S1HI_F" "$RR/examples/nvptx_stage1_silu_mul_exec.mlr" > /tmp/nvs1_hi_b_$$ 2>/dev/null
+    S1HI_RB=$?
+    if [ $S1HI_RA -ne 0 ] || [ $S1HI_RB -ne 0 ] || [ ! -s /tmp/nvs1_hi_a_$$ ] || [ ! -s /tmp/nvs1_hi_b_$$ ]; then
+        S1HI_MISS="$S1HI_MISS $S1HI_F(missing)"
+    elif cmp -s /tmp/nvs1_hi_a_$$ /tmp/nvs1_hi_b_$$; then
+        S1HI_N=$((S1HI_N + 1))
+    else
+        S1HI_MISS="$S1HI_MISS $S1HI_F(differs)"
+    fi
+    rm -f /tmp/nvs1_hi_a_$$ /tmp/nvs1_hi_b_$$
+done
+for S1HI_S in TAIL SILU_LCG SILU_FIXED; do
+    S1HI_A=$(LC_ALL=C grep "^static u64 $S1HI_S " "$RR/examples/nvptx_stage1_exec.mlr" 2>/dev/null)
+    S1HI_B=$(LC_ALL=C grep "^static u64 $S1HI_S " "$RR/examples/nvptx_stage1_silu_mul_exec.mlr" 2>/dev/null)
+    if [ -z "$S1HI_A" ] || [ "$S1HI_A" != "$S1HI_B" ]; then S1HI_MISS="$S1HI_MISS static:$S1HI_S"; fi
+done
+S1HI_WANT=$(printf '%s\n' $S1HI_NAMES | wc -l)
+if [ "$S1HI_N" = "$S1HI_WANT" ] && [ -z "$S1HI_MISS" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_stage1_launcher_helpers_identical: PASS ($S1HI_N/$S1HI_WANT helper functions and 3 size constants identical in both stage-1 launchers)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_stage1_launcher_helpers_identical (identical=$S1HI_N/$S1HI_WANT problems:$S1HI_MISS)"
+fi
+
+# nvptx_stage1_ref_exp_copy_verbatim: examples/nvptx_stage1_ref.mlr carries a
+# copy of std/qwen3.mlr's exp_f32_fast (the silu references' exp) instead of
+# importing std/qwen3.mlr and its inference stack. The range from the line that
+# is exactly `static u64 exp_f32_fast_bitbuf = 0` through the first line after
+# it that is exactly `}` must be byte-identical in both files, and must contain
+# the `fn exp_f32_fast(f32 x) -> f32 {` line. A missing or unclosed range in
+# either file is a failure.
+TOTAL=$((TOTAL + 1))
+nvs1_exp_range() {
+    LC_ALL=C awk '
+        p { print; if ($0 == "}") { closed = 1; exit } ; next }
+        $0 == "static u64 exp_f32_fast_bitbuf = 0" { print; p = 1 }
+        END { if (!closed) exit 1 }' "$1"
+}
+nvs1_exp_range "$RR/std/qwen3.mlr" > /tmp/nvs1_exp_a_$$ 2>/dev/null
+S1EX_RA=$?
+nvs1_exp_range "$RR/examples/nvptx_stage1_ref.mlr" > /tmp/nvs1_exp_b_$$ 2>/dev/null
+S1EX_RB=$?
+S1EX_LINES=$(wc -l < /tmp/nvs1_exp_b_$$ 2>/dev/null)
+if [ $S1EX_RA -eq 0 ] && [ $S1EX_RB -eq 0 ] && [ -s /tmp/nvs1_exp_a_$$ ] \
+   && LC_ALL=C grep -qxF 'fn exp_f32_fast(f32 x) -> f32 {' /tmp/nvs1_exp_a_$$ \
+   && cmp -s /tmp/nvs1_exp_a_$$ /tmp/nvs1_exp_b_$$; then
+    PASS=$((PASS + 1)); echo "  nvptx_stage1_ref_exp_copy_verbatim: PASS ($S1EX_LINES lines identical to std/qwen3.mlr)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_stage1_ref_exp_copy_verbatim (range rc qwen3=$S1EX_RA ref=$S1EX_RB, or the ranges differ)"
+    diff /tmp/nvs1_exp_a_$$ /tmp/nvs1_exp_b_$$ 2>/dev/null | head -10 | sed 's/^/    /'
+fi
+rm -f /tmp/nvs1_exp_a_$$ /tmp/nvs1_exp_b_$$
 
 # --- PE byte-freeze for the Windows file-I/O shim --------------------------
 #
@@ -9782,6 +10597,272 @@ else
     echo "FAIL: nvptx_clear_requires_provenance (foreign $NVP_BEFORE->$NVP_AFTER, ours->$NVP_OURS, mark='$NVP_MARK')"
 fi
 rm -f "$NVP_OUT" "$NVP_OUT.ptx"
+
+# nvptx_literal_bits_match_host: the bits the PTX emitter gives every float
+# literal must be the bits the HOST computes for it, or a kernel constant and
+# its CPU reference differ by an ulp and the bitwise gate reports the literal
+# conversion instead of the kernel. The host does not constant-fold a float
+# literal (src/ir.mlr FloatLit emits ITOF/FDIV/FADD/FMUL at run time), so the
+# only authority is a host program that actually runs.
+#
+# For every .mlr under examples/ and tests/golden/: extract the float literals
+# from CODE (comments and strings stripped), compile ONE host program that
+# stores each into a variable of the literal's own kind and prints its bits,
+# run it, and compare with `build/mlrc --arch=x86_64 --nvptx-dump-literals` on
+# the same file, as sets keyed by token text. The same build/mlrc builds the
+# host program and prints the dump, so no second compiler is involved. A text
+# in one set and not the other fails, as does any bit mismatch. A file with no
+# literals is skipped and counted; zero files compared fails, and so does not
+# having compared examples/nvptx_golden_exec.mlr, which imports std modules and
+# is what exercises the dump's primary-file filter. No python3 is a FAIL.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (python3 missing -- a missing prerequisite is not a pass)"
+elif [ ! -x "$RR/build/mlrc" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (no compiler at build/mlrc)"
+else
+    LB_PY=$(mktemp --suffix=.py)
+    cat > "$LB_PY" <<'PYEOF'
+import os, subprocess, sys, tempfile, concurrent.futures
+
+root, mlrc = sys.argv[1], sys.argv[2]
+
+def extract(text):
+    # Float literals in CODE: // comments, "strings" and 'chars' stripped;
+    # identifiers consumed whole so a digit inside a name is not a number.
+    # A float is digits.digits, and/or an e/E exponent with at least one digit,
+    # then an optional f -- the lexer's own definition, restated here from
+    # src/lexer.mlr rather than taken from the compiler.
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '/' and i + 1 < n and text[i + 1] == '/':
+            while i < n and text[i] != '\n':
+                i += 1
+            continue
+        if c == '"' or c == "'":
+            q = c
+            i += 1
+            while i < n and text[i] != q:
+                if text[i] == '\\':
+                    i += 1
+                i += 1
+            i += 1
+            continue
+        if c.isalpha() or c == '_':
+            while i < n and (text[i].isalnum() or text[i] == '_'):
+                i += 1
+            continue
+        if c.isdigit():
+            s = i
+            if c == '0' and i + 1 < n and text[i + 1] == 'x':
+                i += 2
+                while i < n and text[i] in '0123456789abcdefABCDEF':
+                    i += 1
+                continue
+            while i < n and text[i].isdigit():
+                i += 1
+            is_float = False
+            if i + 1 < n and text[i] == '.' and text[i + 1].isdigit():
+                i += 1
+                while i < n and text[i].isdigit():
+                    i += 1
+                is_float = True
+            if i < n and text[i] in 'eE':
+                j = i + 1
+                if j < n and text[j] in '+-':
+                    j += 1
+                if j < n and text[j].isdigit():
+                    i = j
+                    while i < n and text[i].isdigit():
+                        i += 1
+                    is_float = True
+            if is_float:
+                if i < n and text[i] == 'f':
+                    i += 1
+                out.append(text[s:i])
+            continue
+        i += 1
+    seen, uniq = set(), []
+    for t in out:
+        if t not in seen:
+            seen.add(t)
+            uniq.append(t)
+    return uniq
+
+def check(path):
+    rel = os.path.relpath(path, root)
+    with open(path, encoding='utf-8', errors='replace') as fh:
+        lits = extract(fh.read())
+    d = subprocess.run([mlrc, '--arch=x86_64', '--nvptx-dump-literals', path],
+                       capture_output=True, text=True)
+    if d.returncode != 0:
+        return (rel, 'fail', 'dump rc=%d: %s' % (d.returncode, d.stderr.strip()[:200]), 0)
+    dump = {}
+    for line in d.stdout.splitlines():
+        f = line.split('\t')
+        if len(f) != 3:
+            return (rel, 'fail', 'malformed dump line %r' % line, 0)
+        dump[f[0]] = (f[1], int(f[2], 16))
+    if not lits:
+        if dump:
+            return (rel, 'fail', 'dump has literals the extractor does not: %s' % sorted(dump)[:5], 0)
+        return (rel, 'skip', '', 0)
+    if set(lits) != set(dump):
+        return (rel, 'fail', 'literal sets differ: extractor-only %s, dump-only %s'
+                % (sorted(set(lits) - set(dump))[:5], sorted(set(dump) - set(lits))[:5]), 0)
+    with tempfile.TemporaryDirectory() as td:
+        prog = os.path.join(td, 'lits.mlr')
+        # Imports resolve relative to the importing file, so name std/fmt.mlr
+        # relative to the temporary directory.
+        fmt_rel = os.path.relpath(os.path.join(root, 'std', 'fmt.mlr'), td)
+        # Chunks of 16 literals per function: one function holding a few
+        # hundred locals trips the compiler's per-function local limit
+        # ("use of undeclared identifier 'w255'").
+        body = ['import "%s"' % fmt_rel]
+        nchunk = (len(lits) + 15) // 16
+        for ci in range(nchunk):
+            body += ['fn lits_%d() {' % ci, '    uint64 slot = alloc(8)']
+            for k, t in list(enumerate(lits))[ci * 16:(ci + 1) * 16]:
+                if 'f' in t:
+                    body += ['    f32 v%d = %s' % (k, t),
+                             '    uint64 z%d = 0' % k,
+                             '    unsafe { *(slot as uint64) = z%d }' % k,
+                             '    unsafe { *(slot as f32) = v%d }' % k,
+                             '    uint32 b%d = 0' % k,
+                             '    unsafe { *(slot as uint32) -> b%d }' % k,
+                             '    uint64 w%d = b%d' % (k, k)]
+                else:
+                    body += ['    f64 v%d = %s' % (k, t),
+                             '    unsafe { *(slot as f64) = v%d }' % k,
+                             '    uint64 w%d = 0' % k,
+                             '    unsafe { *(slot as uint64) -> w%d }' % k]
+                body += ['    print_str(fmt_hex(w%d))' % k, '    print_str("\\n")']
+            body += ['}']
+        body += ['fn main() {'] + ['    lits_%d()' % ci for ci in range(nchunk)] + ['    exit(0)', '}']
+        with open(prog, 'w') as fh:
+            fh.write('\n'.join(body) + '\n')
+        exe = os.path.join(td, 'lits')
+        c = subprocess.run([mlrc, '--arch=x86_64', prog, '-o', exe], capture_output=True, text=True)
+        if c.returncode != 0:
+            return (rel, 'fail', 'host program did not compile: %s' % c.stderr.strip()[-300:], 0)
+        r = subprocess.run([exe], capture_output=True, text=True)
+        if r.returncode != 0:
+            return (rel, 'fail', 'host program rc=%d' % r.returncode, 0)
+        got = r.stdout.split()
+        if len(got) != len(lits):
+            return (rel, 'fail', 'host program printed %d values for %d literals' % (len(got), len(lits)), 0)
+    bad = []
+    for t, hv in zip(lits, got):
+        want_kind = 'f32' if 'f' in t else 'f64'
+        hb = int(hv, 16)
+        dk, db = dump[t]
+        if dk != want_kind or db != hb:
+            bad.append('%s host=%s/%x dump=%s/%x' % (t, want_kind, hb, dk, db))
+    if bad:
+        return (rel, 'fail', '%d literal(s) differ: %s' % (len(bad), '; '.join(bad[:5])), len(lits))
+    return (rel, 'ok', '', len(lits))
+
+files = []
+for top in ('examples', os.path.join('tests', 'golden')):
+    for dp, dn, fn in os.walk(os.path.join(root, top)):
+        dn.sort()
+        for f in sorted(fn):
+            if f.endswith('.mlr'):
+                files.append(os.path.join(dp, f))
+with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, (os.cpu_count() or 2))) as ex:
+    res = list(ex.map(check, files))
+ok = [r for r in res if r[1] == 'ok']
+sk = [r for r in res if r[1] == 'skip']
+fl = [r for r in res if r[1] == 'fail']
+for r in fl:
+    print('  %s: %s' % (r[0], r[2]))
+imp_ok = [r for r in ok if r[0] == os.path.join('examples', 'nvptx_golden_exec.mlr')]
+print('SUMMARY files=%d compared=%d skipped=%d failed=%d literals=%d importing_file_compared=%d'
+      % (len(res), len(ok), len(sk), len(fl), sum(r[3] for r in ok), len(imp_ok)))
+sys.exit(0 if (not fl and ok and imp_ok) else 1)
+PYEOF
+    LB_OUT=$(cd "$RR" && LC_ALL=C python3 "$LB_PY" "$(pwd)" "$(pwd)/build/mlrc" 2>&1)
+    LB_RC=$?
+    LB_SUM=$(printf '%s\n' "$LB_OUT" | grep '^SUMMARY' | tail -1)
+    if [ $LB_RC -eq 0 ] && [ -n "$LB_SUM" ]; then
+        PASS=$((PASS + 1)); echo "  nvptx_literal_bits_match_host: PASS (${LB_SUM#SUMMARY })"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (rc=$LB_RC ${LB_SUM:-no summary})"
+        printf '%s\n' "$LB_OUT" | grep -v '^SUMMARY' | head -20 | cut -c1-400 | sed 's/^/    /'
+    fi
+    rm -f "$LB_PY"
+fi
+
+# nvptx_coverage_matches_pin: every @kernel's NVPTX status, from the REAL emitter
+# (one compile per kernel via --nvptx-kernel), must equal the pinned table. It
+# fails when coverage changes in EITHER direction, so every unlock is recorded
+# deliberately. A missing python3 is a FAIL, not a skip. The tool exits 2 on an
+# empty enumeration, which breaks the && chain and fails the row.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_coverage_matches_pin (python3 missing -- a missing prerequisite is not a pass)"
+else
+    COV_TMP=$(mktemp)
+    if (cd "$RR" && LC_ALL=C python3 tools/nvptx_coverage.py --compiler "$RR/build/mlrc" --out "$COV_TMP") \
+       && [ -f "$RR/tests/nvptx/coverage.tsv" ] \
+       && LC_ALL=C diff -u "$RR/tests/nvptx/coverage.tsv" "$COV_TMP" > "$COV_TMP.diff"; then
+        NCOMP=$(LC_ALL=C awk -F'\t' '$3=="compiles"' "$COV_TMP" | wc -l)
+        NALL=$(LC_ALL=C awk -F'\t' 'NR>1' "$COV_TMP" | wc -l)
+        # The second count drops every row whose file is examples/nvptx_*. The
+        # only such files holding a @kernel are the Tier-3 launchers
+        # nvptx_add_smoke, nvptx_golden_exec, nvptx_stage1_exec and
+        # nvptx_stage1_silu_mul_exec (20 rows). Eleven of the two stage-1
+        # launchers' twelve kernels are copies, of examples/llm kernels that
+        # both figures also count, so the first figure counts those eleven
+        # twice; exp_f32_fixture and the other two launchers' kernels are
+        # their own.
+        NCOMP_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/ && $3=="compiles"' "$COV_TMP" | wc -l)
+        NALL_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/' "$COV_TMP" | wc -l)
+        PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile incl. the examples/nvptx_* launchers; $NCOMP_NL of $NALL_NL excluding them)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: nvptx_coverage_matches_pin (coverage changed or pin missing; update tests/nvptx/coverage.tsv deliberately)"
+        head -40 "$COV_TMP.diff" 2>/dev/null
+    fi
+    rm -f "$COV_TMP" "$COV_TMP.diff"
+fi
+
+# nvptx_kernel_filter_refusals: --nvptx-kernel=NAME is what the coverage tool
+# relies on, so its two refusals are pinned here. (1) A name that matches no
+# @kernel must exit 1 with the named message AND truncate a sidecar left by an
+# earlier good build -- the check sits before the rc==3 header-only path, and
+# without the truncation a stale module would survive the failure. Sequence
+# matters: good build first, then the misspelled one at the SAME -o. (2) The
+# flag without --target=nvptx must exit 1 rather than be silently ignored. A
+# missing source or a first build that leaves no non-empty .ptx is a FAIL.
+TOTAL=$((TOTAL + 1))
+NVK_OUT=/tmp/nvptx_kfilter_$$
+NVK_SRC=tests/golden/nvptx_add_f32.mlr
+rm -f "$NVK_OUT" "$NVK_OUT.ptx"
+NVK_FIRST=missing
+if [ -f "$RR/$NVK_SRC" ]; then
+    (cd "$RR" && $MLRC --emit=pe --target=nvptx "$NVK_SRC" -o "$NVK_OUT" >/dev/null 2>&1)
+    if [ -f "$NVK_OUT.ptx" ]; then NVK_FIRST=$(wc -c < "$NVK_OUT.ptx"); fi
+fi
+NVK_ERR=$( (cd "$RR" && $MLRC --emit=pe --target=nvptx --nvptx-kernel=no_such_kernel "$NVK_SRC" -o "$NVK_OUT" 2>&1 >/dev/null) )
+NVK_RC=$?
+NVK_AFTER=missing
+if [ -f "$NVK_OUT.ptx" ]; then NVK_AFTER=$(wc -c < "$NVK_OUT.ptx"); fi
+rm -f "$NVK_OUT" "$NVK_OUT.ptx"
+NVK_ERR2=$( (cd "$RR" && $MLRC --emit=pe --nvptx-kernel=add_f32 "$NVK_SRC" -o "$NVK_OUT" 2>&1 >/dev/null) )
+NVK_RC2=$?
+if [ "$NVK_FIRST" != "missing" ] && [ "$NVK_FIRST" -gt 0 ] \
+   && [ $NVK_RC -eq 1 ] && [ "$NVK_AFTER" = "0" ] \
+   && printf '%s' "$NVK_ERR" | grep -qF "error: --nvptx-kernel=no_such_kernel: no @kernel with that name in this file" \
+   && [ $NVK_RC2 -eq 1 ] \
+   && printf '%s' "$NVK_ERR2" | grep -qF "error: --nvptx-kernel requires --target=nvptx"; then
+    PASS=$((PASS + 1)); echo "  nvptx_kernel_filter_refusals: PASS"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_kernel_filter_refusals (want first=>0 bytes, rc=1 + message + 0-byte sidecar, then rc=1 without --target=nvptx; got first=$NVK_FIRST rc=$NVK_RC after=$NVK_AFTER err='$NVK_ERR' rc2=$NVK_RC2 err2='$NVK_ERR2')"
+fi
+rm -f "$NVK_OUT" "$NVK_OUT.ptx"
 
 # --targets= with amdgpu-native emitted a fat binary and NO .co, at rc 0.
 TOTAL=$((TOTAL + 1))

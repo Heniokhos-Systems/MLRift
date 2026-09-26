@@ -1,0 +1,31 @@
+// tests/golden/nvptx_block_idx_y.mlr — golden fixture pinning block_idx_y(),
+// which lowers to a read of %ctaid.y widened by cvt.u64.u32 exactly as
+// block_idx_x() is, and pinning that block_idx_y() is NEVER fused into the
+// mad.lo.u32 index form. `yl = block_idx_y() * 64 + tid_local_x()` has the
+// index form's shape with block_idx_y() where block_idx_x() would be; the
+// fused lowering reads %ctaid.x unconditionally, so fusing it would silently
+// index by x. It must take the generic u64 path instead. Kernel-only and
+// imports nothing, like the other golden fixtures. Not executed on hardware;
+// this golden detects change only.
+fn block_idx_x() -> uint64 { return 0 }
+fn block_idx_y() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+
+// An f32 copy on a 2-D grid. The main copy strides row y by 4096 elements,
+// and within a row the lane is block_idx_x() * 64 + tid_local_x(). The same
+// value is also stored to aux_ptr at element yl, which exists to exercise the
+// unfused `block_idx_y() * N + tid_local_x()` spelling.
+@kernel
+fn copy_y(uint64 in_ptr, uint64 out_ptr, uint64 aux_ptr) {
+    uint64 y = block_idx_y()
+    uint64 off = (y * 4096 + block_idx_x() * 64 + tid_local_x()) * 4
+    uint64 yl = block_idx_y() * 64 + tid_local_x()
+    uint64 src = in_ptr + off
+    uint64 dst = out_ptr + off
+    uint64 aux = aux_ptr + yl * 4
+    f32 v = 0.0f
+    unsafe { *(src as f32) -> v }
+    unsafe { *(dst as f32) = v }
+    unsafe { *(aux as f32) = v }
+}
+fn main() { exit(0) }

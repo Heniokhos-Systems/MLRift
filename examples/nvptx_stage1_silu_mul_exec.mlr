@@ -1,0 +1,793 @@
+// examples/nvptx_stage1_silu_mul_exec.mlr — Tier-3 execution for the stage-1
+// kernel silu_mul_f32 of the nvptx slice-1 branch.
+//
+// WHY A SECOND STAGE-1 LAUNCHER. examples/nvptx_stage1_exec.mlr runs the other
+// ten faithful stage-1 kernels, silu_f32 among them, and silu_mul_f32 cannot
+// join them: examples/llm/silu_f32.mlr names its KERNEL `silu_f32`, while
+// silu_mul_f32's body calls the INTRINSIC `silu_f32(g)` with one f32 argument.
+// Every kernel is also a host function, so one file holding both is refused by
+// the host compiler -- "wrong number of arguments" with the kernel alone,
+// "redefinition of function" with an intrinsic stub beside it. So this file
+// holds silu_mul_f32 and its stub, and the two stage-1 launchers together run
+// all eleven faithful stage-1 kernels.
+//
+// WHAT IT RUNS. silu_mul_f32 on the RTX 5080, compared against a CPU reference
+// from examples/nvptx_stage1_ref.mlr (never from this file: spec mandate 3),
+// the same reference module nvptx_stage1_exec.mlr imports.
+//
+// THE KERNEL TEXT BELOW IS CHARACTER-FOR-CHARACTER THE examples/llm TEXT, from
+// the `@kernel` line through the function's closing `}`; the suite row
+// nvptx_stage1_kernels_verbatim cmp's that range.
+//
+// THE HELPERS ARE COPIES. MLRift could share them only through a new imported
+// module, which the manifest would have to pin and the import check of
+// nvptx_stage1_exec_runs_the_goldens would have to admit; the launchers'
+// reviewed import set is std modules plus the reference module. So
+// print_hex32, the LCG and prefill helpers, verify, ref_is, moved,
+// unlock_proof, launch4, dmalloc and the silu input helpers are byte-identical
+// copies of nvptx_stage1_exec.mlr's, and the suite row
+// nvptx_stage1_launcher_helpers_identical cmp's each pair. die is the one
+// helper that differs: it prints this launcher's own [s1smexec] tag.
+//
+// ---------------------------------------------------------------------------
+// LAUNCH GEOMETRY, derived from the kernel body
+// ---------------------------------------------------------------------------
+//
+//   silu_mul_f32
+//     gid = block_idx_x()*256 + tid_local_x(), guarded by gid < n, and gate,
+//     up and out are all read or written at gid*4: bx = 256, gx = ceil(n/256),
+//     gy = 1. n = SILU_FIXED + SILU_LCG = 566 + 100000 = 100566, as in the
+//     silu_f32 check of nvptx_stage1_exec.mlr, so gx = 393 and 100608 threads
+//     run; the 42 threads with gid in [100566, 100608) must be turned away.
+//
+// ---------------------------------------------------------------------------
+// BUFFERS, INPUTS AND THE WHOLE-BUFFER COMPARISON
+// ---------------------------------------------------------------------------
+//
+// gate, up and out are each n + TAIL elements (TAIL = 1024), every byte
+// uploaded before each launch (device allocations are not zeroed). out is
+// prefilled, host and device alike, with element i holding (4*i) XOR
+// 0xDEADBEEF, and the reference is handed the same prefill. After the copy
+// back the ENTIRE buffer is compared, the tail included, and the reference is
+// first checked to leave exactly TAIL elements holding the prefill.
+//
+// gate is built exactly like nvptx_stage1_exec.mlr's silu_f32 input: the
+// eight special lanes (+0.0, -0.0, +inf, -inf, 0x7FC00001, 0xFFC00001,
+// 0x00000001, 0x80000001) at elements 0-7; then, for each of 279 exp
+// arguments a, the pair (-a, a), which puts a in front of exp_f32 (silu takes
+// exp_f32 of 0.0f - g) -- 88.0f and -87.0f with three neighbours on each side,
+// and 265 arguments whose `r_abs + 0.5` in exp_f32_fast lands exactly on an
+// integer; then SILU_LCG = 100000 finite LCG values (seed 0x2545F4914F6CDD1D +
+// 10; an exponent field of 0xFF has its top bit cleared), of which element 1357
+// is replaced by the planted 1.5 below. up holds finite LCG values from the
+// same generator, continuing after gate's, with element 1357 planted at 0.75.
+// gate's and up's tails hold the prefill pattern and are never read.
+//
+// silu_mul_f32 does f32 arithmetic, and the device returns every f32 NaN
+// result as 0x7FFFFFFF where x86 keeps the input NaN's payload, so an element
+// that is NaN on BOTH sides counts as equal and is counted separately; every
+// other element compares bitwise.
+//
+// Before any device output is compared, the reference is checked against
+// stated values: exp_f32_fast(0.0f) = 0x3F800000, exp_f32_fast(88.0f) =
+// 0x7EF88299 and exp_f32_fast(-87.0f) = 0x00B3368B; silu of the eight special
+// lanes (+0.0, -0.0, +inf and -inf unchanged, both NaNs a NaN, 0x00000001 to
+// +0.0 and 0x80000001 to -0.0); and out[1357] = silu(1.5) * 0.75 = 0x3F6B7620.
+// This launcher observes exp_f32 only through silu, so where e =
+// exp_f32(0.0f - g) is at most 2^-24 (1.0f + e rounds to 1.0f) or g is a NaN,
+// exp_f32 is not visible here; nvptx_stage1_exec.mlr's exp_f32_fixture
+// compares exp_f32 directly.
+//
+// ---------------------------------------------------------------------------
+// MANDATE 6: EVERY INPUT BUFFER MUST BE LOAD-BEARING
+// ---------------------------------------------------------------------------
+//
+// After the baseline launch, gate[1357] and then up[1357] get their sign bit
+// flipped (one at a time, undone before the next), the reference is recomputed,
+// the kernel is launched again and the whole output is compared again.
+// out[1357] must then differ from the baseline on the device AND in the
+// reference, by the same XOR. Each recomputed reference is first checked
+// against its stated value: silu(-1.5) * 0.75 = 0xBE52277A and silu(1.5) *
+// -0.75 = 0xBF6B7620. Element 1357 is block 5, lane 77.
+//
+// ---------------------------------------------------------------------------
+// VERDICT
+// ---------------------------------------------------------------------------
+//
+// The kernel passes when all 3 comparisons (base, flip gate, flip up) and every
+// reference check passed and both input buffers were load-bearing.
+//
+// x86-64 WINDOWS AND x86-64 LINUX, like examples/nvptx_stage1_exec.mlr. Build:
+//
+//   Windows
+//     ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+//         examples/nvptx_stage1_silu_mul_exec.mlr -o nvptx_stage1_silu_mul_exec.exe
+//     (copy the .exe WITH its .exe.ptx sidecar and run it)
+//
+//   Linux
+//     ./build/mlrc --arch=x86_64 --target=nvptx \
+//         examples/nvptx_stage1_silu_mul_exec.mlr -o nvptx_stage1_silu_mul_exec
+//     ./nvptx_stage1_silu_mul_exec
+//
+// See docs/CUDA_LINUX_PROCEDURE.md for the full Linux run.
+
+import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
+import "../std/io.mlr"
+import "nvptx_stage1_ref.mlr"
+
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+fn silu_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
+
+// --- verbatim from examples/llm/silu_mul_f32.mlr ---------------------------
+@kernel
+fn silu_mul_f32(uint64 gate_ptr, uint64 up_ptr, uint64 out_ptr, uint64 n) {
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 gp = gate_ptr + gid * 4
+        uint64 up = up_ptr + gid * 4
+        uint64 op = out_ptr + gid * 4
+        f32 g = 0.0
+        unsafe { *(gp as f32) -> g }
+        f32 u = 0.0
+        unsafe { *(up as f32) -> u }
+        f32 sg = silu_f32(g)
+        f32 r = sg * u
+        unsafe { *(op as f32) = r }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+fn die(u64 msg) {
+    print("[s1smexec] ")
+    print_str(msg)
+    print("\n")
+    exit(1)
+}
+
+fn print_hex32(u64 v) {
+    u64 b = alloc(16)
+    if b == 0 {
+        print("<oom>")
+    } else {
+        store8(b, 48)
+        store8(b + 1, 120)
+        u64 i = 0
+        while i < 8 {
+            u64 nib = (v >> ((7 - i) * 4)) & 15
+            u64 c = 48 + nib
+            if nib > 9 { c = 87 + nib }
+            store8(b + 2 + i, c)
+            i = i + 1
+        }
+        store8(b + 10, 0)
+        print_str(b)
+        dealloc(b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sizes
+// ---------------------------------------------------------------------------
+
+static u64 TAIL   = 1024   // extra elements past every buffer's geometric size
+static u64 SILU_LCG = 100000  // LCG lanes after silu's fixed lanes
+static u64 SILU_FIXED = 566   // 8 specials + 2 * 279 exp-argument lanes
+
+// ---------------------------------------------------------------------------
+// Counters behind the verdict line
+// ---------------------------------------------------------------------------
+
+static u64 g_fail     = 0   // failed comparisons, reference checks and load-bearing checks
+static u64 g_checks   = 0   // comparisons run; the verdict requires 3
+static u64 g_bitwise  = 0   // elements compared bitwise, over all comparisons
+static u64 g_nanness  = 0   // elements NaN on both sides
+static u64 g_kpass    = 0   // kernels with no failure of any kind
+static u64 g_buf_all  = 0   // input buffers perturbed
+static u64 g_buf_live = 0   // input buffers whose perturbation moved the output
+
+// ---------------------------------------------------------------------------
+// Data
+// ---------------------------------------------------------------------------
+
+static u64 g_lcg = 0
+
+fn lcg_seed(u64 s) {
+    g_lcg = s
+}
+
+// Every bit pattern (finite = 0) or finite only (finite = 1: an exponent field
+// of 0xFF has its top bit cleared).
+fn lcg_bits(u64 finite) -> u64 {
+    g_lcg = g_lcg * 6364136223846793005 + 1442695040888963407
+    u64 v = (g_lcg >> 32) & 0xFFFFFFFF
+    if finite != 0 {
+        if ((v >> 23) & 0xFF) == 0xFF { v = v & 0xBFFFFFFF }
+    }
+    return v
+}
+
+fn fill_lcg(u64 buf, u64 elems, u64 finite) {
+    u64 i = 0
+    while i < elems {
+        store32(buf + i * 4, lcg_bits(finite))
+        i = i + 1
+    }
+}
+
+fn pat(u64 i) -> u64 {
+    return (i * 4) ^ 0xDEADBEEF
+}
+
+fn fill_prefill(u64 buf, u64 elems) {
+    u64 i = 0
+    while i < elems {
+        store32(buf + i * 4, pat(i))
+        i = i + 1
+    }
+}
+
+// The eight special lanes, in index order.
+fn special_bits(u64 s) -> u64 {
+    if s == 0 { return 0x00000000 }
+    if s == 1 { return 0x80000000 }
+    if s == 2 { return 0x7F800000 }
+    if s == 3 { return 0xFF800000 }
+    if s == 4 { return 0x7FC00001 }
+    if s == 5 { return 0xFFC00001 }
+    if s == 6 { return 0x00000001 }
+    return 0x80000001
+}
+
+fn is_nan(u64 v) -> u64 {
+    if ((v >> 23) & 0xFF) != 0xFF { return 0 }
+    if (v & 0x7FFFFF) == 0 { return 0 }
+    return 1
+}
+
+fn halloc(u64 nbytes) -> u64 {
+    u64 p = alloc(nbytes)
+    if p == 0 { die("out of memory allocating a host buffer") }
+    return p
+}
+
+// ---------------------------------------------------------------------------
+// The whole-buffer comparison
+// ---------------------------------------------------------------------------
+
+// Compares all `elems` elements of `got` against `want`. With nan_ok, an
+// element that is NaN on both sides counts as equal (and in g_nanness);
+// every other element compares bitwise. First checks the reference against
+// the geometry: exactly elems - written positions of `want` must hold the
+// prefill. Returns 1 on a pass, 0 on a failure (already counted in g_fail).
+fn verify(u64 name, u64 tag, u64 got, u64 want, u64 elems, u64 written, u64 nan_ok) -> u64 {
+    g_checks = g_checks + 1
+    u64 held = 0
+    u64 i = 0
+    while i < elems {
+        if load32(want + i * 4) == pat(i) { held = held + 1 }
+        i = i + 1
+    }
+    u64 ok = 1
+    if held != elems - written {
+        print("  ")
+        print_str(name)
+        print_str(tag)
+        print(": FAIL — reference leaves ")
+        print(held)
+        print(" elements holding the prefill, the geometry says ")
+        print(elems - written)
+        print("\n")
+        ok = 0
+    }
+
+    u64 nbit = 0
+    u64 nnan = 0
+    u64 bad = 0
+    u64 bad_canary = 0
+    i = 0
+    while i < elems {
+        u64 gv = load32(got + i * 4)
+        u64 wv = load32(want + i * 4)
+        if nan_ok != 0 && is_nan(gv) != 0 && is_nan(wv) != 0 {
+            nnan = nnan + 1
+        } else {
+            nbit = nbit + 1
+            if gv != wv {
+                if bad < 16 {
+                    print("    ")
+                    print_str(name)
+                    print_str(tag)
+                    print(": element ")
+                    print(i)
+                    print(" expected ")
+                    print_hex32(wv)
+                    print(" actual ")
+                    print_hex32(gv)
+                    if wv == pat(i) { print(" (unwritten element)") }
+                    print("\n")
+                }
+                if wv == pat(i) { bad_canary = bad_canary + 1 }
+                bad = bad + 1
+            }
+        }
+        i = i + 1
+    }
+    g_bitwise = g_bitwise + nbit
+    g_nanness = g_nanness + nnan
+
+    if bad != 0 {
+        print("  ")
+        print_str(name)
+        print_str(tag)
+        print(": FAIL — ")
+        print(bad)
+        print(" of ")
+        print(elems)
+        print(" elements differ (")
+        print(bad_canary)
+        print(" of them unwritten elements: gaps or tail)\n")
+        ok = 0
+    } else if ok != 0 {
+        print("  ")
+        print_str(name)
+        print_str(tag)
+        print(": PASS (")
+        print(elems)
+        print(" elements: ")
+        print(nbit)
+        print(" bitwise, ")
+        print(nnan)
+        print(" NaN by NaN-ness; ")
+        print(elems - written)
+        print(" unwritten elements intact)\n")
+    }
+    if ok == 0 { g_fail = g_fail + 1 }
+    return ok
+}
+
+// A reference value that must equal a stated constant. Counted as a failure
+// when it does not; never exits.
+fn ref_is(u64 name, u64 what, u64 got, u64 want) -> u64 {
+    if got == want { return 1 }
+    print("  ")
+    print_str(name)
+    print(": FAIL — reference ")
+    print_str(what)
+    print(" = ")
+    print_hex32(got)
+    print(", stated value ")
+    print_hex32(want)
+    print("\n")
+    g_fail = g_fail + 1
+    return 0
+}
+
+// Mandate 6: element `e` must differ between the baseline and the perturbed
+// output on the device and in the reference, by the same XOR.
+fn moved(u64 name, u64 bufname, u64 d0, u64 d1, u64 r0, u64 r1, u64 e) -> u64 {
+    u64 a0 = load32(d0 + e * 4)
+    u64 a1 = load32(d1 + e * 4)
+    u64 b0 = load32(r0 + e * 4)
+    u64 b1 = load32(r1 + e * 4)
+    if a0 != a1 && b0 != b1 && (a0 ^ a1) == (b0 ^ b1) { return 1 }
+    print("  ")
+    print_str(name)
+    print(": FAIL — flipping ")
+    print_str(bufname)
+    print(" did not move output element ")
+    print(e)
+    print(" the same way on both sides: gpu ")
+    print_hex32(a0)
+    print(" -> ")
+    print_hex32(a1)
+    print(", cpu ")
+    print_hex32(b0)
+    print(" -> ")
+    print_hex32(b1)
+    print("\n")
+    return 0
+}
+
+fn unlock_proof(u64 name, u64 live, u64 all) {
+    print("  unlock-proof ")
+    print_str(name)
+    print(": ")
+    print(live)
+    print("/")
+    print(all)
+    print(" input buffers change the output\n")
+    g_buf_all = g_buf_all + all
+    g_buf_live = g_buf_live + live
+}
+
+// ---------------------------------------------------------------------------
+// Launch helper. Parameter slots and the kernelParams array are built and
+// freed per launch, with cuda_params_free (never dealloc: the bounds registry
+// in std/cuda.mlr is keyed by the array's address).
+// ---------------------------------------------------------------------------
+
+fn launch4(u64 kf, u64 gx, u64 gy, u64 bx, u64 p0, u64 p1, u64 p2, u64 p3) {
+    u64 s0 = alloc(8)
+    u64 s1 = alloc(8)
+    u64 s2 = alloc(8)
+    u64 s3 = alloc(8)
+    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 { die("out of memory allocating parameter slots") }
+    store64(s0, p0)
+    store64(s1, p1)
+    store64(s2, p2)
+    store64(s3, p3)
+    u64 pp = cuda_params_new(4)
+    cuda_params_set(pp, 0, s0)
+    cuda_params_set(pp, 1, s1)
+    cuda_params_set(pp, 2, s2)
+    cuda_params_set(pp, 3, s3)
+    cuda_launch(kf, gx, gy, 1, bx, 1, 1, 0, pp)
+    cuda_sync()
+    cuda_params_free(pp)
+    dealloc(s0)
+    dealloc(s1)
+    dealloc(s2)
+    dealloc(s3)
+}
+
+// Device bytes allocated so far, reported at the end.
+static u64 g_dev_bytes = 0
+
+fn dmalloc(u64 nbytes) -> u64 {
+    g_dev_bytes = g_dev_bytes + nbytes
+    return cuda_malloc(nbytes)
+}
+
+// ---------------------------------------------------------------------------
+// silu inputs: specials, exp-argument lanes, LCG lanes
+// ---------------------------------------------------------------------------
+
+static u64 g_bits = 0
+
+fn bits_f32(u64 b) -> f32 {
+    if g_bits == 0 { g_bits = halloc(8) }
+    store32(g_bits, b)
+    f32 v = 0.0f
+    unsafe { *(g_bits as f32) -> v }
+    return v
+}
+
+fn f32_bits(f32 v) -> u64 {
+    if g_bits == 0 { g_bits = halloc(8) }
+    store64(g_bits, 0)
+    unsafe { *(g_bits as f32) = v }
+    return load32(g_bits)
+}
+
+// The next representable f32 above / below the bit pattern b (b finite).
+fn f32_up(u64 b) -> u64 {
+    if b == 0x80000000 { return 0x00000001 }
+    if (b >> 31) != 0 { return b - 1 }
+    return b + 1
+}
+
+fn f32_down(u64 b) -> u64 {
+    if b == 0x00000000 { return 0x80000001 }
+    if (b >> 31) != 0 { return b + 1 }
+    return b - 1
+}
+
+// Does exp_f32_fast's `r_abs + 0.5` land exactly on an integer for this
+// argument? The clamps do not fire inside [-87, 88], so r = x * log2_e there.
+fn is_tie(u64 b) -> u64 {
+    f32 x = bits_f32(b)
+    if x < -87.0f || x > 88.0f { return 0 }
+    f32 l = 1.4426950408889634f
+    f32 r = x * l
+    f32 ra = r
+    if r < 0.0f { ra = 0.0f - r }
+    f32 rr = ra + 0.5f
+    f64 d = f32_to_f64(rr)
+    u64 k = f64_to_int(d)
+    f64 kd = int_to_f64(k)
+    if kd == d { return 1 }
+    return 0
+}
+
+fn add_unique(u64 buf, u64 n, u64 b) -> u64 {
+    u64 i = 0
+    while i < n {
+        if load32(buf + i * 4) == b { return n }
+        i = i + 1
+    }
+    store32(buf + n * 4, b)
+    return n + 1
+}
+
+// The exp ARGUMENTS the silu inputs are built around, into buf (room for 512),
+// returning how many: 88.0f and -87.0f with three representable neighbours on
+// each side (14), then every candidate near a tie that is_tie accepts -- for
+// each target t, (k + 0.5) for k in [0, 128) and 0.5 - 2^-25, 0.5 - 2^-24,
+// 1.5 - 2^-23, 2.5 - 2^-22, and for each sign, the f32 nearest +-t / log2_e and
+// its eight neighbours on each side. Duplicates are dropped. 279 in all: 14
+// boundary values and 265 ties.
+fn exp_args(u64 buf) -> u64 {
+    u64 n = 0
+    u64 vi = 0
+    while vi < 2 {
+        u64 v = 0x42B00000
+        if vi == 1 { v = 0xC2AE0000 }
+        n = add_unique(buf, n, v)
+        u64 b = v
+        u64 j = 0
+        while j < 3 {
+            b = f32_up(b)
+            n = add_unique(buf, n, b)
+            j = j + 1
+        }
+        b = v
+        j = 0
+        while j < 3 {
+            b = f32_down(b)
+            n = add_unique(buf, n, b)
+            j = j + 1
+        }
+        vi = vi + 1
+    }
+    f32 l32 = 1.4426950408889634f
+    f64 l64 = f32_to_f64(l32)
+    u64 ti = 0
+    while ti < 132 {
+        f64 t = 0.0
+        if ti < 128 {
+            f64 odd = int_to_f64(2 * ti + 1)
+            t = odd / 2.0
+        }
+        // Each written as a sum the host's literal conversion cannot round.
+        if ti == 128 { t = 0.5 - 1.0 / int_to_f64(33554432) }
+        if ti == 129 { t = 0.5 - 1.0 / int_to_f64(16777216) }
+        if ti == 130 { t = 1.5 - 1.0 / int_to_f64(8388608) }
+        if ti == 131 { t = 2.5 - 1.0 / int_to_f64(4194304) }
+        u64 sg = 0
+        while sg < 2 {
+            f64 q = t / l64
+            if sg == 1 { q = 0.0 - q }
+            f32 x0 = f64_to_f32(q)
+            u64 c0 = f32_bits(x0)
+            if is_tie(c0) != 0 { n = add_unique(buf, n, c0) }
+            u64 cb = c0
+            u64 j2 = 0
+            while j2 < 8 {
+                cb = f32_up(cb)
+                if is_tie(cb) != 0 { n = add_unique(buf, n, cb) }
+                j2 = j2 + 1
+            }
+            cb = c0
+            j2 = 0
+            while j2 < 8 {
+                cb = f32_down(cb)
+                if is_tie(cb) != 0 { n = add_unique(buf, n, cb) }
+                j2 = j2 + 1
+            }
+            sg = sg + 1
+        }
+        ti = ti + 1
+    }
+    return n
+}
+
+// Writes silu's fixed lanes into buf and returns their count, which must be
+// SILU_FIXED: the eight specials at elements 0-7, then for each exp argument a
+// the pair (-a, a) -- silu(x) takes exp_f32 of 0.0f - x, so -a puts exactly a
+// in front of exp_f32, and a puts -a there.
+fn fill_silu_fixed(u64 buf) -> u64 {
+    u64 s = 0
+    while s < 8 {
+        store32(buf + s * 4, special_bits(s))
+        s = s + 1
+    }
+    u64 args = halloc(512 * 4)
+    u64 na = exp_args(args)
+    u64 i = 0
+    while i < na {
+        u64 a = load32(args + i * 4)
+        store32(buf + (8 + 2 * i) * 4, a ^ 0x80000000)
+        store32(buf + (8 + 2 * i + 1) * 4, a)
+        i = i + 1
+    }
+    dealloc(args)
+    return 8 + 2 * na
+}
+
+// What the silu reference must make of each special lane. The NaN lanes (4, 5)
+// are checked for NaN-ness instead.
+fn special_silu_bits(u64 s) -> u64 {
+    if s == 6 { return 0x00000000 }
+    if s == 7 { return 0x80000000 }
+    return special_bits(s)
+}
+
+// The stated values every silu reference is checked against first: three
+// exp_f32_fast values of the copied reference, then silu on the eight specials
+// at `out` (the NaN lanes must be NaN).
+fn silu_ref_checks(u64 name, u64 out) {
+    ref_is(name, "exp_f32_fast(0.0f)", f32_bits(exp_f32_fast(0.0f)), 0x3F800000)
+    ref_is(name, "exp_f32_fast(88.0f)", f32_bits(exp_f32_fast(88.0f)), 0x7EF88299)
+    ref_is(name, "exp_f32_fast(-87.0f)", f32_bits(exp_f32_fast(-87.0f)), 0x00B3368B)
+    u64 s = 0
+    while s < 8 {
+        u64 v = load32(out + s * 4)
+        if s == 4 || s == 5 {
+            if is_nan(v) == 0 { ref_is(name, "special NaN lane (must be a NaN)", v, special_bits(s)) }
+        } else {
+            ref_is(name, "special lane", v, special_silu_bits(s))
+        }
+        s = s + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// silu_mul_f32
+// ---------------------------------------------------------------------------
+
+// One perturbed launch: flip element 1357 of host buffer `hbuf` (uploaded to
+// `dbuf`), rerun, compare under `tag`, require out[1357] to move, then undo the
+// flip on the host and the device.
+fn sm_flip(u64 kf, u64 bufname, u64 tag, u64 hbuf, u64 dbuf, u64 hg, u64 hu, u64 hp, u64 dg, u64 du, u64 dout,
+           u64 hd0, u64 hr0, u64 hd1, u64 hr1, u64 flipped_want) -> u64 {
+    u64 name = "silu_mul_f32"
+    u64 n = SILU_FIXED + SILU_LCG
+    u64 el = n + TAIL
+    u64 nb = el * 4
+    u64 gx = (n + 255) / 256
+    store32(hbuf + 1357 * 4, load32(hbuf + 1357 * 4) ^ 0x80000000)
+    memcpy(hr1, hp, nb)
+    sref_silu_mul_f32(hg, hu, hr1, n)
+    ref_is(name, "flipped out[1357]", load32(hr1 + 1357 * 4), flipped_want)
+    cuda_memcpy_h2d(dbuf, hbuf, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch4(kf, gx, 1, 256, dg, du, dout, n)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    verify(name, tag, hd1, hr1, el, n, 1)
+    u64 live = moved(name, bufname, hd0, hd1, hr0, hr1, 1357)
+    store32(hbuf + 1357 * 4, load32(hbuf + 1357 * 4) ^ 0x80000000)
+    cuda_memcpy_h2d(dbuf, hbuf, nb)
+    if live != 0 { return 1 }
+    g_fail = g_fail + 1
+    return 0
+}
+
+fn check_silu_mul(u64 kf) {
+    u64 name = "silu_mul_f32"
+    u64 fails = g_fail
+    u64 n = SILU_FIXED + SILU_LCG
+    u64 el = n + TAIL
+    u64 nb = el * 4
+    u64 gx = (n + 255) / 256
+    u64 hg  = halloc(nb)
+    u64 hu  = halloc(nb)
+    u64 hp  = halloc(nb)
+    u64 hr0 = halloc(nb)
+    u64 hr1 = halloc(nb)
+    u64 hd0 = halloc(nb)
+    u64 hd1 = halloc(nb)
+
+    fill_prefill(hg, el)
+    fill_prefill(hu, el)
+    if fill_silu_fixed(hg) != SILU_FIXED { die("silu_mul_f32: the fixed lanes are not SILU_FIXED long") }
+    lcg_seed(0x2545F4914F6CDD1D + 10)
+    fill_lcg(hg + SILU_FIXED * 4, SILU_LCG, 1)
+    fill_lcg(hu, n, 1)
+    store32(hg + 1357 * 4, 0x3FC00000)   // planted gate +1.5 for mandate 6
+    store32(hu + 1357 * 4, 0x3F400000)   // planted up +0.75 for mandate 6
+    fill_prefill(hp, el)
+    memcpy(hr0, hp, nb)
+    sref_silu_mul_f32(hg, hu, hr0, n)
+    // The special lanes are multiplied by up values, so check silu itself on
+    // them through the silu_f32 reference.
+    u64 sp = halloc(8 * 4)
+    sref_silu_f32(hg, sp, 8)
+    silu_ref_checks(name, sp)
+    dealloc(sp)
+    ref_is(name, "out[1357] (silu(1.5) * 0.75)", load32(hr0 + 1357 * 4), 0x3F6B7620)
+
+    u64 dg   = dmalloc(nb)
+    u64 du   = dmalloc(nb)
+    u64 dout = dmalloc(nb)
+    cuda_memcpy_h2d(dg, hg, nb)
+    cuda_memcpy_h2d(du, hu, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch4(kf, gx, 1, 256, dg, du, dout, n)
+    cuda_memcpy_d2h(hd0, dout, nb)
+    verify(name, " base", hd0, hr0, el, n, 1)
+
+    u64 live = 0
+    live = live + sm_flip(kf, "gate", " flip gate", hg, dg, hg, hu, hp, dg, du, dout, hd0, hr0, hd1, hr1, 0xBE52277A)
+    live = live + sm_flip(kf, "up", " flip up", hu, du, hg, hu, hp, dg, du, dout, hd0, hr0, hd1, hr1, 0xBF6B7620)
+    unlock_proof(name, live, 2)
+
+    cuda_free(dg)
+    cuda_free(du)
+    cuda_free(dout)
+    dealloc(hg)
+    dealloc(hu)
+    dealloc(hp)
+    dealloc(hr0)
+    dealloc(hr1)
+    dealloc(hd0)
+    dealloc(hd1)
+    if g_fail == fails { g_kpass = g_kpass + 1 }
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+fn main() {
+    u64 ir = cuda_init()
+    if ir != 0 {
+        print("[s1smexec] cuda_init returned ")
+        print(ir)
+        print("\n")
+        exit(1)
+    }
+
+    u64 path = exe_sidecar_path(".ptx")
+    print("[s1smexec] sidecar: ")
+    println_str(path)
+
+    u64 lenslot = alloc(8)
+    if lenslot == 0 { die("out of memory") }
+    u64 ptx = mlr_map_file(path, lenslot)
+    if ptx == 0 {
+        print("[s1smexec] no usable PTX beside this binary.\n")
+        print("[s1smexec] a --target=nvptx build writes the sidecar by APPENDING .ptx to -o;\n")
+        print("[s1smexec] an absent or empty one is what a stale or host-only rebuild leaves behind.\n")
+        exit(1)
+    }
+    u64 ptx_len = load64(lenslot)
+    dealloc(lenslot)
+
+    // Provenance, not just a filename: sidecar_has_marker (std/exe_path.mlr).
+    if sidecar_has_marker(ptx, ptx_len, "// mlrc-nvptx-sidecar v1\n") == 0 {
+        print("[s1smexec] the file beside this binary does not begin with\n")
+        print("[s1smexec]   // mlrc-nvptx-sidecar v1\n")
+        print("[s1smexec] so it was not written by this toolchain. Refusing to JIT it.\n")
+        exit(1)
+    }
+
+    u64 mod = cuda_module_load_ptx(ptx, ptx_len)
+    if mod == 0 { die("cuModuleLoadDataEx succeeded but handed back a null CUmodule") }
+    mlr_unmap_file(ptx, ptx_len)
+
+    u64 k_sm = cuda_get_function(mod, "silu_mul_f32")
+
+    check_silu_mul(k_sm)
+
+    cuda_shutdown()
+
+    print("  (device memory: ")
+    print(g_dev_bytes)
+    print(" bytes allocated in total, freed after the kernel)\n")
+
+    if g_fail != 0 || g_kpass != 1 || g_buf_live != g_buf_all || g_checks != 3 {
+        print("NVPTX STAGE1 SILU_MUL EXEC: FAIL (")
+        print(g_kpass)
+        print("/1 kernels passed; ")
+        print(g_checks)
+        print("/3 comparisons ran; ")
+        print(g_fail)
+        print(" failures; ")
+        print(g_buf_live)
+        print("/")
+        print(g_buf_all)
+        print(" input buffers load-bearing)\n")
+        exit(1)
+    }
+    print("NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; ")
+    print(g_bitwise)
+    print(" lanes bitwise, ")
+    print(g_nanness)
+    print(" NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)\n")
+    exit(0)
+}

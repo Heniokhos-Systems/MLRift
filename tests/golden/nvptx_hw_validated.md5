@@ -1,12 +1,16 @@
-# nvptx slice-0 — hardware-validation manifest
+# nvptx (slices 0 and 1) — hardware-validation manifest
 #
 # WHAT THIS FILE IS FOR, and the mistake it exists to prevent.
 #
-# The five nvptx golden .ptx fixtures used to carry a .PROVISIONAL sibling
+# The five slice-0 nvptx golden .ptx fixtures (add_f32, int_ops_u64, f32_ops,
+# multi_kernel, nested_nontail) used to carry a .PROVISIONAL sibling
 # meaning "seeded from emitter output, never run on a GPU". Those markers were
-# deleted when the fixtures were executed on real hardware. The first attempt to
-# replace them leaned on two suite rows that compare the launchers' emitted
-# sidecars against the goldens — and that does not do the job: the golden and
+# deleted when the fixtures were executed on real hardware. Of the goldens
+# slice 1 added, float_semantics is executed (by nvptx_golden_exec) and pinned
+# here; block_idx_y, marker, relu and exp_silu are not executed on hardware and
+# have no key in this file. The first attempt to replace the markers leaned on
+# two suite rows that compare the launchers' emitted sidecars against the
+# goldens — and that does not do the job: the golden and
 # the sidecar come out of the SAME emitter from the SAME kernel text, so a
 # change to the emitter followed by a re-seed of the goldens simply restores
 # agreement and both rows stay green. Demonstrated, not theorised: appending a
@@ -26,12 +30,18 @@
 #       examples/nvptx_add_smoke.mlr -o nvptx_add_smoke.exe
 #   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
 #       examples/nvptx_golden_exec.mlr -o nvptx_golden_exec.exe
-#   # copy each .exe WITH its .ptx sidecar to the GPU box and run both;
-#   # both must print GREEN and exit 0. On Linux, drop --emit=pe and run the
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+#       examples/nvptx_stage1_exec.mlr -o nvptx_stage1_exec.exe
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+#       examples/nvptx_stage1_silu_mul_exec.mlr -o nvptx_stage1_silu_mul_exec.exe
+#   # copy each .exe WITH its .ptx sidecar to the GPU box and run all four;
+#   # all four must print GREEN and exit 0. On Linux, drop --emit=pe and run the
 #   # ELF the same way -- docs/CUDA_LINUX_PROCEDURE.md is the whole procedure.
 #   # then, and only then, recompute the hashes below — the suite's
-#   # nvptx_add_smoke_sidecar_is_golden and nvptx_golden_exec_runs_the_goldens
-#   # rows print the values they computed when they fail, so a legitimate
+#   # nvptx_add_smoke_sidecar_is_golden, nvptx_golden_exec_runs_the_goldens,
+#   # nvptx_stage1_exec_runs_the_goldens and
+#   # nvptx_stage1_silu_mul_exec_runs_the_goldens rows print the values they
+#   # computed when they fail, so a legitimate
 #   # update is a copy of what the failing rows just printed.
 #
 # THE LAUNCHER SOURCES ARE PINNED TOO, and that is not redundant with the
@@ -47,14 +57,22 @@
 # are hashed as well, and any edit to either half is red until a hardware run
 # re-seeds it.
 #
-# AND SO ARE THE TWO std MODULES THEY IMPORT, since the CUDA path became
+# AND SO ARE THE std MODULES THEY IMPORT, since the CUDA path became
 # dual-platform. Part of each launcher's HOST half moved out of examples/ and
 # into std/: std/exe_path.mlr finds the sidecar and validates its provenance
 # marker, and std/cuda.mlr picks the driver library and the resolver. An edit to
 # either changes what runs on the GPU while every other hash here stays put --
 # neither module has a @kernel, so the emitted PTX is unaffected, and the
 # launcher sources are untouched. They are hashed for exactly the reason the
-# launcher sources are.
+# launcher sources are. std/io.mlr, which both launchers also import and which
+# holds mlr_map_file (the reader of the sidecar bytes the JIT is handed), was
+# missed when those two were added and is pinned since 2026-09-14.
+#
+# AND SO IS THE REFERENCE MODULE. examples/nvptx_golden_ref.mlr holds the CPU
+# references for float_semantics, outside the launcher so a reference cannot
+# arrive as a copy of the device formula through the kernel's own file (slice-1
+# spec, mandate 3). It decides what the device output is compared against and
+# leaves no trace in the sidecar, so it is hashed like a launcher source.
 #
 # Everything is hashed under LC_ALL=C, byte-exactly:
 #   source_*   md5 of the .mlr source, whole file
@@ -62,8 +80,200 @@
 #   block_*    md5 of the golden's `.visible .entry`-to-end run of lines, taken
 #              from the position it occupies in nvptx_golden_exec's sidecar
 #              (multi_kernel is both of its entries, contiguously)
+#   block_stage1_*  md5 of one kernel's `.visible .entry NAME(` line through
+#              its closing `}` line in the sidecar of the stage-1 launcher
+#              that runs it (nvptx_stage1_exec, or nvptx_stage1_silu_mul_exec
+#              for silu_mul_f32)
 #
-# validated:  2026-09-08
+# validated:  2026-09-08 (slice 0), RE-VALIDATED 2026-09-14
+#
+# WHY THE 2026-09-14 RE-RUN. The slice-1 branch made the emitter reproduce the
+# host's float semantics: `.rn` on every f32 op (no FMA contraction), negation
+# as a subtraction from zero, and a bare float literal typed f64 (the f32
+# operand widened, the op done in f64, the result narrowed where the host
+# narrows). That moved every sidecar_* and block_* hash except multi_kernel's,
+# whose kernels do no float arithmetic. It also added the float_semantics
+# golden, its references in examples/nvptx_golden_ref.mlr, and the std/io.mlr
+# pin. Every hash below is from that run; the builds were
+#
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx <launcher>.mlr -o <launcher>.exe
+#   ./build/mlrc --arch=x86_64 --target=nvptx <launcher>.mlr -o <launcher>
+#
+# whose PE and ELF sidecars are byte-identical (add_smoke d18e68e6..., golden_exec
+# 00935f01...), with the md5 of every file checked before transfer and again as
+# read back on the host.
+#
+# RE-RUN 2026-09-14 (review fix round 1). A comment in
+# examples/nvptx_golden_exec.mlr (gen_f32_ops_bits) wrongly said the IR backend
+# may evaluate an f32 + f32 in f64; it was corrected. Only
+# source_nvptx_golden_exec moved: the rebuilt PE and ELF images and both
+# sidecars are byte-identical to the previous run (add_smoke.exe 3bdfe152...,
+# golden_exec.exe 60563cea..., ELFs 888b2bae... / 18ddd73c..., sidecars
+# d18e68e6... / 00935f01...), so every sidecar_* and block_* key is unchanged.
+# Both launchers were run again from that source, on both platforms below, with
+# the same GREEN lines and exit 0.
+#
+# RE-RUN 2026-09-14 (review fix round 2). The exactness paragraph of the same
+# comment still argued from the removed all-f64 model; it was rewritten for the
+# real one (y, z, w and the negation are f32 ops; `r + 1.5` is the single f64
+# add, so only |r| is bounded). Again only source_nvptx_golden_exec moved
+# (fc29cabb... -> 20a00e1c...): images and sidecars are byte-identical to the
+# runs above. Both launchers were built from source md5 20a00e1c..., copied
+# (md5 identical before and after transfer), and run on Windows native and on
+# WSL2: NVPTX ADD: GREEN (65535/65535 bit-identical) and NVPTX GOLDEN EXEC:
+# GREEN (9/9 checks; 15112 lanes bitwise, 16 NaN lanes by NaN-ness), exit 0 on
+# both.
+#
+# RE-RUN 2026-09-14 (review fix round 3). Launcher comments only: the
+# gen_f32_ops_bits bounds were one power of two low (|x| is in [2, 2^14), not
+# [2, 2^13)) and are now derived exhaustively, the f32_ops header entry no
+# longer claims the window prevents CPU-reference double rounding, and three
+# stale counts were corrected. Only source_nvptx_golden_exec moved
+# (20a00e1c... -> 3102bf44...); images and sidecars are byte-identical to the
+# runs above. Built from source md5 3102bf44..., copied (md5 identical before
+# and after transfer), and run on Windows native and on WSL2 with the same two
+# GREEN lines and exit 0 on both.
+#
+# RE-RUN 2026-09-14 (review fix round 4). Launcher comments only, again: the
+# f32_ops entries now say the exponent window also keeps NaN and infinity out
+# of the inputs (verify() compares bitwise and device f32 ops canonicalise
+# NaN), the fill_b comment describes what a folded 256 really does (blocks
+# 1-3 mis-indexed, 4-7 turned away, 488 lanes unwritten), the counters got
+# their own banner, two stale statements about the n = 4 nested_nontail
+# launch (lanes 4-7 hold their SEED, and every verify call passes G_N) were
+# corrected, verify()'s comment now says it reports the first lane mismatch
+# or, failing that, the first clobbered canary (not "the first of each
+# kind"), and the unmeasured "exact under div.approx/div.full too" aside was
+# removed from the f32_ops residual. Only source_nvptx_golden_exec moved
+# (3102bf44... -> eaa943cc...); images and sidecars are byte-identical to the
+# runs above.
+# Built from source md5 eaa943cc..., copied (md5 identical before and after
+# transfer), and run on Windows native and on WSL2 with the same two GREEN
+# lines and exit 0 on both.
+#
+# RE-RUN 2026-09-15 (review fix round 5). Launcher comments only, once more:
+# the f32_ops entries said "no NaN can reach the kernel" / "every input",
+# but the [G_N, G_ELEM) lanes of the uploaded input buffer hold the
+# 0xFFFFFFFF sentinel, which IS a NaN, and only the `gid < n` guard keeps
+# them unread -- the header entry now says every input in [0, G_N) is finite
+# and normal and no lane the kernel reads holds a NaN, and the
+# gen_f32_ops_bits paragraph says every input in [0, G_N) is finite and
+# normal; verify() and the launch helpers
+# got a banner of their own so the counters' banner no longer heads them;
+# and a ragged comment line was reflowed. Only source_nvptx_golden_exec moved
+# (eaa943cc... -> 6e445db6...); images and sidecars are byte-identical to the
+# runs above. Built from source md5 6e445db6..., copied (md5 identical before
+# and after transfer), and run on Windows native and on WSL2 with the same
+# two GREEN lines and exit 0 on both.
+#
+# RE-RUN 2026-09-15 (final adjudicated change, round 6). One launcher comment:
+# the gen_double_bits comment said "no lane can ever hold an infinity or a
+# NaN", but the canary lanes [G_N, G_ELEM) of hseed/hin hold the 0xFFFFFFFF
+# sentinel; it now says "no seeded lane in [0, G_N)". The round-5 note above
+# was also made to describe each of its two places accurately. Only
+# source_nvptx_golden_exec moved (6e445db6... -> 7e896162...); images and
+# sidecars are byte-identical to the runs above. Built from source md5
+# 7e896162..., copied (md5 identical before and after transfer), and run on
+# Windows native and on WSL2 with the same two GREEN lines and exit 0 on both.
+#
+# STAGE-1 LAUNCHER, 2026-09-15 (nvptx slice-1 branch, Task 6). A third
+# launcher, examples/nvptx_stage1_exec.mlr, runs the eight faithful stage-1
+# kernels (extract_k_qwen3_f32, extract_k_qwen3_f32_speck4,
+# extract_q_qwen3_f32, insert_k_qwen3_f32, insert_k_qwen3_f32_speck4,
+# qkv_split_f32_14b, rope_qwen3_f32, relu), copied verbatim from examples/llm,
+# against references in examples/nvptx_stage1_ref.mlr, with whole-buffer
+# comparison and a per-input-buffer sign-flip (mandate 6). Nothing above it
+# moved: no emitter, std module, slice-0 launcher or reference changed, so
+# every earlier key is untouched and only the stage-1 keys below were added.
+# The builds were
+#
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_stage1_exec.mlr -o nvptx_stage1_exec.exe
+#   ./build/mlrc --arch=x86_64 --target=nvptx examples/nvptx_stage1_exec.mlr -o nvptx_stage1_exec
+#
+# from source md5s dcdac6ef... (launcher), 4be0db8d... (reference module) and
+# the three std modules pinned below. Images: nvptx_stage1_exec.exe
+# 196d7531..., nvptx_stage1_exec d97ec4ba...; the PE and ELF sidecars are
+# byte-identical (065e6472...), and every one of the four files had the same
+# md5 before transfer, as read back on Windows, and (the ELF pair) as copied
+# into WSL2. Each kernel's block is also byte-identical to the block
+# `--nvptx-kernel=NAME` emits for its examples/llm file. Device memory: 1109920
+# bytes allocated in total over the run, freed after each kernel. Both
+# platforms printed
+#
+#   NVPTX STAGE1 EXEC: GREEN (8/8 kernels; 456295 lanes bitwise, 361 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+#
+# and exited 0.
+#
+# STAGE-1 SILU KERNELS, 2026-09-15 (nvptx slice-1 branch, Task 7). The emitter
+# gained exp_f32, silu and silu_f32 (exp_f32 is std/qwen3.mlr's exp_f32_fast,
+# one PTX instruction group per host operation). examples/nvptx_stage1_exec.mlr
+# now also runs silu_f32 and silu_mul_f32_batched (ten kernels), and a fourth
+# launcher, examples/nvptx_stage1_silu_mul_exec.mlr, runs silu_mul_f32: its
+# body calls the intrinsic silu_f32, which the host compiler cannot hold in one
+# file with the kernel named silu_f32. Both import examples/nvptx_stage1_ref.mlr,
+# which gained the silu references over a verbatim copy of exp_f32_fast. All
+# eleven faithful stage-1 kernels are GREEN across the two stage-1 launchers.
+# Moved: source_nvptx_stage1_exec, source_nvptx_stage1_ref and
+# sidecar_nvptx_stage1_exec; added: source_nvptx_stage1_silu_mul_exec,
+# sidecar_nvptx_stage1_silu_mul_exec, block_stage1_silu_f32,
+# block_stage1_silu_mul_f32_batched and block_stage1_silu_mul_f32. The eight
+# earlier block_stage1_* keys did not move (each block is byte-identical), and
+# nothing slice-0 moved: every golden fixture and slice-0 launcher sidecar and
+# image is byte-identical before and after the emitter change, so the slice-0
+# launchers were not re-run. The builds were
+#
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_stage1_exec.mlr -o nvptx_stage1_exec.exe
+#   ./build/mlrc --arch=x86_64 --target=nvptx examples/nvptx_stage1_exec.mlr -o nvptx_stage1_exec
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_stage1_silu_mul_exec.mlr -o nvptx_stage1_silu_mul_exec.exe
+#   ./build/mlrc --arch=x86_64 --target=nvptx examples/nvptx_stage1_silu_mul_exec.mlr -o nvptx_stage1_silu_mul_exec
+#
+# from source md5s b6225d32... (nvptx_stage1_exec), af8c29e3...
+# (nvptx_stage1_silu_mul_exec), 7c05f1f8... (reference module) and the three
+# std modules pinned below, with build/mlrc 447efa23.... Images:
+# nvptx_stage1_exec.exe 12166a7a..., nvptx_stage1_exec a81ef42f...,
+# nvptx_stage1_silu_mul_exec.exe 43876b98..., nvptx_stage1_silu_mul_exec
+# f094a09f...; each launcher's PE and ELF sidecars are byte-identical
+# (39498fff... and 37259324...), and every file had the same md5 before
+# transfer, as read back on Windows, and (the ELFs and their sidecars) as
+# copied into WSL2. Each kernel's block is byte-identical to the block
+# `--nvptx-kernel=NAME` emits for its examples/llm file. Device memory:
+# 2672208 bytes (nvptx_stage1_exec) and 1219080 bytes
+# (nvptx_stage1_silu_mul_exec) allocated in total, freed after each kernel.
+# Both platforms printed
+#
+#   NVPTX STAGE1 EXEC: GREEN (10/10 kernels; 773129 lanes bitwise, 371 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+#   NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; 304764 lanes bitwise, 6 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+#
+# and exited 0.
+#
+# RE-RUN 2026-09-15 (Task 7 review fix round 1). The silu kernels cannot see
+# every exp_f32 behaviour (silu(x) = x where exp_f32(0.0f - x) <= 2^-24, and
+# silu of a NaN is a NaN whatever the clamps did), so nvptx_stage1_exec.mlr
+# gained a launcher-local kernel, exp_f32_fixture, that compares exp_f32
+# directly against exp_f32_fast on the specials, the exp arguments and their
+# negations, an 8192-lane sweep of [-96, 96) and 100000 finite LCG lanes; the
+# reference module gained sref_exp_f32; and nvptx_stage1_silu_mul_exec.mlr's
+# header now says it observes exp_f32 only through silu. Moved:
+# source_nvptx_stage1_exec, source_nvptx_stage1_silu_mul_exec,
+# source_nvptx_stage1_ref and sidecar_nvptx_stage1_exec; added:
+# block_stage1_exp_f32_fixture. Every other block_stage1_* key is unchanged
+# (each block byte-identical), sidecar_nvptx_stage1_silu_mul_exec and both of
+# that launcher's images are byte-identical to the run above, and the emitter
+# change was a comment (build/mlrc 447efa23... unchanged). Built from source
+# md5s 426bee55... (nvptx_stage1_exec), 9eb64ead...
+# (nvptx_stage1_silu_mul_exec) and d9cc194c... (reference module). Images:
+# nvptx_stage1_exec.exe 4ed7e3ed..., nvptx_stage1_exec a6295d8c...;
+# nvptx_stage1_silu_mul_exec.exe 43876b98..., nvptx_stage1_silu_mul_exec
+# f094a09f...; sidecars 01ec764c... and 37259324... (PE = ELF). Every file had
+# the same md5 before transfer, as read back on Windows, and (the ELFs and
+# their sidecars) as copied into WSL2. Device memory: 3550464 bytes
+# (nvptx_stage1_exec) and 1219080 bytes (nvptx_stage1_silu_mul_exec). Both
+# platforms printed
+#
+#   NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture; 992689 lanes bitwise, 375 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+#   NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; 304764 lanes bitwise, 6 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+#
+# and exited 0.
 #
 # TWO PLATFORMS, AND THEY ARE NOT THE SAME EVIDENCE. Both were run from the
 # sources hashed below, both printed GREEN and exited 0.
@@ -74,7 +284,11 @@
 #     driver:   610.62  (CUDA 13.3 driver API; no CUDA toolkit installed)
 #     library:  nvcuda.dll via LoadLibraryA
 #     evidence: NVPTX ADD: GREEN (65535/65535 bit-identical)
-#               NVPTX GOLDEN EXEC: GREEN (7/7 checks bit-identical)
+#               NVPTX GOLDEN EXEC: GREEN (9/9 checks; 15112 lanes bitwise, 16 NaN lanes by NaN-ness)
+#               (2026-09-08, before the re-run: GOLDEN EXEC GREEN 7/7)
+#               NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture; 992689 lanes bitwise, 375 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+#               NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; 304764 lanes bitwise, 6 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+#               (2026-09-15; earlier stage-1 runs: STAGE1 EXEC GREEN 8/8, then 10/10 without the exp fixture)
 #
 #   Linux under WSL2 (NOT proof for a native Linux driver)
 #     host:     Ubuntu-24.04 on that same machine, kernel
@@ -82,7 +296,11 @@
 #     library:  libcuda.so.1 via dlopen(RTLD_NOW), resolved out of
 #               /usr/lib/wsl/lib by the distro's own loader path
 #     evidence: NVPTX ADD: GREEN (65535/65535 bit-identical)
-#               NVPTX GOLDEN EXEC: GREEN (7/7 checks bit-identical)
+#               NVPTX GOLDEN EXEC: GREEN (9/9 checks; 15112 lanes bitwise, 16 NaN lanes by NaN-ness)
+#               (2026-09-08, before the re-run: GOLDEN EXEC GREEN 7/7)
+#               NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture; 992689 lanes bitwise, 375 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+#               NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; 304764 lanes bitwise, 6 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
+#               (2026-09-15; earlier stage-1 runs: STAGE1 EXEC GREEN 8/8, then 10/10 without the exp fixture)
 #     CAVEAT:   WSL2's libcuda.so.1 is a passthrough shim over the WINDOWS
 #               kernel-mode driver. It is a real Driver API and a real GPU, and
 #               it does exercise the whole dlopen/dlsym/SysV-call path this
@@ -104,18 +322,41 @@
 #
 # PROVENANCE OF THE SOURCE HASHES, since the question is worth answering rather
 # than assuming. Every source hashed below was frozen BEFORE the runs quoted
-# above: the four .mlr files were built, copied, and run in that order, and no
-# .mlr file has been edited since. The hashes are therefore of text that has
+# above: the six slice-0 .mlr files, then the two stage-1 ones, then (Task 7,
+# and its review fix round 1) the three stage-1 files hashed below, were built,
+# copied, and run in that order, and no .mlr file has been edited since. The hashes are therefore of text that has
 # executed on both platforms.
 
 source_nvptx_add_smoke   84a7d7c898b1914bd7598c6d8fc0e8b7
-source_nvptx_golden_exec 70805d9eecc6025d5f13db23926b2724
+source_nvptx_golden_exec 7e8961624784a7c15e0fde18be84408c
+source_nvptx_golden_ref  5b764679f7e0a6caedae0017a7417f16
+source_nvptx_stage1_exec 426bee55ea4c06e1ebed89db2a7ee95e
+source_nvptx_stage1_silu_mul_exec 9eb64ead8fe5d708c91ecbc9bb48086b
+source_nvptx_stage1_ref  d9cc194c33eeb64fd8ffe5892f412dc0
 source_std_cuda          d50800af5c49646df96ef240bcdbea3f
 source_std_exe_path      9be6440299a80eead5c1a1ad4425a9e5
+source_std_io            c7a51d3e3983a25eab72a05468c076bd
 
-sidecar_nvptx_add_f32   ebdf38e25e390ce3da9034787e20835e
-block_int_ops_u64       db68834f66c86dc65bea38664bd63557
-block_int_ops_probe     45b28cca01629c1bcd499731bf3a20e3
-block_f32_ops           00822fab999bbd55936fce736c96ae91
+sidecar_nvptx_add_f32   d18e68e6a6b8861d8ba4c9a777624162
+block_int_ops_u64       44848b3c7dac109bed2f676d3a4df655
+block_int_ops_probe     4726eaacd64aa0b3c16d83a2c5de1a96
+block_f32_ops           92bf3d39e2220bacf5c612c20ef499af
 block_multi_kernel      3f33770d6202447d4b446f4cfa5e04d0
-block_nested_nontail    5f327acfd6975ec65ce04d1f69e2f9f0
+block_nested_nontail    e4ad0d9310d2f4b9c7e8a3e1b657c645
+block_float_semantics   ace9e9cdefd7ae12d3e5af26e9a50bc5
+
+sidecar_nvptx_stage1_exec               01ec764c405531313645b33adc17a757
+block_stage1_extract_k_qwen3_f32        546415c1aeced6e168d60fc41183c00c
+block_stage1_extract_k_qwen3_f32_speck4 6bb6fa06f52f836f7800096643fb91b6
+block_stage1_extract_q_qwen3_f32        11c3ca8e2cfb06614265cc6f193b95e8
+block_stage1_insert_k_qwen3_f32         ac653a9cf642258a306dae173ef8abf1
+block_stage1_insert_k_qwen3_f32_speck4  09d77e61c74f0a81b84868be9c5f54a5
+block_stage1_qkv_split_f32_14b          9e139eed61e649323a32c73b22c2de49
+block_stage1_rope_qwen3_f32             0be41f9577420d64e83daf29e656f164
+block_stage1_relu                       1a1145a3da6340d8d66b9c756b136ffa
+block_stage1_silu_f32                   ba9006eba4d5f096b36cb15964bde51e
+block_stage1_silu_mul_f32_batched       5a49cb12f728fb7c8a6a311fe9a5741f
+block_stage1_exp_f32_fixture            5ff86d2af727049a596dee29f43da0dd
+
+sidecar_nvptx_stage1_silu_mul_exec      3725932473135ab79cde033bdd27f1de
+block_stage1_silu_mul_f32               d8e936b01626ac7f61e4620ca92b7141
