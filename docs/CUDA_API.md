@@ -268,6 +268,16 @@ the padding makes a non-power-of-two width correct — so those two names bring 
 driver's 1024 threads per block. Nothing in the module enforces the cap; the
 driver rejects the launch.
 
+**A shared-memory staging access is bounds-checked, and a failing one is
+silent.** `lds_store_f32(idx, v)` and `lds_load_f32(idx)` address a 1024-slot f32
+region, so `idx` must be below 1024. The emitter puts a predicate on every one of
+them rather than trusting the caller: at `idx >= 1024` the store is **suppressed**
+— it writes nothing, and is not redirected to some other slot — and the load
+yields a quiet NaN. Neither is a diagnostic; the kernel keeps running. An index
+derived from `tid_local_x()` is inside the region for any launch the driver will
+accept, so the check only ever fires on arithmetic that computed something the
+region does not hold.
+
 ### `fn cuda_sync()`
 
 `cuCtxSynchronize`. A launch is asynchronous — **synchronise before reading

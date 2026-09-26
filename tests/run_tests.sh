@@ -9099,9 +9099,10 @@ nvptx_refuse_row nvptx_refuses_causal_mask_f64_value_suffix_hint "first argument
 # one.
 #
 # The two reduce rows also have to get past the uniformity rule to reach the
-# position check at all -- the gate runs arguments, then uniformity, then the six
-# position refusals -- so their kernels keep the call at depth 0, outside any
-# `if`. A reduce under a per-lane guard has its own rows further down.
+# position check at all -- the gate runs arguments, then uniformity, then the
+# position refusals (three value-position ones, and the statement-position refusal
+# shared by the lowered names) -- so their kernels keep the call at depth 0,
+# outside any `if`. A reduce under a per-lane guard has its own rows further down.
 cat > "$NVR_SRC" <<'EOF'
 fn rsqrt_f32(f32 x) -> f32 { return x }
 @kernel
@@ -9158,6 +9159,23 @@ fn k(uint64 n) {
 fn main() { exit(0) }
 EOF
 nvptx_refuse_row_exact nvptx_refuses_lds_reduce_max_statement "lds_reduce_max_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+# lds_load_f32 joins that family in Task 5: it gains an f32 value lowering, so
+# ptx_stage2_is_f32_lowered claims its index and the gate stops reporting the
+# interim "not yet lowered" for a bare call statement. A shared-memory load whose
+# result nothing reads is the same mistake as a discarded reduce -- the load is
+# emitted, the poison or the value lands in a register, and nothing can read it --
+# so it gets the same reason. lds_store_f32 and lds_barrier keep their OWN
+# statement position, which this row must not be confused with: they lower there.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_load_f32(uint64 i) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    lds_load_f32(n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_lds_load_statement "lds_load_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
 
 # atomic_add_u64(uint64, uint64) is statement-only (S13).
 cat > "$NVR_SRC" <<'EOF'
@@ -9496,6 +9514,80 @@ else
     echo "FAIL: nvptx_reduce_golden_bar_sync_count (found $NVBS_N 'bar.sync 0' lines in tests/golden/nvptx_reduce.ptx, want exactly $NVBS_WANT = 4 composers x 3)"
 fi
 
+# lds_region1 pins the shared-memory STAGING accesses and the barrier:
+# lds_store_f32(idx, v) and lds_barrier() in statement position, lds_load_f32(idx)
+# in value position, region 1 of the `.shared` block at offset 4096, and S7's
+# bounds checks. Four kernels: a bare lds_barrier() (one `bar.sync 0` and NO
+# `.shared` line -- a barrier touches no shared memory, so it must not raise the
+# allocation), a store/barrier/load at an index taken from tid_local_x(), the same
+# three at `lane + 1024` -- out of range in every lane at every launch width, so
+# the store is suppressed and the load yields the poison -- and a reduce (region 0,
+# at the base) followed by staging (region 1, at base + 4096) in one kernel, which
+# is the examples/llm/qknorm_rope_qk_fused.mlr shape and the only kernel in the
+# tree that needs 8192 B. Region-1 addressing is `mov.u32` of the region name,
+# `add.u32 ..., 4096`, `cvt.u32.u64` of the uint64 index and `mad.lo.u32 ..., 4,
+# <base+4096>`; Task 1's probe measured all four on an RTX 5080 (610.62, Windows
+# native), and the cvt is not optional -- without it ptxas rejects the module with
+# "Arguments mismatch for instruction 'mad.lo'". The bound is `setp.lt.u64` against
+# 1024 on the uint64 index, BEFORE the truncating cvt can wrap it. Not executed on
+# hardware by this row; Task 7 runs the emitter's output.
+nvptx_golden_row lds_region1
+
+# nvptx_lds_region1_golden_shape: the properties of tests/golden/
+# nvptx_lds_region1.ptx that S6 and S7 fix, each as its own literal count.
+#
+# WHAT THIS ROW CATCHES THAT THE COMPARE ABOVE DOES NOT. nvptx_golden_lds_region1
+# goes red when the emitter changes and the golden does not. It goes GREEN again
+# the moment someone regenerates the golden, which is the one keystroke between a
+# broken bounds check and a green suite. These counts are literals here, written
+# from the spec rather than read off the emitter, so a REGENERATED golden that has
+# lost region 1's offset or a bounds predicate still fails -- and fails naming the
+# figure that moved. Verified that way: with the emitter perturbed AND the golden
+# regenerated from it, the compare passes and this row is the only failure.
+#   1. SIX region-1 bases: `add.u32 %r<n>, %r<m>, 4096;`, one per staging access
+#      (3 kernels x one store + one load). Region 1 starts at 4096, so pointing it
+#      at offset 0 -- on top of the reduce's own tree -- drops this to 0.
+#   2. SIX bounds predicates: `setp.lt.u64 %p<n>, %rd<m>, 1024;`, one per staging
+#      access, compared on the uint64 index. Dropping them drops this to 0.
+#   3. FOUR predicated shared stores and THREE predicated shared loads. Three of
+#      the four stores and all three loads are the staging accesses; the fourth
+#      store is the reduce composer's own S3a pad store in
+#      lds_reduce_stage_golden, which carries `@%p` for a different reason (the
+#      pad slot may be outside [0, P)). The composer's other two stores -- the
+#      seed store and the in-loop store back -- are UNPREDICATED, which is the
+#      bare-store count of 2: they address region 0, whose index is `%tid.x` or
+#      `tid + s` and so bounded by construction. Letting the suppressed store
+#      write unpredicates ALL THREE staging stores, since they come off one
+#      emitter site, so the two figures go 4 -> 1 and 2 -> 5.
+#   4. SEVEN `bar.sync 0`: one lds_barrier() in each of the three kernels that
+#      call it, plus the composer's own three in lds_reduce_stage_golden
+#      (mandate 5).
+#   5. THREE `.shared` lines, all 8192 B -- the three staging kernels. The
+#      barrier-only kernel has none, because a barrier touches no shared memory,
+#      so the count is 3, not 4.
+# A missing golden is a FAIL, not a skip.
+TOTAL=$((TOTAL + 1))
+NVR1_PTX="$DIR/golden/nvptx_lds_region1.ptx"
+NVR1_BASE=-1; NVR1_PRED=-1; NVR1_PST=-1; NVR1_PLD=-1; NVR1_UST=-1; NVR1_BAR=-1; NVR1_SH=-1
+if [ -f "$NVR1_PTX" ]; then
+    NVR1_BASE=$(LC_ALL=C grep -c '^    add\.u32 %r[0-9]*, %r[0-9]*, 4096;$' "$NVR1_PTX")
+    NVR1_PRED=$(LC_ALL=C grep -c '^    setp\.lt\.u64 %p[0-9]*, %rd[0-9]*, 1024;$' "$NVR1_PTX")
+    NVR1_PST=$(LC_ALL=C grep -c '^    @%p[0-9]* st\.shared\.f32 \[%r[0-9]*\], %f[0-9]*;$' "$NVR1_PTX")
+    NVR1_PLD=$(LC_ALL=C grep -c '^    @%p[0-9]* ld\.shared\.f32 %f[0-9]*, \[%r[0-9]*\];$' "$NVR1_PTX")
+    NVR1_UST=$(LC_ALL=C grep -c '^    st\.shared\.f32 ' "$NVR1_PTX")
+    NVR1_BAR=$(LC_ALL=C grep -c '^    bar\.sync 0;$' "$NVR1_PTX")
+    NVR1_SH=$(LC_ALL=C grep -c '^    \.shared \.align 4 \.b8 [A-Za-z_][A-Za-z0-9_]*_lds\[8192\];$' "$NVR1_PTX")
+fi
+if [ "$NVR1_BASE" = "6" ] && [ "$NVR1_PRED" = "6" ] && [ "$NVR1_PST" = "4" ] \
+   && [ "$NVR1_PLD" = "3" ] && [ "$NVR1_UST" = "2" ] && [ "$NVR1_BAR" = "7" ] \
+   && [ "$NVR1_SH" = "3" ]; then
+    PASS=$((PASS + 1))
+    echo "  nvptx_lds_region1_golden_shape: PASS (6 region-1 bases at +4096, 6 setp.lt.u64 bounds, 4 predicated st.shared + 3 predicated ld.shared, 2 unpredicated composer stores, 7 bar.sync, 3 .shared[8192])"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_lds_region1_golden_shape (base+4096=$NVR1_BASE want 6; setp.lt.u64<1024=$NVR1_PRED want 6; @p st.shared=$NVR1_PST want 4; @p ld.shared=$NVR1_PLD want 3; bare st.shared=$NVR1_UST want 2; bar.sync=$NVR1_BAR want 7; .shared[8192]=$NVR1_SH want 3)"
+fi
+
 # nvptx_intrinsic_ignores_stub_body: an intrinsic is lowered by name, never from
 # its host stub body. Changing relu_f32's stub from `return x` to
 # `return x * 2.0f` must leave the sidecar byte-identical. The rewrite is
@@ -9598,7 +9690,7 @@ rm -f "$NVES_SRC" /tmp/nvstub_es_a_$$ /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$
 # EXACT, so deleting a golden -- the cheapest way to make a grep pass -- is red,
 # and each task that adds goldens bumps the number in the same commit.
 TOTAL=$((TOTAL + 1))
-NVRN_WANT=12
+NVRN_WANT=13
 NVRN_N=$(ls "$DIR"/golden/nvptx_*.ptx 2>/dev/null | wc -l)
 NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b|\.approx\.' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
 if [ "$NVRN_N" = "$NVRN_WANT" ] && [ -z "$NVRN_HITS" ]; then
