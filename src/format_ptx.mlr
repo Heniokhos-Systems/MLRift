@@ -33,6 +33,11 @@
 //   - the intrinsics `relu_f32(x)`, `exp_f32(x)`, `silu(x)` and `silu_f32(x)`,
 //     each on exactly one f32-typed argument and lowered by name, never from
 //     the host stub's body (see ptx_emit_exp_f32 and ptx_emit_silu)
+//   - and, from stage 2, the scalar intrinsics `rsqrt_f32(x)`, `rcp_f32(x)` and
+//     `causal_mask_f32(x, lane, row)`, plus the block reductions
+//     `lds_reduce_sum_f32(x)` and `lds_reduce_max_f32(x)` in value position
+//     under a lane-uniform condition (see ptx_emit_reduce). The remaining
+//     stage-2 names are recognised and argument-checked but refused.
 //
 // The `block_idx_x() * N + tid_local_x()` index form fuses to mad.lo.u32 with
 // N as a LITERAL operand, never `%ntid.x` -- see ptx_emit_index_form().
@@ -124,6 +129,20 @@ static uint64 ptx_label_seq = 0
 // kernel in ptx_emit_kernel, so a refusal in one kernel cannot leak into the
 // next.
 static uint64 ptx_nonuniform_depth = 0
+
+// Bytes of `.shared` this kernel needs, allocated BY NEED (S6): 0 for a kernel
+// that touches no shared memory, 4096 for one that only reduces (one f32 per
+// lane at the 1024-lane maximum, so a reduce index out of range is unreachable
+// by construction). A kernel that also stages through lds_store_f32 /
+// lds_load_f32 takes a second disjoint 4096 B region and so 8192; that is a
+// later task's work, and ptx_emit_reduce only ever raises the figure, never
+// lowers it.
+//
+// A constant allocation everywhere would lose the property this by-need shape
+// buys: a reduce-only kernel cannot silently acquire a staging access without
+// its golden -- and the launchers' pinned block hash -- changing. Reset per
+// kernel in ptx_emit_kernel, beside the register high-water marks.
+static uint64 ptx_lds_need = 0
 
 // Set by every ptx_eval_* on return: 1 when the returned register is a fresh
 // temporary that a VarDecl may adopt, 0 when it is a live named local/param
@@ -292,7 +311,7 @@ fn ptx_refuse_begin(uint64 what) {
 }
 
 fn ptx_refuse_end() {
-    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument, plus the stage-2 scalar intrinsics rsqrt_f32(), rcp_f32() and causal_mask_f32(); the stage-2 intrinsics lds_reduce_sum_f32(), lds_reduce_max_f32(), lds_load_f32(), lds_store_f32(), lds_barrier() and atomic_add_u64() are recognised and argument-checked but not yet lowered\n"
+    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument, plus the stage-2 scalar intrinsics rsqrt_f32(), rcp_f32() and causal_mask_f32() and the stage-2 block reductions lds_reduce_sum_f32() and lds_reduce_max_f32() in value position under a lane-uniform condition; the stage-2 intrinsics lds_load_f32(), lds_store_f32(), lds_barrier() and atomic_add_u64() are recognised and argument-checked but not yet lowered\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
@@ -1071,8 +1090,9 @@ fn ptx_stage2_has_barrier(uint64 s) -> uint64 {
 }
 
 // Does this stage-2 intrinsic have an f32 VALUE lowering, emitted by
-// ptx_eval_f32? rsqrt_f32 (S10), rcp_f32 (S11) and causal_mask_f32 (S12) do.
-// The other six are either still pending or produce nothing on the device.
+// ptx_eval_f32? lds_reduce_sum_f32 and lds_reduce_max_f32 (S2, S3, the composer
+// in ptx_emit_reduce), rsqrt_f32 (S10), rcp_f32 (S11) and causal_mask_f32 (S12)
+// do. The other four are either still pending or produce nothing on the device.
 //
 // Three sites depend on it, each on a different consequence; the first two
 // reach it through ptx_admit_stage2. ptx_class_of must class these calls f32
@@ -1082,6 +1102,8 @@ fn ptx_stage2_has_barrier(uint64 s) -> uint64 {
 // lowered. Taking `s == 0` (not a stage-2 name at all) is safe and returns 0,
 // so a caller may pass a gate result straight in.
 fn ptx_stage2_is_f32_lowered(uint64 s) -> uint64 {
+    if s == 1 { return 1 }
+    if s == 2 { return 1 }
     if s == 3 { return 1 }
     if s == 4 { return 1 }
     if s == 5 { return 1 }
@@ -1294,12 +1316,15 @@ fn ptx_refuse_stage2_interim(uint64 s) {
 }
 
 // `<name> in statement position (its result is discarded; use it in an
-// expression)`. The three scalar intrinsics with an f32 value lowering produce
-// a value and have no other effect, so a bare call statement asks for a
-// computation nothing can read; the gate refuses it rather than let anything
-// emit dead code. It needs a reason of its own: the interim "not yet lowered"
-// stopped being true when the lowering landed, and the generic "expression
-// statement" would not name the callee. Never returns.
+// expression)`. The five names with an f32 value lowering are all value-position
+// intrinsics: rsqrt_f32, rcp_f32 and causal_mask_f32 produce a value and have no
+// other effect, and the two reduces produce a value the whole block cooperated to
+// compute, which S2 admits in value position only. Either way a bare call
+// statement asks for a computation nothing can read, so the gate refuses it
+// rather than let anything emit a tree whose result is thrown away. It needs a
+// reason of its own: the interim "not yet lowered" stopped being true when the
+// lowering landed, and the generic "expression statement" would not name the
+// callee. Never returns.
 fn ptx_refuse_stage2_discarded(uint64 s) {
     ptx_refuse_begin(ptx_stage2_name(s))
     ptx_err(" in statement position (its result is discarded; use it in an expression)")
@@ -1354,10 +1379,12 @@ fn ptx_stage2_gate(uint64 node, uint64 value_position) -> uint64 {
         }
     }
     if value_position == 0 {
-        // And three of the nine produce nothing BUT a value: rsqrt_f32,
+        // And five of the nine are value-position intrinsics: rsqrt_f32,
         // rcp_f32 and causal_mask_f32 have an f32 value lowering and no other
-        // effect (S10, S11, S12), so a bare call statement asks for a
-        // computation nothing can read.
+        // effect (S10, S11, S12), and the two reduces have one whose result is
+        // the point of the whole block reduction (S2 admits them in value
+        // position only). A bare call statement asks for a computation nothing
+        // can read.
         if ptx_stage2_is_f32_lowered(s) != 0 { ptx_refuse_stage2_discarded(s) }
     }
     return s
@@ -2041,6 +2068,300 @@ fn ptx_emit_silu(uint64 x) -> uint64 {
     return ptx_f32_op("div.rn.f32", x, d)
 }
 
+// lds_reduce_sum_f32(x) / lds_reduce_max_f32(x): the whole block reduction,
+// staged in shared memory, as one composer per call site (S2, S3). `x` is only
+// ever read; the fresh %f the broadcast load lands in is returned.
+//
+// THE SCHEDULE IS PINNED, not chosen here. Task 1 wrote this sum sequence out by
+// hand and ran it on an RTX 5080: bit-exact against a host tree that pads and
+// halves in the same order, in every lane, at bx = 1, 96, 256 and 1024, over two
+// input sets (2752/2752 lane comparisons, zero mismatches), with the random-
+// mantissa set's sequential sum differing from the tree sum in the last bits at
+// all three multi-lane widths -- so the order really is what was measured. What
+// follows is that sequence, instruction for instruction. The max form differs
+// only in the pad identity and the step operator, and was not itself run as a
+// whole composer (Task 1's C6); its pieces were.
+//
+//   mov.u32 n, %ntid.x        \
+//   sub.u32 a, n, 1            |  P = ntid rounded up to a power of two,
+//   clz.b32 c, a               |  six instructions, pinned verbatim by S3e.
+//   sub.u32 k, 32, c           |  k <= 10 always, so PTX's shift-by->=32 rule
+//   shl.b32 P, 1, k            |  is never reached.
+//   shr.u32 s0, P, 1          /
+//   mov.u32 base, <kernel>_lds
+//   mov.u32 tid, %tid.x
+//   mad.lo.u32 own, tid, 4, base
+//   mov.f32 v, x                        // FRESH accumulator; x is never written
+//   st.shared.f32 [own], v
+//   add.u32 pad, tid, n                 // S3a: slots [ntid, P) belong to nobody,
+//   setp.lt.u32 q, pad, P               // and P/2 < ntid <= P, so one extra
+//   mad.lo.u32 padaddr, pad, 4, base    // store per lane covers the gap
+//   mov.f32 id, <identity>
+//   @q st.shared.f32 [padaddr], id
+//   bar.sync 0                          // barrier 1 of 3
+//   mov.u32 s, s0
+// $Lstep:
+//   setp.lt.u32 g, tid, s               // S3b: the guard covers load, op AND
+//   @!g bra $Ltail                      // store -- unguarded, lane 512 at
+//   add.u32 part, tid, s                // P = 1024, s = 512 loads offset 4096,
+//   mad.lo.u32 paddr, part, 4, base     // one past the allocation
+//   ld.shared.f32 t, [paddr]
+//   <step> v, v, t
+//   st.shared.f32 [own], v
+// $Ltail:
+//   bar.sync 0                          // barrier 2 of 3
+//   shr.u32 s, s, 1
+//   setp.gt.u32 l, s, 0
+//   @l bra $Lstep
+//   ld.shared.f32 r, [base]             // broadcast: every lane re-reads slot 0
+//   bar.sync 0                          // barrier 3 of 3, the S3c WAR guard
+//
+// WHY A BARRIER INSIDE THE LOOP IS LEGAL: `tid` feeds neither `P` nor `s`. Both
+// come from %ntid.x and constants, so `s` holds the same bits in every lane, the
+// back edge is taken uniformly, and every lane executes the same number of
+// bar.sync: 3 statically, and dynamically 2 + log2(P) for P > 1 -- 9 at
+// ntid = 96, 10 at 256 and 12 at 1024 -- or 3 at ntid = 1, where P = 1 and the
+// do-while still runs its body once. Task 1 measured all four.
+//
+// WHY THE ACCUMULATOR IS FRESH: `v` is a new %f initialised from `x`. Writing
+// into the argument's register instead would make `lds_reduce_sum_f32(xsq)`
+// mutate the caller's local `xsq` in the lanes that store back.
+//
+// WHY THE RESULT IS THE BROADCAST, NEVER `v`: after the last step only lane 0's
+// accumulator holds the whole tree. Returning `v` would give every lane
+// tid >= P/2 its own input back at any width >= 2.
+//
+// WHY THE TRAILING BARRIER: every lane ends by reading slot 0, and in the
+// layernorm and softmax kernels the next composer's first action is a store to
+// slot 0. Without it a fast lane overwrites the broadcast before a slow lane
+// reads it -- a write-after-read race on the one slot every lane depends on.
+//
+// ntid = 1 gives P = 1 and s = 0: the loop body is entered once as a do-while,
+// finds `tid < s` false, executes its barrier and exits. Three barriers, no
+// operation, and the broadcast returns the lane's own value. That is the pinned
+// shape (S3e); no loop-head guard is added.
+//
+// The uniformity rule is NOT re-checked here. ptx_stage2_gate runs it, and every
+// path into this function goes through ptx_class_of -> ptx_admit_stage2 ->
+// ptx_stage2_gate at the same nonuniform depth, so a reduce under a per-lane
+// `if` never reaches the emitter (tests/run_tests.sh has two rows on a reduce
+// under a per-lane guard, plus one on a statement-position barrier).
+fn ptx_emit_reduce(uint64 x, uint64 is_max) -> uint64 {
+    // One f32 per lane at 1024 lanes. Raise, never lower: a kernel that also
+    // stages through shared memory needs more, and nothing here needs less.
+    if ptx_lds_need < 4096 { ptx_lds_need = 4096 }
+
+    // -inf is the max identity, +0.0 the sum identity (S3a). `max.f32` takes no
+    // rounding modifier in PTX; `add.rn.f32` carries one so the driver cannot
+    // contract a step with an adjacent multiply (S3d).
+    uint64 ident = "0f00000000"
+    uint64 step = "add.rn.f32"
+    if is_max != 0 {
+        ident = "0fFF800000"
+        step = "max.f32"
+    }
+
+    // P = ntid rounded up to a power of two (S3e).
+    uint64 rn = ptx_read_special(3)
+    uint64 ra = ptx_new_r32()
+    ptx_s("    sub.u32 %r")
+    ptx_dec(ra)
+    ptx_s(", %r")
+    ptx_dec(rn)
+    ptx_s(", 1;\n")
+    uint64 rc = ptx_new_r32()
+    ptx_s("    clz.b32 %r")
+    ptx_dec(rc)
+    ptx_s(", %r")
+    ptx_dec(ra)
+    ptx_s(";\n")
+    uint64 rk = ptx_new_r32()
+    ptx_s("    sub.u32 %r")
+    ptx_dec(rk)
+    ptx_s(", 32, %r")
+    ptx_dec(rc)
+    ptx_s(";\n")
+    uint64 rp = ptx_new_r32()
+    ptx_s("    shl.b32 %r")
+    ptx_dec(rp)
+    ptx_s(", 1, %r")
+    ptx_dec(rk)
+    ptx_s(";\n")
+    uint64 rs0 = ptx_new_r32()
+    ptx_s("    shr.u32 %r")
+    ptx_dec(rs0)
+    ptx_s(", %r")
+    ptx_dec(rp)
+    ptx_s(", 1;\n")
+
+    // The shared region's base, and this lane's own slot. The region is named
+    // after the kernel, which is what ptx_emit_kernel declares.
+    uint64 rbase = ptx_new_r32()
+    ptx_s("    mov.u32 %r")
+    ptx_dec(rbase)
+    ptx_s(", ")
+    ptx_tok_text(ptx_kernel_tok)
+    ptx_s("_lds;\n")
+    uint64 rtid = ptx_read_special(2)
+    uint64 rown = ptx_new_r32()
+    ptx_s("    mad.lo.u32 %r")
+    ptx_dec(rown)
+    ptx_s(", %r")
+    ptx_dec(rtid)
+    ptx_s(", 4, %r")
+    ptx_dec(rbase)
+    ptx_s(";\n")
+
+    // The accumulator is a fresh register, and the store that seeds the tree.
+    uint64 acc = ptx_new_f32()
+    ptx_mov(0, 1, acc, x)
+    ptx_s("    st.shared.f32 [%r")
+    ptx_dec(rown)
+    ptx_s("], %f")
+    ptx_dec(acc)
+    ptx_s(";\n")
+
+    // S3a: lane `tid` writes the identity to slot `tid + ntid` when that slot is
+    // inside [0, P). Without it a bx = 96 launch reads uninitialised shared
+    // memory at 32 of the 128 tree positions, which is undefined on NVIDIA.
+    uint64 rpad = ptx_new_r32()
+    ptx_s("    add.u32 %r")
+    ptx_dec(rpad)
+    ptx_s(", %r")
+    ptx_dec(rtid)
+    ptx_s(", %r")
+    ptx_dec(rn)
+    ptx_s(";\n")
+    uint64 ppad = ptx_new_pred()
+    ptx_s("    setp.lt.u32 %p")
+    ptx_dec(ppad)
+    ptx_s(", %r")
+    ptx_dec(rpad)
+    ptx_s(", %r")
+    ptx_dec(rp)
+    ptx_s(";\n")
+    uint64 rpadaddr = ptx_new_r32()
+    ptx_s("    mad.lo.u32 %r")
+    ptx_dec(rpadaddr)
+    ptx_s(", %r")
+    ptx_dec(rpad)
+    ptx_s(", 4, %r")
+    ptx_dec(rbase)
+    ptx_s(";\n")
+    uint64 fid = ptx_new_f32()
+    ptx_s("    mov.f32 %f")
+    ptx_dec(fid)
+    ptx_s(", ")
+    ptx_s(ident)
+    ptx_s(";\n")
+    ptx_s("    @%p")
+    ptx_dec(ppad)
+    ptx_s(" st.shared.f32 [%r")
+    ptx_dec(rpadaddr)
+    ptx_s("], %f")
+    ptx_dec(fid)
+    ptx_s(";\n")
+    ptx_s("    bar.sync 0;\n")
+
+    // s = P/2, then the halving loop. Two labels off the kernel's own counter,
+    // so they cannot collide with an `if` join label.
+    uint64 rs = ptx_new_r32()
+    ptx_s("    mov.u32 %r")
+    ptx_dec(rs)
+    ptx_s(", %r")
+    ptx_dec(rs0)
+    ptx_s(";\n")
+    ptx_label_seq = ptx_label_seq + 1
+    uint64 lstep = ptx_label_seq
+    ptx_label_seq = ptx_label_seq + 1
+    uint64 ltail = ptx_label_seq
+    ptx_s("$L")
+    ptx_dec(lstep)
+    ptx_s(":\n")
+    uint64 pg = ptx_new_pred()
+    ptx_s("    setp.lt.u32 %p")
+    ptx_dec(pg)
+    ptx_s(", %r")
+    ptx_dec(rtid)
+    ptx_s(", %r")
+    ptx_dec(rs)
+    ptx_s(";\n")
+    ptx_s("    @!%p")
+    ptx_dec(pg)
+    ptx_s(" bra $L")
+    ptx_dec(ltail)
+    ptx_s(";\n")
+    uint64 rpart = ptx_new_r32()
+    ptx_s("    add.u32 %r")
+    ptx_dec(rpart)
+    ptx_s(", %r")
+    ptx_dec(rtid)
+    ptx_s(", %r")
+    ptx_dec(rs)
+    ptx_s(";\n")
+    uint64 rpaddr = ptx_new_r32()
+    ptx_s("    mad.lo.u32 %r")
+    ptx_dec(rpaddr)
+    ptx_s(", %r")
+    ptx_dec(rpart)
+    ptx_s(", 4, %r")
+    ptx_dec(rbase)
+    ptx_s(";\n")
+    uint64 t = ptx_new_f32()
+    ptx_s("    ld.shared.f32 %f")
+    ptx_dec(t)
+    ptx_s(", [%r")
+    ptx_dec(rpaddr)
+    ptx_s("];\n")
+    // The step writes the accumulator IN PLACE -- one register per value, as
+    // everywhere else in this file -- so it is not ptx_f32_op, which allocates a
+    // fresh destination.
+    ptx_s("    ")
+    ptx_s(step)
+    ptx_s(" %f")
+    ptx_dec(acc)
+    ptx_s(", %f")
+    ptx_dec(acc)
+    ptx_s(", %f")
+    ptx_dec(t)
+    ptx_s(";\n")
+    ptx_s("    st.shared.f32 [%r")
+    ptx_dec(rown)
+    ptx_s("], %f")
+    ptx_dec(acc)
+    ptx_s(";\n")
+    ptx_s("$L")
+    ptx_dec(ltail)
+    ptx_s(":\n")
+    ptx_s("    bar.sync 0;\n")
+    ptx_s("    shr.u32 %r")
+    ptx_dec(rs)
+    ptx_s(", %r")
+    ptx_dec(rs)
+    ptx_s(", 1;\n")
+    uint64 pl = ptx_new_pred()
+    ptx_s("    setp.gt.u32 %p")
+    ptx_dec(pl)
+    ptx_s(", %r")
+    ptx_dec(rs)
+    ptx_s(", 0;\n")
+    ptx_s("    @%p")
+    ptx_dec(pl)
+    ptx_s(" bra $L")
+    ptx_dec(lstep)
+    ptx_s(";\n")
+
+    // The broadcast, and the WAR guard behind it.
+    uint64 res = ptx_new_f32()
+    ptx_s("    ld.shared.f32 %f")
+    ptx_dec(res)
+    ptx_s(", [%r")
+    ptx_dec(rbase)
+    ptx_s("];\n")
+    ptx_s("    bar.sync 0;\n")
+    return res
+}
+
 fn ptx_eval_f32(uint64 node) -> uint64 {
     uint32 k = ast_kind(node)
     uint64 wk = k
@@ -2125,6 +2446,26 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
         if ek == 1 { er = ptx_emit_exp_f32(ev) } else { er = ptx_emit_silu(ev) }
         ptx_last_fresh = 1
         return er
+    }
+
+    // lds_reduce_sum_f32(x) and lds_reduce_max_f32(x): the S3 composer, ONE per
+    // call site, emitted from here and nowhere else. ptx_class_of is a pure
+    // classifier and the widening wrappers (ptx_eval_as_f64, ptx_eval_to_f32)
+    // only re-classify before delegating here, so the norm kernels' shape
+    // `f32 mean = lds_reduce_sum_f32(x) * 0.00390625` yields three bar.sync, not
+    // six. The argument is evaluated first, as every other arm does it, so the
+    // value being reduced is already in a register when the composer starts.
+    if wk == 35 && ptx_call_stage2(node) == 1 {
+        uint64 sav = ptx_eval_f32(ptx_intrinsic_arg(node, "lds_reduce_sum_f32"))
+        uint64 sres = ptx_emit_reduce(sav, 0)
+        ptx_last_fresh = 1
+        return sres
+    }
+    if wk == 35 && ptx_call_stage2(node) == 2 {
+        uint64 mav = ptx_eval_f32(ptx_intrinsic_arg(node, "lds_reduce_max_f32"))
+        uint64 mres = ptx_emit_reduce(mav, 1)
+        ptx_last_fresh = 1
+        return mres
     }
 
     // rsqrt_f32(x) = 1.0f / sqrt_f32(x), lowered by name as `sqrt.rn.f32` then
@@ -2918,16 +3259,10 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
     if wk == 36 { ptx_refuse_kind("struct field assignment", wk) }
     if wk == 14 { ptx_refuse_kind("while loop", wk) }
     if wk == 12 { ptx_refuse_kind("return statement", wk) }
-    // NOTE for the task that fills ptx_stmt_call_dispatch: ptx_refuse_expr_stmt
-    // RETURNS when the dispatch lowered the call, and control then falls to the
-    // ptx_refuse_kind_named below, which refuses the statement anyway. Nothing
-    // dispatches yet, so the path is unreachable today and is left alone rather
-    // than changed with no row able to turn it red; the line needs a `return`
-    // in the same commit that adds the first dispatch case. Measured, not
-    // guessed: with a simulated dispatch case this site printed
-    // `statement (AST kind 16: expression statement)` for a call the dispatch
-    // had already emitted (Task 3 fix round 1, perturbation B).
-    if wk == 16 { ptx_refuse_expr_stmt(node) }
+    // ptx_refuse_expr_stmt RETURNS once ptx_stmt_call_dispatch lowers the call,
+    // so a dispatched statement must not fall through to the generic refusal
+    // below (no dispatch case exists yet, so this is unobservable today).
+    if wk == 16 { ptx_refuse_expr_stmt(node) return }
     if wk == 19 { ptx_refuse_kind("match statement", wk) }
     if wk == 43 { ptx_refuse_kind("inline asm block", wk) }
     ptx_refuse_kind_named("statement", wk)
@@ -2970,6 +3305,11 @@ fn ptx_emit_kernel(uint64 fn_node) {
     // rather than of the previous kernel's balance, exactly as ptx_var_count
     // and ptx_label_seq above do.
     ptx_nonuniform_depth = 0
+    // Shared memory is allocated by need (S6), so the figure has to start at 0
+    // for every kernel: left over from a previous kernel it would give a
+    // reduce-free kernel a `.shared` line, changing its text and its launcher's
+    // pinned block hash for no reason.
+    ptx_lds_need = 0
 
     // Signature. `.visible .entry <name>` is UNMANGLED so
     // cuModuleGetFunction(..., "<name>") resolves it.
@@ -3039,6 +3379,21 @@ fn ptx_emit_kernel(uint64 fn_node) {
     ptx_stmt(wb, 0)
     ptx_s("    ret;\n")
     ptx_to_body = 0
+
+    // Shared memory, by need (S6), inside the `.entry` and ahead of the `.reg`
+    // block. Function scope rather than module scope is required, not a style
+    // choice: the launchers' pinned block hash covers `.visible .entry K(`
+    // through the first bare `}`, so a module-scope declaration would escape the
+    // pin. Task 1 measured the driver JIT (610.62) accepting it, so S21's
+    // module-scope fallback is not needed. A kernel that reduced nothing emits
+    // no line here and keeps its text byte for byte.
+    if ptx_lds_need != 0 {
+        ptx_s("    .shared .align 4 .b8 ")
+        ptx_tok_text(ptx_kernel_tok)
+        ptx_s("_lds[")
+        ptx_dec(ptx_lds_need)
+        ptx_s("];\n")
+    }
 
     // .reg declarations from the high-water marks, then the body.
     ptx_emit_reg_decl("pred", " ", "%p", ptx_n_pred)

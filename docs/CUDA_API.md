@@ -255,10 +255,18 @@ This is an 11-argument foreign call — four in registers and seven on the stack
 under Microsoft x64, six and five under SysV. On PE it is the only site in the
 project exercising the Win64 stack-overflow argument path.
 
-**There is no constraint on block size.** The PTX emitter writes the index
-multiplier as a literal, never `%ntid.x`, so the emitted module carries no
-requirement on your launch geometry. (A kernel that genuinely wants the runtime
-block dimension asks for it by name with `block_dim_x()`.)
+**The fused index form carries no constraint on block size.** The PTX emitter
+writes that multiplier as a literal, never `%ntid.x`, so a kernel built only
+from it puts no requirement on your launch geometry. (A kernel that genuinely
+wants the runtime block dimension asks for it by name with `block_dim_x()`.)
+
+**A kernel containing a block reduction does constrain the launch.**
+`lds_reduce_sum_f32` / `lds_reduce_max_f32` read `%ntid.x` and `%tid.x`
+themselves — the width is whatever you launch, rounded up to a power of two, and
+the padding makes a non-power-of-two width correct — so those two names bring a
+1-D block contract with them: launch with `by = bz = 1`, and at most the
+driver's 1024 threads per block. Nothing in the module enforces the cap; the
+driver rejects the launch.
 
 ### `fn cuda_sync()`
 

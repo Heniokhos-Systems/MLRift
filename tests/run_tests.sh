@@ -9426,6 +9426,41 @@ nvptx_golden_row exp_silu
 # kernel calling rsqrt_f32 or causal_mask_f32 is what confirms them. Not
 # executed on hardware.
 nvptx_golden_row stage2_scalar
+# reduce pins the LDS reduce composer (S3) and the by-need `.shared` allocation
+# (S6). Four composers over three kernels: one sum, one max, and two consecutive
+# sums whose second input depends on the first (the layernorm_f32 shape). Each is
+# the pinned schedule -- the six-instruction S3e `P` sequence, a FRESH `mov.f32`
+# accumulator, `st.shared.f32` at `tid*4`, the S3a predicated pad store of the
+# identity at `(tid + ntid)*4`, `bar.sync 0`, the halving loop with `@!%p bra`
+# around its guarded load/op/store plus its own `bar.sync 0`, `shr` and `@%p bra`
+# back, the broadcast `ld.shared.f32` from offset 0, and the trailing
+# `bar.sync 0`. Task 1 ran this exact sum schedule by hand on an RTX 5080,
+# bit-exact against a host tree at bx = 1, 96, 256 and 1024; the max form shares
+# the shape and differs only in the identity (`0fFF800000`) and the step
+# (`max.f32`). Task 7 executes the emitter's own output.
+nvptx_golden_row reduce
+
+# nvptx_reduce_golden_bar_sync_count: mandate 5 pins the STATIC bar.sync count at
+# 3 per composer -- post-store, in-loop, post-broadcast. The fixture holds four
+# composers (1 + 1 + 2), so tests/golden/nvptx_reduce.ptx carries exactly 12
+# `bar.sync 0` lines. The number is a literal here rather than something counted
+# off the emitter's own output, so a composer that emits a barrier twice or drops
+# one, and a call site that emits TWO composers, each turn this row red. The
+# golden compare above would also go red; this row names the reason. A missing
+# golden is a FAIL, not a skip.
+TOTAL=$((TOTAL + 1))
+NVBS_WANT=12
+NVBS_PTX="$DIR/golden/nvptx_reduce.ptx"
+NVBS_N=-1
+if [ -f "$NVBS_PTX" ]; then
+    NVBS_N=$(LC_ALL=C grep -c '^    bar\.sync 0;$' "$NVBS_PTX")
+fi
+if [ "$NVBS_N" = "$NVBS_WANT" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_reduce_golden_bar_sync_count: PASS ($NVBS_N 'bar.sync 0' lines = 4 composers x 3)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_reduce_golden_bar_sync_count (found $NVBS_N 'bar.sync 0' lines in tests/golden/nvptx_reduce.ptx, want exactly $NVBS_WANT = 4 composers x 3)"
+fi
 
 # nvptx_intrinsic_ignores_stub_body: an intrinsic is lowered by name, never from
 # its host stub body. Changing relu_f32's stub from `return x` to
@@ -9529,7 +9564,7 @@ rm -f "$NVES_SRC" /tmp/nvstub_es_a_$$ /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$
 # EXACT, so deleting a golden -- the cheapest way to make a grep pass -- is red,
 # and each task that adds goldens bumps the number in the same commit.
 TOTAL=$((TOTAL + 1))
-NVRN_WANT=11
+NVRN_WANT=12
 NVRN_N=$(ls "$DIR"/golden/nvptx_*.ptx 2>/dev/null | wc -l)
 NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b|\.approx\.' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
 if [ "$NVRN_N" = "$NVRN_WANT" ] && [ -z "$NVRN_HITS" ]; then
