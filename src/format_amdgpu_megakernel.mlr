@@ -52,6 +52,40 @@ static uint64 MEGA_WG_PERSIST = 512
 //   REQUIRES NW=1 (intra-WG s_barrier only, no cross-WG spin barrier).
 static uint64 MEGA_TRAIN_NW = 1
 
+// ── WZM_PARAMS_RUNTIME: emit-mode flag for the SHARED wzma bwd helpers ─────
+// The "P-series" commits (6476ffa P1 … 40f8ed5 P-own) parameterized the helper
+// functions that emit the InfoNCE/renorm/embed backward bodies so that D, B,
+// 1/B, id_chunk, the dlogits scratch base and rows_per_wg all come from
+// RUNTIME kernargs (SGPRs s32/s49/s15/s51/s[76:77]/s8/s22).  Those SGPRs are
+// loaded by _wzm_emit_bwd_prologue() ONLY — the 71-arg kernarg block of the
+// standalone wzma_bwd_* kernels (slots 63-70 @ 0x1F8-0x230).
+//
+// amdgpu_lower_wzma_train_mega has its OWN 63-arg prologue (kernarg segment
+// 0x1F8 = 504 B) and never calls _wzm_emit_bwd_prologue.  In the megakernel
+// those same registers hold live POINTER halves (s8 = lo32 x1/x2, s22 = lo32
+// out, s49 = hi32 v1/v2, s[76:77] = the phase-0 d_barrier pointer), are never
+// written at all (s51), or are read from 0x218 — 32 bytes PAST the end of the
+// megakernel's kernarg segment (s15).  Emitting the parameterized forms into
+// the megakernel therefore produced loop bounds and buffer bases made of
+// pointer bits: wild global stores from 8 × 512 lanes, i.e. a wedged GPU.
+//
+//   1 (default) — runtime-parameterized emission.  What the wzma_bwd_*
+//                 lowerers want; their prologue defines every parameter SGPR.
+//   0           — pre-P-series BAKED-LITERAL emission (D=384, B=8 as the
+//                 inline constant 0x88, B*4=32, 1/B=0x3E000000, dlogits in
+//                 LDS @ offset 2048, rows_per_wg as an emit-time literal, no
+//                 id-partition).  Set by amdgpu_lower_wzma_train_mega for the
+//                 duration of its emit (saved/restored exactly like
+//                 MEGA_TRAIN_NW), which makes the megakernel self-contained
+//                 again — it reads no SGPR its own prologue does not define.
+//
+// The literal forms below are NOT new code: they are the bodies that were in
+// the tree at 012b347, the last commit before the P-series, whose megakernel
+// object (28496 B, md5 cabb7649…) is 027cf29's hardware-validated NW=8 object
+// plus 0a4f0db's 8 cache-invalidate instructions.  Byte-equality against that
+// object is what this flag is validated by.
+static uint64 WZM_PARAMS_RUNTIME = 1
+
 // WZM_MEGA_NW: the grid amdgpu_lower_wzma_train_mega emits the wzma_train_mega
 //   megakernel for.  MUST equal WZMA_MEGA_NW in examples/wzma_train_mega.mlr,
 //   which is the grid the launcher actually dispatches — mlrc ENFORCES this
@@ -7658,6 +7692,15 @@ fn wzm_v_lshrrev_iv(uint64 vdst, uint64 shift, uint64 v_src1) {
 fn wzm_train_bs_loop_init(uint64 ctr) {
     if MEGA_TRAIN_NW <= 1 {
         wzm_s_mov_b32_0(ctr)              // bs = 0   (oracle-identical)
+    } else if WZM_PARAMS_RUNTIME == 0 {
+        // Pre-P-own (012b347) form: rows_per_wg is an EMIT-TIME literal.  The
+        // megakernel needs this — its s8 is the lo32 of the x1/x2 pointer, not
+        // rpw_BS, so the runtime form below would multiply by pointer bits.
+        uint64 rpw = 128 / MEGA_TRAIN_NW  // rows_per_wg (BS=128)
+        wzm_s_mul_i32_lit(ctr, 3, rpw)    // s<ctr> = lo = wg_id * rows_per_wg
+        // s31 = hi = lo + rows_per_wg  (s_add_u32 s31, s<ctr>, rpw via literal)
+        asm_u32((0x80 << 24) | (31 << 16) | (0xFF << 8) | (ctr & 0xFF))
+        asm_u32(rpw & 0xFFFFFFFF)
     } else {
         // P-own: rows_per_wg = BS/NW is now a RUNTIME kernarg in s8 (rpw_BS), not a
         // baked literal — so a batch sweep (BS changes, .co unchanged) partitions
@@ -7690,7 +7733,12 @@ fn wzm_train_bs_bound() -> uint64 {
 // the InfoNCE/renorm/pool body uses s2,s3,s4,s5,s14,s15,s30,s32,s34..s39,
 // s44..s77 — never s31) and persists across the loop body as the bound reg.
 fn wzm_train_b_loop_init(uint64 ctr) {
-    if MEGA_TRAIN_NW <= 1 {
+    if WZM_PARAMS_RUNTIME == 0 {
+        // Pre-P4b-2 (012b347) form: NO per-WG B split at all — every caller
+        // walked the full [0,B) range and the loop simply started at 0.  The
+        // megakernel needs this: its s22 is the lo32 of the `out` pointer.
+        wzm_s_mov_b32_0(ctr)              // i/j/b = 0   (pre-P-series form)
+    } else if MEGA_TRAIN_NW <= 1 {
         wzm_s_mov_b32_0(ctr)              // i/j/b = 0   (oracle-identical)
     } else {
         // P-own: rows_per_wg = B/NW is now a RUNTIME kernarg in s22 (rpw_B), not a
@@ -7703,6 +7751,9 @@ fn wzm_train_b_loop_init(uint64 ctr) {
 // SGPR# to compare a per-B loop counter against (exclusive upper bound).
 //   NW==1: s49 (B) — oracle-identical.   NW>1: s31 (per-WG hi).
 fn wzm_train_b_bound() -> uint64 {
+    // Pre-P-series: the bound was the INLINE CONSTANT 8 (0x88), not s49 (which
+    // in the megakernel is the hi32 of the v1/v2 pointer).
+    if WZM_PARAMS_RUNTIME == 0 { return wzm_p_B_operand() }
     if MEGA_TRAIN_NW <= 1 { return 49 }
     return 31
 }
@@ -7733,6 +7784,81 @@ fn wzm_ds_store_b32(uint64 v_addr, uint64 v_data, uint64 byteoff) {
 fn wzm_ds_load_b32(uint64 v_dst, uint64 v_addr, uint64 byteoff) {
     asm_u32(0xD8D80000 | (byteoff & 0xFFFF))
     asm_u32(((v_dst & 0xFF) << 24) | (v_addr & 0xFF))
+}
+
+// ── WZM_PARAMS_RUNTIME shims (see the flag's comment at the top of the file) ──
+// Each emits the P-series runtime form at 1 and the pre-P-series baked literal
+// at 0.  Only the ENCODING differs; the value is the same whenever the bwd
+// kernarg block carries D=384, B=8.
+//
+// s_mul_i32 sdst, ssrc0, D      (1: s32 = D ; 0: literal 0x180 = 384)
+fn wzm_p_mul_D(uint64 sdst, uint64 ssrc0) {
+    if WZM_PARAMS_RUNTIME == 0 {
+        wzm_s_mul_i32_lit(sdst, ssrc0, 0x180)
+    } else {
+        wzm_s_mul_i32_ss(sdst, ssrc0, 32)
+    }
+}
+// s_mul_i32 sdst, ssrc0, B*4    (1: s4 = B*4 ; 0: literal 32 = 8*4)
+fn wzm_p_mul_B4(uint64 sdst, uint64 ssrc0) {
+    if WZM_PARAMS_RUNTIME == 0 {
+        wzm_s_mul_i32_lit(sdst, ssrc0, 32)
+    } else {
+        wzm_s_mul_i32_ss(sdst, ssrc0, 4)
+    }
+}
+// src0 operand for `s_cmp_*_u32 sN, B`  (1: s49 = B ; 0: inline constant 8 = 0x88)
+fn wzm_p_B_operand() -> uint64 {
+    if WZM_PARAMS_RUNTIME == 0 { return 0x88 }
+    return 49
+}
+// dlogits[i,j] store + its visibility wait.
+//   1: global_store_b32 v_off, v_data, s[76:77] ; s_waitcnt vscnt(0)
+//   0: ds_store_b32     v_off, v_data offset:2048 ; s_waitcnt lgkmcnt(0)
+fn wzm_p_dlogits_store(uint64 v_off, uint64 v_data) {
+    if WZM_PARAMS_RUNTIME == 0 {
+        wzm_ds_store_b32(v_off, v_data, 2048)
+        asm_u32(0xBF89FC07)               // lgkmcnt(0)
+    } else {
+        wzm_gstore_b32_saddr(v_off, v_data, 76)
+        asm_u32(0xBC7C0000)               // vscnt(0)
+    }
+}
+// v40 = 1/B.
+//   1: v_mov_b32_e32 v40, s15   (inv_B kernarg)
+//   0: v_mov_b32_e32 v40, 0x3E000000   (= 0.125, the baked 1/B at B=8)
+fn wzm_p_inv_B_into_v40() {
+    if WZM_PARAMS_RUNTIME == 0 {
+        asm_v_mov_b32_lit32(40, 0x3E000000)
+    } else {
+        wzm_v_mov_s(40, 15)
+    }
+}
+// dlogits[i,j] load whose wait is DEFERRED to a later vmcnt(0) (B-3's inner
+// loops, which drain the dlogits load together with the v1/v2 load).
+//   1: global_load_b32 v_dst, v_off, s[76:77]   (no wait here)
+//   0: ds_load_b32     v_dst, v_off offset:2048 ; s_waitcnt lgkmcnt(0)
+//      (the LDS form always waited on the spot — lgkmcnt is a separate counter,
+//       so keeping it here is exactly the pre-P4b-1 instruction stream)
+fn wzm_p_dlogits_load_deferred(uint64 v_dst, uint64 v_off) {
+    if WZM_PARAMS_RUNTIME == 0 {
+        wzm_ds_load_b32(v_dst, v_off, 2048)
+        asm_u32(0xBF89FC07)               // lgkmcnt(0)
+    } else {
+        wzm_gload_b32_saddr(v_dst, v_off, 76)
+    }
+}
+// dlogits[i,j] load + its wait (the sites that wait immediately).
+//   1: global_load_b32 v_dst, v_off, s[76:77] ; s_waitcnt vmcnt(0)
+//   0: ds_load_b32     v_dst, v_off offset:2048 ; s_waitcnt lgkmcnt(0)
+fn wzm_p_dlogits_load(uint64 v_dst, uint64 v_off) {
+    if WZM_PARAMS_RUNTIME == 0 {
+        wzm_ds_load_b32(v_dst, v_off, 2048)
+        asm_u32(0xBF89FC07)               // lgkmcnt(0)
+    } else {
+        wzm_gload_b32_saddr(v_dst, v_off, 76)
+        asm_u32(0xBF8903F7)               // vmcnt(0)
+    }
 }
 // Clamp byte-offset VGPR to 0 for lanes with d>=D, so OOB lanes never issue an
 // out-of-range global load (large OOB → GPU page fault → MES wedge).  The dot
@@ -7837,7 +7963,7 @@ fn _wzm_emit_renorm_pool_bwd_view(uint64 q_saddr, uint64 dv_kofs,
     asm_u32(0xBFA20000)                   // s_cbranch_scc1 .Lb_end (patched)
 
     // off = (b*D + d)*4 — shared for q, dv (lane d).
-    wzm_s_mul_i32_ss(35, 34, 32)          // P4a: s35 = b*D (s32=D)
+    wzm_p_mul_D(35, 34)                   // P4a: s35 = b*D (s32=D; literal 384 when baked)
     wzm_v_add_nc_u32_sv(1, 35, 0)         // v1 = b*384 + d
     wzm_v_shl2_e32(1, 1)                  // *4
     wzm_clamp_off_dlt_D(1)                // OOB guard (d>=D → off 0)
@@ -7892,7 +8018,7 @@ fn _wzm_emit_renorm_pool_bwd_view(uint64 q_saddr, uint64 dv_kofs,
     asm_u32(0xBFA20000)
     wzm_s_mul_i32_lit(37, 34, 16)         // s37 = b*16
     wzm_s_add_u32_ss(37, 37, 36)          // s37 = b*16 + s = row
-    wzm_s_mul_i32_ss(37, 37, 32)          // P4a: row*D (s32=D)
+    wzm_p_mul_D(37, 37)                   // P4a: row*D (s32=D; literal 384 when baked)
     wzm_v_add_nc_u32_sv(1, 37, 0)         // + d
     wzm_v_shl2_e32(1, 1)                  // *4
     wzm_gstore_b32_saddr(1, 12, 76)       // dz[row,d] = dz_d (v12 holds dz_d)
@@ -8297,24 +8423,31 @@ fn _wzm_emit_embed_bwd_view(uint64 ids_saddr, uint64 dx_kofs) {
     // row's id is outside this range, skip the dx-load/demb-RMW/store and fall to the
     // increment — so demb[id] is written by exactly ONE WG (race-free) in ascending
     // bs order (bit-exact vs serial).  s3=wg_id_x, s51=id_chunk; s38/s39 free temps.
-    wzm_s_mul_i32_ss(38, 3, 51)           // s38 = id_lo = wg_id * id_chunk
-    wzm_s_add_u32_ss(39, 38, 51)          // s39 = id_hi = id_lo + id_chunk
-    asm_u32(0xBF0A0000 | (38 << 8) | 36)  // s_cmp_lt_u32 s36, s38   (id < id_lo)
-    uint64 eb_skip_lo = asm_text_len / 4
-    asm_u32(0xBFA20000)                   // s_cbranch_scc1 .Leb_inc (patched)
-    asm_u32(0xBF090000 | (39 << 8) | 36)  // s_cmp_ge_u32 s36, s39   (id >= id_hi)
-    uint64 eb_skip_hi = asm_text_len / 4
-    asm_u32(0xBFA20000)                   // s_cbranch_scc1 .Leb_inc (patched)
+    // WZM_PARAMS_RUNTIME==0 (megakernel): s51 is NEVER written by the megakernel's
+    // prologue, so the gate would partition against an uninitialized SGPR.  Emit
+    // the pre-P3 (012b347) body: no gate at all.
+    uint64 eb_skip_lo = 0
+    uint64 eb_skip_hi = 0
+    if WZM_PARAMS_RUNTIME != 0 {
+        wzm_s_mul_i32_ss(38, 3, 51)           // s38 = id_lo = wg_id * id_chunk
+        wzm_s_add_u32_ss(39, 38, 51)          // s39 = id_hi = id_lo + id_chunk
+        asm_u32(0xBF0A0000 | (38 << 8) | 36)  // s_cmp_lt_u32 s36, s38   (id < id_lo)
+        eb_skip_lo = asm_text_len / 4
+        asm_u32(0xBFA20000)                   // s_cbranch_scc1 .Leb_inc (patched)
+        asm_u32(0xBF090000 | (39 << 8) | 36)  // s_cmp_ge_u32 s36, s39   (id >= id_hi)
+        eb_skip_hi = asm_text_len / 4
+        asm_u32(0xBFA20000)                   // s_cbranch_scc1 .Leb_inc (patched)
+    }
     // dx[bs,d]  off=(bs*384 + d)*4 → but s[74:75] was clobbered; reload dx.
     asm_s_load_b64_off(37, 0, dx_kofs)    // s[74:75] = dx (restore)
     asm_u32(0xBF89FC07)
-    wzm_s_mul_i32_ss(35, 34, 32)          // bs*D  (s32 = D)
+    wzm_p_mul_D(35, 34)                   // bs*D  (s32 = D; literal 384 when baked)
     wzm_v_add_nc_u32_sv(1, 35, 0)
     wzm_v_shl2_e32(1, 1)
     wzm_gload_b32_saddr(10, 1, 74)        // v10 = dx[bs,d]
     asm_u32(0xBF8903F7)
     // demb[id*D + d]  off=(id*384 + d)*4
-    wzm_s_mul_i32_ss(35, 36, 32)          // id*D  (s32 = D)
+    wzm_p_mul_D(35, 36)                   // id*D  (s32 = D; literal 384 when baked)
     wzm_v_add_nc_u32_sv(1, 35, 0)
     wzm_v_shl2_e32(1, 1)
     wzm_gload_b32_saddr(16, 1, 78)        // v16 = demb[id,d]
@@ -8322,9 +8455,11 @@ fn _wzm_emit_embed_bwd_view(uint64 ids_saddr, uint64 dx_kofs) {
     wzm_v_add_f32_e32(16, 16, 10)         // += dx
     wzm_gstore_b32_saddr(1, 16, 78)
     asm_u32(0xBC7C0000)
-    uint64 eb_inc = asm_text_len / 4      // P3 .Leb_inc — id-gate skip target
-    asm_patch_u32(eb_skip_lo, 0xBFA20000 | ((eb_inc - eb_skip_lo - 1) & 0xFFFF))
-    asm_patch_u32(eb_skip_hi, 0xBFA20000 | ((eb_inc - eb_skip_hi - 1) & 0xFFFF))
+    if WZM_PARAMS_RUNTIME != 0 {
+        uint64 eb_inc = asm_text_len / 4   // P3 .Leb_inc — id-gate skip target
+        asm_patch_u32(eb_skip_lo, 0xBFA20000 | ((eb_inc - eb_skip_lo - 1) & 0xFFFF))
+        asm_patch_u32(eb_skip_hi, 0xBFA20000 | ((eb_inc - eb_skip_hi - 1) & 0xFFFF))
+    }
     wzm_s_add_u32_1(34, 34)
     uint64 eb_back = (eb_top - (asm_text_len / 4) - 1) & 0xFFFF
     asm_u32(0xBFA00000 | eb_back)
@@ -9582,6 +9717,12 @@ fn emit_amdgpu_wzma_fwd_mega_blob(uint64 out_path) -> uint64 {
 fn _wzm_emit_infonce_setup(uint64 do_slice) {
     wzm_v_shl2_e32(6, 0)                  // v6 = d*4 (reduce-tree LDS offset)
     asm_u32(0x7E120280)                   // v_mov_b32_e32 v9, 0 (broadcast ds addr)
+    // WZM_PARAMS_RUNTIME==0 (megakernel): B is baked (inline 8 / literal 32) and
+    // 1/B is the literal 0x3E000000, so there is NO s4 and NO s15 to set up.  The
+    // s_load at 0x218 in particular reads 32 bytes PAST the end of the
+    // megakernel's 504-byte kernarg segment, and s49 there is the hi32 of the
+    // v1/v2 pointer.  Emit the pre-P4a (012b347) body: nothing.
+    if WZM_PARAMS_RUNTIME != 0 {
     // P4a: parameterize B.  B4 = B*4 (= B-row byte stride) into scratch s4 ONCE.
     // s4/s5 are the ONLY free SGPRs in bwd_pre (s14 is the reduce-tree saveexec
     // scratch → would be clobbered; verified by full-disasm SGPR scan).
@@ -9590,7 +9731,8 @@ fn _wzm_emit_infonce_setup(uint64 do_slice) {
     // mirrors the prologue s49/s51 odd-SGPR idiom: SDATA = sgpr<<6 → 15<<6 = 0x3C0).
     asm_u32(0xF40003C0); asm_u32(0xF8000218)   // s_load_b32 s15, s[0:1], 0x218
     asm_u32(0xBF89FC07)                   // s_waitcnt lgkmcnt(0)
-    if do_slice != 0 {
+    }
+    if do_slice != 0 && WZM_PARAMS_RUNTIME != 0 {
         // P4b-1: relocate the [B,B] dlogits matrix from LDS[2048..] to a per-WG
         // slice of GLOBAL scratch (kernarg 68, base s[76:77]).  Slice byte size =
         // B*B*4 ; slice base = scratch + wg_id*(B*B*4).  At grid=1, s3=0 → off 0.
@@ -9611,17 +9753,17 @@ fn _wzm_emit_b1_logits(uint64 row_part) {
     if row_part != 0 { wzm_train_b_loop_init(34) }   // i = wg*rpw_B ; s31 = hi
     else { wzm_s_mov_b32_0(34) }                      // i = 0
     uint64 bl_i_top = asm_text_len / 4
-    uint64 bl_i_bound = 49
+    uint64 bl_i_bound = wzm_p_B_operand()
     if row_part != 0 { bl_i_bound = wzm_train_b_bound() }
     asm_u32(0xBF090000 | (bl_i_bound << 8) | 34)   // P4a: s_cmp_ge_u32 s34, bound (i >= my_hi/B)
     uint64 bl_i_exit = asm_text_len / 4
     asm_u32(0xBFA20000)                   // s_cbranch_scc1 .Lbl_i_end (patched)
     wzm_s_mov_b32_0(35)                   // j = 0
     uint64 bl_j_top = asm_text_len / 4
-    asm_u32(0xBF090000 | (49 << 8) | 35)   // P4a: s_cmp_ge_u32 s35, s49 (j >= B)
+    asm_u32(0xBF090000 | (wzm_p_B_operand() << 8) | 35)   // P4a: s_cmp_ge_u32 s35, s49 (j >= B)
     uint64 bl_j_exit = asm_text_len / 4
     asm_u32(0xBFA20000)                   // s_cbranch_scc1 .Lbl_j_end (patched)
-    wzm_s_mul_i32_ss(36, 34, 32)          // P4a: s36 = i*D (s32=D)
+    wzm_p_mul_D(36, 34)                   // P4a: s36 = i*D (s32=D; literal 384 when baked)
     wzm_v_add_nc_u32_sv(1, 36, 0)         // v1 = i*384 + d
     wzm_v_shl2_e32(1, 1)                  // *4
     wzm_clamp_off_dlt_D(1)                // OOB guard
@@ -9629,7 +9771,7 @@ fn _wzm_emit_b1_logits(uint64 row_part) {
     asm_u32(0xBF8903F7)                   // vmcnt(0)
     asm_u32(0x7C980020)                   // v_cmp_gt_u32 vcc_lo, s32, v0 (d<D)
     wzm_v_cndmask_zero_e32(10, 10)        // zero d>=D
-    wzm_s_mul_i32_ss(37, 35, 32)          // P4a: s37 = j*D (s32=D)
+    wzm_p_mul_D(37, 35)                   // P4a: s37 = j*D (s32=D; literal 384 when baked)
     wzm_v_add_nc_u32_sv(16, 37, 0)        // v16 = j*384 + d
     wzm_v_shl2_e32(16, 16)
     wzm_clamp_off_dlt_D(16)
@@ -9645,14 +9787,14 @@ fn _wzm_emit_b1_logits(uint64 row_part) {
     wzm_v_mul_f32_e32(17, 17, 18)         // logit = dot/tau
     asm_u32(0x7C940080)                   // lane 0
     asm_u32(0xBE82206A)                   // saveexec s2
-    wzm_s_mul_i32_ss(38, 34, 4)           // P4a: i*B4 (s4=B*4, dlogits row stride)
+    wzm_p_mul_B4(38, 34)                  // P4a: i*B4 (s4=B*4, dlogits row stride)
     wzm_s_lshl2(36, 35)                   // j*4
     wzm_s_add_u32_ss(38, 38, 36)
     wzm_v_mov_s(1, 38)                    // v1 = (i*B + j)*4  (slice byte off)
     // P4b-1: dlogits GLOBAL store (lane-0-gated → only active lane issues; in-range
     // since i,j<B and slice = B*B*4).  global_store_b32 v1, v17, s[76:77].
-    wzm_gstore_b32_saddr(1, 17, 76)       // dlogits_scratch[i*B + j] = logit
-    asm_u32(0xBC7C0000)                   // vscnt(0) — store visible
+    // Baked mode: the pre-P4b-1 LDS form, ds_store_b32 v1, v17 offset:2048.
+    wzm_p_dlogits_store(1, 17)            // dlogits[i*B + j] = logit
     asm_u32(0xBEFE0002)                   // restore exec
     wzm_s_add_u32_1(35, 35)               // j += 1
     uint64 bl_j_back = (bl_j_top - (asm_text_len / 4) - 1) & 0xFFFF
@@ -9689,26 +9831,24 @@ fn _wzm_emit_b2_softmax(uint64 row_part) {
         uint64 m_execz = asm_text_len / 4
         asm_u32(0xBFA50000)                   // s_cbranch_execz .Lsm_end (patched)
         asm_v_mov_b32_lit32(29, 0x3FB8AA3B)   // v29 = log2(e)
-        wzm_v_mov_s(40, 15)                    // P4a: v40 = inv_B (s15); =0.125 at B=8
+        wzm_p_inv_B_into_v40()                // P4a: v40 = inv_B (s15); baked: 0x3E000000
         wzm_s_mov_b32_0(34)                    // i = 0
         uint64 m_i_top = asm_text_len / 4
-        asm_u32(0xBF090000 | (49 << 8) | 34)   // i >= B (s49)
+        asm_u32(0xBF090000 | (wzm_p_B_operand() << 8) | 34)   // i >= B (s49 / inline 8)
         uint64 m_i_exit = asm_text_len / 4
         asm_u32(0xBFA20000)
-        wzm_s_mul_i32_ss(36, 34, 4)           // P4a: row base = i*B4 (s4=B*4)
+        wzm_p_mul_B4(36, 34)                  // P4a: row base = i*B4 (s4=B*4; literal 32 baked)
         // rowmax over j
         wzm_v_mov_s(1, 36)
-        wzm_gload_b32_saddr(24, 1, 76)        // v24 = dlogits[i,0] (rowmax init)
-        asm_u32(0xBF8903F7)                   // vmcnt(0)
+        wzm_p_dlogits_load(24, 1)             // v24 = dlogits[i,0] (rowmax init)
         wzm_s_mov_b32_lit(35, 1)              // j = 1
         uint64 m_mx_top = asm_text_len / 4
-        asm_u32(0xBF090000 | (49 << 8) | 35)   // j >= B (s49)
+        asm_u32(0xBF090000 | (wzm_p_B_operand() << 8) | 35)   // j >= B (s49 / inline 8)
         uint64 m_mx_exit = asm_text_len / 4
         asm_u32(0xBFA20000)
         wzm_s_lshl2(37, 35); wzm_s_add_u32_ss(37, 36, 37)
         wzm_v_mov_s(1, 37)
-        wzm_gload_b32_saddr(26, 1, 76)        // dlogits global
-        asm_u32(0xBF8903F7)                   // vmcnt(0)
+        wzm_p_dlogits_load(26, 1)             // v26 = dlogits[i,j]
         asm_v_max_f32_e64_vv(24, 24, 26)
         wzm_s_add_u32_1(35, 35)
         uint64 m_mx_back = (m_mx_top - (asm_text_len / 4) - 1) & 0xFFFF
@@ -9719,19 +9859,17 @@ fn _wzm_emit_b2_softmax(uint64 row_part) {
         asm_u32(0x7E320280)                   // v25 = 0 (sumexp)
         wzm_s_mov_b32_0(35)                   // j = 0
         uint64 m_se_top = asm_text_len / 4
-        asm_u32(0xBF090000 | (49 << 8) | 35)   // j >= B (s49)
+        asm_u32(0xBF090000 | (wzm_p_B_operand() << 8) | 35)   // j >= B (s49 / inline 8)
         uint64 m_se_exit = asm_text_len / 4
         asm_u32(0xBFA20000)
         wzm_s_lshl2(37, 35); wzm_s_add_u32_ss(37, 36, 37)
         wzm_v_mov_s(1, 37)
-        wzm_gload_b32_saddr(26, 1, 76)        // v26 = dlogits[i,j] (=logit)
-        asm_u32(0xBF8903F7)                   // vmcnt(0)
+        wzm_p_dlogits_load(26, 1)             // v26 = dlogits[i,j] (=logit)
         wzm_v_sub_f32_e32(31, 26, 24)         // logit - rowmax
         wzm_v_mul_f32_e32(31, 31, 29)         // * log2e
         asm_v_exp_f32_e64_v(31, 31)           // exp2 = exp(logit-rowmax)
         wzm_v_add_f32_e32(25, 25, 31)         // sumexp += e
-        wzm_gstore_b32_saddr(1, 31, 76)       // dlogits = e (unnormalized)
-        asm_u32(0xBC7C0000)                   // vscnt(0)
+        wzm_p_dlogits_store(1, 31)            // dlogits = e (unnormalized)
         wzm_s_add_u32_1(35, 35)
         uint64 m_se_back = (m_se_top - (asm_text_len / 4) - 1) & 0xFFFF
         asm_u32(0xBFA00000 | m_se_back)
@@ -9741,13 +9879,12 @@ fn _wzm_emit_b2_softmax(uint64 row_part) {
         // P[i,j] = e / sumexp ; dlogits = (P - 1{i==j}) / B
         wzm_s_mov_b32_0(35)                   // j = 0
         uint64 m_n_top = asm_text_len / 4
-        asm_u32(0xBF090000 | (49 << 8) | 35)   // j >= B (s49)
+        asm_u32(0xBF090000 | (wzm_p_B_operand() << 8) | 35)   // j >= B (s49 / inline 8)
         uint64 m_n_exit = asm_text_len / 4
         asm_u32(0xBFA20000)
         wzm_s_lshl2(37, 35); wzm_s_add_u32_ss(37, 36, 37)
         wzm_v_mov_s(1, 37)
-        wzm_gload_b32_saddr(26, 1, 76)        // v26 = dlogits[i,j] (=e)
-        asm_u32(0xBF8903F7)                   // vmcnt(0)
+        wzm_p_dlogits_load(26, 1)             // v26 = dlogits[i,j] (=e)
         wzm_v_mul_f32_e32(26, 26, 25)         // v26 = P[i,j]
         // subtract 1 if i==j
         asm_s_cmp_eq_u32(34, 35)              // scc = (i==j)
@@ -9758,8 +9895,7 @@ fn _wzm_emit_b2_softmax(uint64 row_part) {
         uint64 m_diag_end = asm_text_len / 4
         asm_patch_u32(m_diag_else, 0xBFA10000 | ((m_diag_end - m_diag_else - 1) & 0xFFFF))
         wzm_v_mul_f32_e32(26, 26, 40)         // * 1/B
-        wzm_gstore_b32_saddr(1, 26, 76)       // dlogits[i,j] = (P - 1{i==j})/B
-        asm_u32(0xBC7C0000)                   // vscnt(0)
+        wzm_p_dlogits_store(1, 26)            // dlogits[i,j] = (P - 1{i==j})/B
         wzm_s_add_u32_1(35, 35)
         uint64 m_n_back = (m_n_top - (asm_text_len / 4) - 1) & 0xFFFF
         asm_u32(0xBFA00000 | m_n_back)
@@ -9886,10 +10022,10 @@ fn _wzm_emit_b3_dv() {
     uint64 dv1_i_exit = asm_text_len / 4
     asm_u32(0xBFA20000)
     asm_u32(0x7E3C0280)                   // v30 = 0 (accumulator dv1[i,d])
-    wzm_s_mul_i32_ss(35, 34, 4)           // P4a: i*B4 (dlogits row base; s4=B*4)
+    wzm_p_mul_B4(35, 34)                  // P4a: i*B4 (dlogits row base; s4=B*4 / literal 32)
     wzm_s_mov_b32_0(36)                   // j = 0
     uint64 dv1_j_top = asm_text_len / 4
-    asm_u32(0xBF090000 | (49 << 8) | 36)   // P4a: j >= B (s49)
+    asm_u32(0xBF090000 | (wzm_p_B_operand() << 8) | 36)   // P4a: j >= B (s49 / inline 8)
     uint64 dv1_j_exit = asm_text_len / 4
     asm_u32(0xBFA20000)
     // P4b-1: dlogits[i,j] from GLOBAL slice (uniform off i*B4+j*4; d<D exec-gated →
@@ -9897,9 +10033,9 @@ fn _wzm_emit_b3_dv() {
     // v2 load's vmcnt(0) below, which drains BOTH vmem loads.
     wzm_s_lshl2(38, 36); wzm_s_add_u32_ss(38, 35, 38)
     wzm_v_mov_s(1, 38)
-    wzm_gload_b32_saddr(16, 1, 76)        // v16 = dlogits[i,j] global
+    wzm_p_dlogits_load_deferred(16, 1)    // v16 = dlogits[i,j]
     // v2[j,d] : off = (j*D + d)*4  (d<D guaranteed by exec gate)
-    wzm_s_mul_i32_ss(39, 36, 32)          // P4a: j*D (s32=D)
+    wzm_p_mul_D(39, 36)                   // P4a: j*D (s32=D / literal 384)
     wzm_v_add_nc_u32_sv(1, 39, 0)
     wzm_v_shl2_e32(1, 1)
     wzm_gload_b32_saddr(17, 1, 46)        // v17 = v2[j,d]
@@ -9912,7 +10048,7 @@ fn _wzm_emit_b3_dv() {
     asm_patch_u32(dv1_j_exit, 0xBFA20000 | ((dv1_j_end - dv1_j_exit - 1) & 0xFFFF))
     wzm_v_mul_f32_e32(30, 30, 28)         // *= 1/tau  → dqa[i,d]
     // store dqa to dv1[i,d] (pre re-norm); idx=(i*D+d)*4
-    wzm_s_mul_i32_ss(39, 34, 32)          // P4a: i*D (s32=D)
+    wzm_p_mul_D(39, 34)                   // P4a: i*D (s32=D / literal 384)
     wzm_v_add_nc_u32_sv(1, 39, 0)
     wzm_v_shl2_e32(1, 1)
     wzm_gstore_b32_saddr(1, 30, 74)       // dv1[i,d] = dqa
@@ -9947,14 +10083,14 @@ fn _wzm_emit_b3_dv() {
     wzm_s_lshl2(35, 36)                   // s35 = j*4 (column offset within dlogits row)
     wzm_s_mov_b32_0(34)                   // i = 0
     uint64 dv2_i_top = asm_text_len / 4
-    asm_u32(0xBF090000 | (49 << 8) | 34)   // P4a: i >= B (s49)
+    asm_u32(0xBF090000 | (wzm_p_B_operand() << 8) | 34)   // P4a: i >= B (s49 / inline 8)
     uint64 dv2_i_exit = asm_text_len / 4
     asm_u32(0xBFA20000)
-    wzm_s_mul_i32_ss(38, 34, 4)           // P4a: i*B4 (s4=B*4) + j*4
+    wzm_p_mul_B4(38, 34)                  // P4a: i*B4 (s4=B*4 / literal 32) + j*4
     wzm_s_add_u32_ss(38, 38, 35)          // + j*4
     wzm_v_mov_s(1, 38)
-    wzm_gload_b32_saddr(16, 1, 76)        // P4b-1: v16 = dlogits[i,j] global
-    wzm_s_mul_i32_ss(39, 34, 32)          // P4a: i*D (s32=D)
+    wzm_p_dlogits_load_deferred(16, 1)    // P4b-1: v16 = dlogits[i,j]
+    wzm_p_mul_D(39, 34)                   // P4a: i*D (s32=D / literal 384)
     wzm_v_add_nc_u32_sv(1, 39, 0)
     wzm_v_shl2_e32(1, 1)
     wzm_gload_b32_saddr(17, 1, 44)        // v17 = v1[i,d]
@@ -9966,7 +10102,7 @@ fn _wzm_emit_b3_dv() {
     uint64 dv2_i_end = asm_text_len / 4
     asm_patch_u32(dv2_i_exit, 0xBFA20000 | ((dv2_i_end - dv2_i_exit - 1) & 0xFFFF))
     wzm_v_mul_f32_e32(30, 30, 28)         // *= 1/tau → dqb[j,d]
-    wzm_s_mul_i32_ss(39, 36, 32)          // P4a: j*D (s32=D)
+    wzm_p_mul_D(39, 36)                   // P4a: j*D (s32=D / literal 384)
     wzm_v_add_nc_u32_sv(1, 39, 0)
     wzm_v_shl2_e32(1, 1)
     wzm_gstore_b32_saddr(1, 30, 74)       // dv2[j,d] = dqb
@@ -10410,6 +10546,15 @@ fn amdgpu_lower_wzma_train_mega(uint64 kname_ptr, uint64 nl) -> uint64 {
     // which page-faults the GPU (see WZM_MEGA_NW's comment above).
     uint64 saved_nw = MEGA_TRAIN_NW
     MEGA_TRAIN_NW = WZM_MEGA_NW
+    // Same save/set/restore idiom for the parameter-emission mode: the shared
+    // wzma_bwd helpers must emit their PRE-P-SERIES BAKED-LITERAL forms here.
+    // The megakernel's own 63-arg prologue (below) defines none of the P-series
+    // parameter SGPRs — s8/s22/s49/s[76:77] hold live pointers, s51 is never
+    // written, and inv_B @0x218 is past the end of its 504-byte kernarg segment
+    // — so the runtime forms would build loop bounds and buffer bases out of
+    // pointer bits.  See WZM_PARAMS_RUNTIME at the top of this file.
+    uint64 saved_params_rt = WZM_PARAMS_RUNTIME
+    WZM_PARAMS_RUNTIME = 0
     asm_init()
 
     // ── Prologue: stash wg_id_x (s3) + load 17 kernargs into the SGPR map ──
@@ -11230,6 +11375,7 @@ fn amdgpu_lower_wzma_train_mega(uint64 kname_ptr, uint64 nl) -> uint64 {
                 rsrc1, rsrc2, rsrc3, props,
                 2560)
     MEGA_TRAIN_NW = saved_nw
+    WZM_PARAMS_RUNTIME = saved_params_rt
     return 0
 }
 
