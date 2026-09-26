@@ -9476,8 +9476,15 @@ nvptx_golden_row exp_silu
 # whose only other emitter source is an inverted `<=` guard that no launcher or
 # fixture contains (hardware has run `setp.gt.s64` and `setp.{ge,lt,le}.u64`).
 # This golden pins both documented spellings, and the first module load of a
-# kernel calling rsqrt_f32 or causal_mask_f32 is what confirms them. Not
-# executed on hardware.
+# kernel calling rsqrt_f32 or causal_mask_f32 is what confirms them.
+# From Task 6 the same fixture also pins atomic_add_u64(counter, gid) in
+# STATEMENT position as `red.global.add.u64 [%rd<addr>], %rd<addend>;` (S13) --
+# the destination-less `red`, with NO `.sem` and NO `.scope` qualifier, so the
+# PTX defaults (relaxed, `.gpu`) apply. That spelling IS hardware-accepted:
+# Task 1 ran it on an RTX 5080 (610.62, Windows native) and got the triangular
+# numbers 0 / 4560 / 32640 / 523776 at widths 1 / 96 / 256 / 1024. This golden
+# itself is not executed on hardware; Task 7's launcher-local atomic_fixture
+# runs the emitter's own output.
 nvptx_golden_row stage2_scalar
 # reduce pins the LDS reduce composer (S3) and the by-need `.shared` allocation
 # (S6). Four composers over three kernels: one sum, one max, and two consecutive

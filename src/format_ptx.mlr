@@ -38,10 +38,10 @@
 //     `lds_reduce_sum_f32(x)` and `lds_reduce_max_f32(x)` in value position
 //     under a lane-uniform condition (see ptx_emit_reduce), the shared-memory
 //     staging accesses `lds_load_f32(idx)` in value position and
-//     `lds_store_f32(idx, v)` as a statement, and `lds_barrier()` as a
-//     statement under a lane-uniform condition (see ptx_lds_region1_addr and
-//     ptx_stmt_call_dispatch). `atomic_add_u64` is recognised and
-//     argument-checked but refused.
+//     `lds_store_f32(idx, v)` as a statement, `lds_barrier()` as a
+//     statement under a lane-uniform condition, and `atomic_add_u64(p, v)` as
+//     a statement, lowered to a destination-less `red.global.add.u64` (see
+//     ptx_lds_region1_addr and ptx_stmt_call_dispatch)
 //
 // The `block_idx_x() * N + tid_local_x()` index form fuses to mad.lo.u32 with
 // N as a LITERAL operand, never `%ntid.x` -- see ptx_emit_index_form().
@@ -316,7 +316,7 @@ fn ptx_refuse_begin(uint64 what) {
 }
 
 fn ptx_refuse_end() {
-    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument, plus the stage-2 scalar intrinsics rsqrt_f32(), rcp_f32() and causal_mask_f32() and the stage-2 block reductions lds_reduce_sum_f32() and lds_reduce_max_f32() in value position under a lane-uniform condition, lds_load_f32() in value position and lds_store_f32() as a statement, and lds_barrier() as a statement under a lane-uniform condition; the stage-2 intrinsic atomic_add_u64() is recognised and argument-checked but not yet lowered\n"
+    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument, plus the stage-2 scalar intrinsics rsqrt_f32(), rcp_f32() and causal_mask_f32() and the stage-2 block reductions lds_reduce_sum_f32() and lds_reduce_max_f32() in value position under a lane-uniform condition, lds_load_f32() in value position and lds_store_f32() as a statement, lds_barrier() as a statement under a lane-uniform condition, and atomic_add_u64() as a statement\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
@@ -1097,9 +1097,9 @@ fn ptx_stage2_has_barrier(uint64 s) -> uint64 {
 // Does this stage-2 intrinsic have an f32 VALUE lowering, emitted by
 // ptx_eval_f32? lds_reduce_sum_f32 and lds_reduce_max_f32 (S2, S3, the composer
 // in ptx_emit_reduce), rsqrt_f32 (S10), rcp_f32 (S11), causal_mask_f32 (S12) and
-// lds_load_f32 (S7, ptx_lds_region1_addr) do. Of the remaining three,
-// lds_store_f32 and lds_barrier lower in STATEMENT position and produce no value
-// there, and atomic_add_u64 is still pending.
+// lds_load_f32 (S7, ptx_lds_region1_addr) do. The remaining three --
+// lds_store_f32, lds_barrier and atomic_add_u64 -- lower in STATEMENT position
+// and produce no value there (S13, S18).
 //
 // Three sites depend on it, each on a different consequence; the first two
 // reach it through ptx_admit_stage2. ptx_class_of must class these calls f32
@@ -1314,9 +1314,16 @@ fn ptx_stage2_check_args(uint64 node, uint64 s) {
 
 // `<name> (stage-2 intrinsic; not yet lowered)`. The interim refusal for a
 // name whose arguments and uniformity have been checked but whose emission
-// lands in a later task. It keeps the coverage table honest while the stage
-// is being built: the reason a kernel reports changes wording, its status does
-// not. Never returns.
+// lands in a later task. It kept the coverage table honest while the stage was
+// being built: the reason a kernel reports changed wording, its status did not.
+// Never returns.
+//
+// From Task 6 on, NO stage-2 index reaches it: all nine lower, six in value
+// position (ptx_stage2_is_f32_lowered) and three in statement position
+// (ptx_stmt_call_dispatch), and the gate refuses each of the nine by name in
+// the position it does not have. It stays as the backstop for a name added to
+// ptx_call_stage2 later without a lowering, which is a refusal rather than a
+// silent miscompile. Both call sites say so.
 fn ptx_refuse_stage2_interim(uint64 s) {
     ptx_refuse_begin(ptx_stage2_name(s))
     ptx_err(" (stage-2 intrinsic; not yet lowered)")
@@ -1402,7 +1409,10 @@ fn ptx_stage2_gate(uint64 node, uint64 value_position) -> uint64 {
 // index of a name whose f32 value lowering exists, so the caller can class it
 // and let ptx_eval_f32 emit it; returns 0 when the callee is not a stage-2
 // name at all; and refuses -- so does not return -- for any other stage-2
-// name, whose emission lands in a later task. Nothing is ever emitted from
+// name. Its only callers pass value_position = 1, and the gate above already
+// refuses lds_store_f32, lds_barrier and atomic_add_u64 from value position by
+// name, so the interim refusal below is unreachable for the nine names that
+// exist today and guards a tenth added without a lowering. Nothing is ever emitted from
 // here: ptx_class_of is a pure classifier and ptx_eval_u64's use of this is a
 // backstop.
 fn ptx_admit_stage2(uint64 node, uint64 value_position) -> uint64 {
@@ -2973,8 +2983,8 @@ fn ptx_tok_ends_marker(uint64 tok) -> uint64 {
 //
 // Statement position becomes a lowering path in stage 2 (S18): lds_barrier(),
 // lds_store_f32(...) and atomic_add_u64(...) are expression statements, which
-// stage 1 refused wholesale. Two of the three lower here now; atomic_add_u64 is
-// Task 6 and still returns 0, so its caller keeps refusing it by name.
+// stage 1 refused wholesale. All three lower here; every other name returns 0
+// and its caller refuses it by name.
 //
 // MUST: every case added here is reached only AFTER ptx_stage2_gate has run
 // on the call -- its sole caller, ptx_refuse_expr_stmt, gates first and
@@ -3023,6 +3033,29 @@ fn ptx_stmt_call_dispatch(uint64 node) -> uint64 {
         return 1
     }
 
+    // atomic_add_u64(p, v): an atomic add to GLOBAL memory whose result nothing
+    // reads (S13). `red` is the destination-less form, so there
+    // is no register to read it from -- the gate refuses a value-position use of
+    // this name for exactly that reason -- and it is what AMD's no-`glc`
+    // global_atomic_add_u64 and HIP's discarded atomicAdd already compile to.
+    // NO `.sem` and NO `.scope` qualifier is written, so PTX's defaults apply:
+    // relaxed ordering at `.gpu` scope, which is the weakest form the ISA
+    // offers and all a counter needs. Arguments left to right, address then
+    // addend, as the lds_store_f32 arm above evaluates them. The `red` itself
+    // carries no `@%p` predicate: unlike a shared-memory store there is no
+    // bound to check, and a call inside an `if` is already guarded by that
+    // guard's branch.
+    if s == 9 {
+        uint64 aptr = ptx_eval_u64(ptx_call_arg(we, 0))
+        uint64 aval = ptx_eval_u64(ptx_call_arg(we, 1))
+        ptx_s("    red.global.add.u64 [%rd")
+        ptx_dec(aptr)
+        ptx_s("], %rd")
+        ptx_dec(aval)
+        ptx_s(";\n")
+        return 1
+    }
+
     return 0
 }
 
@@ -3032,8 +3065,8 @@ fn ptx_stmt_call_dispatch(uint64 node) -> uint64 {
 // f64 atomic kernels and every stage-2 caller report WHY they are out of scope
 // instead of the generic "expression statement".
 //
-// Returns only when ptx_stmt_call_dispatch lowered the call: lds_barrier() and
-// lds_store_f32(...), from Task 5 on.
+// Returns only when ptx_stmt_call_dispatch lowered the call: lds_barrier(),
+// lds_store_f32(...) and atomic_add_u64(...).
 fn ptx_refuse_expr_stmt(uint64 node) {
     uint32 e = ast_child(node)
     uint64 we = e
@@ -3069,6 +3102,11 @@ fn ptx_refuse_expr_stmt(uint64 node) {
             // emit before the gate could refuse it.
             uint64 s = ptx_stage2_gate(we, 0)
             if ptx_stmt_call_dispatch(node) != 0 { return }
+            // Unreachable for the nine names that exist today: the gate has
+            // already refused the six with an f32 value lowering for
+            // discarding their result, and the dispatch above lowered the
+            // other three. It is the backstop for a tenth name added to
+            // ptx_call_stage2 without a statement lowering.
             if s != 0 { ptx_refuse_stage2_interim(s) }
         }
     }

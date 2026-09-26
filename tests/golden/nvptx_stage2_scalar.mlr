@@ -13,8 +13,18 @@
 // into a fresh register, and a predicated `mov.f32` of -inf (0fFF800000) over
 // it. The compare is integer, so x is not an operand of it.
 //
+// atomic_add_u64(counter, gid) is a STATEMENT, and lowers to a destination-less
+// `red.global.add.u64 [%rd<addr>], %rd<addend>;` with no `.sem` and no `.scope`
+// qualifier, so the PTX defaults (relaxed, `.gpu`) apply (S13). Its result is
+// never read here -- reading it is refused by name -- and `red` has no
+// destination register to read it from. Task 1 ran this exact spelling on an
+// RTX 5080 (610.62, Windows native): 256 lanes each adding their own index gave
+// the triangular number 32640, and 0 / 4560 / 523776 at widths 1 / 96 / 1024.
+//
 // x is loaded from a buffer, and lane and row come from tid_local_x() and
-// block_idx_x(), so no argument is a constant the emitter could fold.
+// block_idx_x(), so no argument is a constant the emitter could fold; the
+// atomic's address is a parameter and its addend is the computed index, so
+// neither of those is a constant either.
 //
 // Kernel-only and imports nothing, like the other golden fixtures. Not
 // executed on hardware; this golden detects change only. TWO spellings in it
@@ -24,15 +34,17 @@
 // launcher or fixture has one. Hardware has run `setp.gt.s64` and
 // `setp.{ge,lt,le}.u64`, so that half of the risk is small. The first module
 // load of a kernel that calls rsqrt_f32 or causal_mask_f32 is what will
-// confirm both.
+// confirm both. `red.global.add.u64` is NOT one of those two: Task 1 executed
+// it.
 fn block_idx_x() -> uint64 { return 0 }
 fn tid_local_x() -> uint64 { return 0 }
 fn rsqrt_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
 fn rcp_f32(f32 x) -> f32 { return x }     // intrinsic stub, body ignored
 fn causal_mask_f32(f32 x, uint64 lane, uint64 row) -> f32 { return x }  // stub
+fn atomic_add_u64(uint64 p, uint64 v) -> uint64 { return 0 }  // stub, ignored
 
 @kernel
-fn stage2_scalar_golden(uint64 in_buf, uint64 out_buf, uint64 n) {
+fn stage2_scalar_golden(uint64 in_buf, uint64 out_buf, uint64 n, uint64 counter) {
     uint64 lane = tid_local_x()
     uint64 row = block_idx_x()
     uint64 gid = block_idx_x() * 256 + tid_local_x()
@@ -49,6 +61,7 @@ fn stage2_scalar_golden(uint64 in_buf, uint64 out_buf, uint64 n) {
         f32 m = causal_mask_f32(x, lane, row)
         uint64 op2 = op + 8
         unsafe { *(op2 as f32) = m }
+        atomic_add_u64(counter, gid)
     }
 }
 fn main() { exit(0) }
