@@ -9417,10 +9417,14 @@ nvptx_golden_row exp_silu
 # alone, and causal_mask_f32(x, lane, row) as `setp.gt.u64` on the two uint64
 # arguments plus an unpredicated `mov.f32` of x and a predicated `mov.f32` of
 # -inf (0fFF800000) over it. No approximate form (`rsqrt.approx.f32`,
-# `rcp.approx.f32`) may appear. `sqrt.rn.f32` is the one spelling in any golden
-# that no hardware run has accepted yet -- Task 1's probe did not carry it --
-# so this golden pins the documented spelling and the first module load of a
-# kernel calling rsqrt_f32 is what confirms it. Not executed on hardware.
+# `rcp.approx.f32`) may appear. TWO of its spellings are the only ones in any
+# golden that no hardware run has accepted yet: `sqrt.rn.f32`, which Task 1's
+# probe did not carry, and `setp.gt.u64`, which appears in no other golden and
+# whose only other emitter source is an inverted `<=` guard that no launcher or
+# fixture contains (hardware has run `setp.gt.s64` and `setp.{ge,lt,le}.u64`).
+# This golden pins both documented spellings, and the first module load of a
+# kernel calling rsqrt_f32 or causal_mask_f32 is what confirms them. Not
+# executed on hardware.
 nvptx_golden_row stage2_scalar
 
 # nvptx_intrinsic_ignores_stub_body: an intrinsic is lowered by name, never from

@@ -1077,10 +1077,10 @@ fn ptx_stage2_has_barrier(uint64 s) -> uint64 {
 // Three sites depend on it, each on a different consequence; the first two
 // reach it through ptx_admit_stage2. ptx_class_of must class these calls f32
 // instead of refusing them, ptx_eval_u64's backstop must report a class
-// mismatch rather than a missing lowering, and the statement path must refuse
-// them for discarding a value rather than for not being lowered. Taking
-// `s == 0` (not a stage-2 name at all) is safe and returns 0, so a caller may
-// pass a gate result straight in.
+// mismatch rather than a missing lowering, and ptx_stage2_gate must refuse them
+// in statement position for discarding a value rather than for not being
+// lowered. Taking `s == 0` (not a stage-2 name at all) is safe and returns 0,
+// so a caller may pass a gate result straight in.
 fn ptx_stage2_is_f32_lowered(uint64 s) -> uint64 {
     if s == 3 { return 1 }
     if s == 4 { return 1 }
@@ -1293,6 +1293,19 @@ fn ptx_refuse_stage2_interim(uint64 s) {
     ptx_refuse_end()
 }
 
+// `<name> in statement position (its result is discarded; use it in an
+// expression)`. The three scalar intrinsics with an f32 value lowering produce
+// a value and have no other effect, so a bare call statement asks for a
+// computation nothing can read; the gate refuses it rather than let anything
+// emit dead code. It needs a reason of its own: the interim "not yet lowered"
+// stopped being true when the lowering landed, and the generic "expression
+// statement" would not name the callee. Never returns.
+fn ptx_refuse_stage2_discarded(uint64 s) {
+    ptx_refuse_begin(ptx_stage2_name(s))
+    ptx_err(" in statement position (its result is discarded; use it in an expression)")
+    ptx_refuse_end()
+}
+
 // THE GATE every stage-2 call passes through, from both positions, BEFORE any
 // decision about lowering it. Returns the stage-2 index, or 0 when the callee
 // is not a stage-2 name; refuses, and so never returns, on a call that is not
@@ -1310,8 +1323,14 @@ fn ptx_refuse_stage2_interim(uint64 s) {
 // rule, which must come BEFORE anything that reports the call as merely
 // pending: otherwise a reduce under a per-lane condition says "not yet
 // lowered" and the uniformity rule has no row that can show it working. Then
-// the three value-position refusals, which are a property of the call site and
-// not of the lowering, so they belong here too.
+// the SIX position refusals: three names that produce nothing on the device,
+// refused in value position, and three that produce nothing BUT a value,
+// refused in statement position. Every one of them is a property of the call
+// site and not of the lowering, so they all belong here -- and here means
+// ahead of any dispatch. A statement-position refusal placed after
+// ptx_stmt_call_dispatch would let a dispatch case added later for one of
+// those indices emit before the refusal could fire, which is the seam the
+// gate exists to close.
 fn ptx_stage2_gate(uint64 node, uint64 value_position) -> uint64 {
     uint64 s = ptx_call_stage2(node)
     if s == 0 { return 0 }
@@ -1334,20 +1353,14 @@ fn ptx_stage2_gate(uint64 node, uint64 value_position) -> uint64 {
             ptx_refuse("result of atomic_add_u64 is not available (lowered as a reduction; use it as a statement)")
         }
     }
+    if value_position == 0 {
+        // And three of the nine produce nothing BUT a value: rsqrt_f32,
+        // rcp_f32 and causal_mask_f32 have an f32 value lowering and no other
+        // effect (S10, S11, S12), so a bare call statement asks for a
+        // computation nothing can read.
+        if ptx_stage2_is_f32_lowered(s) != 0 { ptx_refuse_stage2_discarded(s) }
+    }
     return s
-}
-
-// `<name> in statement position (its result is discarded; use it in an
-// expression)`. The three scalar intrinsics with an f32 value lowering produce
-// a value and have no other effect, so a bare call statement asks for a
-// computation nothing can read; the statement path refuses it here rather than
-// emitting dead code. It needs a reason of its own: the interim "not yet
-// lowered" stopped being true when the lowering landed, and the generic
-// "expression statement" would not name the callee. Never returns.
-fn ptx_refuse_stage2_discarded(uint64 s) {
-    ptx_refuse_begin(ptx_stage2_name(s))
-    ptx_err(" in statement position (its result is discarded; use it in an expression)")
-    ptx_refuse_end()
 }
 
 // Gate, then admit or refuse: the VALUE-position path. Returns the stage-2
@@ -2530,22 +2543,20 @@ fn ptx_refuse_expr_stmt(uint64 node) {
             // Statement position, so value_position is 0: sync_block() gets
             // its deferral reason rather than the value-position one, and the
             // three intrinsics that produce nothing are not complained about
-            // for producing nothing. ptx_refuse_deferred does not return for
-            // a name it knows.
+            // for producing nothing. It is the same 0 that makes the gate
+            // refuse the three names that produce nothing BUT a value.
+            // ptx_refuse_deferred does not return for a name it knows.
             ptx_refuse_deferred(we, 0)
-            // GATE FIRST, DISPATCH SECOND. The gate validates the arguments
-            // and applies the uniformity rule, and it does so whether or not
-            // the name is lowered, so the three names Tasks 5 and 6 emit here
-            // cannot slip past it. Reversing these two lines would let a
-            // lowered lds_barrier() under a per-lane `if` emit a barrier in a
-            // divergent branch.
+            // GATE FIRST, DISPATCH SECOND. The gate validates the arguments,
+            // applies the uniformity rule and refuses the names that have no
+            // statement meaning, and it does so whether or not the name is
+            // lowered, so the three names Tasks 5 and 6 emit here cannot slip
+            // past it. Reversing these two lines would let a lowered
+            // lds_barrier() under a per-lane `if` emit a barrier in a divergent
+            // branch, and would let a dispatch case for rsqrt_f32, rcp_f32 or
+            // causal_mask_f32 emit before the gate could refuse it.
             uint64 s = ptx_stage2_gate(we, 0)
             if ptx_stmt_call_dispatch(node) != 0 { return }
-            // The f32 value lowerings are value-position only: emitting one
-            // here would compute something no statement can read, so the
-            // discarded-result reason comes before the interim one, which is no
-            // longer true of these three names.
-            if ptx_stage2_is_f32_lowered(s) != 0 { ptx_refuse_stage2_discarded(s) }
             if s != 0 { ptx_refuse_stage2_interim(s) }
         }
     }
@@ -2907,6 +2918,15 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
     if wk == 36 { ptx_refuse_kind("struct field assignment", wk) }
     if wk == 14 { ptx_refuse_kind("while loop", wk) }
     if wk == 12 { ptx_refuse_kind("return statement", wk) }
+    // NOTE for the task that fills ptx_stmt_call_dispatch: ptx_refuse_expr_stmt
+    // RETURNS when the dispatch lowered the call, and control then falls to the
+    // ptx_refuse_kind_named below, which refuses the statement anyway. Nothing
+    // dispatches yet, so the path is unreachable today and is left alone rather
+    // than changed with no row able to turn it red; the line needs a `return`
+    // in the same commit that adds the first dispatch case. Measured, not
+    // guessed: with a simulated dispatch case this site printed
+    // `statement (AST kind 16: expression statement)` for a call the dispatch
+    // had already emitted (Task 3 fix round 1, perturbation B).
     if wk == 16 { ptx_refuse_expr_stmt(node) }
     if wk == 19 { ptx_refuse_kind("match statement", wk) }
     if wk == 43 { ptx_refuse_kind("inline asm block", wk) }
