@@ -9101,8 +9101,9 @@ nvptx_refuse_row nvptx_refuses_causal_mask_f64_value_suffix_hint "first argument
 # The two reduce rows also have to get past the uniformity rule to reach the
 # position check at all -- the gate runs arguments, then uniformity, then the
 # position refusals (three value-position ones, and the statement-position refusal
-# shared by the lowered names) -- so their kernels keep the call at depth 0,
-# outside any `if`. A reduce under a per-lane guard has its own rows further down.
+# shared by the six names that have an f32 value lowering) -- so their kernels keep
+# the call at depth 0, outside any `if`. A reduce under a per-lane guard has its
+# own rows further down.
 cat > "$NVR_SRC" <<'EOF'
 fn rsqrt_f32(f32 x) -> f32 { return x }
 @kernel
@@ -9559,9 +9560,9 @@ nvptx_golden_row lds_region1
 #      `tid + s` and so bounded by construction. Letting the suppressed store
 #      write unpredicates ALL THREE staging stores, since they come off one
 #      emitter site, so the two figures go 4 -> 1 and 2 -> 5.
-#   4. SEVEN `bar.sync 0`: one lds_barrier() in each of the three kernels that
-#      call it, plus the composer's own three in lds_reduce_stage_golden
-#      (mandate 5).
+#   4. SEVEN `bar.sync 0`: one lds_barrier() in each of the FOUR kernels -- every
+#      kernel in the file calls it exactly once -- plus the composer's own three
+#      in lds_reduce_stage_golden (mandate 5). 4 + 3 = 7.
 #   5. THREE `.shared` lines, all 8192 B -- the three staging kernels. The
 #      barrier-only kernel has none, because a barrier touches no shared memory,
 #      so the count is 3, not 4.
