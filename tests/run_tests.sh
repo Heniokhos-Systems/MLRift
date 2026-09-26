@@ -9081,15 +9081,27 @@ fn main() { exit(0) }
 EOF
 nvptx_refuse_row nvptx_refuses_causal_mask_f64_value_suffix_hint "first argument to causal_mask_f32 is f64-typed (that position takes f32; write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
 
-# rsqrt_f32, rcp_f32 and causal_mask_f32 ARE lowered (S10, S11, S12), and only
-# in value position: each produces a value and has no other effect, so a bare
-# call statement asks for a computation whose result nothing can read. The
-# statement path refuses it under its own reason. These three rows exist because
-# the message the statement path used to print for these names -- the interim
-# "stage-2 intrinsic; not yet lowered" -- stopped being true when the lowering
-# landed, and a refusal that misstates why is the failure mode the
-# refuse-by-name rule exists to prevent. The exact form is used, so the reason
-# cannot be a prefix of some other one.
+# rsqrt_f32, rcp_f32 and causal_mask_f32 (S10, S11, S12) and the two block
+# reductions lds_reduce_sum_f32 and lds_reduce_max_f32 (S2, S3) ARE lowered, and
+# all five only in value position. The three scalars produce a value and have no
+# other effect; the two reduces produce the value the whole block cooperated to
+# compute, and S2 admits them in value position only. Either way a bare call
+# statement asks for a computation whose result nothing can read, and the
+# statement path refuses it under its own reason.
+#
+# These five rows exist because the message the statement path used to print for
+# each name -- the interim "stage-2 intrinsic; not yet lowered" -- stopped being
+# true the moment that name's lowering landed, and a refusal that misstates why is
+# the failure mode the refuse-by-name rule exists to prevent. The three scalars
+# made that transition when Task 3 added their lowering; the two reduces made it
+# when Task 4's composer landed and ptx_stage2_is_f32_lowered gained their
+# indices. The exact form is used, so the reason cannot be a prefix of some other
+# one.
+#
+# The two reduce rows also have to get past the uniformity rule to reach the
+# position check at all -- the gate runs arguments, then uniformity, then the six
+# position refusals -- so their kernels keep the call at depth 0, outside any
+# `if`. A reduce under a per-lane guard has its own rows further down.
 cat > "$NVR_SRC" <<'EOF'
 fn rsqrt_f32(f32 x) -> f32 { return x }
 @kernel
@@ -9124,6 +9136,28 @@ fn k(uint64 n) {
 fn main() { exit(0) }
 EOF
 nvptx_refuse_row_exact nvptx_refuses_causal_mask_statement "causal_mask_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 4.0f
+    lds_reduce_sum_f32(v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_lds_reduce_sum_statement "lds_reduce_sum_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_max_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 4.0f
+    lds_reduce_max_f32(v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_lds_reduce_max_statement "lds_reduce_max_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
 
 # atomic_add_u64(uint64, uint64) is statement-only (S13).
 cat > "$NVR_SRC" <<'EOF'
