@@ -9081,6 +9081,50 @@ fn main() { exit(0) }
 EOF
 nvptx_refuse_row nvptx_refuses_causal_mask_f64_value_suffix_hint "first argument to causal_mask_f32 is f64-typed (that position takes f32; write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
 
+# rsqrt_f32, rcp_f32 and causal_mask_f32 ARE lowered (S10, S11, S12), and only
+# in value position: each produces a value and has no other effect, so a bare
+# call statement asks for a computation whose result nothing can read. The
+# statement path refuses it under its own reason. These three rows exist because
+# the message the statement path used to print for these names -- the interim
+# "stage-2 intrinsic; not yet lowered" -- stopped being true when the lowering
+# landed, and a refusal that misstates why is the failure mode the
+# refuse-by-name rule exists to prevent. The exact form is used, so the reason
+# cannot be a prefix of some other one.
+cat > "$NVR_SRC" <<'EOF'
+fn rsqrt_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 4.0f
+    rsqrt_f32(v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_rsqrt_statement "rsqrt_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rcp_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 4.0f
+    rcp_f32(v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_rcp_statement "rcp_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn causal_mask_f32(f32 x, uint64 lane, uint64 row) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    uint64 lane = tid_local_x()
+    f32 v = 4.0f
+    causal_mask_f32(v, lane, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_causal_mask_statement "causal_mask_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
 # atomic_add_u64(uint64, uint64) is statement-only (S13).
 cat > "$NVR_SRC" <<'EOF'
 fn atomic_add_u64(uint64 p) { }
@@ -9368,6 +9412,16 @@ nvptx_golden_row relu
 # kernels, and nvptx_stage1_exec.mlr's launcher-local exp_f32_fixture kernel
 # observes exp_f32 directly.
 nvptx_golden_row exp_silu
+# stage2_scalar pins the three stage-2 scalar intrinsics: rsqrt_f32(x) as
+# `sqrt.rn.f32` then `div.rn.f32` of a fresh 1.0f, rcp_f32(x) as that divide
+# alone, and causal_mask_f32(x, lane, row) as `setp.gt.u64` on the two uint64
+# arguments plus an unpredicated `mov.f32` of x and a predicated `mov.f32` of
+# -inf (0fFF800000) over it. No approximate form (`rsqrt.approx.f32`,
+# `rcp.approx.f32`) may appear. `sqrt.rn.f32` is the one spelling in any golden
+# that no hardware run has accepted yet -- Task 1's probe did not carry it --
+# so this golden pins the documented spelling and the first module load of a
+# kernel calling rsqrt_f32 is what confirms it. Not executed on hardware.
+nvptx_golden_row stage2_scalar
 
 # nvptx_intrinsic_ignores_stub_body: an intrinsic is lowered by name, never from
 # its host stub body. Changing relu_f32's stub from `return x` to
@@ -9461,19 +9515,24 @@ fi
 rm -f "$NVES_SRC" /tmp/nvstub_es_a_$$ /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$$ /tmp/nvstub_es_b_$$.ptx
 
 # nvptx_goldens_use_rn_and_no_neg: no golden may carry a float op without a
-# rounding modifier (the driver may contract those into an FMA) or a `neg`
-# (the host negates as 0.0 - x, which differs on +0.0). The file count is
+# rounding modifier (the driver may contract those into an FMA), a `neg`
+# (the host negates as 0.0 - x, which differs on +0.0), or ANY `.approx` form.
+# The approximate instructions are about 1 ULP off and match no host oracle, so
+# S10 and S11 forbid rsqrt.approx.f32 and rcp.approx.f32 by name; the pattern
+# covers every `.approx` spelling, since a bitwise gate can accept none of them.
+# The bare-mnemonic pattern does not catch them -- `div.approx.f32` is not
+# `div.f32` -- so they are matched in their own alternative. The file count is
 # EXACT, so deleting a golden -- the cheapest way to make a grep pass -- is red,
 # and each task that adds goldens bumps the number in the same commit.
 TOTAL=$((TOTAL + 1))
-NVRN_WANT=10
+NVRN_WANT=11
 NVRN_N=$(ls "$DIR"/golden/nvptx_*.ptx 2>/dev/null | wc -l)
-NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
+NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b|\.approx\.' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
 if [ "$NVRN_N" = "$NVRN_WANT" ] && [ -z "$NVRN_HITS" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_goldens_use_rn_and_no_neg: PASS ($NVRN_N goldens, no bare float op, no neg)"
+    PASS=$((PASS + 1)); echo "  nvptx_goldens_use_rn_and_no_neg: PASS ($NVRN_N goldens, no bare float op, no neg, no .approx)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_goldens_use_rn_and_no_neg (goldens=$NVRN_N want exactly $NVRN_WANT; bare-op/neg lines follow)"
+    echo "FAIL: nvptx_goldens_use_rn_and_no_neg (goldens=$NVRN_N want exactly $NVRN_WANT; bare-op/neg/.approx lines follow)"
     printf '%s\n' "$NVRN_HITS" | head -10 | sed 's/^/    /'
 fi
 

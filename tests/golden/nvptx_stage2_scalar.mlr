@@ -1,0 +1,49 @@
+// tests/golden/nvptx_stage2_scalar.mlr — golden fixture pinning the three
+// stage-2 scalar intrinsics, each lowered by name and never from its host stub
+// body.
+//
+// rsqrt_f32(x) is `sqrt.rn.f32` followed by `div.rn.f32` of a fresh 1.0f, and
+// rcp_f32(x) is that same divide without the square root (S10, S11). Both
+// operations are correctly rounded, as the host oracles `1.0f / sqrt_f32(x)`
+// and `1.0f / sum_exp` are; `rsqrt.approx.f32` and `rcp.approx.f32` are ~1 ULP
+// off and appear nowhere.
+//
+// causal_mask_f32(x, lane, row) is `lane > row ? -inf : x` (S12): a
+// `setp.gt.u64` on the two uint64 arguments, an unpredicated `mov.f32` of x
+// into a fresh register, and a predicated `mov.f32` of -inf (0fFF800000) over
+// it. The compare is integer, so x is not an operand of it.
+//
+// x is loaded from a buffer, and lane and row come from tid_local_x() and
+// block_idx_x(), so no argument is a constant the emitter could fold.
+//
+// Kernel-only and imports nothing, like the other golden fixtures. Not
+// executed on hardware; this golden detects change only. The one spelling in
+// it that no hardware run has yet accepted is `sqrt.rn.f32`; the first module
+// load of a kernel that calls rsqrt_f32 is what will confirm it.
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+fn rsqrt_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
+fn rcp_f32(f32 x) -> f32 { return x }     // intrinsic stub, body ignored
+fn causal_mask_f32(f32 x, uint64 lane, uint64 row) -> f32 { return x }  // stub
+
+@kernel
+fn stage2_scalar_golden(uint64 in_buf, uint64 out_buf, uint64 n) {
+    uint64 lane = tid_local_x()
+    uint64 row = block_idx_x()
+    uint64 gid = block_idx_x() * 256 + tid_local_x()
+    if gid < n {
+        uint64 ip = in_buf + gid * 4
+        uint64 op = out_buf + gid * 12
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 r = rsqrt_f32(x)
+        unsafe { *(op as f32) = r }
+        f32 c = rcp_f32(x)
+        uint64 op1 = op + 4
+        unsafe { *(op1 as f32) = c }
+        f32 m = causal_mask_f32(x, lane, row)
+        uint64 op2 = op + 8
+        unsafe { *(op2 as f32) = m }
+    }
+}
+fn main() { exit(0) }

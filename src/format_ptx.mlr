@@ -292,7 +292,7 @@ fn ptx_refuse_begin(uint64 what) {
 }
 
 fn ptx_refuse_end() {
-    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument; the stage-2 intrinsics lds_reduce_sum_f32(), lds_reduce_max_f32(), rsqrt_f32(), rcp_f32(), causal_mask_f32(), lds_load_f32(), lds_store_f32(), lds_barrier() and atomic_add_u64() are recognised and argument-checked but not yet lowered\n"
+    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument, plus the stage-2 scalar intrinsics rsqrt_f32(), rcp_f32() and causal_mask_f32(); the stage-2 intrinsics lds_reduce_sum_f32(), lds_reduce_max_f32(), lds_load_f32(), lds_store_f32(), lds_barrier() and atomic_add_u64() are recognised and argument-checked but not yet lowered\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
@@ -1070,6 +1070,24 @@ fn ptx_stage2_has_barrier(uint64 s) -> uint64 {
     return 0
 }
 
+// Does this stage-2 intrinsic have an f32 VALUE lowering, emitted by
+// ptx_eval_f32? rsqrt_f32 (S10), rcp_f32 (S11) and causal_mask_f32 (S12) do.
+// The other six are either still pending or produce nothing on the device.
+//
+// Three sites depend on it, each on a different consequence; the first two
+// reach it through ptx_admit_stage2. ptx_class_of must class these calls f32
+// instead of refusing them, ptx_eval_u64's backstop must report a class
+// mismatch rather than a missing lowering, and the statement path must refuse
+// them for discarding a value rather than for not being lowered. Taking
+// `s == 0` (not a stage-2 name at all) is safe and returns 0, so a caller may
+// pass a gate result straight in.
+fn ptx_stage2_is_f32_lowered(uint64 s) -> uint64 {
+    if s == 3 { return 1 }
+    if s == 4 { return 1 }
+    if s == 5 { return 1 }
+    return 0
+}
+
 // Which stage-2 DEFERRAL does this Call node name (S14)?
 //   1 tid_x   2 block_id_x   3 tid_local_y   4 sync_block   0 = something else
 //
@@ -1319,13 +1337,32 @@ fn ptx_stage2_gate(uint64 node, uint64 value_position) -> uint64 {
     return s
 }
 
-// Gate, then refuse: the value-position path, where nothing is lowered in this
-// task and nothing is lowered from ptx_class_of ever (emission lives in
-// ptx_eval_f32). Returns normally only when the callee is not a stage-2 name.
-fn ptx_refuse_stage2(uint64 node, uint64 value_position) {
+// `<name> in statement position (its result is discarded; use it in an
+// expression)`. The three scalar intrinsics with an f32 value lowering produce
+// a value and have no other effect, so a bare call statement asks for a
+// computation nothing can read; the statement path refuses it here rather than
+// emitting dead code. It needs a reason of its own: the interim "not yet
+// lowered" stopped being true when the lowering landed, and the generic
+// "expression statement" would not name the callee. Never returns.
+fn ptx_refuse_stage2_discarded(uint64 s) {
+    ptx_refuse_begin(ptx_stage2_name(s))
+    ptx_err(" in statement position (its result is discarded; use it in an expression)")
+    ptx_refuse_end()
+}
+
+// Gate, then admit or refuse: the VALUE-position path. Returns the stage-2
+// index of a name whose f32 value lowering exists, so the caller can class it
+// and let ptx_eval_f32 emit it; returns 0 when the callee is not a stage-2
+// name at all; and refuses -- so does not return -- for any other stage-2
+// name, whose emission lands in a later task. Nothing is ever emitted from
+// here: ptx_class_of is a pure classifier and ptx_eval_u64's use of this is a
+// backstop.
+fn ptx_admit_stage2(uint64 node, uint64 value_position) -> uint64 {
     uint64 s = ptx_stage2_gate(node, value_position)
-    if s == 0 { return }
+    if s == 0 { return 0 }
+    if ptx_stage2_is_f32_lowered(s) != 0 { return s }
     ptx_refuse_stage2_interim(s)
+    return 0
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1397,9 +1434,13 @@ fn ptx_class_of(uint64 node) -> uint64 {
         // callee outside the known set. A refusal placed in ptx_eval_f32
         // instead would never be reached, and the emission Tasks 3-6 add there
         // will only ever see calls this arm has already admitted.
-        // Neither of these two returns for a name it recognises.
+        // ptx_refuse_deferred does not return for a name it recognises;
+        // ptx_admit_stage2 returns only for the stage-2 names whose f32 value
+        // lowering exists, and every one of those is f32-classed (S10, S11,
+        // S12). Classing them here is what lets ptx_eval_f32's arms for them be
+        // reached at all: a caller that got a refusal from here never evaluates.
         ptx_refuse_deferred(node, 1)
-        ptx_refuse_stage2(node, 1)
+        if ptx_admit_stage2(node, 1) != 0 { return 1 }
         ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32/lds_reduce_sum_f32/lds_reduce_max_f32/rsqrt_f32/rcp_f32/causal_mask_f32/lds_load_f32/lds_store_f32/lds_barrier/atomic_add_u64 (device-side calls are not lowered in slice 1)")
     }
     ptx_refuse_kind_named("expression", wk)
@@ -1601,8 +1642,15 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
         // arrive here. Without these two the call would fall to the generic
         // refusal below, which now LISTS the stage-2 names among the ones it
         // does not complain about, and the message would contradict itself.
+        // The three names with an f32 value lowering get the class refusal the
+        // relu and exp backstops above give, because that is now their mistake:
+        // the lowering exists and produces an f32, not a uint64.
         if sp == 0 { ptx_refuse_deferred(node, 1) }
-        if sp == 0 { ptx_refuse_stage2(node, 1) }
+        if sp == 0 {
+            if ptx_admit_stage2(node, 1) != 0 {
+                ptx_refuse("f32 value used where a uint64 was required")
+            }
+        }
         if sp == 0 {
             ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32/lds_reduce_sum_f32/lds_reduce_max_f32/rsqrt_f32/rcp_f32/causal_mask_f32/lds_load_f32/lds_store_f32/lds_barrier/atomic_add_u64 (device-side calls are not lowered in slice 1)")
         }
@@ -2066,6 +2114,82 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
         return er
     }
 
+    // rsqrt_f32(x) = 1.0f / sqrt_f32(x), lowered by name as `sqrt.rn.f32` then
+    // `div.rn.f32` of a fresh 1.0f (S10). The host oracle is
+    // `one / sqrt_f32(...)` at std/qwen3.mlr:130, an sqrtss and a divss; both
+    // are correctly rounded and so are both of these, so the pair reproduces it.
+    // The one-instruction `rsqrt.approx.f32` is about 1 ULP off and reproduces
+    // no host value, so it is never emitted -- the same switch the AMD
+    // megakernel made, for the same reason.
+    //
+    // sqrt.rn.f32 is the one mnemonic here that Task 1's hardware probe did not
+    // carry, so this spelling is pinned from the PTX ISA documentation and the
+    // first module load of a kernel calling rsqrt_f32 is what confirms the JIT
+    // takes it.
+    //
+    // A negative x gives a NaN here, as sqrtss does, though not necessarily the
+    // same NaN. Under the inherited NaN rule a lane f32 arithmetic touched is
+    // compared by NaN-ness rather than bitwise, which is what covers that.
+    if wk == 35 && ptx_call_stage2(node) == 3 {
+        uint64 rx = ptx_eval_f32(ptx_intrinsic_arg(node, "rsqrt_f32"))
+        uint64 rt = ptx_new_f32()
+        ptx_s("    sqrt.rn.f32 %f")
+        ptx_dec(rt)
+        ptx_s(", %f")
+        ptx_dec(rx)
+        ptx_s(";\n")
+        uint64 rq = ptx_f32_op("div.rn.f32", ptx_f32_lit("1.0f"), rt)
+        ptx_last_fresh = 1
+        return rq
+    }
+
+    // rcp_f32(x) = 1.0f / x, the same divide without the square root (S11).
+    // The host oracle is `1.0f / sum_exp` at std/qwen3.mlr:863, one divss.
+    // `rcp.approx.f32` is forbidden for the same reason as rsqrt's. Recorded,
+    // not a defect: AMD's v_rcp_f32 is NOT correctly rounded, so this is a
+    // place where the two vendors may legitimately differ by 1 ULP.
+    if wk == 35 && ptx_call_stage2(node) == 4 {
+        uint64 cx = ptx_eval_f32(ptx_intrinsic_arg(node, "rcp_f32"))
+        uint64 cq = ptx_f32_op("div.rn.f32", ptx_f32_lit("1.0f"), cx)
+        ptx_last_fresh = 1
+        return cq
+    }
+
+    // causal_mask_f32(x, lane, row) = lane > row ? -inf : x (S12), lowered from
+    // its ARGUMENTS rather than pattern-matched the way AMD's recognizer does
+    // it: a `setp.gt.u64` on the two uint64 arguments, an unpredicated
+    // `mov.f32` of x into a fresh register, and a predicated `mov.f32` of -inf
+    // over it. Stage 1's clamp-shape rule does not apply -- the compare is
+    // integer and x is not one of its operands, so there is no min/max idiom
+    // for the JIT to fold and no NaN question about the compare.
+    //
+    // The arms are not interchangeable. x is the unpredicated arm because it is
+    // the value the host keeps when the mask does not fire, exactly as every
+    // other select in this file is built; putting the constant there and
+    // predicating x would mask the lanes the source does not mask.
+    //
+    // The result goes to a fresh register, so the argument's register is never
+    // written -- the rule relu_f32 and the composer both follow. It costs
+    // nothing in the admitted kernels, where nothing reads x after the mask
+    // (examples/llm/softmax_causal_f32.mlr passes the masked value on), and it
+    // is what would keep a kernel that did read x again correct.
+    if wk == 35 && ptx_call_stage2(node) == 5 {
+        ptx_intrinsic_args3(node, "causal_mask_f32")
+        uint64 mx = ptx_eval_f32(ptx_call_arg(node, 0))
+        uint64 ml = ptx_eval_u64(ptx_call_arg(node, 1))
+        uint64 mr = ptx_eval_u64(ptx_call_arg(node, 2))
+        uint64 mp = ptx_setp("setp.gt.u64", 0, ml, mr)
+        uint64 md = ptx_new_f32()
+        ptx_mov(0, 1, md, mx)
+        ptx_s("    @%p")
+        ptx_dec(mp)
+        ptx_s(" mov.f32 %f")
+        ptx_dec(md)
+        ptx_s(", 0fFF800000;\n")
+        ptx_last_fresh = 1
+        return md
+    }
+
     if wk == 32 {
         uint32 t2 = ast_data1(node)
         uint64 slot = ptx_var_find(t2)
@@ -2363,7 +2487,7 @@ fn ptx_tok_ends_marker(uint64 tok) -> uint64 {
 //
 // Statement position becomes a lowering path in stage 2 (S18): lds_barrier(),
 // lds_store_f32(...) and atomic_add_u64(...) are expression statements, which
-// stage 1 refused wholesale. This task adds no lowering, so every call returns
+// stage 1 refused wholesale. No lowering lands here yet, so every call returns
 // 0; Tasks 5 and 6 add the three cases.
 //
 // MUST: every case added here is reached only AFTER ptx_stage2_gate has run
@@ -2384,7 +2508,7 @@ fn ptx_stmt_call_dispatch(uint64 node) -> uint64 {
 // instead of the generic "expression statement".
 //
 // Returns only when ptx_stmt_call_dispatch lowered the call, which nothing
-// does in this task.
+// does yet.
 fn ptx_refuse_expr_stmt(uint64 node) {
     uint32 e = ast_child(node)
     uint64 we = e
@@ -2417,6 +2541,11 @@ fn ptx_refuse_expr_stmt(uint64 node) {
             // divergent branch.
             uint64 s = ptx_stage2_gate(we, 0)
             if ptx_stmt_call_dispatch(node) != 0 { return }
+            // The f32 value lowerings are value-position only: emitting one
+            // here would compute something no statement can read, so the
+            // discarded-result reason comes before the interim one, which is no
+            // longer true of these three names.
+            if ptx_stage2_is_f32_lowered(s) != 0 { ptx_refuse_stage2_discarded(s) }
             if s != 0 { ptx_refuse_stage2_interim(s) }
         }
     }
