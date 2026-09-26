@@ -41,7 +41,7 @@
 //     `lds_store_f32(idx, v)` as a statement, `lds_barrier()` as a
 //     statement under a lane-uniform condition, and `atomic_add_u64(p, v)` as
 //     a statement, lowered to a destination-less `red.global.add.u64` (see
-//     ptx_lds_region1_addr and ptx_stmt_call_dispatch)
+//     ptx_lds_region1_addr and ptx_stmt_call_dispatch).
 //
 // The `block_idx_x() * N + tid_local_x()` index form fuses to mad.lo.u32 with
 // N as a LITERAL operand, never `%ntid.x` -- see ptx_emit_index_form().
@@ -1080,7 +1080,15 @@ fn ptx_stage2_name(uint64 s) -> uint64 {
     if s == 6 { return "lds_store_f32" }
     if s == 7 { return "lds_load_f32" }
     if s == 8 { return "lds_barrier" }
-    return "atomic_add_u64"
+    if s == 9 { return "atomic_add_u64" }
+    // Unreachable: ptx_call_stage2 returns 1..9 or 0, and 0 never gets here --
+    // both gates return early on it. The tail is EXPLICIT rather than a
+    // fall-through to the last name so that an index added to ptx_call_stage2
+    // without extending this function is named for what it is instead of
+    // borrowing atomic_add_u64's name. A refusal that misstates which
+    // construct it is about is the failure mode the refuse-by-name rule exists
+    // to prevent (tests/run_tests.sh, the five statement-position rows).
+    return "unregistered stage-2 intrinsic"
 }
 
 // Does this intrinsic execute a barrier? Only these three, and only they are
@@ -1309,7 +1317,11 @@ fn ptx_stage2_check_args(uint64 node, uint64 s) {
     if s == 6 { ptx_intrinsic_args2_u64_f32(node, nm) return }
     if s == 7 { ptx_intrinsic_arg_u64(node, nm, "the shared-memory index is uint64") return }
     if s == 8 { ptx_intrinsic_no_args(node, nm) return }
-    ptx_intrinsic_args2_u64_u64(node, nm)
+    if s == 9 { ptx_intrinsic_args2_u64_u64(node, nm) return }
+    // Unreachable, and EXPLICIT for the same reason as ptx_stage2_name's tail:
+    // an index added to ptx_call_stage2 without an argument contract here must
+    // not silently inherit atomic_add_u64's (uint64, uint64). Refuse by name.
+    ptx_refuse("unregistered stage-2 intrinsic (an index was added to ptx_call_stage2 without extending ptx_stage2_name and ptx_stage2_check_args)")
 }
 
 // `<name> (stage-2 intrinsic; not yet lowered)`. The interim refusal for a
@@ -1321,9 +1333,15 @@ fn ptx_stage2_check_args(uint64 node, uint64 s) {
 // From Task 6 on, NO stage-2 index reaches it: all nine lower, six in value
 // position (ptx_stage2_is_f32_lowered) and three in statement position
 // (ptx_stmt_call_dispatch), and the gate refuses each of the nine by name in
-// the position it does not have. It stays as the backstop for a name added to
+// the position it does not have. It stays as the backstop for an index added to
 // ptx_call_stage2 later without a lowering, which is a refusal rather than a
 // silent miscompile. Both call sites say so.
+//
+// That backstop names a tenth index CORRECTLY only because ptx_stage2_name and
+// ptx_stage2_check_args both end in an explicit `s == 9` arm followed by an
+// unregistered-name tail. With the fall-through tails they used to have, a
+// tenth index would have been argument-checked as (uint64, uint64) and refused
+// as `atomic_add_u64`, which names the wrong construct.
 fn ptx_refuse_stage2_interim(uint64 s) {
     ptx_refuse_begin(ptx_stage2_name(s))
     ptx_err(" (stage-2 intrinsic; not yet lowered)")
@@ -1412,9 +1430,9 @@ fn ptx_stage2_gate(uint64 node, uint64 value_position) -> uint64 {
 // name. Its only callers pass value_position = 1, and the gate above already
 // refuses lds_store_f32, lds_barrier and atomic_add_u64 from value position by
 // name, so the interim refusal below is unreachable for the nine names that
-// exist today and guards a tenth added without a lowering. Nothing is ever emitted from
-// here: ptx_class_of is a pure classifier and ptx_eval_u64's use of this is a
-// backstop.
+// exist today and guards a tenth added without a lowering. Nothing is ever
+// emitted from here: ptx_class_of is a pure classifier and ptx_eval_u64's use
+// of this is a backstop.
 fn ptx_admit_stage2(uint64 node, uint64 value_position) -> uint64 {
     uint64 s = ptx_stage2_gate(node, value_position)
     if s == 0 { return 0 }
@@ -3039,8 +3057,10 @@ fn ptx_stmt_call_dispatch(uint64 node) -> uint64 {
     // this name for exactly that reason -- and it is what AMD's no-`glc`
     // global_atomic_add_u64 and HIP's discarded atomicAdd already compile to.
     // NO `.sem` and NO `.scope` qualifier is written, so PTX's defaults apply:
-    // relaxed ordering at `.gpu` scope, which is the weakest form the ISA
-    // offers and all a counter needs. Arguments left to right, address then
+    // relaxed ordering at `.gpu` scope. Relaxed is all a counter needs -- the
+    // adds must not be lost, and nothing else is ordered against them -- and
+    // `.gpu` is the scope a counter shared across blocks needs; the narrower
+    // `.cta` would not cover it. Arguments left to right, address then
     // addend, as the lds_store_f32 arm above evaluates them. The `red` itself
     // carries no `@%p` predicate: unlike a shared-memory store there is no
     // bound to check, and a call inside an `if` is already guarded by that
