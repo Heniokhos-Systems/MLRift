@@ -191,10 +191,14 @@ operand with a direct recursive call to itself before precedence climbing
 ever starts (`src/parser.mlr:349-359`), so they bind tighter than every
 binary operator above, unconditionally.
 
-This table contradicts what a C background predicts on two points at
-once: shift binds *tighter* than every arithmetic operator (not looser),
-and `&`, `|`, `^` all share **one** precedence level instead of three
-progressively looser ones. Verify it:
+This table contradicts what a C background predicts on three points at
+once: shift binds *tighter* than every arithmetic operator (not looser);
+`&`, `|`, `^` all share **one** precedence level instead of three
+progressively looser ones; and — a direct consequence of the second
+point — `&`/`|`/`^` end up binding *tighter* than `==`/`!=` and the
+relational operators too, the reverse of C, where bitwise AND/OR/XOR are
+the *loosest* operators in the table (looser than every comparison).
+Verify the first point:
 
 <!-- fence: operator-precedence-counterexamples -->
 ```mlr
@@ -206,67 +210,102 @@ fn main() {
 }
 ```
 
-Real output: `17`, `12`, `0`. A table built on C's rules — `+` binding
-tighter than `<<`, `*` binding tighter than `<<`, `^` binding tighter
-than `|` — reads the same three lines as `(1+2)<<3` = 24,
-`1<<(2*3)` = 64, and `4|(1^5)` = 4: every one wrong, and wrong in the
-direction that actually changes a running program's result, not just
-its readability. Parenthesize explicitly whenever mixing shift with
+A table built on C's rules — `+` binding tighter than `<<`, `*` binding
+tighter than `<<`, `^` binding tighter than `|` — reads the same three
+lines as `(1+2)<<3` = 24, `1<<(2*3)` = 64, and `4|(1^5)` = 4: none of
+those match what the fence above actually prints, and the mismatch is
+in the direction that changes a running program's result, not just its
+readability. Parenthesize explicitly whenever mixing shift with
 `+ - * / %`, or mixing `&`/`|`/`^` in one expression.
 
-> **This differs from C.** Bitwise operators and shifts bind *tighter*
-> than arithmetic and comparisons here, which is the reverse of C:
+> **This differs from C, but not everywhere.** `&`, `|`, `^` binding
+> tighter than `==`/`!=` and the relational operators (the third point
+> above) is the reverse of C. Shift binding tighter than arithmetic is
+> also the reverse of C. Shift binding tighter than *comparison*,
+> though, is **not** a reversal: C's own table already puts shift above
+> relational, so `1 << 2 < 3` is `0` in both languages — checked against
+> a real `gcc`, not inferred from a table.
 
 <!-- fence: operators-differ-from-c -->
 ```mlr
 fn main() {
-    println(1 << 2 * 3)   // 12 here — C reads 1 << (2*3) = 64
-    println(2 + 3 & 4)    // 2 here — C reads (2+3) & 4 = 4
-    println(6 & 1 == 0)   // 1 (true) here — C reads 6 & (1==0) = 0 (false)
+    println(1 << 2 * 3)   // 12 here: (1 << 2) * 3 -- C reads 1 << (2*3) = 64
+    println(2 + 3 & 4)    // 2 here: 2 + (3 & 4) -- C reads (2+3) & 4 = 4
+    println(6 & 1 == 0)   // 1 (true) here: (6 & 1) == 0 -- C reads 6 & (1==0) = 0 (false)
     exit(0)
 }
 ```
 
-> Real output: `12`, `2`, `1`. Parenthesize when porting C code across
-> `<<`/`>>`, `&`/`|`/`^`, arithmetic, or comparisons.
+> Parenthesize when porting C code across `<<`/`>>`, `&`/`|`/`^`,
+> arithmetic, or comparisons — this doc's reading (before the `--`) and
+> C's reading (after it) disagree on all three lines above.
 
-`<`, `<=`, `>`, `>=` are **type-directed**, not unconditionally unsigned:
-the comparison is signed when either operand carries the compiler's
-signed flag (declared `i8`..`i64`, or the result of unary negate or an
-`f64`-to-int conversion), and unsigned otherwise. Equality and
-inequality (`==`, `!=`) are always a bitwise compare regardless of
-either side's signedness. The `signed_lt` / `signed_gt` / `signed_le` /
-`signed_ge` built-ins force a signed comparison even on a plain `u64`
-that never went through a signed-typed variable — useful when a signed
-value has been carried around as a raw bit pattern.
+`<`, `<=`, `>`, `>=` are **type-directed**, but the flag that drives it
+is measured to reliably follow only two operand shapes: a local
+variable or a function parameter declared `i8`..`i64`. The identical
+declared type does **not** carry the flag when read back from a
+`static` variable or an array element — both compare unsigned despite
+being `i64`. `==`/`!=` are always a bitwise compare, unaffected by
+signedness, in every case in this section.
 
-<!-- fence: signed-comparison-type-directed -->
+<!-- fence: signed-comparison-declaration-site -->
 ```mlr
+static i64 g = -5
+static i64[2] sarr
+
 fn main() {
-    i64 neg = -5
-    println(neg < 3)                 // 1 -- i64 forces a signed compare
-    u64 raw = 18446744073709551611   // same 64 raw bits as i64 -5
-    println(raw < 3)                 // 0 -- plain u64 defaults to unsigned
-    println(signed_lt(raw, 3))       // 1 -- forces a signed read of those bits
+    i64 loc = -5
+    sarr[0] = -5
+    println(g < 3)             // 0 -- static i64: no signed flag despite the type
+    println(sarr[0] < 3)       // 0 -- i64 array element: same gap
+    println(loc < 3)           // 1 -- local i64: flagged, compares correctly
+    println(signed_lt(g, 3))   // 1 -- forces a signed read regardless of the gap
     exit(0)
 }
 ```
 
-Real output: `1`, `0`, `1` — identical on both the default IR backend and
-`--legacy` (`./build/mlrc <f> --arch=x86_64 -o <out>` vs.
-`./build/mlrc <f> --arch=x86_64 --legacy -o <out>`), and identical again
-on `--arch=arm64`. The IR backend tracks a per-vreg signed flag
-(`ir_vreg_signed_get`/`set` in `src/ir.mlr`); `--legacy` re-derives the
-same fact by walking the AST on every comparison
-(`legacy_node_is_signed` in `src/codegen.mlr`) since it has no vreg
-metadata to carry it in — two different mechanisms implementing the same
-rule, kept in sync by hand.
+Identical on `--arch=x86_64` and `--arch=arm64`. Filed as defect 24: a
+`static` or an array element keeps its declared type for every other
+purpose (storage size, arithmetic) but silently loses signed
+comparison, which a reader cannot see from the declaration alone.
+
+The gap goes further, and the two backends do not even agree with each
+other on where it appears. Verified with a struct field and a
+function-call result, both declared `i64`, plus a bare negated literal
+— full transcripts in this rebase's task report; not re-checked by this
+document's own automated gate, which only compiles the default IR
+backend on x86_64 and arm64, so the `--legacy` column below is a
+point-in-time measurement, not a continuously-gated claim:
+
+| expression | default (IR) backend | `--legacy` |
+|---|---|---|
+| `-5 < 3` (negated literal) | 0 | 1 |
+| `b.v < 3` (`i64` struct field) | 1 | 0 |
+| `get_neg() < 3` (`i64`-returning call) | 1 | 0 |
+
+All three flip direction between backends — this is not one backend
+being a stricter subset of the other. Unary negate is the clearest
+single case: the IR backend's `UnaryOp` lowering never calls
+`ir_vreg_signed_set` on a negate's result (`src/ir.mlr`), so a negated
+value carries no signed flag by default; `--legacy` special-cases
+negation to always return signed (`legacy_node_is_signed` in
+`src/codegen.mlr`, the `UnaryOp` case). Same defect 24.
+
+Given the declaration-site gap above and the backend disagreement here,
+the only comparison form measured to be reliably signed — on both
+backends, for every operand shape tested in this section — is
+`signed_lt` / `signed_gt` / `signed_le` / `signed_ge`. Prefer them over
+`<`/`<=`/`>`/`>=` whenever a compared value might be negative and did
+not come straight from a local variable or a parameter.
 
 ### Evaluation order
 
-Evaluation is left to right, and in an assignment the destination address
-is evaluated before the value. Both operands of a binary operator, every
-call argument, and both sides of a store run in source order:
+Within a single expression, evaluation runs left to right: both
+operands of a binary operator, and — for a store — the destination
+address before the value. "Destination address" is the *whole* address:
+the entire subscript of an indexed store, or the entire address
+expression of an `unsafe` deref store, evaluated completely before any
+part of the value.
 
 <!-- fence: evaluation-order-examples -->
 ```mlr
@@ -309,18 +348,73 @@ fn main() {
 }
 ```
 
-Real output is the sequence `1` through `12` in source order, then `60`
-(the sum from `f`), then the four stored values `99`, `15`, `777`, `555`
-— confirming an indexed store's subscript runs before its value, an
-`unsafe` deref store's address expression runs before its value, the
-same holds through a struct-array field write (`pts[pi()].x = fv4()`),
-and call arguments run left to right. Measured identical across all four
-configurations this repo builds for: `--arch=x86_64`,
-`--arch=x86_64 --legacy`, `--arch=arm64` and `--arch=arm64 --legacy`
-(the arm64 binaries run under `qemu-aarch64-static`). `&&` and `||`
-still short-circuit (`src/ir.mlr:3549` and `:3570`) — verified separately:
-`0==1 && rhs()==1` never calls `rhs()` — so the right operand of those may
-not run at all.
+Running it prints each call's own marker in source order, then the sum
+from `f`, then the four stored values — confirming an indexed store's
+subscript runs before its value, an `unsafe` deref store's address
+expression runs before its value, and the same holds through a
+struct-array field write (`pts[pi()].x = fv4()`). Measured identical on
+the four host
+configurations tested here: `--arch=x86_64`, `--arch=x86_64 --legacy`,
+`--arch=arm64` and `--arch=arm64 --legacy` (the arm64 binaries run
+under `qemu-aarch64-static`; this repo also builds `--target=nvptx`,
+`--target=amdgpu-native`, `macos`, `windows`, `android`, and
+`--arch=riscv32|xtensa`, none of which this claim covers). `&&` and
+`||` still short-circuit (`src/ir.mlr:3549` and `:3570`) — verified
+separately: `0==1 && rhs()==1` never calls `rhs()` — so the right
+operand of those may not run at all.
+
+The last line above, `f(p(), q(), r())`, shows call arguments running
+in source order *when the callee reads every parameter*. That
+qualifier is load-bearing, not decorative:
+
+<!-- fence: evaluation-order-unused-argument-defect -->
+```mlr
+fn p() -> u64 { println(10); return 10 }
+fn q() -> u64 { println(11); return 20 }
+fn r() -> u64 { println(12); return 30 }
+fn f(u64 x, u64 y, u64 z) -> u64 { return x }   // never reads y or z
+
+fn main() {
+    println(f(p(), q(), r()))
+    exit(0)
+}
+```
+
+`q()` and `r()` **never run**: the fence above prints only `p()`'s
+marker and `f`'s return value, not all three markers a naive reading of
+the source suggests — the `println(11)` and `println(12)` their bodies
+should have printed are silently dropped, on all four host
+configurations above and under `--O0`. This is per-argument, not a
+truncation after the first unused parameter: verified separately (see
+this rebase's task report for the transcript) that giving `f` the body
+`return x + z` instead (only `y` unused) drops only `q()`'s side effect
+— `p()` and `r()` both still run, and `q()` is the *middle* argument,
+not the last. Filed as defect 23: an argument expression's side effects
+survive only if the compiler can see the corresponding parameter is
+read somewhere in the callee's body. Do not rely on a call argument's
+side effects running unless the callee actually uses every parameter.
+
+One evaluation-order guarantee does hold here, verified separately: in
+a compound assignment through a subscript, the subscript expression is
+evaluated exactly once, not once per read and once per write of
+`arr[i]`:
+
+<!-- fence: evaluation-order-subscript-once -->
+```mlr
+static u64[4] arr
+
+fn idx() -> u64 { println(1); return 0 }
+fn val() -> u64 { println(2); return 5 }
+
+fn main() {
+    arr[0] = 10
+    arr[idx()] += val()
+    println(arr[0])
+    exit(0)
+}
+```
+
+`idx()` prints once, not twice, and `arr[0]` ends at `10 + 5`.
 
 ---
 
