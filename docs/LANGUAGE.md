@@ -4,9 +4,19 @@
 by Pantelis Christou. It compiles itself. It runs on Linux, Windows, macOS,
 and Android across x86_64 and ARM64 without any C toolchain, runtime, or libc.
 
-This document describes what the language actually is. Every feature listed
-here is implemented in the compiler you just installed — if you hit
-something that doesn't work, it's a bug, not a typo in the docs.
+This document describes `build/mlrc`'s actual behaviour, including the
+places where that behaviour is wrong — each such place is marked and
+cross-referenced to a filed defect, in the section where a reader would
+hit it, rather than silently glossed over. A discrepancy between this
+document and the compiler you installed is a bug in *one* of the two —
+worth reporting either way — but check the marked defects first, since
+several of the compiler's current behaviours are documented here on
+purpose, not by omission.
+
+Version markers in this document (`v2.8.x`, "since v2.8.3") are inherited
+from MLRift's KernRift lineage numbering, not an MLRift-specific release
+series — `mlrc --version` itself reports
+`mlrc 1.1.0 (MLRift — built on KernRift v2.8.33)`.
 
 ---
 
@@ -61,6 +71,20 @@ fn main() {
 Statements do not require trailing semicolons. Semicolons are accepted and
 ignored — useful when you want to write multiple statements on one line.
 
+Block comments work as shown above, but two real, verified holes remain,
+both filed as compiler defects:
+
+- A function body containing **only** a block comment fails to parse:
+  `fn f() { /* only */ }` → `error at line 1: unexpected token in
+  expression`. This is specifically about the comment's content, not an
+  empty body — `fn f() { }` (nothing at all between the braces) compiles
+  clean. Filed as defect 21.
+- A `/* ... */` block comment placed anywhere before a file's `import`
+  statements silently defeats the import scanner: every import after it is
+  never processed, and the only symptom is an unrelated `undefined
+  function` error somewhere else in the file, with nothing pointing at the
+  comment. §17 covers the full import-placement picture.
+
 ---
 
 ## 2. Types
@@ -69,10 +93,10 @@ ignored — useful when you want to write multiple statements on one line.
 
 | Type      | Width | Alias | Notes                         |
 |-----------|-------|-------|-------------------------------|
-| `uint8`   | 1 B   | `u8`, `byte` | Unsigned byte          |
+| `uint8`   | 1 B   | `u8`  | Unsigned byte                  |
 | `uint16`  | 2 B   | `u16` | Unsigned 16-bit               |
 | `uint32`  | 4 B   | `u32` | Unsigned 32-bit               |
-| `uint64`  | 8 B   | `u64`, `addr` | Unsigned 64-bit, pointer-sized |
+| `uint64`  | 8 B   | `u64` | Unsigned 64-bit, pointer-sized |
 | `int8`    | 1 B   | `i8`  | Signed byte                   |
 | `int16`   | 2 B   | `i16` | Signed 16-bit                 |
 | `int32`   | 4 B   | `i32` | Signed 32-bit                 |
@@ -93,19 +117,78 @@ the emitter picks the right load/store/convert instructions.
 Full floating-point details (operators, conversions, the `std/math_float.mlr`
 library) live in §15.
 
+`byte` and `addr` are **not** type aliases. The lexer explicitly refuses to
+reserve either name (`byte b = 5` → `error: use of undeclared identifier
+'byte'`; `addr a = 0x1000` → the same for `addr`), specifically so that
+ordinary variables named `byte` or `addr` in real programs keep working.
+Use `u8` and `u64` respectively.
+
+### Narrow integers do not truncate on arithmetic — only on store
+
+`u8`, `u16`, `u32` (and their signed forms) reserve their declared width
+only in **memory** — an array element, a struct field, or a `store8`/
+`store16`/`store32` call. As a live local variable, every integer occupies
+a full 64-bit register regardless of its declared type, so arithmetic on a
+narrow-typed local does **not** wrap at its declared width:
+
+<!-- fence: narrow-int-no-wrap-on-arith -->
+```mlr
+u8 b = 255
+b = b + 1
+println(b)              // 256, not 0 -- b lives in a 64-bit slot
+
+u32 x = 0xFFFFFFFF
+x = x + 1
+println(x)               // 4294967296, not 0
+```
+
+The value only gets cut down to its declared width at the point it is
+**stored** into a narrower slot:
+
+<!-- fence: narrow-int-store-truncates -->
+```mlr
+u64 big = 0x123456789ABCDEF0
+u8[1] arr
+arr[0] = big
+println(load8(arr))      // 240 (0xF0) -- the store truncated correctly
+```
+
+If the compiler prints `warning: literal initializer does not fit the
+declared type (truncated)`, treat that as informational only: the value is
+**not** actually truncated at that point. `uint32 r = 0x100010000` prints
+this exact warning and then `println(r)` still prints the full,
+untruncated `4295032832` — the warning describes behaviour the compiler
+does not implement.
+
+Shift amounts are not range-checked either: `v << 64` behaves like
+`v << 0` (the CPU masks the shift count to the operand's bit width in
+hardware), not like a zeroing shift — `u64 v = 1; println(v << 64)`
+prints `1`, not `0`.
+
 ### `bool` (strict since v2.8.3)
 
 <!-- fence: bool-strict-example -->
 ```mlr
 bool ok = true            // ok
 bool done = false         // ok
-bool b = 1                // compile error — int literal not assignable to bool
+bool b = 1                // ok -- a plain int literal is NOT type-checked, see below
 ```
 
 Inside `if`/`while`, the compiler still accepts any integer (`0` false,
 non-zero true), so `if str_eq(a, b) { ... }` works even though `str_eq`
 returns `u64`. The type strictness only bites on variable declarations and
 struct fields — it stops `uint64 flag = true` being silently coerced.
+
+The strictness is narrower than it looks, though: it only rejects a
+literal of the **other** tagged literal kind, never a plain (untagged)
+integer literal or an integer-typed variable. `bool b = 1` and
+`bool c = some_u64_var` both compile clean, and `println(b)` for
+`bool b = 1` prints `true` (any nonzero value reads as true, same as the
+`if`/`while` coercion above). What genuinely gets rejected is a *char*
+literal used to initialise a `bool`: `bool b = 'A'` produces two errors at
+once — `type mismatch: expected bool` and `type mismatch: char requires
+explicit cast` — because the bool-vs-other-literal check and the
+char-vs-non-char check both fire on the same line.
 
 ### `char` (strict since v2.8.3)
 
@@ -114,8 +197,41 @@ struct fields — it stops `uint64 flag = true` being silently coerced.
 char c = 'A'               // stored as byte 65
 char nl = '\n'             // stored as byte 10
 if c == 'A' { ... }        // mixing char with its int value works
-char bad = 97              // compile error — int literal not assignable
+char bad = 97              // ok -- a plain int literal is NOT type-checked, see below
 ```
+
+Same asymmetry as `bool` above: a plain int literal (`char bad = 97`)
+compiles clean and prints `a` — it is only a **bool** literal that a
+`char` declaration rejects. `char bad = true` produces
+`type mismatch: bool requires explicit cast` and `type mismatch: expected
+char` together, the mirror image of the `bool b = 'A'` case.
+
+### `sizeof` and `type` aliases
+
+<!-- fence: sizeof-and-type-alias -->
+```mlr
+struct Point { u64 x; u64 y }
+type Age = u32
+
+fn main() {
+    println(sizeof(u64))    // 8
+    println(sizeof(u8))     // 1
+    println(sizeof(u32))    // 4
+    println(sizeof(Point))  // 16
+    Age a = 25
+    println(a)              // 25
+    exit(0)
+}
+```
+
+`sizeof(TYPE)` is a compile-time constant giving the byte size of a
+primitive type keyword or a struct name. Struct sizes are the packed sum
+of field sizes (§7) — no alignment padding.
+
+`type Alias = TargetType` declares a name-only alias with no distinct
+identity of its own — `Age` above is exactly `u32`, usable anywhere a
+`u32` is, including as a struct field type or a function parameter/return
+type.
 
 ### Literals
 
@@ -123,10 +239,16 @@ char bad = 97              // compile error — int literal not assignable
 - Hex: `0x1000`, `0xDEADBEEF`
 - Float: `1.5`, `-3.14`, `2e10`, `1.5f` (f32 suffix)
 - Bool: `true`, `false` (strict `bool` type)
-- String: `"hello"` with `\n`, `\t`, `\\`, `\"`, `\0` escapes
+- String: `"hello"` with `\n`, `\t`, `\\`, `\"`, `\0`, `\b`, `\f`, `\v`,
+  `\a`, `\e`, `\xHH` escapes
 - Character: `'A'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''` — evaluates
   to the byte value of the character (e.g. `'A'` is 65, `'\n'` is 10).
   Use them directly in comparisons and arithmetic: `if c == 'a' { ... }`.
+  The same six escapes as the string form above are also valid in a char
+  literal: `'\a'` (7, alert/bell), `'\b'` (8, backspace), `'\f'` (12, form
+  feed), `'\v'` (11, vertical tab), `'\e'` (27, ESC — ANSI colour
+  sequences), and `'\xHH'`, a two-hex-digit byte escape (`'\x41'` is `'A'`,
+  65).
 - f-string: `f"pi = {3.14}, answer = {x}"` — `{expr}` interpolates with type-directed
   formatting (integers, floats, bools, chars, `@string` slots), `{{`/`}}` escape.
 
