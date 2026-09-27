@@ -461,7 +461,7 @@ implementation, and the call itself needs no seam at all, because MLRift's
 Every other target is refused by name at `cuda_init()`, including arm64 Linux,
 which would probably work and has never been tried.
 
-**What has actually been run, and where.** Four Tier-3 launchers:
+**What has actually been run, and where.** Seven Tier-3 launchers:
 
 - `examples/nvptx_add_smoke.mlr` computes 65 535 lanes on the GPU and
   compares them **bit-identically** against a CPU reference, with a sentinel
@@ -475,8 +475,20 @@ which would probably work and has never been tried.
   `exp_f32` directly.
 - `examples/nvptx_stage1_silu_mul_exec.mlr` executes the eleventh,
   `silu_mul_f32`, the same way.
+- `examples/nvptx_stage2_norm_exec.mlr` executes five of the eleven faithful
+  stage-2 kernels — `layernorm_f32`, `rmsnorm_f32`, `residual_rmsnorm_f32`,
+  `softmax_f32` at bx=96 **and** bx=1024 (the non-power-of-two and maximum block
+  widths), `softmax_causal_f32` over all 256 mask widths — plus launcher-local
+  fixtures for the sum composer, the max composer (with the maximum at a
+  different lane in every row) and `red.global.add.u64`.
+- `examples/nvptx_stage2_n128_exec.mlr` executes five more, including
+  `qknorm_rope_qk_fused_f32` (the only kernel needing two shared-memory regions),
+  plus the only fixture in the tree that EXECUTES an out-of-range staging access.
+- `examples/nvptx_stage2_qknorm_exec.mlr` executes the eleventh,
+  `qknorm_f32.mlr`'s `rmsnorm_f32`, alone — three launchers is the floor, because
+  the eleven stage-2 files carry only six distinct kernel names.
 
-All four print GREEN and exit 0 on:
+All seven print GREEN and exit 0 on:
 
 | | GPU / driver | library | status |
 |---|---|---|---|

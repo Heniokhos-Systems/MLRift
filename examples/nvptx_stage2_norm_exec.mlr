@@ -8,6 +8,20 @@
 // parent spec mandate 3). softmax_f32 runs TWICE, at bx = 96 and bx = 1024 —
 // the non-power-of-two width and the maximum width of stage 2's mandate 2.
 //
+// layernorm_f32 ALSO RUNS TWICE, at bx = 256 and bx = 1024, and the second run
+// needs its reason stated because 1024 is not that kernel's designed width. It
+// is NOT a claim that layernorm_f32 is a correct layernorm at 1024 -- it is not,
+// the body divides by a hardcoded 1/256. It is a BIT-EXACT comparison:
+// s2ref_layernorm_f32_n256 is parametric in n and repeats that same 1/256
+// literal, so device and reference compute the same wrong layernorm and must
+// agree bit for bit. Two things make it worth a launch. It is a second width for
+// a two-composer kernel, and it is the subject mandate 3's barrier-removal
+// probes need: layernorm_f32's window between one composer's broadcast load and
+// the next composer's store to slot 0 is a widen-multiply-narrow, a subtract and
+// a multiply, where softmax_f32's is a subtract plus the whole inlined exp_f32
+// expansion -- so layernorm is the TIGHTER race window, which is why the spec
+// names it, and a probe run on softmax instead is the weaker measurement.
+//
 // It also runs three launcher-local fixtures (not from examples/llm), so the
 // lowerings are validated directly and not only through kernels that happen to
 // call them: lds_sum_fixture and lds_max_fixture write the reduce's BROADCAST
@@ -35,7 +49,9 @@
 // because the composer keys on %ntid.x and %tid.x alone.
 //
 // bx IS ALSO FIXED BY THE BODY wherever the body divides by N with a hardcoded
-// reciprocal, because that literal is only 1/N at one width. Read off each file:
+// reciprocal, because that literal is only 1/N at one width -- fixed for a
+// CORRECT result, which is what every gate here wants and what the second
+// layernorm_f32 launch deliberately does not. Read off each file:
 //
 //   layernorm_f32.mlr          `* 0.00390625`   = 1/256   -> bx = n = 256
 //   rmsnorm_f32.mlr            `* 0.00390625`   = 1/256   -> bx = n = 256
@@ -60,10 +76,13 @@
 // elements longer than the geometry requires. Device allocations are not zeroed,
 // so every byte of every buffer is uploaded before every launch.
 //
-//   layernorm_f32          n = 256, rows = 3. in and out 3*256 + 1024 = 1792
+//   layernorm_f32 bx=256   n = 256, rows = 3. in and out 3*256 + 1024 = 1792
 //                          elements; 768 of each written. A second launch keeps
 //                          gx = 3 and passes m = 2, so row 2 of out must come
 //                          back holding its prefill (512 written).
+//   layernorm_f32 bx=1024  n = 1024, rows = 3. in and out 3*1024 + 1024 = 4096
+//                          elements; 3072 written, and 2048 at m = 2. The same
+//                          reference, with the same 1/256 literal, at n = 1024.
 //   rmsnorm_f32            n = 256, rows = 3. in and out 1792 elements, 768
 //                          written; gamma 256 + 1024 = 1280 elements, of which
 //                          the first 256 are read. gamma is indexed by LANE, so
@@ -91,26 +110,51 @@
 //   atomic_fixture         one u64 counter, no f32 buffer.
 //
 // ---------------------------------------------------------------------------
-// INPUTS, AND WHY THEY EXCLUDE +-0.0 AND NaN
+// INPUTS, AND EXACTLY WHICH VALUES REACH A MAX
 // ---------------------------------------------------------------------------
 //
-// Reduce inputs come from s2_lcg_window() in the reference module: a random
-// sign, a random mantissa and an exponent in [120, 127], i.e. a magnitude in
-// [2^-7, 2^1). No value is +-0.0, an infinity, a NaN or a subnormal. Task 1
-// measured max.f32 on a canonical quiet NaN and on both +-0.0 orderings only, so
+// The generator is s2_lcg_window() in the reference module: a random sign, a
+// random mantissa and an exponent in [120, 127], i.e. a magnitude in
+// [2^-7, 2^1), so nothing it produces is +-0.0, an infinity, a NaN or a
+// subnormal. It also keeps every partial sum of up to 1024 addends below 2^11,
+// so no reduce overflows and no f32 result in this launcher is ever a NaN: every
+// comparison is STRICTLY BITWISE, and the NaN-by-NaN-ness arm of s2_verify is
+// never taken (it is still asserted -- the verdict prints the NaN-lane count,
+// which must be 0).
+//
+// THREE KINDS OF VALUE OUTSIDE THE WINDOW DO REACH A MAX REDUCE, so the claim has
+// to be about them and not about the generator alone. Task 1 measured max.f32 on
+// a canonical quiet NaN (both orderings) and on the two +-0.0 orderings, so
 // max(NaN, NaN) and max(-0.0, -0.0) are UNMEASURED (its concern C3) and S3d
-// requires every max input to stay away from them. The window also keeps every
-// partial sum of up to 1024 addends below 2^11, so no reduce overflows and no
-// f32 result is ever a NaN: every comparison in this launcher is STRICTLY
-// BITWISE, and the NaN-by-NaN-ness arm of s2_verify is never taken here (it is
-// still asserted: the verdict prints the NaN-lane count, which must be 0).
+// requires the fixtures to stay away from THOSE TWO PAIRS. What reaches a max
+// here, and why each is covered:
+//
+//   -inf  the max composer's own identity in the pad slots (S3a), and every lane
+//         causal_mask_f32 masks. Two masked lanes can meet, so max(-inf, -inf)
+//         does occur: equal operands with equal bits, which both sides return
+//         unchanged. Against anything else -inf loses, an ordered compare.
+//   +0.0  softmax_causal_f32's row 0 lane 0 is planted at +0.0 (so its masked
+//         lanes have a finite maximum to subtract), and every dropped-lane
+//         perturbation writes +0.0 into one lane of one row. At most ONE +0.0
+//         exists in any single reduced row, so it never meets another zero: it
+//         pairs only with a windowed value or with -inf, both ordered compares.
+//         So max(+0.0, +0.0) does not arise, and max(+0.0, -0.0) and
+//         max(-0.0, -0.0) cannot -- no -0.0 reaches a max at all.
+//   NaN   none. No input, no identity and no intermediate is ever a NaN, so
+//         neither of max.f32's NaN arms is exercised on either side.
+//
+// The property that holds is therefore the one the measurements cover: NO -0.0
+// AND NO NaN EVER ENTERS A MAX, AND NO TWO ZEROS ARE EVER COMPARED. That is
+// checked exhaustively rather than argued: the comment-verification script
+// replays every max-reduce input set this launcher builds through the reference
+// tree and counts how often each branch of s2ref_max_bits is taken.
 //
 // THE ONE PLACE -0.0 IS DELIBERATE is lds_sum_fixture's row 0, which is -0.0 in
 // every lane. That is S4's pad-canonicalisation case and Task 1's concern C5:
 // pads hold +0.0, (-0.0) + (+0.0) = +0.0, so at bx = 96 (P = 128, 32 pad slots)
 // lanes 32..63 pair with pads and turn +0.0, and by the end of the tree the
-// WHOLE ROW SUM is +0.0 -- while at bx = 1, 128 and 1024 there are no pads and
-// the sum stays -0.0. The launcher asserts those four values (see the stated
+// WHOLE ROW SUM is +0.0 -- while at bx = 1, 256 and 1024, the fixture's other
+// three widths, P == bx exactly, so there are no pads and the sum stays -0.0. The launcher asserts those four values (see the stated
 // constants below), so a reference that skipped pad addends is caught in the
 // sign bit alone. Sum has no +-0.0 hazard: IEEE addition fully defines it.
 //
@@ -181,7 +225,8 @@
 // the launcher exits 1. Each perturbation is undone before the next.
 //
 //   MANDATE 6 (sign bit) one element's sign bit is flipped, per input buffer:
-//     layernorm_f32        in[2*256 + 77]      -> out[2*256 + 77]
+//     layernorm_f32 bx=256  in[2*256 + 77]     -> out[2*256 + 77]
+//     layernorm_f32 bx=1024 in[2*1024 + 77]    -> out[2*1024 + 77]
 //     rmsnorm_f32          in[2*256 + 77]      -> out[2*256 + 77]
 //                          gamma[77]           -> out[2*256 + 77]
 //     residual_rmsnorm_f32 in_a[2*1024 + 77]   -> out_resid and out_norm [same]
@@ -208,7 +253,7 @@
 //
 //   MANDATE 1 (dropped lane) one lane's contribution is replaced by +0.0, which
 //   must change the reduce and therefore the output:
-//     layernorm_f32        in[2*256 + 77]    (1.5 -> +0.0)
+//     layernorm_f32        in[2*w + 77]      (1.5 -> +0.0), at both widths
 //     rmsnorm_f32          in[2*256 + 77]
 //     residual_rmsnorm_f32 in_a[2*1024 + 77]
 //     softmax_f32 (both)   in[2*w + 77]
@@ -223,15 +268,15 @@
 // VERDICT
 // ---------------------------------------------------------------------------
 //
-// Ten UNITS report: layernorm_f32, rmsnorm_f32, residual_rmsnorm_f32,
-// softmax_f32 at bx = 96, softmax_f32 at bx = 1024, softmax_causal_f32,
-// lds_sum_fixture, lds_max_fixture at bx = 96, lds_max_fixture at bx = 256 and
-// atomic_fixture. A unit passes when every comparison, every stated-value check
-// and every load-bearing check it ran passed, AND it ran exactly the number of
-// whole-buffer comparisons it declares. The declared counts are 4, 4, 10, 3, 3,
-// 3, 6, 2, 2 and 0, summing to 37; the run requires the total to equal that sum,
-// so a comparison that did not happen is a FAIL rather than a smaller number
-// nobody notices. Every compared 4-byte element counts once in the lane totals,
+// Eleven UNITS report: layernorm_f32 at bx = 256, layernorm_f32 at bx = 1024,
+// rmsnorm_f32, residual_rmsnorm_f32, softmax_f32 at bx = 96, softmax_f32 at
+// bx = 1024, softmax_causal_f32, lds_sum_fixture, lds_max_fixture at bx = 96,
+// lds_max_fixture at bx = 256 and atomic_fixture. A unit passes when every
+// comparison, every stated-value check and every load-bearing check it ran
+// passed, AND it ran exactly the number of whole-buffer comparisons it declares.
+// The declared counts are 4, 4, 4, 10, 3, 3, 3, 6, 2, 2 and 0, summing to 41;
+// the run requires the total to equal that sum, so a comparison that did not
+// happen is a FAIL rather than a smaller number nobody notices. Every compared 4-byte element counts once in the lane totals,
 // tail included. A failing comparison prints up to 16 mismatching elements
 // (kernel, element index, expected bits, actual bits) and the total count.
 //
@@ -466,7 +511,7 @@ static u64 RES_N = 1024  // residual_rmsnorm_f32: 0.0009765625 = 1/1024
 static u64 SMC_N = 256   // softmax_causal_f32: no reciprocal literal; header N
 static u64 FLIP_LANE = 77    // the perturbed lane, inside every width here
 static u64 SMC_ROW = 200     // softmax_causal's perturbed row (lane 77 unmasked)
-static u64 NUNITS = 10       // units that must report
+static u64 NUNITS = 11       // units that must report
 
 // ---------------------------------------------------------------------------
 // Unit accounting. Each unit declares how many whole-buffer comparisons it runs;
@@ -550,11 +595,9 @@ fn flip_bit(u64 buf, u64 e) {
 // layernorm_f32 — 4 comparisons
 // ---------------------------------------------------------------------------
 
-fn check_layernorm(u64 kf) {
-    u64 name = "layernorm_f32"
+fn check_layernorm(u64 name, u64 kf, u64 n, u64 seed) {
     u64 fails = s2_fail_count()
     u64 checks = s2_checks_count()
-    u64 n = LN_N
     u64 el = ROWS * n + TAIL
     u64 nb = el * 4
     u64 written = ROWS * n
@@ -566,7 +609,7 @@ fn check_layernorm(u64 kf) {
     u64 hd0 = s2_halloc(nb)
     u64 hd1 = s2_halloc(nb)
 
-    fill_input(hin, el, written, 0x51A6E2C1)
+    fill_input(hin, el, written, seed)
     store32(hin + fe * 4, 0x3FC00000)   // planted +1.5
     s2_fill_prefill(hp, el)
     memcpy(hr0, hp, nb)
@@ -1426,7 +1469,8 @@ fn main() {
     u64 k_max  = cuda_get_function(mod, "lds_max_fixture")
     u64 k_atom = cuda_get_function(mod, "atomic_fixture")
 
-    check_layernorm(k_ln)
+    check_layernorm("layernorm_f32 bx=256", k_ln, LN_N, 0x51A6E2C1)
+    check_layernorm("layernorm_f32 bx=1024", k_ln, 1024, 0x51A6E2CA)
     check_rmsnorm(k_rms)
     check_residual(k_res)
     check_softmax("softmax_f32 bx=96", k_sm, 96, 0x51A6E2C7)
@@ -1482,7 +1526,7 @@ fn main() {
         print(" NaN lanes, 0 expected)\n")
         exit(1)
     }
-    print("NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 6 width runs + 3 fixtures; ")
+    print("NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures; ")
     print(s2_bitwise_count())
     print(" lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)\n")
     exit(0)

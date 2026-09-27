@@ -356,15 +356,29 @@ in `examples/llm/silu_f32.mlr` is also named `silu_f32`, which the host compiler
 cannot hold in one file. Together the two run all eleven faithful stage-1
 kernels.
 
-All four are dual-platform, and the sidecar discovery is the only part of them that
+Stage 2 adds three more, for the eleven faithful stage-2 kernels — the shared
+memory, reduction and barrier set. `examples/nvptx_stage2_norm_exec.mlr` runs
+`layernorm_f32` (at N=256 and, against the same reference and the same 1/256
+literal, at bx=1024), `rmsnorm_f32`, `residual_rmsnorm_f32`, `softmax_f32` at
+bx=96 and bx=1024, and `softmax_causal_f32` over all 256 mask widths, plus three
+launcher-local fixtures that exercise the sum composer, the max composer and
+`red.global.add.u64` directly. `examples/nvptx_stage2_n128_exec.mlr` runs the
+N=128 and N=1024 variants and `qknorm_rope_qk_fused_f32`, plus a fixture that is
+the only thing in the tree to EXECUTE an out-of-range shared-memory staging
+access. `examples/nvptx_stage2_qknorm_exec.mlr` runs `qknorm_f32.mlr`'s
+`rmsnorm_f32` alone. Three launchers is the floor, not a choice: the eleven files
+carry only six distinct kernel names, `rmsnorm_f32` appears three times, and every
+kernel is also a host function.
+
+All seven are dual-platform, and the sidecar discovery is the only part of them that
 had to learn a second OS — `std/exe_path.mlr` owns it.
 
 ### What has actually been run
 
 | | GPU / driver | library | status |
 |---|---|---|---|
-| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)`, `NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture)`, `NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels)` |
-| **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same four lines, same exit 0 |
+| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)`, `NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture)`, `NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels)`, `NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures)`, `NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture)`, `NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel)` |
+| **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same seven lines, same exit 0 |
 | **Native Linux** | — | — | ❌ **not run** |
 
 > ⚠️ **WSL2 is not native Linux.** Its `libcuda.so.1` is a passthrough shim
@@ -376,6 +390,7 @@ had to learn a second OS — `std/exe_path.mlr` owns it.
 > closing that; it is about five minutes on a booted Linux box.
 
 The bytes that ran are pinned in `tests/golden/nvptx_hw_validated.md5` — the
-launcher sources, the two `std` modules they import, the emitted sidecar and
-each golden's `.visible .entry` block — so editing any of them turns the suite
+launcher sources, the reference modules, the three `std` modules they import
+(`cuda.mlr`, `exe_path.mlr`, `io.mlr`), the emitted sidecar and each golden's or
+each launcher kernel's `.visible .entry` block — so editing any of them turns the suite
 red asking for a fresh hardware run rather than silently re-certifying itself.

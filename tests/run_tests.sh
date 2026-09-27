@@ -11236,9 +11236,14 @@ fi
 # block_stage1-style key without the launcher in it WOULD collide.
 TOTAL=$((TOTAL + 1))
 S2DK_MAN="$DIR/golden/nvptx_hw_validated.md5"
-S2DK_DUP=$(LC_ALL=C awk 'NF >= 2 && $1 !~ /^#/ { print $1 }' "$S2DK_MAN" 2>/dev/null | sort | uniq -d)
-S2DK_KEYS=$(LC_ALL=C awk 'NF >= 2 && $1 !~ /^#/ { print $1 }' "$S2DK_MAN" 2>/dev/null | wc -l)
-S2DK_BAD=$(LC_ALL=C awk 'NF >= 2 && $1 !~ /^#/ && NF != 2 { print $1 }' "$S2DK_MAN" 2>/dev/null)
+# NF >= 1, not NF >= 2: a key line with no hash at all (NF == 1) is exactly the
+# malformed shape this check exists for, and requiring NF >= 2 to look at a line
+# skipped it -- the PASS text claimed "each exactly key+hash" while a bare key
+# passed. Every non-blank, non-comment line is a key line, and each must have
+# exactly two fields.
+S2DK_DUP=$(LC_ALL=C awk 'NF >= 1 && $1 !~ /^#/ { print $1 }' "$S2DK_MAN" 2>/dev/null | sort | uniq -d)
+S2DK_KEYS=$(LC_ALL=C awk 'NF >= 1 && $1 !~ /^#/ { print $1 }' "$S2DK_MAN" 2>/dev/null | wc -l)
+S2DK_BAD=$(LC_ALL=C awk 'NF >= 1 && $1 !~ /^#/ && NF != 2 { print $1 }' "$S2DK_MAN" 2>/dev/null)
 if [ -s "$S2DK_MAN" ] && [ -z "$S2DK_DUP" ] && [ -z "$S2DK_BAD" ] && [ "$S2DK_KEYS" -ge 1 ]; then
     PASS=$((PASS + 1)); echo "  nvptx_hw_validated_no_duplicate_keys: PASS ($S2DK_KEYS keys, each once, each exactly key+hash)"
 else

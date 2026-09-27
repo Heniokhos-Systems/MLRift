@@ -292,7 +292,10 @@
 # @kernel and which imports examples/nvptx_stage1_ref.mlr for its verbatim copy
 # of std/qwen3.mlr's exp_f32_fast rather than carrying a second copy):
 #
-#   examples/nvptx_stage2_norm_exec.mlr    layernorm_f32 (N=256), rmsnorm_f32
+#   examples/nvptx_stage2_norm_exec.mlr    layernorm_f32 at N=256 AND at
+#       bx = 1024 (see the probe note below -- at 1024 it is not a correct
+#       layernorm, but it IS a bit-exact comparison, because the reference is
+#       parametric in n and repeats the same 1/256 literal), rmsnorm_f32
 #       (N=256), residual_rmsnorm_f32 (N=1024), softmax_f32 at bx = 96 AND
 #       bx = 1024 (stage-2 mandate 2's two width gates), softmax_causal_f32
 #       (N=256, 256 rows so the causal triangle is swept), plus the three
@@ -338,14 +341,19 @@
 # and every one of the twelve files had the same md5 before transfer, as read
 # back on Windows, and (the ELFs and their sidecars) as copied into WSL2. Device
 # memory: 1330440 bytes (norm), 253952 (n128) and 15872 (qknorm), freed after
-# each unit. Comparison totals: 37 whole-buffer comparisons over 10 units (norm),
+# each unit. Comparison totals: 41 whole-buffer comparisons over 11 units (norm),
 # 37 over 6 (n128) and 4 over 1 (qknorm), each unit's count equal to the count it
-# declares. NO comparison took the NaN-by-NaN-ness arm: the windowed input
-# generator keeps every reduce input finite, non-zero and non-NaN and every
-# partial sum below 2^11, so all 551939 compared lanes are strictly bitwise.
-# Both platforms printed
+# declares. NO comparison took the NaN-by-NaN-ness arm: every reduce input is
+# either a windowed value (finite, non-zero, non-NaN, partial sums below 2^11),
+# or one of the two values that reach a max from elsewhere -- -inf from the max
+# identity and the causal mask, and +0.0 from one planted lane and the
+# dropped-lane perturbations. No -0.0 and no NaN ever enters a max and no two
+# zeros are ever compared, which is what keeps max.f32's unmeasured arms (Task 1
+# concern C3) out of reach; the comment-verification script checks that by
+# replaying all 1883 max reduces and counting each branch. All 568323 compared
+# lanes are strictly bitwise. Both platforms printed
 #
-#   NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 6 width runs + 3 fixtures; 436611 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#   NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures; 452995 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
 #   NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture; 109696 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
 #   NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel; 5632 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
 #
@@ -358,30 +366,46 @@
 # sidecar). On BOTH platforms:
 #
 #   wrong pad identity (1.0f for sum, +inf for max instead of the identity):
-#       RED. sidecar 0017a5f2.... 7/10 units, 9 failures, exit 1. At bx = 96 the
+#       RED. sidecar 0017a5f2.... 8/11 units, 9 failures, exit 1. At bx = 96 the
 #       all--0.0 row of lds_sum_fixture came back 0x42000000 = 32.0f -- the 32
 #       pad slots, each holding 1.0f -- so the pad slots really are read, and the
 #       max fixture came back +inf in every lane.
 #   dropped broadcast (return the per-lane accumulator instead of re-reading
-#       slot 0): RED. sidecar 92626f95.... 1/10 units, 43 failures, exit 1.
+#       slot 0): RED. sidecar 92626f95.... 1/11 units, 49 failures, exit 1 on
+#       both platforms, with the same failure count on both -- a deterministic
+#       miscompile, not a race.
 #   the static bar.sync count: the launchers' own sidecars carry exactly 3 per
 #       composer -- 6 / 3 / 3 / 6 / 6 / 3 / 3 / 0 for the norm launcher's eight
-#       entries, 30 in all for its ten composers. The golden row
+#       entries, 30 in all for its ten composers (layernorm_f32's two composers
+#       are counted once: the kernel is emitted once and launched at two widths). The golden row
 #       nvptx_reduce_golden_bar_sync_count pins the same property in
 #       tests/golden/nvptx_reduce.ptx (12 = 4 composers x 3) and was shown red by
 #       deleting one of those lines in a scratch copy.
-#   PROBE 1, post-broadcast (S3c WAR) barrier removed, softmax_f32 at bx = 1024:
-#       DID NOT REPRODUCE. sidecar 5628f497.... The launcher printed GREEN and
-#       exited 0 on both platforms, so on this driver and this GPU the race the
-#       barrier prevents did not materialise. Reported as not reproduced; the
-#       barrier stays, on the argument in S3c, not on this measurement. (The
-#       spec's mandate 3 names layernorm_f32 at bx = 1024 for this probe;
-#       layernorm_f32 hardcodes 1/256 and cannot be bit-exact at 1024, so
-#       softmax_f32 -- which has no reciprocal literal and whose two consecutive
-#       composers are the same slot-0 write-after-read shape -- was used instead.)
+#   PROBE 1, post-broadcast (S3c WAR) barrier removed: DID NOT REPRODUCE.
+#       sidecar 5628f497.... The launcher printed GREEN and exited 0 on both
+#       platforms, so on this driver and this GPU the race the barrier prevents
+#       did not materialise. Reported as not reproduced; the barrier stays on the
+#       argument in S3c, not on this measurement.
+#       THE SUBJECT IS THE SPEC'S OWN. Mandate 3 names layernorm_f32 at
+#       bx = 1024, and the launcher runs exactly that -- layernorm_f32's window
+#       between one composer's broadcast load and the next composer's store to
+#       slot 0 is a widen-multiply-narrow, a subtract and a multiply, the
+#       TIGHTEST window in the set. An earlier revision of this file claimed
+#       layernorm_f32 "cannot be bit-exact at 1024" and substituted softmax_f32;
+#       that was WRONG. s2ref_layernorm_f32_n256 is parametric in n and repeats
+#       the same 1/256 literal, so device and reference compute the same wrong
+#       layernorm and agree bit for bit -- which is all a race probe needs.
+#       Substituting softmax_f32 also WEAKENED the probe: its window is a
+#       subtract plus the whole inlined exp_f32 expansion, far longer for a slow
+#       lane to catch up in. Both subjects are now in the same launcher and both
+#       came back GREEN under the perturbation, on both platforms.
 #   PROBE 2, one per-step barrier removed, same launcher: REPRODUCED. sidecar
-#       7675e5c3.... 1/10 units, 43 failures, exit 1 on both
-#       platforms, with the divergence in the reduces themselves.
+#       7675e5c3.... 1/11 units, exit 1 on both platforms, with the divergence in
+#       the reduces themselves -- including layernorm_f32 at bx = 1024, so the
+#       spec's subject DOES go red when the barrier that matters is removed. The
+#       failure COUNT differs between platforms (48 on Windows native, 49 under
+#       WSL2) from otherwise identical bytes, which is itself the signature of a
+#       race rather than a deterministic miscompile.
 #
 # TWO PLATFORMS, AND THEY ARE NOT THE SAME EVIDENCE. Both were run from the
 # sources hashed below, both printed GREEN and exited 0.
@@ -476,10 +500,10 @@ block_stage1_exp_f32_fixture            5ff86d2af727049a596dee29f43da0dd
 
 sidecar_nvptx_stage1_silu_mul_exec      3725932473135ab79cde033bdd27f1de
 block_stage1_silu_mul_f32               d8e936b01626ac7f61e4620ca92b7141
-source_nvptx_stage2_norm_exec            862fa1adf12de6330e1ad7aaa7a8b239
-source_nvptx_stage2_n128_exec            3473f8d07d6938f3311cecbe652ba8d2
+source_nvptx_stage2_norm_exec            5ff08aaeb53e5a00f6d379da0e81d50f
+source_nvptx_stage2_n128_exec            0cee7c36326ced0127e82429f0fc54e5
 source_nvptx_stage2_qknorm_exec          775e7964760b0b8b6284773696f898c9
-source_nvptx_stage2_ref                  e8a9a0a5f0ac97e3c7c34a603071c72a
+source_nvptx_stage2_ref                  5b430b3e546aca41d92901e2f524349c
 sidecar_nvptx_stage2_norm_exec           5c103f37c4043d8a92ecab32e4e5c421
 block_stage2_norm_layernorm_f32          4d0513c563a1eaf42b86c6c310eabbbd
 block_stage2_norm_rmsnorm_f32            5d4b7c2c8e7d9317e7f07cadcd66b8fb

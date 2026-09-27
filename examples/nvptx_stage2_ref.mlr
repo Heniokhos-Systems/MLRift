@@ -153,13 +153,28 @@ fn s2ref_pow2_ceil(u64 ntid) -> u64 {
 
 // IEEE-754 maxNum on bits, which is what Task 1 measured max.f32 to be.
 //   - exactly one NaN operand: the OTHER operand.
-//   - both zero: +0.0 if either is +0.0, else -0.0. The (-0.0, -0.0) case is
-//     maxNum's answer and was NOT measured on the device (Task 1 concern C3);
-//     it is unreachable here because no max fixture or max-reduce input is ever
-//     +-0.0, which is also why S3d excludes them.
-//   - both NaN: also unmeasured (C3) and unreachable: no max-reduce input is a
-//     NaN, and the max identity is -inf.
-//   - otherwise: the larger operand. Equal non-zero operands have equal bits.
+//   - both zero: +0.0 if either is +0.0, else -0.0.
+//   - otherwise: the larger operand. Equal operands have equal bits, so the
+//     branch that returns `bb` on a tie returns the same bits as `ab` would.
+//
+// TWO OF THOSE ARMS REST ON NO MEASUREMENT, and the property that keeps them out
+// of reach is narrower than "the inputs are all windowed values". Task 1 measured
+// max.f32 on a canonical quiet NaN in both orderings and on the two +-0.0
+// orderings, so max(NaN, NaN) and max(-0.0, -0.0) are UNMEASURED (its concern
+// C3). What the launchers actually guarantee is:
+//
+//   NO -0.0 AND NO NaN EVER ENTERS A MAX, AND NO TWO ZEROS ARE EVER COMPARED.
+//
+// Values outside the windowed generator DO enter a max: -inf, from the max
+// identity in the pad slots (S3a) and from every lane causal_mask_f32 masks; and
+// +0.0, from softmax_causal_f32's planted row-0 lane-0 input and from every
+// dropped-lane perturbation. Both are covered by the measured table. -inf meets
+// -inf when two masked lanes pair, which is an equal-operand case with equal
+// bits; +0.0 is at most one per reduced row, so it only ever pairs with a
+// windowed value or with -inf, an ordered compare either way. So the (-0.0, -0.0)
+// arm, the (+0.0, -0.0) tie and both NaN arms are never taken -- which the
+// comment-verification script checks by replaying every max-reduce input set the
+// launchers build and counting each branch, rather than by this argument alone.
 fn s2ref_max_bits(u64 ab, u64 bb) -> u64 {
     if s2_is_nan(ab) != 0 {
         if s2_is_nan(bb) != 0 { return ab }
