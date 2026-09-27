@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# G3 byte-identity gate: "no change to codegen or emitted output, proven by
-# a named command" (docs/superpowers/specs/2026-09-27-language-doc-rebase.md,
-# G3; implemented per Task 0 / Step 7 of the matching plan).
+# Byte-identity gate: proves a change to the compiler produced no change to
+# codegen or emitted output, by a named, re-runnable command instead of a
+# manual per-branch md5 ritual (which is what this replaces -- neither
+# Makefile nor tests/run_tests.sh had anything that did this before).
 #
 # Emits a pinned corpus under four codegen configurations and prints one
-# md5 per (source, config) in a fixed, deterministic order. A later run's
-# output diffed against a saved baseline is the whole gate -- no other file
-# in Makefile or tests/run_tests.sh does this (it was previously a manual
-# per-branch ritual).
+# md5 per (source, config) in a fixed, deterministic order. Diff a later
+# run's output against a saved baseline; any difference is either an
+# intended codegen change (expected, and the baseline should be
+# regenerated) or a regression (investigate before regenerating).
 #
-# Corpus (measured, not tests/golden/*.mlr -- see the plan's Step 7 for why
-# all 13 tests/golden/*.mlr kernel goldens have no discriminating power:
-# every one compiles to a ~180-byte host stub under all four configs, since
-# a @kernel body is never lowered on the host path):
+# Corpus (measured; deliberately NOT tests/golden/*.mlr -- all 13 of those
+# are `@kernel` goldens that compile to a ~180-byte host stub under all four
+# configs, since a @kernel body is never lowered on the host path, so they
+# have zero discriminating power for this purpose):
 #   examples/silu_avx2_test.mlr  -- f32/f64 math incl. exp/silu; by far the
 #                                    most sensitive member (103-181 KiB)
 #   examples/fcmp_nan_smoke.mlr  -- float compares and NaN paths

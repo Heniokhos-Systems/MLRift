@@ -1,24 +1,58 @@
 #!/usr/bin/env python3
-"""G1 fence checker for docs/LANGUAGE.md.
-
-Implements Task 0 / Step 5 of docs/superpowers/plans/2026-09-27-language-doc-rebase.md
-(spec: docs/superpowers/specs/2026-09-27-language-doc-rebase.md, rev 3, gate G1).
+"""Fence checker for docs/LANGUAGE.md: every code sample in the language
+reference either actually compiles (and, where the doc claims output, runs
+and matches it), or is recorded as exempt with a written reason. This is the
+thing that stops the reference from rotting silently the way it had before:
+a doc claim is worth nothing if nothing ever tries to run it.
 
 Every fenced code block in docs/LANGUAGE.md is preceded by an HTML comment
 naming it: `<!-- fence: some-label -->`. This script cross-checks that
 naming against a manifest (tests/golden/language_md_fences.tsv, keyed by
-label, never by index or line number -- see the plan's Step 5 for why), then
-either RUNS each block (one of seven execution modes) or records it as one
-of four EXEMPT classes with a required reason.
+that label, never by index or line number -- a positional key breaks
+silently the moment an edit shifts the file, exempting whatever fence
+happens to land on the old index instead of failing loudly). Every fence
+either RUNS (one of seven execution modes below) or is recorded as one of
+five EXEMPT classes with a required, written reason:
+
+  elided       -- the fence's own text contains a literal `...` placeholder
+                  and cannot be compiled as written (budget 5)
+  extern-link  -- needs an external link step (a separate `sh` fence shows
+                  the real recipe); not runnable via a plain single-file
+                  compile (budget 2)
+  not-mlrift   -- the fence's content is not source code at all: example
+                  CLI/program output, a byte-layout table, third-party glue
+                  code in another language
+  placeholder  -- the fence is illustrative pseudocode/grammar-template
+                  text (ALL-CAPS type-position placeholders like TYPE /
+                  RETURN_TYPE with no real declaration, or an import naming
+                  a file presented as "your own project file" that does not
+                  exist in this repo) that was never meant to compile
+                  verbatim, confirmed by trying to compile it as written
+                  (budget 3)
+  amd-only     -- needs `--target=amdgpu-native`, which this checker never
+                  invokes (no real hardware dispatch from a doc-verification
+                  script)
+
+A class with a numeric budget (see BUDGETS below) can only exceed it via an
+explicit, on-disk override in tests/golden/language_md_fence_budget_overrides.tsv
+that states why -- never silently, and never by just editing the number here.
 
 Invariant: executed + exempt == total fences. Exit non-zero if that fails,
 if any executed block fails, if an exempt class exceeds its budget without
-a note, or if the fence set and the manifest disagree.
+an override, or if the fence set and the manifest disagree (a fence with no
+manifest row, or a manifest row with no matching fence).
 
 Usage:
     scripts/doc_fence_check.py [--doc PATH] [--manifest PATH] [--preambles PATH]
                                 [--sh-fixtures DIR] [--mlrc PATH] [--mlr PATH]
                                 [--keep-workdir] [-v]
+
+To regenerate the manifest after adding/removing a fence: add a
+`<!-- fence: your-label -->` comment above the new fence and a matching row
+to tests/golden/language_md_fences.tsv (columns: label, mode, arch,
+preamble_ref, expect_stdout, note); this script has no auto-generation mode
+by design, since classifying a fence's execution mode is a judgment call a
+human should make once, not something to re-derive every run.
 """
 from __future__ import annotations
 
@@ -36,7 +70,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 LABEL_COMMENT_RE = re.compile(r"^<!--\s*fence:\s*([A-Za-z0-9_-]+)\s*-->\s*$")
 
-EXEMPT_CLASSES = {"elided", "extern-link", "not-mlrift", "amd-only"}
+EXEMPT_CLASSES = {"elided", "extern-link", "not-mlrift", "placeholder", "amd-only"}
 EXEC_MODES = {
     "whole-program",
     "fragment-wrapped",
@@ -46,7 +80,7 @@ EXEC_MODES = {
     "gpu-static",
     "sh-executed",
 }
-BUDGETS = {"elided": 5, "extern-link": 2}
+BUDGETS = {"elided": 5, "extern-link": 2, "placeholder": 3}
 
 MANIFEST_COLUMNS = ["label", "mode", "arch", "preamble_ref", "expect_stdout", "note"]
 
@@ -92,8 +126,8 @@ SH_SKIP_RULES = [
         None,
         "mutates the living-compiler proposal registry (.kernrift/proposals) in the "
         "invoking directory; with the literal placeholder <name> the command exits 0 "
-        "and writes real governance state (measured), so this task does not run it "
-        "for real -- recorded as destructive, per the plan's own allowance",
+        "and writes real governance state (measured), so it is recorded as "
+        "destructive and not run for real, same as an unrunnable sh line",
     ),
     (
         "extern-libc-link-recipes",
@@ -481,9 +515,11 @@ def check_exec_row(row, fence, args, workdir, preambles):
 
 
 def parse_budget_overrides(path: Path):
-    """Optional file: class<TAB>allowed<TAB>reason. Lets a class exceed its
-    numeric budget (G1) only with a written, on-disk reason -- never
-    silently. See Task 0's report for why `elided` needs one override."""
+    """Optional file: class<TAB>allowed<TAB>reason. Lets an exempt class
+    exceed its numeric budget only with a written, on-disk reason -- never
+    silently by editing BUDGETS above. See
+    tests/golden/language_md_fence_budget_overrides.tsv itself for the
+    current overrides and why each one is needed."""
     overrides = {}
     if not path.exists():
         return overrides
@@ -663,10 +699,10 @@ def main():
         shutil.rmtree(workdir, ignore_errors=True)
 
     if ok:
-        print("\nG1: PASS")
+        print("\nfence check: PASS")
         return 0
     else:
-        print("\nG1: FAIL", file=sys.stderr)
+        print("\nfence check: FAIL", file=sys.stderr)
         return 1
 
 
