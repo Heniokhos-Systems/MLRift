@@ -9714,11 +9714,13 @@ fi
 # reference cannot arrive as a copy of the device formula through the same
 # file. Every examples/nvptx_*_ref.mlr must contain no `@kernel` line, and at
 # least the expected modules must exist -- zero files would otherwise pass.
-# Two are expected: nvptx_golden_ref.mlr (nvptx_golden_exec) and
+# Three are expected: nvptx_golden_ref.mlr (nvptx_golden_exec),
 # nvptx_stage1_ref.mlr (shared by nvptx_stage1_exec and
-# nvptx_stage1_silu_mul_exec).
+# nvptx_stage1_silu_mul_exec) and nvptx_stage2_ref.mlr (shared by all three
+# stage-2 launchers, and itself importing nvptx_stage1_ref.mlr for its verbatim
+# copy of std/qwen3.mlr's exp_f32_fast).
 TOTAL=$((TOTAL + 1))
-NVREF_MIN=2
+NVREF_MIN=3
 NVREF_N=0
 NVREF_BAD=""
 for NVREF_F in "$RR"/examples/nvptx_*_ref.mlr; do
@@ -11136,6 +11138,223 @@ else
 fi
 rm -f /tmp/nvs1_exp_a_$$ /tmp/nvs1_exp_b_$$
 
+# --- the stage-2 Tier-3 launchers -----------------------------------------
+#
+# The eleven faithful stage-2 kernels run across THREE launchers, and three is
+# the floor rather than a choice: the admitted files carry only SIX distinct
+# kernel names (layernorm_f32 x2, rmsnorm_f32 x3, softmax_f32 x2,
+# softmax_causal_f32 x2, residual_rmsnorm_f32, qknorm_rope_qk_fused_f32), every
+# kernel is also a host function, and rmsnorm_f32 appears three times, so no
+# file can hold more than one of it (S17).
+#
+#   examples/nvptx_stage2_norm_exec.mlr    layernorm_f32 (layernorm_f32.mlr),
+#       rmsnorm_f32 (rmsnorm_f32.mlr), residual_rmsnorm_f32, softmax_f32
+#       (softmax_f32.mlr), softmax_causal_f32 (softmax_causal_f32.mlr), and the
+#       three launcher-local fixtures lds_sum_fixture, lds_max_fixture and
+#       atomic_fixture.
+#   examples/nvptx_stage2_n128_exec.mlr    layernorm_f32 (layernorm_f32_N128.mlr),
+#       rmsnorm_f32 (rmsnorm_f32_1024.mlr), softmax_f32 (softmax_f32_N128.mlr),
+#       softmax_causal_f32 (softmax_causal_f32_N128.mlr),
+#       qknorm_rope_qk_fused_f32, and the launcher-local lds_oob_fixture.
+#   examples/nvptx_stage2_qknorm_exec.mlr  rmsnorm_f32 (qknorm_f32.mlr).
+#
+# All three share examples/nvptx_stage2_ref.mlr, which holds no @kernel and which
+# imports examples/nvptx_stage1_ref.mlr for its verbatim copy of std/qwen3.mlr's
+# exp_f32_fast rather than carrying a second copy that could drift.
+#
+# EVERY KERNEL LIST BELOW IS name:file PAIRS, NEVER BARE NAMES, because three
+# files declare rmsnorm_f32 and two declare each of layernorm_f32, softmax_f32
+# and softmax_causal_f32: a bare name could not say which file a launcher's copy
+# must match. `-` marks a launcher-local fixture with no examples/llm original.
+NVS2A_KERNELS="layernorm_f32:layernorm_f32 rmsnorm_f32:rmsnorm_f32 residual_rmsnorm_f32:residual_rmsnorm_f32 softmax_f32:softmax_f32 softmax_causal_f32:softmax_causal_f32 lds_sum_fixture:- lds_max_fixture:- atomic_fixture:-"
+NVS2B_KERNELS="layernorm_f32:layernorm_f32_N128 rmsnorm_f32:rmsnorm_f32_1024 softmax_f32:softmax_f32_N128 softmax_causal_f32:softmax_causal_f32_N128 qknorm_rope_qk_fused_f32:qknorm_rope_qk_fused lds_oob_fixture:-"
+NVS2C_KERNELS="rmsnorm_f32:qknorm_f32"
+
+# Each launcher builds as PE with --target=nvptx, all its kernel names survive
+# into the image, the sidecar holds exactly those entries and the source looks
+# each name up exactly once. Same helper as the stage-1 rows; its one-lookup and
+# exactly-$WANT-entries checks are what keep a launcher from holding a name twice.
+nvs1_pe_builds_row nvptx_stage2_norm_exec_pe_builds nvptx_stage2_norm_exec "$NVS2A_KERNELS" 8
+nvs1_pe_builds_row nvptx_stage2_n128_exec_pe_builds nvptx_stage2_n128_exec "$NVS2B_KERNELS" 6
+nvs1_pe_builds_row nvptx_stage2_qknorm_exec_pe_builds nvptx_stage2_qknorm_exec "$NVS2C_KERNELS" 1
+
+# nvptx_stage2_kernels_verbatim: the launchers' kernels ARE the examples/llm
+# kernels, all eleven across the three launchers, each against the file its
+# name:file pair names. The four launcher-local fixtures (marked `-`) have no
+# original and are skipped BY NAME; any other `-` entry is a failure. Detects an
+# edited kernel in either copy, and a launcher kernel that drifted from the file
+# it vouches for.
+TOTAL=$((TOTAL + 1))
+S2VB_N=0
+S2VB_MISS=""
+S2VB_SKIP=""
+for S2VB_SET in "nvptx_stage2_norm_exec|$NVS2A_KERNELS" "nvptx_stage2_n128_exec|$NVS2B_KERNELS" "nvptx_stage2_qknorm_exec|$NVS2C_KERNELS"; do
+    S2VB_L=${S2VB_SET%%|*}
+    for S2VB_PAIR in ${S2VB_SET#*|}; do
+        S2VB_K=${S2VB_PAIR%%:*}
+        S2VB_F=${S2VB_PAIR#*:}
+        if [ "$S2VB_F" = "-" ]; then
+            case "$S2VB_K" in
+                lds_sum_fixture|lds_max_fixture|atomic_fixture|lds_oob_fixture)
+                    S2VB_SKIP="$S2VB_SKIP $S2VB_K" ;;
+                *)
+                    S2VB_MISS="$S2VB_MISS $S2VB_K(no examples/llm file and not a named fixture)" ;;
+            esac
+            continue
+        fi
+        nvs1_kernel_range "$S2VB_K" "$RR/examples/$S2VB_L.mlr" > /tmp/nvs2_vb_l_$$ 2>/dev/null
+        S2VB_LRC=$?
+        nvs1_kernel_range "$S2VB_K" "$RR/examples/llm/$S2VB_F.mlr" > /tmp/nvs2_vb_r_$$ 2>/dev/null
+        S2VB_RRC=$?
+        if [ $S2VB_LRC -ne 0 ] || [ ! -s /tmp/nvs2_vb_l_$$ ]; then
+            S2VB_MISS="$S2VB_MISS $S2VB_K(no range in $S2VB_L.mlr)"
+        elif [ $S2VB_RRC -ne 0 ] || [ ! -s /tmp/nvs2_vb_r_$$ ]; then
+            S2VB_MISS="$S2VB_MISS $S2VB_K(no range in examples/llm/$S2VB_F.mlr)"
+        elif cmp -s /tmp/nvs2_vb_l_$$ /tmp/nvs2_vb_r_$$; then
+            S2VB_N=$((S2VB_N + 1))
+        else
+            S2VB_MISS="$S2VB_MISS $S2VB_K(differs from examples/llm/$S2VB_F.mlr)"
+        fi
+        rm -f /tmp/nvs2_vb_l_$$ /tmp/nvs2_vb_r_$$
+    done
+done
+if [ "$S2VB_N" = "11" ] && [ -z "$S2VB_MISS" ] \
+   && [ "$S2VB_SKIP" = " lds_sum_fixture lds_max_fixture atomic_fixture lds_oob_fixture" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_stage2_kernels_verbatim: PASS (11/11 launcher kernels byte-identical to examples/llm, across all three stage-2 launchers; excluded by name: lds_sum_fixture lds_max_fixture atomic_fixture lds_oob_fixture)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_stage2_kernels_verbatim (matched=$S2VB_N/11 skipped:${S2VB_SKIP:- none} problems:$S2VB_MISS)"
+fi
+
+# nvptx_hw_validated_no_duplicate_keys: S16's explicit duplicate check. The key
+# lookup used by every row that reads tests/golden/nvptx_hw_validated.md5 is
+# `awk '$1==k{print $2}'`, which on a duplicated key prints TWO hashes separated
+# by a newline and then fails the string comparison only by accident -- the row
+# would go red with a message about a drifted hash rather than about a broken
+# manifest. Stage 2 makes that its own named row, because stage 2 is where the
+# collision became possible: four files declare rmsnorm_f32, so a
+# block_stage1-style key without the launcher in it WOULD collide.
+TOTAL=$((TOTAL + 1))
+S2DK_MAN="$DIR/golden/nvptx_hw_validated.md5"
+S2DK_DUP=$(LC_ALL=C awk 'NF >= 2 && $1 !~ /^#/ { print $1 }' "$S2DK_MAN" 2>/dev/null | sort | uniq -d)
+S2DK_KEYS=$(LC_ALL=C awk 'NF >= 2 && $1 !~ /^#/ { print $1 }' "$S2DK_MAN" 2>/dev/null | wc -l)
+S2DK_BAD=$(LC_ALL=C awk 'NF >= 2 && $1 !~ /^#/ && NF != 2 { print $1 }' "$S2DK_MAN" 2>/dev/null)
+if [ -s "$S2DK_MAN" ] && [ -z "$S2DK_DUP" ] && [ -z "$S2DK_BAD" ] && [ "$S2DK_KEYS" -ge 1 ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_hw_validated_no_duplicate_keys: PASS ($S2DK_KEYS keys, each once, each exactly key+hash)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_hw_validated_no_duplicate_keys (keys=$S2DK_KEYS duplicated:${S2DK_DUP:- none} malformed:${S2DK_BAD:- none})"
+    echo "      A duplicated key makes awk '\$1==k{print \$2}' print two hashes, so every row"
+    echo "      that reads this file would report a drifted hash instead of a broken manifest."
+fi
+
+# nvptx_stage2_exec_runs_the_goldens: what runs on the GPU is what was validated
+# on one. Every check reads tests/golden/nvptx_hw_validated.md5, and an absent key
+# is a failure, never an empty string equal to another:
+#
+#   SIDECAR   the launcher's whole .ptx sidecar (sidecar_<launcher>, parent spec
+#             mandate 4: a per-block hash is blind to anything added between or
+#             around the blocks).
+#   BLOCKS    each kernel's `.visible .entry NAME(` through `}` run of lines,
+#             under block_<tag>_<kernel> -- the TAG is the launcher's, per S16,
+#             because three of these files declare a kernel named rmsnorm_f32 and
+#             a stage1-style block_stage2_rmsnorm_f32 would be one key for three
+#             different blocks. nvptx_hw_validated_no_duplicate_keys above is the
+#             backstop that says so out loud.
+#   SOURCE    the launcher (source_<launcher>), the shared reference module
+#             (source_nvptx_stage2_ref) AND the stage-1 reference module it
+#             imports for exp_f32_fast (source_nvptx_stage1_ref): the host half
+#             decides the geometry, the inputs and what the output is compared
+#             against, and leaves no trace in the sidecar.
+#   IMPORTS   the std modules, through cuda_support_sources_drift, AND every
+#             `import "../std/X.mlr"` line in the launcher or either reference
+#             module must have its own source_std_X key that matches. Any other
+#             import form is refused outright, except the two examples-relative
+#             reference imports.
+# $1 = row name, $2 = launcher basename, $3 = manifest tag, $4 = kernel list,
+# $5 = its count.
+nvs2_goldens_row() {
+    local ROW="$1" L="$2" TAG="$3" KS="$4" WANT="$5"
+    TOTAL=$((TOTAL + 1))
+    local OUT=/tmp/nvptx_s2sc_${L}_$$
+    local MAN="$DIR/golden/nvptx_hw_validated.md5"
+    rm -f "$OUT" "$OUT.ptx"
+    (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+        "examples/$L.mlr" -o "$OUT" >/dev/null 2>&1)
+    local RC=$?
+    local MISS="" NB=0 PAIR K SWANT SGOT BWANT BGOT KEY REL
+    if [ $RC -eq 0 ] && [ -s "$OUT.ptx" ]; then
+        SWANT=$(LC_ALL=C awk -v k="sidecar_$L" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        SGOT=$(LC_ALL=C md5sum < "$OUT.ptx" | cut -d' ' -f1)
+        if [ -z "$SWANT" ] || [ "$SGOT" != "$SWANT" ]; then
+            MISS="$MISS sidecar(md5 $SGOT != pinned ${SWANT:-<absent>})"
+        fi
+        for PAIR in $KS; do
+            K=${PAIR%%:*}
+            LC_ALL=C awk -v e=".visible .entry $K(" \
+                'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
+                "$OUT.ptx" > /tmp/nvs2_blk_$$
+            BWANT=$(LC_ALL=C awk -v k="block_${TAG}_$K" '$1==k{print $2}' "$MAN" 2>/dev/null)
+            if [ ! -s /tmp/nvs2_blk_$$ ] || [ "$(tail -1 /tmp/nvs2_blk_$$)" != "}" ]; then
+                MISS="$MISS $K(no block in the sidecar)"
+            else
+                BGOT=$(LC_ALL=C md5sum < /tmp/nvs2_blk_$$ | cut -d' ' -f1)
+                if [ -n "$BWANT" ] && [ "$BGOT" = "$BWANT" ]; then
+                    NB=$((NB + 1))
+                else
+                    MISS="$MISS $K(md5 $BGOT != pinned ${BWANT:-<absent>})"
+                fi
+            fi
+            rm -f /tmp/nvs2_blk_$$
+        done
+    else
+        MISS="$MISS build(rc=$RC or empty sidecar)"
+    fi
+    for PAIR in "source_$L:examples/$L.mlr" \
+                "source_nvptx_stage2_ref:examples/nvptx_stage2_ref.mlr" \
+                "source_nvptx_stage1_ref:examples/nvptx_stage1_ref.mlr"; do
+        KEY=${PAIR%%:*}; REL=${PAIR#*:}
+        SWANT=$(LC_ALL=C awk -v k="$KEY" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        SGOT=""
+        if [ -f "$DIR/../$REL" ]; then SGOT=$(LC_ALL=C md5sum < "$DIR/../$REL" | cut -d' ' -f1); fi
+        if [ -z "$SWANT" ] || [ "$SGOT" != "$SWANT" ]; then
+            MISS="$MISS $REL(md5 ${SGOT:-<missing file>} != pinned ${SWANT:-<absent>})"
+        fi
+    done
+    local SUP; SUP=$(cuda_support_sources_drift "$MAN")
+    if [ -n "$SUP" ]; then MISS="$MISS imports:$SUP"; fi
+    local NIMP=0 MOD IWANT IGOT
+    for MOD in $(LC_ALL=C sed -n 's/^import "\.\.\/std\/\([A-Za-z0-9_]*\)\.mlr"$/\1/p' \
+            "$DIR/../examples/$L.mlr" "$DIR/../examples/nvptx_stage2_ref.mlr" \
+            "$DIR/../examples/nvptx_stage1_ref.mlr" 2>/dev/null | sort -u); do
+        NIMP=$((NIMP + 1))
+        IWANT=$(LC_ALL=C awk -v k="source_std_$MOD" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        IGOT=$(LC_ALL=C md5sum < "$DIR/../std/$MOD.mlr" 2>/dev/null | cut -d' ' -f1)
+        if { [ -z "$IWANT" ] || [ "$IGOT" != "$IWANT" ]; } \
+           && ! printf '%s' "$SUP" | grep -qF " std/$MOD.mlr("; then
+            MISS="$MISS std/$MOD.mlr(md5 $IGOT != pinned ${IWANT:-<absent>})"
+        fi
+    done
+    local ODD; ODD=$(LC_ALL=C grep -h '^[[:space:]]*import ' \
+        "$DIR/../examples/$L.mlr" "$DIR/../examples/nvptx_stage2_ref.mlr" \
+        "$DIR/../examples/nvptx_stage1_ref.mlr" 2>/dev/null \
+        | LC_ALL=C grep -v -x -E 'import "\.\./std/[A-Za-z0-9_]+\.mlr"|import "nvptx_stage2_ref\.mlr"|import "nvptx_stage1_ref\.mlr"')
+    if [ -n "$ODD" ]; then MISS="$MISS unpinnable-import($ODD)"; fi
+    if [ "$NIMP" -lt 3 ]; then MISS="$MISS imports(found $NIMP std imports, want >= 3)"; fi
+    if [ $RC -eq 0 ] && [ "$NB" = "$WANT" ] && [ -z "$MISS" ]; then
+        PASS=$((PASS + 1)); echo "  $ROW: PASS (sidecar, $WANT/$WANT kernel blocks under block_${TAG}_*, launcher source, both reference modules and $NIMP imported std modules match the hardware pin)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $ROW (rc=$RC blocks=$NB/$WANT problems:$MISS)"
+        echo "      what runs on the GPU is no longer what was validated on one."
+        echo "      RE-RUN examples/$L.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
+    fi
+    rm -f "$OUT" "$OUT.ptx"
+}
+nvs2_goldens_row nvptx_stage2_norm_exec_runs_the_goldens nvptx_stage2_norm_exec stage2_norm "$NVS2A_KERNELS" 8
+nvs2_goldens_row nvptx_stage2_n128_exec_runs_the_goldens nvptx_stage2_n128_exec stage2_n128 "$NVS2B_KERNELS" 6
+nvs2_goldens_row nvptx_stage2_qknorm_exec_runs_the_goldens nvptx_stage2_qknorm_exec stage2_qknorm "$NVS2C_KERNELS" 1
+
 # --- PE byte-freeze for the Windows file-I/O shim --------------------------
 #
 # THE LEGACY PE EMITTER HAS NO OTHER COVERAGE. Nothing in this suite can RUN a
@@ -11535,13 +11754,17 @@ else
         NCOMP=$(LC_ALL=C awk -F'\t' '$3=="compiles"' "$COV_TMP" | wc -l)
         NALL=$(LC_ALL=C awk -F'\t' 'NR>1' "$COV_TMP" | wc -l)
         # The second count drops every row whose file is examples/nvptx_*. The
-        # only such files holding a @kernel are the Tier-3 launchers
-        # nvptx_add_smoke, nvptx_golden_exec, nvptx_stage1_exec and
-        # nvptx_stage1_silu_mul_exec (20 rows). Eleven of the two stage-1
-        # launchers' twelve kernels are copies, of examples/llm kernels that
-        # both figures also count, so the first figure counts those eleven
-        # twice; exp_f32_fixture and the other two launchers' kernels are
-        # their own.
+        # only such files holding a @kernel are the seven Tier-3 launchers --
+        # nvptx_add_smoke (1 row), nvptx_golden_exec (7), nvptx_stage1_exec (11),
+        # nvptx_stage1_silu_mul_exec (1), nvptx_stage2_norm_exec (8),
+        # nvptx_stage2_n128_exec (6) and nvptx_stage2_qknorm_exec (1), so 35 rows
+        # in all. TWENTY-TWO of those 35 are copies of examples/llm kernels that
+        # both figures also count, so the first figure counts those 22 twice:
+        # eleven in the two stage-1 launchers and eleven across the three stage-2
+        # launchers. The remaining 13 are the launchers' own -- nvptx_add_smoke's
+        # add_f32, nvptx_golden_exec's seven, stage 1's exp_f32_fixture and stage
+        # 2's four fixtures (lds_sum_fixture, lds_max_fixture, atomic_fixture and
+        # lds_oob_fixture).
         NCOMP_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/ && $3=="compiles"' "$COV_TMP" | wc -l)
         NALL_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/' "$COV_TMP" | wc -l)
         PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile incl. the examples/nvptx_* launchers; $NCOMP_NL of $NALL_NL excluding them)"

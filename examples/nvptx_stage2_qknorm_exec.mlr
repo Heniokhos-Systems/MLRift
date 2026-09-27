@@ -1,0 +1,402 @@
+// examples/nvptx_stage2_qknorm_exec.mlr — Tier-3 execution for the eleventh
+// faithful stage-2 kernel: examples/llm/qknorm_f32.mlr, on the RTX 5080, against
+// a CPU reference from examples/nvptx_stage2_ref.mlr (never from this file:
+// parent spec mandate 3).
+//
+// WHY IT HAS A LAUNCHER TO ITSELF. qknorm_f32.mlr's kernel is named
+// rmsnorm_f32 -- the third file in the admitted set to use that name, after
+// examples/llm/rmsnorm_f32.mlr (in examples/nvptx_stage2_norm_exec.mlr) and
+// examples/llm/rmsnorm_f32_1024.mlr (in examples/nvptx_stage2_n128_exec.mlr).
+// Every kernel is also a host function, so one file cannot hold two of a name,
+// and three launchers is the floor S17 derives from exactly this. What makes
+// qknorm_f32 a distinct kernel rather than a duplicate is its marker call
+// (qknorm_marker), its width (1/128) and its eps (1e-6 rather than 1e-5).
+//
+// THE KERNEL TEXT BELOW IS CHARACTER-FOR-CHARACTER examples/llm/qknorm_f32.mlr's,
+// from the `@kernel` line through the function's closing `}`; the suite row
+// nvptx_stage2_kernels_verbatim cmp's that range.
+//
+// ---------------------------------------------------------------------------
+// LAUNCH GEOMETRY, derived from the kernel body
+// ---------------------------------------------------------------------------
+//
+// row = block_idx_x(), lane = tid_local_x(), guarded by `row < m`, addressing
+// row * n + lane. So gx = rows, gy = 1, bx = the row width, and by = bz = 1 per
+// S22. The width is fixed by the body's own reciprocal literal:
+//
+//   qknorm_f32.mlr   `* 0.0078125` = 1/128   -> bx = n = 128
+//
+// and its eps literal is `+ 0.000001` = 1e-6, which is what distinguishes it
+// from examples/llm/rmsnorm_f32.mlr's 1e-5. Both literals are written out in the
+// reference (s2ref_qknorm_f32_n128) exactly as the kernel writes them, because
+// src/ir.mlr widens an f32-vs-f64-literal operation to f64 and narrows the
+// result -- the same cvt.f64.f32 / add.rn.f64 / cvt.rn.f32.f64 the device emits
+// -- and 1e-6 is not representable in f32, so passing eps in as an f32 parameter
+// would not be the same computation.
+//
+// SIZES. rows = 3 and n = 128, with TAIL = 1024 extra elements past every
+// buffer. in and out 3*128 + 1024 = 1408 elements, 384 written; gamma
+// 128 + 1024 = 1152 elements, the first 128 read. gamma is indexed by LANE, so
+// all three rows share one gamma row. Device allocations are not zeroed, so
+// every byte of every buffer is uploaded before every launch.
+//
+// INPUTS come from s2_lcg_window(): a random sign, a random mantissa and an
+// exponent in [120, 127], so a magnitude in [2^-7, 2^1) and never +-0.0, an
+// infinity, a NaN or a subnormal -- which keeps every partial sum below 2^11, so
+// the reduce cannot overflow and no f32 result here is ever a NaN. Every
+// comparison is STRICTLY BITWISE and the verdict requires the NaN-lane count to
+// be 0.
+//
+// OUTPUT BUFFERS are prefilled, host and device alike, with element i holding
+// (4*i) XOR 0xDEADBEEF, and INPUT tails hold the same pattern: never read at this
+// geometry, and about 6.26e18 in magnitude if a wrong bx or gx read one. The
+// reference is handed the SAME prefill, the ENTIRE buffer is compared afterwards,
+// and before any comparison the reference is checked against the geometry:
+// exactly (elements - written) = 1024 positions must still hold the prefill.
+//
+// ---------------------------------------------------------------------------
+// MANDATE 6 AND MANDATE 1
+// ---------------------------------------------------------------------------
+//
+//   MANDATE 6 (sign bit)  in[2*128 + 77]  -> out[2*128 + 77]
+//                         gamma[77]       -> out[2*128 + 77]
+//   MANDATE 1 (dropped lane)  in[2*128 + 77] to +0.0 -> out[2*128 + 77]
+//
+// in[2*128 + 77] is planted at 1.5 (0x3FC00000) and gamma[77] at 0.75
+// (0x3F400000), both inside the input window. Each perturbation is recomputed in
+// the reference, relaunched and compared whole-buffer, and the observed element
+// must move on the device AND in the reference by the same XOR; a perturbation
+// that moves nothing is a FAIL and the launcher exits 1.
+//
+// ---------------------------------------------------------------------------
+// VERDICT
+// ---------------------------------------------------------------------------
+//
+// One UNIT reports, running 4 whole-buffer comparisons: base, flip in, flip
+// gamma and drop lane. It passes when all four passed, all three perturbations
+// were load-bearing, and it ran exactly 4 comparisons.
+//
+// x86-64 WINDOWS AND x86-64 LINUX. Build:
+//
+//   Windows
+//     ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+//         examples/nvptx_stage2_qknorm_exec.mlr -o nvptx_stage2_qknorm_exec.exe
+//     (copy the .exe WITH its .exe.ptx sidecar and run it)
+//
+//   Linux
+//     ./build/mlrc --arch=x86_64 --target=nvptx \
+//         examples/nvptx_stage2_qknorm_exec.mlr -o nvptx_stage2_qknorm_exec
+//     ./nvptx_stage2_qknorm_exec
+//
+// See docs/CUDA_LINUX_PROCEDURE.md for the full Linux run.
+
+import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
+import "../std/io.mlr"
+import "nvptx_stage2_ref.mlr"
+
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
+fn rsqrt_f32(f32 x) -> f32 { return x }            // intrinsic stub, body ignored
+fn qknorm_marker() -> uint64 { return 0 }
+
+// --- verbatim from examples/llm/qknorm_f32.mlr ------------------------------
+@kernel
+fn rmsnorm_f32(uint64 in_ptr, uint64 out_ptr, uint64 gamma_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    uint64 _m = qknorm_marker()
+    if row < m {
+        uint64 row_off = row * n
+        uint64 idx = row_off + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        uint64 gp = gamma_ptr + lane * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 xsq = x * x
+        f32 sumsq = lds_reduce_sum_f32(xsq)
+        f32 mean = sumsq * 0.0078125
+        f32 me = mean + 0.000001
+        f32 rrms = rsqrt_f32(me)
+        f32 g = 0.0
+        unsafe { *(gp as f32) -> g }
+        f32 xr = x * rrms
+        f32 r = xr * g
+        unsafe { *(op as f32) = r }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics and sizes
+// ---------------------------------------------------------------------------
+
+fn die(u64 msg) {
+    print("[s2qk] ")
+    print_str(msg)
+    print("\n")
+    exit(1)
+}
+
+static u64 TAIL = 1024   // extra elements past every buffer's geometric size
+static u64 ROWS = 3      // gx
+static u64 QK_N = 128    // qknorm_f32.mlr: 0.0078125 = 1/128, eps 0.000001
+static u64 FLIP_LANE = 77
+static u64 NUNITS = 1
+
+static u64 g_units    = 0
+static u64 g_unitpass = 0
+static u64 g_declared = 0
+
+fn unit_done(u64 name, u64 fails_before, u64 checks_before, u64 want) {
+    u64 ran = s2_checks_count() - checks_before
+    g_units = g_units + 1
+    g_declared = g_declared + want
+    print("  ")
+    print_str(name)
+    print(": ")
+    print(ran)
+    print(" comparisons (declared ")
+    print(want)
+    print(")\n")
+    if ran != want {
+        print("  ")
+        print_str(name)
+        print(": FAIL — ran ")
+        print(ran)
+        print(" comparisons, declares ")
+        print(want)
+        print("\n")
+        s2_fail_bump()
+    }
+    if s2_fail_count() == fails_before { g_unitpass = g_unitpass + 1 }
+}
+
+fn launch_n(u64 kf, u64 gx, u64 bx, u64 args, u64 nargs) {
+    u64 slots = alloc(nargs * 8)
+    if slots == 0 { die("out of memory allocating parameter slots") }
+    u64 pp = cuda_params_new(nargs)
+    u64 i = 0
+    while i < nargs {
+        store64(slots + i * 8, load64(args + i * 8))
+        cuda_params_set(pp, i, slots + i * 8)
+        i = i + 1
+    }
+    cuda_launch(kf, gx, 1, 1, bx, 1, 1, 0, pp)
+    cuda_sync()
+    cuda_params_free(pp)
+    dealloc(slots)
+}
+
+static u64 g_dev_bytes = 0
+
+fn dmalloc(u64 nbytes) -> u64 {
+    g_dev_bytes = g_dev_bytes + nbytes
+    return cuda_malloc(nbytes)
+}
+
+fn fill_input(u64 buf, u64 elems_all, u64 elems_in, u64 seed) {
+    s2_fill_prefill(buf, elems_all)
+    s2_lcg_seed(seed)
+    s2_fill_window(buf, elems_in)
+}
+
+fn flip_bit(u64 buf, u64 e) {
+    store32(buf + e * 4, load32(buf + e * 4) ^ 0x80000000)
+}
+
+// ---------------------------------------------------------------------------
+// qknorm_f32's rmsnorm_f32 at N = 128, eps 1e-6 — 4 comparisons
+// ---------------------------------------------------------------------------
+
+fn check_qknorm(u64 kf) {
+    u64 name = "rmsnorm_f32 (qknorm_f32.mlr: N128, eps 1e-6)"
+    u64 fails = s2_fail_count()
+    u64 checks = s2_checks_count()
+    u64 n = QK_N
+    u64 el = ROWS * n + TAIL
+    u64 nb = el * 4
+    u64 gel = n + TAIL
+    u64 gb = gel * 4
+    u64 written = ROWS * n
+    u64 fe = 2 * n + FLIP_LANE
+    u64 hin = s2_halloc(nb)
+    u64 hg  = s2_halloc(gb)
+    u64 hp  = s2_halloc(nb)
+    u64 hr0 = s2_halloc(nb)
+    u64 hr1 = s2_halloc(nb)
+    u64 hd0 = s2_halloc(nb)
+    u64 hd1 = s2_halloc(nb)
+
+    fill_input(hin, el, written, 0x2C7E9F11)
+    store32(hin + fe * 4, 0x3FC00000)              // planted +1.5
+    fill_input(hg, gel, n, 0x2C7E9F12)
+    store32(hg + FLIP_LANE * 4, 0x3F400000)        // planted +0.75
+    s2_fill_prefill(hp, el)
+    memcpy(hr0, hp, nb)
+    s2ref_qknorm_f32_n128(hin, hr0, hg, ROWS, n)
+
+    u64 args = s2_halloc(5 * 8)
+    u64 din  = dmalloc(nb)
+    u64 dout = dmalloc(nb)
+    u64 dg   = dmalloc(gb)
+    store64(args, din)
+    store64(args + 8, dout)
+    store64(args + 16, dg)
+    store64(args + 24, ROWS)
+    store64(args + 32, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dg, hg, gb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 5)
+    cuda_memcpy_d2h(hd0, dout, nb)
+    s2_verify(name, " base", hd0, hr0, el, written, 0)
+
+    u64 live = 0
+    flip_bit(hin, fe)
+    memcpy(hr1, hp, nb)
+    s2ref_qknorm_f32_n128(hin, hr1, hg, ROWS, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 5)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " flip in", hd1, hr1, el, written, 0)
+    u64 l1 = s2_moved(name, "in (sign bit)", hd0, hd1, hr0, hr1, fe)
+    if l1 == 0 { s2_fail_bump() }
+    live = live + l1
+    flip_bit(hin, fe)
+    cuda_memcpy_h2d(din, hin, nb)
+
+    flip_bit(hg, FLIP_LANE)
+    memcpy(hr1, hp, nb)
+    s2ref_qknorm_f32_n128(hin, hr1, hg, ROWS, n)
+    cuda_memcpy_h2d(dg, hg, gb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 5)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " flip gamma", hd1, hr1, el, written, 0)
+    u64 l2 = s2_moved(name, "gamma (sign bit)", hd0, hd1, hr0, hr1, fe)
+    if l2 == 0 { s2_fail_bump() }
+    live = live + l2
+    flip_bit(hg, FLIP_LANE)
+    cuda_memcpy_h2d(dg, hg, gb)
+
+    store32(hin + fe * 4, 0x00000000)
+    memcpy(hr1, hp, nb)
+    s2ref_qknorm_f32_n128(hin, hr1, hg, ROWS, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 5)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " drop lane", hd1, hr1, el, written, 0)
+    u64 l3 = s2_moved(name, "in (lane dropped to +0.0)", hd0, hd1, hr0, hr1, fe)
+    if l3 == 0 { s2_fail_bump() }
+    live = live + l3
+    s2_unlock_proof(name, live, 3)
+
+    cuda_free(din)
+    cuda_free(dout)
+    cuda_free(dg)
+    dealloc(args)
+    dealloc(hin)
+    dealloc(hg)
+    dealloc(hp)
+    dealloc(hr0)
+    dealloc(hr1)
+    dealloc(hd0)
+    dealloc(hd1)
+    unit_done(name, fails, checks, 4)
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+fn main() {
+    u64 ir = cuda_init()
+    if ir != 0 {
+        print("[s2qk] cuda_init returned ")
+        print(ir)
+        print("\n")
+        exit(1)
+    }
+
+    u64 path = exe_sidecar_path(".ptx")
+    print("[s2qk] sidecar: ")
+    println_str(path)
+
+    u64 lenslot = alloc(8)
+    if lenslot == 0 { die("out of memory") }
+    u64 ptx = mlr_map_file(path, lenslot)
+    if ptx == 0 {
+        print("[s2qk] no usable PTX beside this binary.\n")
+        print("[s2qk] a --target=nvptx build writes the sidecar by APPENDING .ptx to -o;\n")
+        print("[s2qk] an absent or empty one is what a stale or host-only rebuild leaves behind.\n")
+        exit(1)
+    }
+    u64 ptx_len = load64(lenslot)
+    dealloc(lenslot)
+
+    if sidecar_has_marker(ptx, ptx_len, "// mlrc-nvptx-sidecar v1\n") == 0 {
+        print("[s2qk] the file beside this binary does not begin with\n")
+        print("[s2qk]   // mlrc-nvptx-sidecar v1\n")
+        print("[s2qk] so it was not written by this toolchain. Refusing to JIT it.\n")
+        exit(1)
+    }
+
+    u64 mod = cuda_module_load_ptx(ptx, ptx_len)
+    if mod == 0 { die("cuModuleLoadDataEx succeeded but handed back a null CUmodule") }
+    mlr_unmap_file(ptx, ptx_len)
+
+    u64 k_qk = cuda_get_function(mod, "rmsnorm_f32")
+
+    check_qknorm(k_qk)
+
+    cuda_shutdown()
+
+    print("  (device memory: ")
+    print(g_dev_bytes)
+    print(" bytes allocated in total, freed after the unit)\n")
+    print("  (comparisons: ")
+    print(s2_checks_count())
+    print(" run, ")
+    print(g_declared)
+    print(" declared by the ")
+    print(g_units)
+    print(" unit)\n")
+
+    u64 bad = 0
+    if s2_fail_count() != 0 { bad = 1 }
+    if g_units != NUNITS { bad = 1 }
+    if g_unitpass != NUNITS { bad = 1 }
+    if s2_checks_count() != g_declared { bad = 1 }
+    if s2_buf_live_count() != s2_buf_all_count() { bad = 1 }
+    if s2_nanness_count() != 0 { bad = 1 }
+    if bad != 0 {
+        print("NVPTX STAGE2 QKNORM EXEC: FAIL (")
+        print(g_unitpass)
+        print("/")
+        print(g_units)
+        print(" units passed, ")
+        print(NUNITS)
+        print(" expected; ")
+        print(s2_checks_count())
+        print("/")
+        print(g_declared)
+        print(" comparisons; ")
+        print(s2_fail_count())
+        print(" failures; ")
+        print(s2_buf_live_count())
+        print("/")
+        print(s2_buf_all_count())
+        print(" inputs load-bearing; ")
+        print(s2_nanness_count())
+        print(" NaN lanes, 0 expected)\n")
+        exit(1)
+    }
+    print("NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel; ")
+    print(s2_bitwise_count())
+    print(" lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)\n")
+    exit(0)
+}

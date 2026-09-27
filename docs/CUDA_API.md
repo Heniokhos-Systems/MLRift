@@ -256,9 +256,14 @@ under Microsoft x64, six and five under SysV. On PE it is the only site in the
 project exercising the Win64 stack-overflow argument path.
 
 **The fused index form carries no constraint on block size.** The PTX emitter
-writes that multiplier as a literal, never `%ntid.x`, so a kernel built only
-from it puts no requirement on your launch geometry. (A kernel that genuinely
-wants the runtime block dimension asks for it by name with `block_dim_x()`.)
+writes that multiplier as a literal — `mov.u32 %r, 256` — rather than reading
+`%ntid.x`, so a kernel built only from it puts no requirement on your launch
+geometry. (A kernel that genuinely wants the runtime block dimension asks for it
+by name with `block_dim_x()`.) **That is a statement about the fused index and
+nothing else.** Before stage 2 it was also true of the emitter as a whole, and
+this sentence used to say "never `%ntid.x`"; since stage 2 the reduce composer
+reads `%ntid.x` itself (next paragraph), so a module containing a reduce does
+contain `%ntid.x` and the width really is a runtime value.
 
 **A kernel containing a block reduction does constrain the launch.**
 `lds_reduce_sum_f32` / `lds_reduce_max_f32` read `%ntid.x` and `%tid.x`

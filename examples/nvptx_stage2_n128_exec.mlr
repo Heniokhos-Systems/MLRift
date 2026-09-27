@@ -1,0 +1,1316 @@
+// examples/nvptx_stage2_n128_exec.mlr — Tier-3 execution for five more of the
+// eleven faithful stage-2 kernels, plus the out-of-range staging fixture.
+//
+// WHAT IT RUNS. layernorm_f32 from examples/llm/layernorm_f32_N128.mlr,
+// rmsnorm_f32 from examples/llm/rmsnorm_f32_1024.mlr, softmax_f32 from
+// examples/llm/softmax_f32_N128.mlr, softmax_causal_f32 from
+// examples/llm/softmax_causal_f32_N128.mlr and qknorm_rope_qk_fused_f32 from
+// examples/llm/qknorm_rope_qk_fused.mlr, on the RTX 5080, each against a CPU
+// reference from examples/nvptx_stage2_ref.mlr (never from this file: parent
+// spec mandate 3).
+//
+// THESE FIVE CANNOT SHARE A LAUNCHER WITH examples/nvptx_stage2_norm_exec.mlr's
+// FIVE. Two files declare a kernel named layernorm_f32, three declare
+// rmsnorm_f32, two softmax_f32 and two softmax_causal_f32, and every kernel is
+// also a host function, so one file holding two of a name would not compile
+// (S17). The third launcher, examples/nvptx_stage2_qknorm_exec.mlr, carries the
+// third rmsnorm_f32.
+//
+// It also runs lds_oob_fixture, a launcher-local fixture that is the only place
+// an OUT-OF-RANGE region-1 staging access is ever executed. Until this run,
+// S7's bounds check was pinned only by the text of
+// tests/golden/nvptx_lds_region1.ptx: no lane had taken the suppressed arm.
+//
+// THE KERNEL TEXT BELOW IS CHARACTER-FOR-CHARACTER THE examples/llm TEXT, from
+// each `@kernel` line through the function's closing `}`, for the five kernels;
+// the suite row nvptx_stage2_kernels_verbatim cmp's those ranges. lds_oob_fixture
+// is the named exception.
+//
+// ---------------------------------------------------------------------------
+// LAUNCH GEOMETRY, derived from the kernel bodies
+// ---------------------------------------------------------------------------
+//
+// Four of the five have the same row/lane form as the norm launcher's kernels:
+// row = block_idx_x(), lane = tid_local_x(), guarded by `row < m`, addressing
+// row * n + lane. So gx = rows, gy = 1 and bx = the row width, with by = bz = 1
+// per S22. bx is fixed by each body's own reciprocal literal where it has one:
+//
+//   layernorm_f32_N128.mlr        `* 0.0078125`     = 1/128   -> bx = n = 128
+//   rmsnorm_f32_1024.mlr          `* 0.0009765625`  = 1/1024  -> bx = n = 1024
+//   softmax_f32_N128.mlr          NO reciprocal literal       -> run at 128
+//   softmax_causal_f32_N128.mlr   NO reciprocal literal       -> run at 128
+//   qknorm_rope_qk_fused.mlr      `* 0.0078125`     = 1/128   -> bx = 128
+//
+// NEITHER _N128 SOFTMAX FILE HOLDS A RECIPROCAL LITERAL. Softmax normalises by
+// the sum its own reduce produces, so both files are correct at any width and
+// only their marker call (softmax_N128_marker, softmax_causal_N128_marker)
+// distinguishes them from the base files. They are run at 128, the width their
+// names and markers designate; the two width gates of mandate 2 (bx = 96 and
+// bx = 1024) are softmax_f32's, in the norm launcher.
+//
+// qknorm_rope_qk_fused_f32 IS DIFFERENT and its width is doubly fixed. One block
+// per head over nh_q + nh_k heads, so gx = nh_q + nh_k and the guard is
+// `head < total`. bx must be exactly 128: phase 1 reduces over the head's 128
+// elements (and divides by the 1/128 literal), then phase 2 runs on lanes 0..63
+// only, and lane j reads the staged value of lane j + 64 -- which exists only if
+// lanes 64..127 ran. It is also the only kernel in the admitted set that calls
+// lds_store_f32/lds_load_f32, so it is the only one whose `.shared` block is
+// 8192 B: region 0 for the composer, region 1 (at +4096) for the staging (S6).
+//
+// PER-KERNEL SIZES. Every buffer is allocated TAIL = 1024 elements longer than
+// the geometry requires, and device allocations are not zeroed, so every byte is
+// uploaded before every launch.
+//
+//   layernorm_f32        n = 128, rows = 3. in and out 3*128 + 1024 = 1408
+//                        elements, 384 written.
+//   rmsnorm_f32          n = 1024, rows = 3. in and out 3*1024 + 1024 = 4096
+//                        elements, 3072 written; gamma 1024 + 1024 = 2048
+//                        elements, first 1024 read (indexed by LANE, so all
+//                        three rows share one gamma row).
+//   softmax_f32          n = 128, rows = 3. in and out 1408 elements, 384
+//                        written.
+//   softmax_causal_f32   n = 128, rows = 128 -- one row per possible mask width,
+//                        so row r has exactly r + 1 unmasked lanes and the whole
+//                        causal triangle is swept in one launch. in and out
+//                        128*128 + 1024 = 17408 elements, 16384 written.
+//   qknorm_rope_qk_fused nh_q = 3, nh_k = 2, so gx = 5 and bx = 128. q 3*128 +
+//                        1024 = 1408 elements with 384 written, k 2*128 + 1024 =
+//                        1280 with 256 written -- both buffers are INPUT AND
+//                        OUTPUT (the kernel rewrites the head in place, reading
+//                        the values it needs back out of shared memory, so the
+//                        overwrite cannot disturb them). q_gamma and k_gamma
+//                        128 + 1024 = 1152 elements each, first 128 read; cos
+//                        and sin 64 + 1024 = 1088 each, first 64 read -- cos and
+//                        sin are HEAD-SHARED and indexed by lane alone. A second
+//                        launch keeps nh_q = 3 and nh_k = 2 but passes gx = 6, so
+//                        block 5 finds head 5 >= total and writes nothing: both
+//                        outputs must be identical to the gx = 5 baseline.
+//   lds_oob_fixture      n = 128, rows = 3. in, out_near, out_far and out_wrap
+//                        1408 elements each, 384 written in each output.
+//
+// ---------------------------------------------------------------------------
+// INPUTS
+// ---------------------------------------------------------------------------
+//
+// Reduce inputs come from s2_lcg_window(): a random sign, a random mantissa and
+// an exponent in [120, 127], i.e. a magnitude in [2^-7, 2^1), never +-0.0, an
+// infinity, a NaN or a subnormal. Task 1 measured max.f32 only on a canonical
+// quiet NaN and the two +-0.0 orderings, so max(NaN, NaN) and max(-0.0, -0.0) are
+// unmeasured (its concern C3) and S3d keeps every max input away from them. The
+// window also holds every partial sum of up to 1024 addends below 2^11, so no
+// reduce overflows and no f32 result here is ever a NaN: every comparison is
+// STRICTLY BITWISE and the verdict requires the NaN-lane count to be 0.
+//
+// OUTPUT BUFFERS are prefilled, host and device alike, with element i holding
+// (4*i) XOR 0xDEADBEEF, and INPUT tails hold the same pattern: never read at
+// this geometry, and about 6.26e18 in magnitude if a wrong bx or gx ever read one.
+// The reference is handed the SAME prefill, the ENTIRE buffer is compared, and
+// before any comparison the reference is checked against the geometry: exactly
+// (elements - written) positions must still hold the prefill.
+//
+// ---------------------------------------------------------------------------
+// STATED VALUES, ALL DERIVED BY SCRIPT BEFORE THE HARDWARE RUN
+// ---------------------------------------------------------------------------
+//
+// softmax_causal_f32's MASKED LANES ARE NOT ZERO. causal_mask_f32 makes them
+// -inf, xm = -inf - max_x is -inf, and stage 1's exp_f32 clamps its argument at
+// -87.0f, so exp_f32(-inf) = exp_f32_fast(-87.0f) = 0x00B3368B ~ 1.6458e-38. Row
+// 0 has exactly one unmasked lane and its input is planted at +0.0, so ex[0] =
+// exp_f32_fast(0.0f) = 1.0f while the 127 masked lanes hold 0x00B3368B, summing
+// to about 2.0902e-36 -- far below 1.0f's last bit. sum_ex is therefore exactly
+// 1.0f, inv exactly 1.0f, and the launcher asserts
+//
+//   out[0*128 + 0]   = 0x3F800000   (1.0f)
+//   out[0*128 + 1]   = 0x00B3368B   (NONZERO: the clamped exp of -inf, times 1)
+//   out[0*128 + 127] = 0x00B3368B
+//
+// lds_oob_fixture's THREE STAGING ACCESSES are `lane` (in range), `lane + 1024`
+// and `lane + 4294967296` (both out of range at every width here, because the
+// bound is `idx < 1024`). What the device must show, and what the launcher
+// asserts on the DEVICE buffers element by element:
+//
+//   out_near[i] = in[i]      the in-range store and load round-trip, and are
+//                            UNDISTURBED by the two suppressed stores. That is
+//                            the observable for "a store with idx >= 1024 is
+//                            SUPPRESSED, not redirected": the suppressed value
+//                            is 0.0f - x, so if either store had landed in slot
+//                            `lane` this element would be negated. The
+//                            `lane + 4294967296` case is the sharp one -- the
+//                            bound is setp.lt.u64, and a 32-bit compare would
+//                            see the truncated index `lane` and let the store
+//                            through into exactly this slot.
+//   out_far[i]  = 0x7FC00000 the poison a suppressed load leaves in its
+//   out_wrap[i] = 0x7FC00000 destination register (S7). It reaches the output
+//                            through a store alone, with no f32 arithmetic in
+//                            between, so it arrives as these exact bits rather
+//                            than as the canonical 0x7FFFFFFF an f32 op would
+//                            make of it.
+//
+// The planted mandate-6 lanes are 1.5 (0x3FC00000) in every input buffer and
+// 0.75 (0x3F400000) in every gamma, cos and sin lane that is planted, all inside
+// the input window.
+//
+// ---------------------------------------------------------------------------
+// MANDATE 6 AND MANDATE 1: EVERY INPUT MUST BE LOAD-BEARING
+// ---------------------------------------------------------------------------
+//
+// After each unit's baseline launch, each of its inputs in turn is perturbed, the
+// reference is recomputed from the same prefill, the kernel is relaunched and the
+// whole output is compared again. The perturbed output element must differ from
+// the baseline on the device AND in the reference, by the same XOR. A perturbation
+// that moves nothing is a FAIL and the launcher exits 1; each is undone before
+// the next.
+//
+//   MANDATE 6 (sign bit)
+//     layernorm_f32        in[2*128 + 77]    -> out[2*128 + 77]
+//     rmsnorm_f32          in[2*1024 + 77]   -> out[2*1024 + 77]
+//                          gamma[77]         -> out[2*1024 + 77]
+//     softmax_f32          in[2*128 + 77]    -> out[2*128 + 77]
+//     softmax_causal_f32   in[100*128 + 77]  -> out[100*128 + 77]
+//                                               (lane 77 <= row 100: unmasked)
+//     qknorm_rope_qk_fused q[1*128 + 77]     -> q[1*128 + 13]
+//                          k[0*128 + 77]     -> k[0*128 + 13]
+//                          q_gamma[77]       -> q[1*128 + 13]
+//                          k_gamma[77]       -> k[0*128 + 13]
+//                          cos[33]           -> q[1*128 + 33]
+//                          sin[33]           -> q[1*128 + 33]
+//       Lane 77 is in the SECOND half of the head, so its staged value is lane
+//       13's `b` operand (13 + 64 = 77); it also enters sumsq, so rrms and hence
+//       every one of the head's 128 outputs move. cos[33] and sin[33] are read by
+//       lane 33 of EVERY head. q_gamma moves the q heads only and k_gamma the k
+//       heads only, which is why each is observed on its own buffer.
+//     lds_oob_fixture      in[2*128 + 77]    -> out_near[2*128 + 77]
+//
+//   MANDATE 1 (dropped lane) one lane's contribution becomes +0.0, which must
+//   change the reduce and so the output:
+//     layernorm_f32        in[2*128 + 77]
+//     rmsnorm_f32          in[2*1024 + 77]
+//     softmax_f32          in[2*128 + 77]
+//     softmax_causal_f32   in[100*128 + 77]
+//     qknorm_rope_qk_fused q[1*128 + 77]
+//   lds_oob_fixture contains no reduce, so it has no dropped-lane case.
+//
+// ---------------------------------------------------------------------------
+// VERDICT
+// ---------------------------------------------------------------------------
+//
+// Six UNITS report: layernorm_f32, rmsnorm_f32, softmax_f32, softmax_causal_f32,
+// qknorm_rope_qk_fused_f32 and lds_oob_fixture. A unit passes when every
+// comparison, every stated-value check and every load-bearing check it ran
+// passed, AND it ran exactly the number of whole-buffer comparisons it declares.
+// The declared counts are 3, 4, 3, 3, 18 and 6, summing to 37; the run requires
+// the total to equal that sum, so a comparison that did not happen is a FAIL
+// rather than a smaller number nobody notices.
+//
+// x86-64 WINDOWS AND x86-64 LINUX. Build:
+//
+//   Windows
+//     ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+//         examples/nvptx_stage2_n128_exec.mlr -o nvptx_stage2_n128_exec.exe
+//     (copy the .exe WITH its .exe.ptx sidecar and run it)
+//
+//   Linux
+//     ./build/mlrc --arch=x86_64 --target=nvptx \
+//         examples/nvptx_stage2_n128_exec.mlr -o nvptx_stage2_n128_exec
+//     ./nvptx_stage2_n128_exec
+//
+// See docs/CUDA_LINUX_PROCEDURE.md for the full Linux run.
+
+import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
+import "../std/io.mlr"
+import "nvptx_stage2_ref.mlr"
+
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
+fn lds_reduce_max_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
+fn rsqrt_f32(f32 x) -> f32 { return x }            // intrinsic stub, body ignored
+fn rcp_f32(f32 x) -> f32 { return x }              // intrinsic stub, body ignored
+fn exp_f32(f32 x) -> f32 { return x }              // intrinsic stub, body ignored
+fn causal_mask_f32(f32 x, uint64 lane, uint64 row) -> f32 { return x }  // stub
+fn lds_barrier() { return }                        // intrinsic stub, body ignored
+fn lds_store_f32(uint64 idx, f32 v) { return }     // intrinsic stub, body ignored
+fn lds_load_f32(uint64 idx) -> f32 { return 0.0f } // intrinsic stub, body ignored
+fn layernorm_N128_marker() -> uint64 { return 0 }
+fn rmsnorm_N1024_marker() -> uint64 { return 0 }
+fn softmax_N128_marker() -> uint64 { return 0 }
+fn softmax_causal_N128_marker() -> uint64 { return 0 }
+fn qknorm_rope_qk_marker() -> uint64 { return 0 }
+
+// --- verbatim from examples/llm/layernorm_f32_N128.mlr ----------------------
+@kernel
+fn layernorm_f32(uint64 in_ptr, uint64 out_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    uint64 _m = layernorm_N128_marker()
+    if row < m {
+        uint64 row_off = row * n
+        uint64 idx = row_off + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 sum_x = lds_reduce_sum_f32(x)
+        f32 mean = sum_x * 0.0078125
+        f32 dx = x - mean
+        f32 dxsq = dx * dx
+        f32 sumsq = lds_reduce_sum_f32(dxsq)
+        f32 var_v = sumsq * 0.0078125
+        f32 ve = var_v + 0.00001
+        f32 rrms = rsqrt_f32(ve)
+        f32 r = dx * rrms
+        unsafe { *(op as f32) = r }
+    }
+}
+
+// --- verbatim from examples/llm/rmsnorm_f32_1024.mlr ------------------------
+@kernel
+fn rmsnorm_f32(uint64 in_ptr, uint64 out_ptr, uint64 gamma_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    uint64 _m = rmsnorm_N1024_marker()
+    if row < m {
+        uint64 row_off = row * n
+        uint64 idx = row_off + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        uint64 gp = gamma_ptr + lane * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 xsq = x * x
+        f32 sumsq = lds_reduce_sum_f32(xsq)
+        f32 mean = sumsq * 0.0009765625
+        f32 me = mean + 0.00001
+        f32 rrms = rsqrt_f32(me)
+        f32 g = 0.0
+        unsafe { *(gp as f32) -> g }
+        f32 xr = x * rrms
+        f32 r = xr * g
+        unsafe { *(op as f32) = r }
+    }
+}
+
+// --- verbatim from examples/llm/softmax_f32_N128.mlr ------------------------
+@kernel
+fn softmax_f32(uint64 in_ptr, uint64 out_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    uint64 _m = softmax_N128_marker()
+    if row < m {
+        uint64 row_off = row * n
+        uint64 idx = row_off + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 max_x = lds_reduce_max_f32(x)
+        f32 xm = x - max_x
+        f32 ex = exp_f32(xm)
+        f32 sum_ex = lds_reduce_sum_f32(ex)
+        f32 inv = rcp_f32(sum_ex)
+        f32 r = ex * inv
+        unsafe { *(op as f32) = r }
+    }
+}
+
+// --- verbatim from examples/llm/softmax_causal_f32_N128.mlr -----------------
+@kernel
+fn softmax_causal_f32(uint64 in_ptr, uint64 out_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    uint64 _m = softmax_causal_N128_marker()
+    if row < m {
+        uint64 row_off = row * n
+        uint64 idx = row_off + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 xm_in = causal_mask_f32(x, lane, row)
+        f32 max_x = lds_reduce_max_f32(xm_in)
+        f32 xm = xm_in - max_x
+        f32 ex = exp_f32(xm)
+        f32 sum_ex = lds_reduce_sum_f32(ex)
+        f32 inv = rcp_f32(sum_ex)
+        f32 r = ex * inv
+        unsafe { *(op as f32) = r }
+    }
+}
+
+// --- verbatim from examples/llm/qknorm_rope_qk_fused.mlr --------------------
+@kernel
+fn qknorm_rope_qk_fused_f32(uint64 q_inout, uint64 k_inout,
+                              uint64 q_gamma, uint64 k_gamma,
+                              uint64 cos_ptr, uint64 sin_ptr,
+                              uint64 nh_q, uint64 nh_k) {
+    uint64 head = block_idx_x()
+    uint64 lane = tid_local_x()
+    uint64 _mark = qknorm_rope_qk_marker()
+    uint64 total = nh_q + nh_k
+    if head < total {
+        uint64 is_k = 0
+        uint64 head_in_set = head
+        uint64 base = q_inout
+        uint64 gamma = q_gamma
+        if head >= nh_q {
+            is_k = 1
+            head_in_set = head - nh_q
+            base = k_inout
+            gamma = k_gamma
+        }
+        // --- phase 1: rmsnorm at N=128 ---
+        uint64 elem_off = head_in_set * 128 + lane
+        uint64 ip = base + elem_off * 4
+        uint64 gp = gamma + lane * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 xsq = x * x
+        f32 sumsq = lds_reduce_sum_f32(xsq)
+        f32 mean = sumsq * 0.0078125     // = 1/128
+        f32 me = mean + 0.000001         // qknorm eps = 1e-6
+        f32 rrms = rsqrt_f32(me)
+        f32 g = 0.0
+        unsafe { *(gp as f32) -> g }
+        f32 x_norm = x * rrms * g
+        // Stage normalised value in LDS for the rope phase.
+        lds_store_f32(lane, x_norm)
+        lds_barrier()
+        // --- phase 2: rope rotation, lanes 0..63 only ---
+        if lane < 64 {
+            f32 a = lds_load_f32(lane)
+            f32 b = lds_load_f32(lane + 64)
+            uint64 cp = cos_ptr + lane * 4
+            uint64 sp = sin_ptr + lane * 4
+            f32 c = 0.0
+            f32 s = 0.0
+            unsafe { *(cp as f32) -> c }
+            unsafe { *(sp as f32) -> s }
+            f32 ra = a * c - b * s
+            f32 rb = a * s + b * c
+            uint64 base_a = base + (head_in_set * 128 + lane) * 4
+            uint64 base_b = base + (head_in_set * 128 + lane + 64) * 4
+            unsafe { *(base_a as f32) = ra }
+            unsafe { *(base_b as f32) = rb }
+        }
+    }
+}
+
+// --- launcher-local fixture: NOT from examples/llm --------------------------
+// The out-of-range region-1 staging case of S7, executed for the first time.
+// `lane` is in range; `lane + 1024` and `lane + 4294967296` are not, in every
+// lane at every width this fixture runs at, so both of their stores are
+// SUPPRESSED and both of their loads keep the poison 0x7FC00000. The suppressed
+// stores carry 0.0f - x, a value distinct from x, so if either store had landed
+// in slot `lane` the in-range load would come back negated. The 4294967296 index
+// is the sharp one: the bound is setp.lt.u64 ahead of the truncating
+// cvt.u32.u64, and a 32-bit compare would see the truncated index `lane` and let
+// that store through into exactly the slot the in-range access uses.
+@kernel
+fn lds_oob_fixture(uint64 in_ptr, uint64 near_ptr, uint64 far_ptr, uint64 wrap_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    if row < m {
+        uint64 idx = row * n + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 np = near_ptr + idx * 4
+        uint64 fp = far_ptr + idx * 4
+        uint64 wp = wrap_ptr + idx * 4
+        uint64 far = lane + 1024
+        uint64 wrap = lane + 4294967296
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 zerof = 0.0
+        f32 probe = zerof - x
+        lds_store_f32(lane, x)
+        lds_store_f32(far, probe)
+        lds_store_f32(wrap, probe)
+        lds_barrier()
+        f32 near_v = lds_load_f32(lane)
+        f32 far_v = lds_load_f32(far)
+        f32 wrap_v = lds_load_f32(wrap)
+        unsafe { *(np as f32) = near_v }
+        unsafe { *(fp as f32) = far_v }
+        unsafe { *(wp as f32) = wrap_v }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics and sizes
+// ---------------------------------------------------------------------------
+
+fn die(u64 msg) {
+    print("[s2n128] ")
+    print_str(msg)
+    print("\n")
+    exit(1)
+}
+
+static u64 TAIL = 1024   // extra elements past every buffer's geometric size
+static u64 ROWS = 3      // gx of layernorm, rmsnorm, softmax and lds_oob
+static u64 LN_N   = 128  // layernorm_f32_N128.mlr:  0.0078125 = 1/128
+static u64 RMS_N  = 1024 // rmsnorm_f32_1024.mlr:    0.0009765625 = 1/1024
+static u64 SM_N   = 128  // softmax_f32_N128.mlr:    no reciprocal literal
+static u64 SMC_N  = 128  // softmax_causal_f32_N128.mlr: no reciprocal literal
+static u64 OOB_N  = 128  // lds_oob_fixture
+static u64 NH_Q   = 3    // qknorm_rope_qk_fused_f32 q heads
+static u64 NH_K   = 2    // qknorm_rope_qk_fused_f32 k heads
+static u64 FLIP_LANE = 77   // the perturbed lane, inside every width here
+static u64 CS_LANE = 33     // the perturbed cos/sin lane (< 64)
+static u64 RB_LANE = 13     // FLIP_LANE - 64: the rope lane that reads it as `b`
+static u64 SMC_ROW = 100    // softmax_causal's perturbed row (lane 77 unmasked)
+static u64 NUNITS = 6       // units that must report
+
+// ---------------------------------------------------------------------------
+// Unit accounting
+// ---------------------------------------------------------------------------
+
+static u64 g_units    = 0
+static u64 g_unitpass = 0
+static u64 g_declared = 0
+
+fn unit_done(u64 name, u64 fails_before, u64 checks_before, u64 want) {
+    u64 ran = s2_checks_count() - checks_before
+    g_units = g_units + 1
+    g_declared = g_declared + want
+    print("  ")
+    print_str(name)
+    print(": ")
+    print(ran)
+    print(" comparisons (declared ")
+    print(want)
+    print(")\n")
+    if ran != want {
+        print("  ")
+        print_str(name)
+        print(": FAIL — ran ")
+        print(ran)
+        print(" comparisons, declares ")
+        print(want)
+        print("\n")
+        s2_fail_bump()
+    }
+    if s2_fail_count() == fails_before { g_unitpass = g_unitpass + 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Launch and allocation helpers
+// ---------------------------------------------------------------------------
+
+fn launch_n(u64 kf, u64 gx, u64 bx, u64 args, u64 nargs) {
+    u64 slots = alloc(nargs * 8)
+    if slots == 0 { die("out of memory allocating parameter slots") }
+    u64 pp = cuda_params_new(nargs)
+    u64 i = 0
+    while i < nargs {
+        store64(slots + i * 8, load64(args + i * 8))
+        cuda_params_set(pp, i, slots + i * 8)
+        i = i + 1
+    }
+    cuda_launch(kf, gx, 1, 1, bx, 1, 1, 0, pp)
+    cuda_sync()
+    cuda_params_free(pp)
+    dealloc(slots)
+}
+
+static u64 g_dev_bytes = 0
+
+fn dmalloc(u64 nbytes) -> u64 {
+    g_dev_bytes = g_dev_bytes + nbytes
+    return cuda_malloc(nbytes)
+}
+
+fn fill_input(u64 buf, u64 elems_all, u64 elems_in, u64 seed) {
+    s2_fill_prefill(buf, elems_all)
+    s2_lcg_seed(seed)
+    s2_fill_window(buf, elems_in)
+}
+
+fn flip_bit(u64 buf, u64 e) {
+    store32(buf + e * 4, load32(buf + e * 4) ^ 0x80000000)
+}
+
+// ---------------------------------------------------------------------------
+// layernorm_f32 at N = 128 — 3 comparisons
+// ---------------------------------------------------------------------------
+
+fn check_layernorm(u64 kf) {
+    u64 name = "layernorm_f32 N128"
+    u64 fails = s2_fail_count()
+    u64 checks = s2_checks_count()
+    u64 n = LN_N
+    u64 el = ROWS * n + TAIL
+    u64 nb = el * 4
+    u64 written = ROWS * n
+    u64 fe = 2 * n + FLIP_LANE
+    u64 hin = s2_halloc(nb)
+    u64 hp  = s2_halloc(nb)
+    u64 hr0 = s2_halloc(nb)
+    u64 hr1 = s2_halloc(nb)
+    u64 hd0 = s2_halloc(nb)
+    u64 hd1 = s2_halloc(nb)
+
+    fill_input(hin, el, written, 0x7B31C0A1)
+    store32(hin + fe * 4, 0x3FC00000)   // planted +1.5
+    s2_fill_prefill(hp, el)
+    memcpy(hr0, hp, nb)
+    s2ref_layernorm_f32_n128(hin, hr0, ROWS, n)
+
+    u64 args = s2_halloc(4 * 8)
+    u64 din  = dmalloc(nb)
+    u64 dout = dmalloc(nb)
+    store64(args, din)
+    store64(args + 8, dout)
+    store64(args + 16, ROWS)
+    store64(args + 24, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 4)
+    cuda_memcpy_d2h(hd0, dout, nb)
+    s2_verify(name, " base", hd0, hr0, el, written, 0)
+
+    u64 live = 0
+    flip_bit(hin, fe)
+    memcpy(hr1, hp, nb)
+    s2ref_layernorm_f32_n128(hin, hr1, ROWS, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 4)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " flip in", hd1, hr1, el, written, 0)
+    u64 l1 = s2_moved(name, "in (sign bit)", hd0, hd1, hr0, hr1, fe)
+    if l1 == 0 { s2_fail_bump() }
+    live = live + l1
+    flip_bit(hin, fe)
+
+    store32(hin + fe * 4, 0x00000000)
+    memcpy(hr1, hp, nb)
+    s2ref_layernorm_f32_n128(hin, hr1, ROWS, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 4)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " drop lane", hd1, hr1, el, written, 0)
+    u64 l2 = s2_moved(name, "in (lane dropped to +0.0)", hd0, hd1, hr0, hr1, fe)
+    if l2 == 0 { s2_fail_bump() }
+    live = live + l2
+    s2_unlock_proof(name, live, 2)
+
+    cuda_free(din)
+    cuda_free(dout)
+    dealloc(args)
+    dealloc(hin)
+    dealloc(hp)
+    dealloc(hr0)
+    dealloc(hr1)
+    dealloc(hd0)
+    dealloc(hd1)
+    unit_done(name, fails, checks, 3)
+}
+
+// ---------------------------------------------------------------------------
+// rmsnorm_f32 at N = 1024 — 4 comparisons
+// ---------------------------------------------------------------------------
+
+fn check_rmsnorm(u64 kf) {
+    u64 name = "rmsnorm_f32 N1024"
+    u64 fails = s2_fail_count()
+    u64 checks = s2_checks_count()
+    u64 n = RMS_N
+    u64 el = ROWS * n + TAIL
+    u64 nb = el * 4
+    u64 gel = n + TAIL
+    u64 gb = gel * 4
+    u64 written = ROWS * n
+    u64 fe = 2 * n + FLIP_LANE
+    u64 hin = s2_halloc(nb)
+    u64 hg  = s2_halloc(gb)
+    u64 hp  = s2_halloc(nb)
+    u64 hr0 = s2_halloc(nb)
+    u64 hr1 = s2_halloc(nb)
+    u64 hd0 = s2_halloc(nb)
+    u64 hd1 = s2_halloc(nb)
+
+    fill_input(hin, el, written, 0x7B31C0A2)
+    store32(hin + fe * 4, 0x3FC00000)              // planted +1.5
+    fill_input(hg, gel, n, 0x7B31C0A3)
+    store32(hg + FLIP_LANE * 4, 0x3F400000)        // planted +0.75
+    s2_fill_prefill(hp, el)
+    memcpy(hr0, hp, nb)
+    s2ref_rmsnorm_f32_n1024(hin, hr0, hg, ROWS, n)
+
+    u64 args = s2_halloc(5 * 8)
+    u64 din  = dmalloc(nb)
+    u64 dout = dmalloc(nb)
+    u64 dg   = dmalloc(gb)
+    store64(args, din)
+    store64(args + 8, dout)
+    store64(args + 16, dg)
+    store64(args + 24, ROWS)
+    store64(args + 32, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dg, hg, gb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 5)
+    cuda_memcpy_d2h(hd0, dout, nb)
+    s2_verify(name, " base", hd0, hr0, el, written, 0)
+
+    u64 live = 0
+    flip_bit(hin, fe)
+    memcpy(hr1, hp, nb)
+    s2ref_rmsnorm_f32_n1024(hin, hr1, hg, ROWS, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 5)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " flip in", hd1, hr1, el, written, 0)
+    u64 l1 = s2_moved(name, "in (sign bit)", hd0, hd1, hr0, hr1, fe)
+    if l1 == 0 { s2_fail_bump() }
+    live = live + l1
+    flip_bit(hin, fe)
+    cuda_memcpy_h2d(din, hin, nb)
+
+    flip_bit(hg, FLIP_LANE)
+    memcpy(hr1, hp, nb)
+    s2ref_rmsnorm_f32_n1024(hin, hr1, hg, ROWS, n)
+    cuda_memcpy_h2d(dg, hg, gb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 5)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " flip gamma", hd1, hr1, el, written, 0)
+    u64 l2 = s2_moved(name, "gamma (sign bit)", hd0, hd1, hr0, hr1, fe)
+    if l2 == 0 { s2_fail_bump() }
+    live = live + l2
+    flip_bit(hg, FLIP_LANE)
+    cuda_memcpy_h2d(dg, hg, gb)
+
+    store32(hin + fe * 4, 0x00000000)
+    memcpy(hr1, hp, nb)
+    s2ref_rmsnorm_f32_n1024(hin, hr1, hg, ROWS, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 5)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " drop lane", hd1, hr1, el, written, 0)
+    u64 l3 = s2_moved(name, "in (lane dropped to +0.0)", hd0, hd1, hr0, hr1, fe)
+    if l3 == 0 { s2_fail_bump() }
+    live = live + l3
+    s2_unlock_proof(name, live, 3)
+
+    cuda_free(din)
+    cuda_free(dout)
+    cuda_free(dg)
+    dealloc(args)
+    dealloc(hin)
+    dealloc(hg)
+    dealloc(hp)
+    dealloc(hr0)
+    dealloc(hr1)
+    dealloc(hd0)
+    dealloc(hd1)
+    unit_done(name, fails, checks, 4)
+}
+
+// ---------------------------------------------------------------------------
+// softmax_f32 at N = 128 — 3 comparisons
+// ---------------------------------------------------------------------------
+
+fn check_softmax(u64 kf) {
+    u64 name = "softmax_f32 N128"
+    u64 fails = s2_fail_count()
+    u64 checks = s2_checks_count()
+    u64 n = SM_N
+    u64 el = ROWS * n + TAIL
+    u64 nb = el * 4
+    u64 written = ROWS * n
+    u64 fe = 2 * n + FLIP_LANE
+    u64 hin = s2_halloc(nb)
+    u64 hp  = s2_halloc(nb)
+    u64 hr0 = s2_halloc(nb)
+    u64 hr1 = s2_halloc(nb)
+    u64 hd0 = s2_halloc(nb)
+    u64 hd1 = s2_halloc(nb)
+
+    fill_input(hin, el, written, 0x7B31C0A4)
+    store32(hin + fe * 4, 0x3FC00000)   // planted +1.5
+    s2_fill_prefill(hp, el)
+    memcpy(hr0, hp, nb)
+    s2ref_softmax_f32(hin, hr0, ROWS, n)
+
+    u64 args = s2_halloc(4 * 8)
+    u64 din  = dmalloc(nb)
+    u64 dout = dmalloc(nb)
+    store64(args, din)
+    store64(args + 8, dout)
+    store64(args + 16, ROWS)
+    store64(args + 24, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 4)
+    cuda_memcpy_d2h(hd0, dout, nb)
+    s2_verify(name, " base", hd0, hr0, el, written, 0)
+
+    u64 live = 0
+    flip_bit(hin, fe)
+    memcpy(hr1, hp, nb)
+    s2ref_softmax_f32(hin, hr1, ROWS, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 4)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " flip in", hd1, hr1, el, written, 0)
+    u64 l1 = s2_moved(name, "in (sign bit)", hd0, hd1, hr0, hr1, fe)
+    if l1 == 0 { s2_fail_bump() }
+    live = live + l1
+    flip_bit(hin, fe)
+
+    store32(hin + fe * 4, 0x00000000)
+    memcpy(hr1, hp, nb)
+    s2ref_softmax_f32(hin, hr1, ROWS, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, ROWS, n, args, 4)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " drop lane", hd1, hr1, el, written, 0)
+    u64 l2 = s2_moved(name, "in (lane dropped to +0.0)", hd0, hd1, hr0, hr1, fe)
+    if l2 == 0 { s2_fail_bump() }
+    live = live + l2
+    s2_unlock_proof(name, live, 2)
+
+    cuda_free(din)
+    cuda_free(dout)
+    dealloc(args)
+    dealloc(hin)
+    dealloc(hp)
+    dealloc(hr0)
+    dealloc(hr1)
+    dealloc(hd0)
+    dealloc(hd1)
+    unit_done(name, fails, checks, 3)
+}
+
+// ---------------------------------------------------------------------------
+// softmax_causal_f32 at N = 128 — 3 comparisons, 128 rows so the mask sweeps
+// every width
+// ---------------------------------------------------------------------------
+
+fn check_softmax_causal(u64 kf) {
+    u64 name = "softmax_causal_f32 N128"
+    u64 fails = s2_fail_count()
+    u64 checks = s2_checks_count()
+    u64 n = SMC_N
+    u64 rows = SMC_N
+    u64 el = rows * n + TAIL
+    u64 nb = el * 4
+    u64 written = rows * n
+    u64 fe = SMC_ROW * n + FLIP_LANE
+    u64 hin = s2_halloc(nb)
+    u64 hp  = s2_halloc(nb)
+    u64 hr0 = s2_halloc(nb)
+    u64 hr1 = s2_halloc(nb)
+    u64 hd0 = s2_halloc(nb)
+    u64 hd1 = s2_halloc(nb)
+
+    fill_input(hin, el, written, 0x7B31C0A5)
+    store32(hin + fe * 4, 0x3FC00000)   // planted +1.5, row 100 lane 77
+    store32(hin, 0x00000000)            // row 0's single unmasked lane: +0.0
+    s2_fill_prefill(hp, el)
+    memcpy(hr0, hp, nb)
+    s2ref_softmax_causal_f32(hin, hr0, rows, n)
+    s2_ref_is(name, "out[0*128 + 0] (exp_f32(0) * 1)", load32(hr0), 0x3F800000)
+    s2_ref_is(name, "out[0*128 + 1] (masked: exp_f32(-inf) * 1, NONZERO)",
+              load32(hr0 + 4), 0x00B3368B)
+    s2_ref_is(name, "out[0*128 + 127] (masked: exp_f32(-inf) * 1, NONZERO)",
+              load32(hr0 + 127 * 4), 0x00B3368B)
+
+    u64 args = s2_halloc(4 * 8)
+    u64 din  = dmalloc(nb)
+    u64 dout = dmalloc(nb)
+    store64(args, din)
+    store64(args + 8, dout)
+    store64(args + 16, rows)
+    store64(args + 24, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, rows, n, args, 4)
+    cuda_memcpy_d2h(hd0, dout, nb)
+    s2_verify(name, " base", hd0, hr0, el, written, 0)
+
+    u64 live = 0
+    flip_bit(hin, fe)
+    memcpy(hr1, hp, nb)
+    s2ref_softmax_causal_f32(hin, hr1, rows, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, rows, n, args, 4)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " flip in", hd1, hr1, el, written, 0)
+    u64 l1 = s2_moved(name, "in (sign bit)", hd0, hd1, hr0, hr1, fe)
+    if l1 == 0 { s2_fail_bump() }
+    live = live + l1
+    flip_bit(hin, fe)
+
+    store32(hin + fe * 4, 0x00000000)
+    memcpy(hr1, hp, nb)
+    s2ref_softmax_causal_f32(hin, hr1, rows, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dout, hp, nb)
+    launch_n(kf, rows, n, args, 4)
+    cuda_memcpy_d2h(hd1, dout, nb)
+    s2_verify(name, " drop lane", hd1, hr1, el, written, 0)
+    u64 l2 = s2_moved(name, "in (lane dropped to +0.0)", hd0, hd1, hr0, hr1, fe)
+    if l2 == 0 { s2_fail_bump() }
+    live = live + l2
+    s2_unlock_proof(name, live, 2)
+
+    cuda_free(din)
+    cuda_free(dout)
+    dealloc(args)
+    dealloc(hin)
+    dealloc(hp)
+    dealloc(hr0)
+    dealloc(hr1)
+    dealloc(hd0)
+    dealloc(hd1)
+    unit_done(name, fails, checks, 3)
+}
+
+// ---------------------------------------------------------------------------
+// qknorm_rope_qk_fused_f32 — 18 comparisons (two outputs x nine launches)
+//
+// The buffers live in statics so the perturbation helper takes only what
+// changes, rather than a twenty-parameter signature.
+// ---------------------------------------------------------------------------
+
+static u64 qr_hq = 0      // pristine q input (also the output layout)
+static u64 qr_hk = 0
+static u64 qr_hqg = 0
+static u64 qr_hkg = 0
+static u64 qr_hcos = 0
+static u64 qr_hsin = 0
+static u64 qr_hrq0 = 0    // reference q/k, baseline and perturbed
+static u64 qr_hrk0 = 0
+static u64 qr_hrq1 = 0
+static u64 qr_hrk1 = 0
+static u64 qr_hdq0 = 0    // device q/k, baseline and perturbed
+static u64 qr_hdk0 = 0
+static u64 qr_hdq1 = 0
+static u64 qr_hdk1 = 0
+static u64 qr_dq = 0
+static u64 qr_dk = 0
+static u64 qr_dqg = 0
+static u64 qr_dkg = 0
+static u64 qr_dcos = 0
+static u64 qr_dsin = 0
+static u64 qr_args = 0
+
+// One launch of qknorm_rope_qk_fused_f32 into the "1" buffers, with `gx` blocks.
+// The reference is recomputed from the pristine inputs, and both in-place
+// outputs are compared. `q_elem` / `k_elem` name the output element that must
+// move; a 0xFFFFFFFFFFFFFFFF element means "this buffer cannot move, do not
+// require it to".
+fn qr_launch(u64 kf, u64 tag, u64 bufname, u64 gx, u64 q_elem, u64 k_elem) -> u64 {
+    u64 name = "qknorm_rope_qk_fused_f32"
+    u64 q_el = NH_Q * 128 + TAIL
+    u64 k_el = NH_K * 128 + TAIL
+    u64 q_nb = q_el * 4
+    u64 k_nb = k_el * 4
+    u64 gb = (128 + TAIL) * 4
+    u64 cb = (64 + TAIL) * 4
+    memcpy(qr_hrq1, qr_hq, q_nb)
+    memcpy(qr_hrk1, qr_hk, k_nb)
+    s2ref_qknorm_rope_qk_fused(qr_hrq1, qr_hrk1, qr_hqg, qr_hkg, qr_hcos, qr_hsin, NH_Q, NH_K)
+    cuda_memcpy_h2d(qr_dq, qr_hq, q_nb)
+    cuda_memcpy_h2d(qr_dk, qr_hk, k_nb)
+    cuda_memcpy_h2d(qr_dqg, qr_hqg, gb)
+    cuda_memcpy_h2d(qr_dkg, qr_hkg, gb)
+    cuda_memcpy_h2d(qr_dcos, qr_hcos, cb)
+    cuda_memcpy_h2d(qr_dsin, qr_hsin, cb)
+    launch_n(kf, gx, 128, qr_args, 8)
+    cuda_memcpy_d2h(qr_hdq1, qr_dq, q_nb)
+    cuda_memcpy_d2h(qr_hdk1, qr_dk, k_nb)
+    s2_verify(name, tag, qr_hdq1, qr_hrq1, q_el, NH_Q * 128, 0)
+    s2_verify(name, tag, qr_hdk1, qr_hrk1, k_el, NH_K * 128, 0)
+    u64 ok = 1
+    if q_elem != 0xFFFFFFFFFFFFFFFF {
+        if s2_moved(name, bufname, qr_hdq0, qr_hdq1, qr_hrq0, qr_hrq1, q_elem) == 0 { ok = 0 }
+    }
+    if k_elem != 0xFFFFFFFFFFFFFFFF {
+        if s2_moved(name, bufname, qr_hdk0, qr_hdk1, qr_hrk0, qr_hrk1, k_elem) == 0 { ok = 0 }
+    }
+    if ok != 0 { return 1 }
+    s2_fail_bump()
+    return 0
+}
+
+fn check_qknorm_rope(u64 kf) {
+    u64 name = "qknorm_rope_qk_fused_f32"
+    u64 fails = s2_fail_count()
+    u64 checks = s2_checks_count()
+    u64 total = NH_Q + NH_K
+    u64 q_el = NH_Q * 128 + TAIL
+    u64 k_el = NH_K * 128 + TAIL
+    u64 q_nb = q_el * 4
+    u64 k_nb = k_el * 4
+    u64 gel = 128 + TAIL
+    u64 gb = gel * 4
+    u64 cel = 64 + TAIL
+    u64 cb = cel * 4
+    u64 qfe = 1 * 128 + FLIP_LANE    // q head 1, lane 77
+    u64 kfe = 0 * 128 + FLIP_LANE    // k head 0, lane 77
+    u64 qobs = 1 * 128 + RB_LANE     // q head 1, lane 13 (reads lane 77 as `b`)
+    u64 kobs = 0 * 128 + RB_LANE     // k head 0, lane 13
+    u64 qcs  = 1 * 128 + CS_LANE     // q head 1, lane 33 (reads cos/sin lane 33)
+    u64 none = 0xFFFFFFFFFFFFFFFF
+
+    qr_hq = s2_halloc(q_nb)
+    qr_hk = s2_halloc(k_nb)
+    qr_hqg = s2_halloc(gb)
+    qr_hkg = s2_halloc(gb)
+    qr_hcos = s2_halloc(cb)
+    qr_hsin = s2_halloc(cb)
+    qr_hrq0 = s2_halloc(q_nb)
+    qr_hrk0 = s2_halloc(k_nb)
+    qr_hrq1 = s2_halloc(q_nb)
+    qr_hrk1 = s2_halloc(k_nb)
+    qr_hdq0 = s2_halloc(q_nb)
+    qr_hdk0 = s2_halloc(k_nb)
+    qr_hdq1 = s2_halloc(q_nb)
+    qr_hdk1 = s2_halloc(k_nb)
+
+    fill_input(qr_hq, q_el, NH_Q * 128, 0x7B31C0A6)
+    fill_input(qr_hk, k_el, NH_K * 128, 0x7B31C0A7)
+    fill_input(qr_hqg, gel, 128, 0x7B31C0A8)
+    fill_input(qr_hkg, gel, 128, 0x7B31C0A9)
+    fill_input(qr_hcos, cel, 64, 0x7B31C0AA)
+    fill_input(qr_hsin, cel, 64, 0x7B31C0AB)
+    store32(qr_hq + qfe * 4, 0x3FC00000)          // planted +1.5
+    store32(qr_hk + kfe * 4, 0x3FC00000)          // planted +1.5
+    store32(qr_hqg + FLIP_LANE * 4, 0x3F400000)   // planted +0.75
+    store32(qr_hkg + FLIP_LANE * 4, 0x3F400000)   // planted +0.75
+    store32(qr_hcos + CS_LANE * 4, 0x3F400000)    // planted +0.75
+    store32(qr_hsin + CS_LANE * 4, 0x3F400000)    // planted +0.75
+
+    memcpy(qr_hrq0, qr_hq, q_nb)
+    memcpy(qr_hrk0, qr_hk, k_nb)
+    s2ref_qknorm_rope_qk_fused(qr_hrq0, qr_hrk0, qr_hqg, qr_hkg, qr_hcos, qr_hsin, NH_Q, NH_K)
+
+    qr_args = s2_halloc(8 * 8)
+    qr_dq = dmalloc(q_nb)
+    qr_dk = dmalloc(k_nb)
+    qr_dqg = dmalloc(gb)
+    qr_dkg = dmalloc(gb)
+    qr_dcos = dmalloc(cb)
+    qr_dsin = dmalloc(cb)
+    store64(qr_args, qr_dq)
+    store64(qr_args + 8, qr_dk)
+    store64(qr_args + 16, qr_dqg)
+    store64(qr_args + 24, qr_dkg)
+    store64(qr_args + 32, qr_dcos)
+    store64(qr_args + 40, qr_dsin)
+    store64(qr_args + 48, NH_Q)
+    store64(qr_args + 56, NH_K)
+    cuda_memcpy_h2d(qr_dq, qr_hq, q_nb)
+    cuda_memcpy_h2d(qr_dk, qr_hk, k_nb)
+    cuda_memcpy_h2d(qr_dqg, qr_hqg, gb)
+    cuda_memcpy_h2d(qr_dkg, qr_hkg, gb)
+    cuda_memcpy_h2d(qr_dcos, qr_hcos, cb)
+    cuda_memcpy_h2d(qr_dsin, qr_hsin, cb)
+    launch_n(kf, total, 128, qr_args, 8)
+    cuda_memcpy_d2h(qr_hdq0, qr_dq, q_nb)
+    cuda_memcpy_d2h(qr_hdk0, qr_dk, k_nb)
+    s2_verify(name, " q base", qr_hdq0, qr_hrq0, q_el, NH_Q * 128, 0)
+    s2_verify(name, " k base", qr_hdk0, qr_hrk0, k_el, NH_K * 128, 0)
+
+    // The guard: one extra block, whose head index is >= total, must write
+    // nothing. Both outputs must be identical to the baseline.
+    qr_launch(kf, " gx=total+1 guard", "", total + 1, none, none)
+
+    u64 live = 0
+    flip_bit(qr_hq, qfe)
+    live = live + qr_launch(kf, " flip q", "q_inout (sign bit)", total, qobs, none)
+    flip_bit(qr_hq, qfe)
+
+    flip_bit(qr_hk, kfe)
+    live = live + qr_launch(kf, " flip k", "k_inout (sign bit)", total, none, kobs)
+    flip_bit(qr_hk, kfe)
+
+    flip_bit(qr_hqg, FLIP_LANE)
+    live = live + qr_launch(kf, " flip q_gamma", "q_gamma (sign bit)", total, qobs, none)
+    flip_bit(qr_hqg, FLIP_LANE)
+
+    flip_bit(qr_hkg, FLIP_LANE)
+    live = live + qr_launch(kf, " flip k_gamma", "k_gamma (sign bit)", total, none, kobs)
+    flip_bit(qr_hkg, FLIP_LANE)
+
+    flip_bit(qr_hcos, CS_LANE)
+    live = live + qr_launch(kf, " flip cos", "cos (sign bit)", total, qcs, none)
+    flip_bit(qr_hcos, CS_LANE)
+
+    flip_bit(qr_hsin, CS_LANE)
+    live = live + qr_launch(kf, " flip sin", "sin (sign bit)", total, qcs, none)
+    flip_bit(qr_hsin, CS_LANE)
+
+    store32(qr_hq + qfe * 4, 0x00000000)
+    live = live + qr_launch(kf, " drop lane", "q_inout (lane dropped to +0.0)", total, qobs, none)
+    s2_unlock_proof(name, live, 7)
+
+    cuda_free(qr_dq)
+    cuda_free(qr_dk)
+    cuda_free(qr_dqg)
+    cuda_free(qr_dkg)
+    cuda_free(qr_dcos)
+    cuda_free(qr_dsin)
+    dealloc(qr_args)
+    dealloc(qr_hq)
+    dealloc(qr_hk)
+    dealloc(qr_hqg)
+    dealloc(qr_hkg)
+    dealloc(qr_hcos)
+    dealloc(qr_hsin)
+    dealloc(qr_hrq0)
+    dealloc(qr_hrk0)
+    dealloc(qr_hrq1)
+    dealloc(qr_hrk1)
+    dealloc(qr_hdq0)
+    dealloc(qr_hdk0)
+    dealloc(qr_hdq1)
+    dealloc(qr_hdk1)
+    unit_done(name, fails, checks, 18)
+}
+
+// ---------------------------------------------------------------------------
+// lds_oob_fixture — 6 comparisons, plus three element-by-element device counts
+// ---------------------------------------------------------------------------
+
+// How many of the `count` elements starting at element 0 of `buf` hold `want`.
+fn count_equal(u64 buf, u64 count, u64 want) -> u64 {
+    u64 i = 0
+    u64 n = 0
+    while i < count {
+        if load32(buf + i * 4) == want { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn count_same(u64 a, u64 b, u64 count) -> u64 {
+    u64 i = 0
+    u64 n = 0
+    while i < count {
+        if load32(a + i * 4) == load32(b + i * 4) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+fn check_oob(u64 kf) {
+    u64 name = "lds_oob_fixture"
+    u64 fails = s2_fail_count()
+    u64 checks = s2_checks_count()
+    u64 n = OOB_N
+    u64 el = ROWS * n + TAIL
+    u64 nb = el * 4
+    u64 written = ROWS * n
+    u64 fe = 2 * n + FLIP_LANE
+    u64 hin = s2_halloc(nb)
+    u64 hp  = s2_halloc(nb)
+    u64 rn0 = s2_halloc(nb)
+    u64 rf0 = s2_halloc(nb)
+    u64 rw0 = s2_halloc(nb)
+    u64 rn1 = s2_halloc(nb)
+    u64 rf1 = s2_halloc(nb)
+    u64 rw1 = s2_halloc(nb)
+    u64 dn0 = s2_halloc(nb)
+    u64 df0 = s2_halloc(nb)
+    u64 dw0 = s2_halloc(nb)
+    u64 dn1 = s2_halloc(nb)
+    u64 df1 = s2_halloc(nb)
+    u64 dw1 = s2_halloc(nb)
+
+    fill_input(hin, el, written, 0x7B31C0AC)
+    store32(hin + fe * 4, 0x3FC00000)   // planted +1.5
+    s2_fill_prefill(hp, el)
+    memcpy(rn0, hp, nb)
+    memcpy(rf0, hp, nb)
+    memcpy(rw0, hp, nb)
+    s2ref_lds_oob_fixture(hin, rn0, rf0, rw0, ROWS, n)
+
+    u64 args = s2_halloc(6 * 8)
+    u64 din = dmalloc(nb)
+    u64 dnear = dmalloc(nb)
+    u64 dfar = dmalloc(nb)
+    u64 dwrap = dmalloc(nb)
+    store64(args, din)
+    store64(args + 8, dnear)
+    store64(args + 16, dfar)
+    store64(args + 24, dwrap)
+    store64(args + 32, ROWS)
+    store64(args + 40, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dnear, hp, nb)
+    cuda_memcpy_h2d(dfar, hp, nb)
+    cuda_memcpy_h2d(dwrap, hp, nb)
+    launch_n(kf, ROWS, n, args, 6)
+    cuda_memcpy_d2h(dn0, dnear, nb)
+    cuda_memcpy_d2h(df0, dfar, nb)
+    cuda_memcpy_d2h(dw0, dwrap, nb)
+    s2_verify(name, " near base", dn0, rn0, el, written, 0)
+    s2_verify(name, " far base", df0, rf0, el, written, 0)
+    s2_verify(name, " wrap base", dw0, rw0, el, written, 0)
+
+    // The S7 observation, read off the DEVICE buffers rather than inferred from
+    // the comparison: the in-range slot round-tripped the input untouched, and
+    // both out-of-range loads kept the poison.
+    s2_ref_is_u64(name, "device out_near elements equal to the input",
+                  count_same(dn0, hin, written), written)
+    s2_ref_is_u64(name, "device out_far elements equal to the poison 0x7FC00000",
+                  count_equal(df0, written, 0x7FC00000), written)
+    s2_ref_is_u64(name, "device out_wrap elements equal to the poison 0x7FC00000",
+                  count_equal(dw0, written, 0x7FC00000), written)
+
+    u64 live = 0
+    flip_bit(hin, fe)
+    memcpy(rn1, hp, nb)
+    memcpy(rf1, hp, nb)
+    memcpy(rw1, hp, nb)
+    s2ref_lds_oob_fixture(hin, rn1, rf1, rw1, ROWS, n)
+    cuda_memcpy_h2d(din, hin, nb)
+    cuda_memcpy_h2d(dnear, hp, nb)
+    cuda_memcpy_h2d(dfar, hp, nb)
+    cuda_memcpy_h2d(dwrap, hp, nb)
+    launch_n(kf, ROWS, n, args, 6)
+    cuda_memcpy_d2h(dn1, dnear, nb)
+    cuda_memcpy_d2h(df1, dfar, nb)
+    cuda_memcpy_d2h(dw1, dwrap, nb)
+    s2_verify(name, " near flip", dn1, rn1, el, written, 0)
+    s2_verify(name, " far flip", df1, rf1, el, written, 0)
+    s2_verify(name, " wrap flip", dw1, rw1, el, written, 0)
+    u64 l1 = s2_moved(name, "in (sign bit)", dn0, dn1, rn0, rn1, fe)
+    if l1 == 0 { s2_fail_bump() }
+    live = live + l1
+    s2_unlock_proof(name, live, 1)
+
+    cuda_free(din)
+    cuda_free(dnear)
+    cuda_free(dfar)
+    cuda_free(dwrap)
+    dealloc(args)
+    dealloc(hin)
+    dealloc(hp)
+    dealloc(rn0)
+    dealloc(rf0)
+    dealloc(rw0)
+    dealloc(rn1)
+    dealloc(rf1)
+    dealloc(rw1)
+    dealloc(dn0)
+    dealloc(df0)
+    dealloc(dw0)
+    dealloc(dn1)
+    dealloc(df1)
+    dealloc(dw1)
+    unit_done(name, fails, checks, 6)
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+fn main() {
+    u64 ir = cuda_init()
+    if ir != 0 {
+        print("[s2n128] cuda_init returned ")
+        print(ir)
+        print("\n")
+        exit(1)
+    }
+
+    u64 path = exe_sidecar_path(".ptx")
+    print("[s2n128] sidecar: ")
+    println_str(path)
+
+    u64 lenslot = alloc(8)
+    if lenslot == 0 { die("out of memory") }
+    u64 ptx = mlr_map_file(path, lenslot)
+    if ptx == 0 {
+        print("[s2n128] no usable PTX beside this binary.\n")
+        print("[s2n128] a --target=nvptx build writes the sidecar by APPENDING .ptx to -o;\n")
+        print("[s2n128] an absent or empty one is what a stale or host-only rebuild leaves behind.\n")
+        exit(1)
+    }
+    u64 ptx_len = load64(lenslot)
+    dealloc(lenslot)
+
+    if sidecar_has_marker(ptx, ptx_len, "// mlrc-nvptx-sidecar v1\n") == 0 {
+        print("[s2n128] the file beside this binary does not begin with\n")
+        print("[s2n128]   // mlrc-nvptx-sidecar v1\n")
+        print("[s2n128] so it was not written by this toolchain. Refusing to JIT it.\n")
+        exit(1)
+    }
+
+    u64 mod = cuda_module_load_ptx(ptx, ptx_len)
+    if mod == 0 { die("cuModuleLoadDataEx succeeded but handed back a null CUmodule") }
+    mlr_unmap_file(ptx, ptx_len)
+
+    u64 k_ln  = cuda_get_function(mod, "layernorm_f32")
+    u64 k_rms = cuda_get_function(mod, "rmsnorm_f32")
+    u64 k_sm  = cuda_get_function(mod, "softmax_f32")
+    u64 k_smc = cuda_get_function(mod, "softmax_causal_f32")
+    u64 k_qr  = cuda_get_function(mod, "qknorm_rope_qk_fused_f32")
+    u64 k_oob = cuda_get_function(mod, "lds_oob_fixture")
+
+    check_layernorm(k_ln)
+    check_rmsnorm(k_rms)
+    check_softmax(k_sm)
+    check_softmax_causal(k_smc)
+    check_qknorm_rope(k_qr)
+    check_oob(k_oob)
+
+    cuda_shutdown()
+
+    print("  (device memory: ")
+    print(g_dev_bytes)
+    print(" bytes allocated in total, freed after each unit)\n")
+    print("  (comparisons: ")
+    print(s2_checks_count())
+    print(" run, ")
+    print(g_declared)
+    print(" declared by the ")
+    print(g_units)
+    print(" units)\n")
+
+    u64 bad = 0
+    if s2_fail_count() != 0 { bad = 1 }
+    if g_units != NUNITS { bad = 1 }
+    if g_unitpass != NUNITS { bad = 1 }
+    if s2_checks_count() != g_declared { bad = 1 }
+    if s2_buf_live_count() != s2_buf_all_count() { bad = 1 }
+    if s2_nanness_count() != 0 { bad = 1 }
+    if bad != 0 {
+        print("NVPTX STAGE2 N128 EXEC: FAIL (")
+        print(g_unitpass)
+        print("/")
+        print(g_units)
+        print(" units passed, ")
+        print(NUNITS)
+        print(" expected; ")
+        print(s2_checks_count())
+        print("/")
+        print(g_declared)
+        print(" comparisons; ")
+        print(s2_fail_count())
+        print(" failures; ")
+        print(s2_buf_live_count())
+        print("/")
+        print(s2_buf_all_count())
+        print(" inputs load-bearing; ")
+        print(s2_nanness_count())
+        print(" NaN lanes, 0 expected)\n")
+        exit(1)
+    }
+    print("NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture; ")
+    print(s2_bitwise_count())
+    print(" lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)\n")
+    exit(0)
+}
