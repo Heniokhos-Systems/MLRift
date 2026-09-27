@@ -8654,7 +8654,17 @@ cp "$LCV" "${LCV}.orig"
 # See the comment on mig_short_form in src/living.mlr.)
 $MLRC lc --fix --fix-inject-fault "$LCV" > $SUITE_TMP/lcv_out_$$ 2>&1
 LCV_ST=$?
-if [ "$LCV_ST" != "0" ] && grep -qi "mismatch" $SUITE_TMP/lcv_out_$$ && cmp -s "$LCV" "${LCV}.orig"; then
+# Two ways the injected f64-for-uint64 fault gets refused, both fail-safe
+# (file left untouched): either it survives to mig_verify_leg's byte
+# comparison and reports "MISMATCH" (the harness's own detection), or the
+# type checker (ported from KernRift src/type_check.kr:795 -- "an integer
+# literal does not convert to a float here") now refuses the rewritten unit
+# during compile() before verification ever runs, which compile()'s
+# documented in-process behavior turns into a bare exit(1) carrying "type
+# check failed" instead of a MISMATCH line. See mig_verify_leg's comment on
+# compile()'s exit(1) limitation -- this is that exact class, now reached
+# from a second direction.
+if [ "$LCV_ST" != "0" ] && grep -qiE "mismatch|type check failed" $SUITE_TMP/lcv_out_$$ && cmp -s "$LCV" "${LCV}.orig"; then
     PASS=$((PASS + 1)); echo "  lc_harness_rejects_and_leaves_file: PASS"
 else
     echo "FAIL: lc_harness_rejects_and_leaves_file (exit $LCV_ST, or the file was modified)"; FAIL=$((FAIL + 1))
@@ -16335,6 +16345,174 @@ else
     echo "FAIL: readme_test_count_matches_suite ($RC_WHY)"
     FAIL=$((FAIL + 1))
 fi
+
+echo ""
+echo "--- defect-ports: 5 upstream (KernRift) fixes ported to MLRift ---"
+
+# --- Port 1: assignment to an undeclared local must be an error ------------
+# Ported from KernRift src/ir.kr:4700-4716. Before this, `some_typo = 42` with
+# no prior declaration silently created a local (both backends: the IR path
+# via a bare ir_var_set fallthrough, the legacy path by silently dropping the
+# store). Checked on both --legacy and the default IR backend, since the two
+# had two DIFFERENT bugs at this site (see src/codegen.mlr's Assign(11) else
+# branch).
+TOTAL=$((TOTAL + 1))
+DP1_DIR=$(mktemp -d)
+DP1_OK=1
+DP1_WHY=""
+printf 'fn main() -> uint64 {\n    some_typo = 42\n    return 0\n}\n' > "$DP1_DIR/bad.mlr"
+DP1_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DP1_DIR/bad.mlr" -o "$DP1_DIR/bad.bin" 2>&1 >/dev/null) )
+DP1_RC=$?
+if [ $DP1_RC -eq 0 ] || ! echo "$DP1_OUT" | grep -q "undeclared variable"; then
+    DP1_OK=0; DP1_WHY="$DP1_WHY [ir: rc=$DP1_RC '$(echo "$DP1_OUT" | head -1)']"
+fi
+DP1_OUT2=$( (cd "$RR" && $MLRC $MLRC_FLAGS --legacy "$DP1_DIR/bad.mlr" -o "$DP1_DIR/bad2.bin" 2>&1 >/dev/null) )
+DP1_RC2=$?
+if [ $DP1_RC2 -eq 0 ] || ! echo "$DP1_OUT2" | grep -q "undeclared variable"; then
+    DP1_OK=0; DP1_WHY="$DP1_WHY [legacy: rc=$DP1_RC2 '$(echo "$DP1_OUT2" | head -1)']"
+fi
+# Positive control: assigning an already-declared local must keep working,
+# on both backends, or the refusal is too wide.
+printf 'fn main() -> uint64 {\n    u64 x = 1\n    x = 2\n    return x\n}\n' > "$DP1_DIR/ok.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP1_DIR/ok.mlr" -o "$DP1_DIR/ok.bin" >/dev/null 2>&1); then
+    chmod +x "$DP1_DIR/ok.bin"; "$DP1_DIR/ok.bin"; [ $? -eq 2 ] || { DP1_OK=0; DP1_WHY="$DP1_WHY [ir valid-assign wrong value]"; }
+else
+    DP1_OK=0; DP1_WHY="$DP1_WHY [ir valid-assign rejected]"
+fi
+if (cd "$RR" && $MLRC $MLRC_FLAGS --legacy "$DP1_DIR/ok.mlr" -o "$DP1_DIR/ok2.bin" >/dev/null 2>&1); then
+    chmod +x "$DP1_DIR/ok2.bin"; "$DP1_DIR/ok2.bin"; [ $? -eq 2 ] || { DP1_OK=0; DP1_WHY="$DP1_WHY [legacy valid-assign wrong value]"; }
+else
+    DP1_OK=0; DP1_WHY="$DP1_WHY [legacy valid-assign rejected]"
+fi
+if [ "$DP1_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  defect_port1_undeclared_assign_is_error: PASS (ir+legacy refuse; valid assigns still build+run)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: defect_port1_undeclared_assign_is_error$DP1_WHY"
+fi
+rm -rf "$DP1_DIR"
+
+# --- Port 2: 0b binary literals ---------------------------------------------
+# Ported from KernRift src/lexer.kr:558-630. Before this, "0b1010" lexed as
+# IntLit("0") followed by a stray Ident("b1010") -- the value silently came
+# out 0. Pinned per the task spec: 0b1010 -> 10, 0b1012 -> refused (the
+# decimal-digit-after-binary-digits guard), and a same-named local in scope
+# must not perturb the literal's value.
+TOTAL=$((TOTAL + 1))
+DP2_DIR=$(mktemp -d)
+DP2_OK=1
+DP2_WHY=""
+printf 'fn main() -> uint64 {\n    return 0b1010\n}\n' > "$DP2_DIR/a.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP2_DIR/a.mlr" -o "$DP2_DIR/a.bin" >/dev/null 2>&1); then
+    chmod +x "$DP2_DIR/a.bin"; "$DP2_DIR/a.bin"; [ $? -eq 10 ] || { DP2_OK=0; DP2_WHY="$DP2_WHY [0b1010 -> $? not 10]"; }
+else
+    DP2_OK=0; DP2_WHY="$DP2_WHY [0b1010 rejected]"
+fi
+printf 'fn main() -> uint64 {\n    return 0b1012\n}\n' > "$DP2_DIR/b.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP2_DIR/b.mlr" -o "$DP2_DIR/b.bin" >/dev/null 2>&1); then
+    DP2_OK=0; DP2_WHY="$DP2_WHY [0b1012 accepted, must be refused]"
+fi
+printf 'fn main() -> uint64 {\n    u64 b1010 = 99\n    u64 x = 0b1010\n    return x\n}\n' > "$DP2_DIR/c.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP2_DIR/c.mlr" -o "$DP2_DIR/c.bin" >/dev/null 2>&1); then
+    chmod +x "$DP2_DIR/c.bin"; "$DP2_DIR/c.bin"; [ $? -eq 10 ] || { DP2_OK=0; DP2_WHY="$DP2_WHY [shadow case -> $? not 10]"; }
+else
+    DP2_OK=0; DP2_WHY="$DP2_WHY [shadow case rejected]"
+fi
+if [ "$DP2_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  defect_port2_binary_literals: PASS (0b1010=10, 0b1012 refused, same-named local does not perturb)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: defect_port2_binary_literals$DP2_WHY"
+fi
+rm -rf "$DP2_DIR"
+
+# --- Port 3: two float-initializer refusals ---------------------------------
+# Ported from KernRift src/type_check.kr:795/799. Before this, `f64 y = 5`
+# read the integer's bits as a float (prints ~0.0) and `f64 x = 3.9; u64 n =
+# x` discarded the declared u64 and kept x's float kind (prints 3.899999).
+TOTAL=$((TOTAL + 1))
+DP3_DIR=$(mktemp -d)
+DP3_OK=1
+DP3_WHY=""
+printf 'fn main() -> uint64 {\n    f64 y = 5\n    return 0\n}\n' > "$DP3_DIR/a.mlr"
+DP3_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DP3_DIR/a.mlr" -o "$DP3_DIR/a.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$DP3_OUT" | grep -q "does not convert to a float"; then
+    DP3_OK=0; DP3_WHY="$DP3_WHY [f64 y = 5 not refused]"
+fi
+printf 'fn main() -> uint64 {\n    f64 x = 3.9\n    u64 n = x\n    return 0\n}\n' > "$DP3_DIR/b.mlr"
+DP3_OUT2=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DP3_DIR/b.mlr" -o "$DP3_DIR/b.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$DP3_OUT2" | grep -q "is not converted"; then
+    DP3_OK=0; DP3_WHY="$DP3_WHY [f64 x=3.9; u64 n=x not refused]"
+fi
+# Positive control: the one general direction the rule allows -- a builtin
+# conversion call initializing a float local -- must still build.
+printf 'fn main() -> uint64 {\n    f64 a = int_to_f64(6)\n    return 0\n}\n' > "$DP3_DIR/ok.mlr"
+if ! (cd "$RR" && $MLRC $MLRC_FLAGS "$DP3_DIR/ok.mlr" -o "$DP3_DIR/ok.bin" >/dev/null 2>&1); then
+    DP3_OK=0; DP3_WHY="$DP3_WHY [f64 a = int_to_f64(6) wrongly rejected]"
+fi
+if [ "$DP3_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  defect_port3_float_initializer_refusals: PASS (both directions refused; int_to_f64() still builds)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: defect_port3_float_initializer_refusals$DP3_WHY"
+fi
+rm -rf "$DP3_DIR"
+
+# --- Port 4: a function shadowing a builtin must be an error unless --------
+# annotated with @builtin_override (ported from KernRift src/analysis.kr
+# :1277). Also exercises that @builtin_override itself now registers as an
+# annotation at all -- before this port, EVERY unknown annotation (including
+# @builtin_override) was silently accepted and did nothing.
+TOTAL=$((TOTAL + 1))
+DP4_DIR=$(mktemp -d)
+DP4_OK=1
+DP4_WHY=""
+printf 'fn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$DP4_DIR/a.mlr"
+DP4_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DP4_DIR/a.mlr" -o "$DP4_DIR/a.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$DP4_OUT" | grep -q "shadows a built-in"; then
+    DP4_OK=0; DP4_WHY="$DP4_WHY [unannotated shadow not refused]"
+fi
+# The escape hatch: annotated, it must build (whether the user body actually
+# wins at every call site is a separate, pre-existing codegen question --
+# recorded in the port report -- this only proves the annotation registers
+# and the semantic refusal is escapable, matching KernRift's own contract).
+printf '@builtin_override\nfn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$DP4_DIR/b.mlr"
+if ! (cd "$RR" && $MLRC $MLRC_FLAGS "$DP4_DIR/b.mlr" -o "$DP4_DIR/b.bin" >/dev/null 2>&1); then
+    DP4_OK=0; DP4_WHY="$DP4_WHY [@builtin_override escape hatch did not build]"
+fi
+if [ "$DP4_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  defect_port4_builtin_shadow_is_error: PASS (unannotated refused; @builtin_override escapes it)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: defect_port4_builtin_shadow_is_error$DP4_WHY"
+fi
+rm -rf "$DP4_DIR"
+
+# --- Port 5: diagnostic frame gains a column + source-line/caret span ------
+# Ported from KernRift src/main.kr:258-277 / src/analysis.kr:753-845
+# (diag_loc_head / diag_col_of / diag_print_source_line). Before this,
+# report_error_at printed "file:line: error: msg" with no column and no
+# source span. Reuses one of port 3's refusals as the trigger.
+TOTAL=$((TOTAL + 1))
+DP5_DIR=$(mktemp -d)
+printf 'fn main() -> uint64 {\n    f64 y = 5\n    return 0\n}\n' > "$DP5_DIR/a.mlr"
+DP5_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DP5_DIR/a.mlr" -o "$DP5_DIR/a.bin" 2>&1 >/dev/null) )
+DP5_OK=1
+DP5_WHY=""
+# "<path>:2:5: error:" -- file:line:col, not just file:line.
+if ! echo "$DP5_OUT" | grep -qE ':2:[0-9]+: error:'; then
+    DP5_OK=0; DP5_WHY="$DP5_WHY [no file:line:col head]"
+fi
+# The source line, prefixed by a right-aligned line number and " | ".
+if ! echo "$DP5_OUT" | grep -q '| *f64 y = 5'; then
+    DP5_OK=0; DP5_WHY="$DP5_WHY [no source-line span]"
+fi
+# The caret underline on the following line.
+if ! echo "$DP5_OUT" | grep -q '\^'; then
+    DP5_OK=0; DP5_WHY="$DP5_WHY [no caret underline]"
+fi
+if [ "$DP5_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  defect_port5_diagnostic_frame_has_col_and_span: PASS (file:line:col + source line + caret)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: defect_port5_diagnostic_frame_has_col_and_span$DP5_WHY"
+fi
+rm -rf "$DP5_DIR"
 
 # --- Summary ---
 echo ""

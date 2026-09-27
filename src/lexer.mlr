@@ -539,7 +539,7 @@ fn lex_one_token() {
         return
     }
 
-    // Integer literal (decimal or 0x hex)
+    // Integer literal (decimal, 0x hex, or 0b binary)
     if is_digit(ch) != 0 {
         if ch == 48 && peek_at(1) == 120 {
             // 0x hex literal
@@ -555,6 +555,42 @@ fn lex_one_token() {
                     hex_ok = 0
                 }
             }
+        } else if ch == 48 && (peek_at(1) == 98 || peek_at(1) == 66) {
+            // 0b / 0B binary literal (ported from KernRift src/lexer.kr:591-620;
+            // new code there too -- nothing lexed "0b..." before, so no
+            // MLRift source can be relying on the old (broken) reading).
+            // Before this, "0b1010" lexed as IntLit("0") followed by a
+            // separate Ident("b1010"): the decimal scan below stops at the
+            // non-digit 'b', so 0b1010 silently became the value 0 with a
+            // stray identifier token trailing it.
+            advance()
+            advance()
+            uint64 bin_n = 0
+            uint64 bin_ok = 1
+            while pos < src_len && bin_ok != 0 {
+                uint64 cb = peek()
+                if cb == 48 || cb == 49 {
+                    advance()
+                    bin_n = bin_n + 1
+                } else {
+                    bin_ok = 0
+                }
+            }
+            if bin_n == 0 {
+                emit_token(TokenKind.Error, start, pos - start, tok_line)
+                return
+            }
+            // A decimal digit 2-9 immediately after the binary digits is a
+            // typo, not two tokens: without this guard "0b1012" would lex as
+            // IntLit("0b101") followed by IntLit("2") -- the stray "2" is
+            // not always where a reader would notice it went missing.
+            if pos < src_len && peek() >= 50 && peek() <= 57 {
+                advance()
+                emit_token(TokenKind.Error, start, pos - start, tok_line)
+                return
+            }
+            emit_token(TokenKind.IntLit, start, pos - start, tok_line)
+            return
         } else {
             while pos < src_len && is_digit(peek()) != 0 {
                 advance()

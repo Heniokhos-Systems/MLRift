@@ -802,6 +802,17 @@ fn parse_int_token(uint64 tok_idx) -> uint64 {
             if ch >= 65 && ch <= 70 { result = result + ch - 55 }
             i = i + 1
         }
+    } else if len > 2 && tok_source_byte(tok_idx, 0) == 48 && (tok_source_byte(tok_idx, 1) == 98 || tok_source_byte(tok_idx, 1) == 66) {
+        // 0b / 0B prefix -- shared by every caller of parse_int_token
+        // (codegen, IR, aarch64 codegen, analysis, inliner, parser), so this
+        // one site covers all of them.
+        i = 2
+        while i < len {
+            uint64 ch = tok_source_byte(tok_idx, i)
+            result = result * 2
+            if ch == 49 { result = result + 1 }
+            i = i + 1
+        }
     } else {
         while i < len {
             uint64 ch = tok_source_byte(tok_idx, i)
@@ -10773,6 +10784,33 @@ fn gen_stmt(uint64 node) {
                 emit_float_store_convert(static_fkind_of(name_tok))
                 emit_float_bits_to_rax(expr_is_float)
                 emit_static_store(soff)
+            } else {
+                // NEITHER A LOCAL NOR A STATIC. Mirrors the same refusal the
+                // IR backend gets (src/ir.mlr, ported from KernRift
+                // src/ir.kr:4700-4716) -- this is the legacy backend's copy
+                // of the same Assign(11) case, and the two are a known
+                // mirror pair (see memory/feedback_fix_all_backends_and_
+                // mirrors.md). Before this the legacy path was actually
+                // WORSE than the IR path's silent-local-creation bug: it
+                // silently dropped the store entirely (gen_expr(wvc) above
+                // still ran, so any side effects of the RHS happened, but
+                // the assignment itself vanished with no local created and
+                // no error), which `--legacy` test variants would otherwise
+                // never catch.
+                uint64 wnt2 = name_tok
+                diag_loc_head(wnt2, 0)
+                write(2, "assignment to undeclared variable '", 35)
+                uint64 ats2 = tok_text_start(wnt2)
+                uint64 atl2 = tok_text_len(wnt2)
+                write(2, cg_source + ats2, atl2)
+                write(2, "' (declare it with a type first)", 32)
+                diag_sugg_reset()
+                diag_sugg_scan(wnt2, var_table, var_table_size)
+                diag_sugg_scan(wnt2, static_table, static_count)
+                diag_sugg_print()
+                write(2, "\n", 1)
+                diag_span_of(wnt2)
+                exit(1)
             }
         }
         return

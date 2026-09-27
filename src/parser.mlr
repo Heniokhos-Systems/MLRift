@@ -2088,6 +2088,7 @@ fn parse_module() -> uint64 {
         uint64 ann_dynamic = 0
         uint64 ann_section_start = 0
         uint64 ann_section_len = 0
+        uint64 ann_builtin_override = 0
         while kind == 21 {
             advance_tok()
             // Read annotation name
@@ -2137,6 +2138,22 @@ fn parse_module() -> uint64 {
                 // PLT/GOT (see src/format_elf_dyn.kr and M2a.2 plan in
                 // docs/GPU_BACKEND.md).
                 if ann_ch5 == 100 { ann_dynamic = 1 }      // 'd' = 100
+            }
+            // Check builtin_override (16 chars, starts with 'b' = 98). The
+            // deliberate escape hatch for the FnDecl builtin-shadow check in
+            // src/analysis.mlr (ported from KernRift src/analysis.kr:1277,
+            // which reads this same bit -- data4 bit 7 -- off ast_data4).
+            // Before this, every unknown annotation was silently accepted
+            // and did nothing (this whole while-loop only ever sets flags it
+            // recognizes and otherwise just skips past the arguments below),
+            // so @builtin_override compiled fine and had no effect -- the
+            // escape hatch had to be wired here before the refusal it
+            // escapes could exist at all.
+            if ann_len_v == 16 {
+                uint64 ann_a6 = src_ptr + ann_start
+                uint64 ann_ch6 = 0
+                unsafe { *(ann_a6 as uint8) -> ann_ch6 }
+                if ann_ch6 == 98 { ann_builtin_override = 1 }  // 'b' = 98
             }
             // Annotation arguments: for @section, capture the string
             // literal (minus its quotes). For everything else, skip.
@@ -2188,7 +2205,10 @@ fn parse_module() -> uint64 {
             //   bit 5 = dynamic (@dynamic; set by the extern fn path),
             //   bit 6 = method (fn StructName.name — set by parse_fn_decl;
             //           OR-preserved here, do not overwrite).
-            uint32 ann_flags = ann_noreturn | (ann_naked << 1) | (ann_export << 2) | (ann_kernel << 4)
+            //   bit 7 = builtin_override (@builtin_override; deliberate
+            //           escape hatch for the builtin-shadow check in
+            //           src/analysis.mlr).
+            uint32 ann_flags = ann_noreturn | (ann_naked << 1) | (ann_export << 2) | (ann_kernel << 4) | (ann_builtin_override << 7)
             uint32 prev_d4 = ast_data4(fn_node)
             ann_flags = ann_flags | prev_d4
             if ann_flags != 0 {

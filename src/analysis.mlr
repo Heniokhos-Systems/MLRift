@@ -492,6 +492,110 @@ fn diag_init() {
     diag_warn_count = 0
 }
 
+// ---------------------------------------------------------------------------
+// Diagnostic frame (ported from KernRift src/analysis.kr:753-845 / src/main.kr
+// :258-276). KernRift prints "file:line:col: error: msg" plus a source-line
+// + caret span; MLRift's report_error_at/report_warn_at (src/main.mlr) only
+// ever printed "file:line: error: msg" with no column and no span. These
+// three helpers are the missing column/span machinery; diag_loc_head and
+// diag_span_of (src/main.mlr, which already owns srcmap_file/srcmap_line/
+// tok_text_start) are built on top of them and then used to upgrade
+// report_error_at/report_warn_at in place, so every existing call site
+// (17 report_error_at + 4 report_warn_at, main.mlr's diag_fatal_at-shaped
+// checks included) gains the column and span for free rather than needing
+// its own conversion.
+// ---------------------------------------------------------------------------
+
+// The source buffer to read for diagnostics. During semantic checks
+// sema_source is set; during parsing/codegen it isn't yet, so fall back to
+// cg_source (set by codegen_init before parse_module). Both alias the same
+// import_buf, so either works once compilation is underway.
+fn diag_src() -> uint64 {
+    if sema_source != 0 { return sema_source }
+    return cg_source
+}
+
+// Column number = byte offset within the line (1-based). Scans back from
+// `start` to the previous newline (or BOF).
+fn diag_col_of(uint64 start) -> uint64 {
+    uint64 src = diag_src()
+    if src == 0 { return 1 }
+    uint64 i = start
+    while i > 0 {
+        uint64 p = src + i - 1
+        uint8 c = 0
+        unsafe { *(p as uint8) -> c }
+        if c == 10 { break }
+        i = i - 1
+    }
+    return start - i + 1
+}
+
+// One caret line (spaces + '^' + '~'*(len-1)) aligned under the source line
+// that was already printed. `col` is 1-based, `len` is the token length.
+fn diag_print_carets(uint64 col, uint64 len) {
+    uint64 i = 1
+    while i < col {
+        write(2, " ", 1)
+        i = i + 1
+    }
+    write(2, "^", 1)
+    if len > 1 {
+        uint64 j = 1
+        while j < len {
+            write(2, "~", 1)
+            j = j + 1
+        }
+    }
+    write(2, "\n", 1)
+}
+
+// Print the source line containing byte offset `start`, plus a caret
+// underline of width `len` pointing at it:
+//
+//      42 | uint8 x = some_int64
+//         |            ^~~~~~~~~~~
+fn diag_print_source_line(uint64 start, uint64 len, uint64 line) {
+    uint64 src = diag_src()
+    if src == 0 { return }
+    uint64 line_start = start
+    while line_start > 0 {
+        uint64 p = src + line_start - 1
+        uint8 c = 0
+        unsafe { *(p as uint8) -> c }
+        if c == 10 { break }
+        line_start = line_start - 1
+    }
+    uint64 line_end = start
+    uint64 walk_cap = line_start + 4096
+    while line_end < walk_cap {
+        uint64 p = src + line_end
+        uint8 c = 0
+        unsafe { *(p as uint8) -> c }
+        if c == 0 || c == 10 { break }
+        line_end = line_end + 1
+    }
+    write(2, "  ", 2)
+    uint8[24] lbuf
+    uint64 llen = fmt_uint(lbuf, line)
+    uint64 pad = 4
+    if llen < pad {
+        uint64 sp = pad - llen
+        while sp > 0 { write(2, " ", 1); sp = sp - 1 }
+    }
+    write(2, lbuf, llen)
+    write(2, " | ", 3)
+    uint64 lline = line_end - line_start
+    write(2, src + line_start, lline)
+    write(2, "\n", 1)
+    write(2, "  ", 2)
+    uint64 sp2 = pad
+    while sp2 > 0 { write(2, " ", 1); sp2 = sp2 - 1 }
+    write(2, " | ", 3)
+    uint64 col = start - line_start
+    diag_print_carets(col + 1, len)
+}
+
 // severity: 0 = error, 1 = warning
 fn diag_emit(uint64 tok_idx, uint64 severity, uint64 msg_id) {
     if diag_count >= 1024 { return }
@@ -975,6 +1079,31 @@ fn sema_collect_signatures(uint64 root) {
             if rtype_tok_rv != 0 {
                 uint64 wrtype_tok_rv = rtype_tok_rv
                 analysis_riscv32_reject_kind(sema_tok_kind(wrtype_tok_rv), wrtype_tok_rv)
+            }
+            // Builtin-shadowing check (ported from KernRift src/analysis.kr
+            // :1277). A user-defined function used to shadow a built-in of
+            // the same name SILENTLY -- and inconsistently: the user body
+            // won only when the inliner happened to pick it up, otherwise
+            // the builtin-dispatch chains in codegen still won. That
+            // silence is exactly the shape of bug that lets a stub like
+            // `fn str_len(uint64 s) -> uint64 { return 3 }` quietly disable
+            // every real call to the builtin str_len. So unannotated
+            // shadowing is a hard error. Deliberate shadowing opts in with
+            // @builtin_override (data4 bit 7, wired in src/parser.mlr's
+            // annotation loop above): the user body then wins at every call
+            // site, same as KernRift.
+            // Exempt:
+            //   extern fns (data4 bit 3) -- `extern fn write(...)` shadowing
+            //     a built-in is a documented feature;
+            //   methods (data4 bit 6) -- `fn Struct.name` is called via dot
+            //     syntax and can never collide with builtin call dispatch.
+            uint32 shadow_flags = ast_data4(wchild)
+            uint64 wsf = shadow_flags
+            if (wsf & 8) == 0 && (wsf & 64) == 0 && (wsf & 128) == 0 {
+                if is_builtin(wname) != 0 {
+                    report_error_at(wname, "function definition shadows a built-in of the same name (the user body would silently win at every call site); rename it, or annotate with @builtin_override to shadow it deliberately")
+                    sema_errors = sema_errors + 1
+                }
             }
             // Check for duplicate. A duplicate is fine when both decls
             // are @dynamic extern (data4 flag bits 3 + 5 set, i.e. 0x28)
@@ -2205,7 +2334,19 @@ fn tc_is_float_kind(uint64 tk) -> uint64 {
 // (static_fkind_of: 1=f64, 2=f32), so we resolve float globals precisely and
 // return 0 (unknown) otherwise — a safe under-approximation that suppresses
 // rather than false-positives on non-float globals.
+//
+// A static ARRAY decays to its base address as a bare rvalue (see ir.mlr's
+// Ident lowering: "Static arrays decay to their base address ... lets
+// callers pass arrays to helper functions as uint64 pointers"). The
+// address is a uint64, never a float, regardless of the array's element
+// kind -- `static f64[32] buf; uint64 p = buf + i * 8` is ordinary pointer
+// arithmetic on a decayed array, not a float value. Without this guard the
+// port-3 float-initializer check (below) treated every `uint64 x = <array
+// name> + ...` as a float initializer and refused legitimate code (found
+// compiling std/vec_f64_mt.mlr, 4 sites).
 fn tc_static_kind_of(uint64 name_tok) -> uint64 {
+    uint64 asz = static_array_size_of(name_tok)
+    if asz != 0 && asz != 0xFFFFFFFF { return 0 }
     uint64 fk = static_fkind_of(name_tok)
     if fk == 1 { return 96 }
     if fk == 2 { return 95 }
@@ -2559,6 +2700,34 @@ fn tc_check_stmt(uint64 node) {
                     uint32 it = ast_tok(node)
                     uint64 wit = it
                     tc_diag(wit, "initializer struct kind does not match declared type", 1)
+                }
+                // ---- C11 (ported from KernRift src/type_check.kr:795/799) ----
+                // `f64 x = 5` silently reads the integer's bits as a float
+                // (prints ~0.0); `f64 x = 3.9; u64 n = x` silently discards
+                // the declared u64 and keeps x's float kind (prints 3.9...).
+                // Both are the same "declared type ignored" mistake as the
+                // struct case above, in a position tc_check_expr's own
+                // float/int mixing rule never reaches (that rule only fires
+                // inside an expression, not across a declaration boundary).
+                //
+                // Only the safe direction is general: tc_expr_kind cannot
+                // see a builtin's return kind (it only tracks user fn
+                // signatures), so `f64 a = int_to_f64(6)` would misreport as
+                // integer-initializer and be falsely rejected if we checked
+                // "declared float + integer initializer" unconditionally.
+                // So that direction is restricted to a literal IntLit(30),
+                // which no builtin call can ever be.
+                uint64 lhs_f = tc_is_float_kind(tk)
+                uint64 rhs_f = tc_is_float_kind(ik)
+                if lhs_f == 0 && rhs_f != 0 && lhs_struct == 0 {
+                    uint32 it2 = ast_tok(node)
+                    uint64 wit2 = it2
+                    tc_diag(wit2, "a float initializer in an integer variable is not converted -- the bit pattern is stored and the variable keeps its float kind; use f64_to_int() or f32_to_int()", 1)
+                }
+                if lhs_f != 0 && ast_kind(winit) == 30 {
+                    uint32 it3 = ast_tok(node)
+                    uint64 wit3 = it3
+                    tc_diag(wit3, "an integer literal does not convert to a float here -- its bits are read as a float and give ~0.0; write it with a decimal point, or use int_to_f64() / int_to_f32()", 1)
                 }
             }
         }
