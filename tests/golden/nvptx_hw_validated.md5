@@ -340,7 +340,7 @@
 # and ELF sidecars are byte-identical (5c103f37..., f271d1e0... and 5ac00e75...),
 # and every one of the twelve files had the same md5 before transfer, as read
 # back on Windows, and (the ELFs and their sidecars) as copied into WSL2. Device
-# memory: 1330440 bytes (norm), 253952 (n128) and 15872 (qknorm), freed after
+# memory: 1363208 bytes (norm), 253952 (n128) and 15872 (qknorm), freed after
 # each unit. Comparison totals: 41 whole-buffer comparisons over 11 units (norm),
 # 37 over 6 (n128) and 4 over 1 (qknorm), each unit's count equal to the count it
 # declares. NO comparison took the NaN-by-NaN-ness arm: every reduce input is
@@ -372,8 +372,11 @@
 #       max fixture came back +inf in every lane.
 #   dropped broadcast (return the per-lane accumulator instead of re-reading
 #       slot 0): RED. sidecar 92626f95.... 1/11 units, 49 failures, exit 1 on
-#       both platforms, with the same failure count on both -- a deterministic
-#       miscompile, not a race.
+#       both platforms, and the two transcripts are LINE FOR LINE IDENTICAL once
+#       WSL's own md5sum and sidecar-path lines are dropped -- every mismatch
+#       count and every reported device value the same. That is what a
+#       deterministic miscompile looks like, and it is the control probe 2 is read
+#       against.
 #   the static bar.sync count: the launchers' own sidecars carry exactly 3 per
 #       composer -- 6 / 3 / 3 / 6 / 6 / 3 / 3 / 0 for the norm launcher's eight
 #       entries, 30 in all for its ten composers (layernorm_f32's two composers
@@ -402,10 +405,28 @@
 #   PROBE 2, one per-step barrier removed, same launcher: REPRODUCED. sidecar
 #       7675e5c3.... 1/11 units, exit 1 on both platforms, with the divergence in
 #       the reduces themselves -- including layernorm_f32 at bx = 1024, so the
-#       spec's subject DOES go red when the barrier that matters is removed. The
-#       failure COUNT differs between platforms (48 on Windows native, 49 under
-#       WSL2) from otherwise identical bytes, which is itself the signature of a
-#       race rather than a deterministic miscompile.
+#       spec's subject DOES go red when the barrier that matters is removed.
+#       ITS OUTPUT IS ALSO NOT REPRODUCIBLE ACROSS THE TWO PLATFORMS, which is
+#       CONSISTENT WITH a race. Six of the seven transcripts in this run -- the
+#       three baselines, both gates and probe 1 -- are LINE FOR LINE IDENTICAL
+#       between Windows native and WSL2 once WSL's own md5sum and sidecar-path
+#       lines are dropped. Probe 2's differ in 836 lines: the per-comparison
+#       mismatch counts and the reported device values are different, e.g.
+#       layernorm_f32 bx=256 base 512 differing elements on Windows against 320
+#       under WSL2, residual_rmsnorm_f32 norm base 2528 against 1824,
+#       softmax_f32 bx=1024 flip in 3072 against 2592. So the divergence is at
+#       ELEMENT level, not just in a total.
+#       TWO CAVEATS, because this is weaker than a demonstration. The two
+#       platforms run DIFFERENT user-mode JIT binaries -- nvcuda.dll against
+#       WSL's /usr/lib/wsl/lib/libcuda.so.1 -- so a difference between them could
+#       in principle be a codegen difference rather than nondeterminism; the clean
+#       test is a repeat on ONE platform, which was not run. And count equality
+#       alone discriminates nothing: round 0's probe 2 gave 43 failures on both
+#       platforms, so a matching total would not have been evidence of
+#       determinism either. THE BARRIER'S JUSTIFICATION IS THE MEMORY MODEL, not
+#       any of this: every lane ends the composer by reading slot 0 and the next
+#       composer's first action is a store to slot 0. These observations say which
+#       of the two perturbations the hardware happens to expose, nothing more.
 #
 # TWO PLATFORMS, AND THEY ARE NOT THE SAME EVIDENCE. Both were run from the
 # sources hashed below, both printed GREEN and exited 0.
@@ -421,10 +442,11 @@
 #               NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture; 992689 lanes bitwise, 375 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 #               NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; 304764 lanes bitwise, 6 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 #               (2026-09-15; earlier stage-1 runs: STAGE1 EXEC GREEN 8/8, then 10/10 without the exp fixture)
-#               NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 6 width runs + 3 fixtures; 436611 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#               NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures; 452995 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
 #               NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture; 109696 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
 #               NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel; 5632 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
-#               (2026-09-27, stage 2)
+#               (2026-09-27, stage 2; the norm line is from the fix-round-1 re-run,
+#                which added layernorm_f32 at bx = 1024 as an eleventh unit)
 #
 #   Linux under WSL2 (NOT proof for a native Linux driver)
 #     host:     Ubuntu-24.04 on that same machine, kernel
@@ -437,10 +459,11 @@
 #               NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture; 992689 lanes bitwise, 375 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 #               NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; 304764 lanes bitwise, 6 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 #               (2026-09-15; earlier stage-1 runs: STAGE1 EXEC GREEN 8/8, then 10/10 without the exp fixture)
-#               NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 6 width runs + 3 fixtures; 436611 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#               NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures; 452995 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
 #               NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture; 109696 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
 #               NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel; 5632 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
-#               (2026-09-27, stage 2)
+#               (2026-09-27, stage 2; the norm line is from the fix-round-1 re-run,
+#                which added layernorm_f32 at bx = 1024 as an eleventh unit)
 #     CAVEAT:   WSL2's libcuda.so.1 is a passthrough shim over the WINDOWS
 #               kernel-mode driver. It is a real Driver API and a real GPU, and
 #               it does exercise the whole dlopen/dlsym/SysV-call path this

@@ -195,14 +195,18 @@ The sidecar line will name wherever you put the binaries. Everything else is
 byte-for-byte what Windows and WSL2 printed.
 
 The three stage-2 launchers print one `PASS` line per whole-buffer comparison
-(37, 37 and 4 of them), one `unlock-proof` line per unit and one
+(41, 37 and 4 of them), one `unlock-proof` line per unit and one
 `N comparisons (declared N)` line per unit, which is a hundred lines of detail
 rather than a transcript worth reproducing here; the full per-unit output for the
-run that seeded the manifest is in the stage-2 Task 7 report. What matters is the
-last three lines, which must appear exactly:
+run that seeded the manifest is in the stage-2 Task 7 report. Each launcher also
+prints its own totals, which must match the manifest: `41 run, 41 declared by the
+11 units` and `1363208 bytes` of device memory for the norm launcher, `37 run, 37
+declared by the 6 units` and `253952 bytes` for n128, `4 run, 4 declared by the 1
+unit` and `15872 bytes` for qknorm. What matters is the last three lines, which
+must appear exactly:
 
 ```
-NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 6 width runs + 3 fixtures; 436611 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures; 452995 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
 EXITCODE=0
 ```
 
@@ -216,12 +220,15 @@ NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel; 5632 lanes bitwise, 0 NaN lanes; al
 EXITCODE=0
 ```
 
-**`0 NaN lanes` is part of the claim, not a footnote.** Every stage-2 reduce input
-comes from a generator whose values are finite, non-zero, non-NaN and small
-enough that no partial sum of 1024 of them overflows, so no f32 result is ever a
-NaN and every one of the 551939 compared lanes is compared STRICTLY BITWISE. The
-launchers fail if the NaN-by-NaN-ness count is anything but 0 — the inherited NaN
-rule is available and deliberately never used here.
+**`0 NaN lanes` is part of the claim, not a footnote.** Almost every stage-2
+reduce input comes from a generator whose values are finite, non-zero, non-NaN and
+small enough that no partial sum of 1024 of them overflows; the two that come from
+elsewhere are `-inf` (the max composer's identity, and every lane the causal mask
+masks) and `+0.0` (one planted lane, and the dropped-lane perturbations). No
+`-0.0` and no NaN ever reaches a max, so no f32 result is ever a NaN and every one
+of the 568323 compared lanes — 452995 + 109696 + 5632 — is compared STRICTLY
+BITWISE. The launchers fail if the NaN-by-NaN-ness count is anything but 0 — the
+inherited NaN rule is available and deliberately never used here.
 
 The eleven faithful stage-2 kernels need three launchers because the eleven files
 carry only six distinct kernel names (`rmsnorm_f32` appears three times) and
