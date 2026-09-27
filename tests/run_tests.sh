@@ -9539,9 +9539,10 @@ fi
 # `mov.u32` of the region name, `add.u32 ..., 4096`, `cvt.u32.u64` of the uint64
 # index and `mad.lo.u32 ..., 4, <base+4096>`; Task 1's probe measured all four on
 # an RTX 5080 (610.62, Windows native), and the cvt is not optional -- without it
-# ptxas rejects the module with "Arguments mismatch for instruction 'mad.lo'". The bound is `setp.lt.u64` against
-# 1024 on the uint64 index, BEFORE the truncating cvt can wrap it. Not executed on
-# hardware by this row; Task 7 runs the emitter's output.
+# ptxas rejects the module with "Arguments mismatch for instruction 'mad.lo'".
+# The bound is `setp.lt.u64` against 1024 on the uint64 index, BEFORE the
+# truncating cvt can wrap it. Not executed on hardware by this row; Task 7 runs
+# the emitter's output.
 nvptx_golden_row lds_region1
 
 # nvptx_lds_region1_golden_shape: the properties of tests/golden/
