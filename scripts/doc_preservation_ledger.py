@@ -35,8 +35,24 @@ of memory:
         verbatim  -- the original line must be present, unchanged
         modified  -- the ledger's replacement text must be present, AND a
                       non-empty reason must be recorded
-        declined  -- a non-empty reason must be recorded (no presence
-                      check: the line is meant to be gone)
+        declined  -- a non-empty reason must be recorded, the original
+                      must be absent, AND, if `replacement` is non-empty,
+                      that text must ALSO be absent. A ledger row's
+                      `replacement` cell is not required to be empty on
+                      `declined` (a row moving modified -> declined keeps
+                      whatever text was there unless a task clears it),
+                      but if it is left populated, `--check` treats it
+                      exactly like `modified`'s presence requirement, only
+                      inverted: the reworded substance must be gone too,
+                      not just the original wording. This is what catches
+                      a row flipped from `modified` to `declined` while
+                      its recorded replacement text is still sitting in
+                      the doc -- previously invisible to this check
+                      because `declined` never looked at `replacement` at
+                      all. (It cannot catch the narrower case of someone
+                      simultaneously blanking `replacement` to hide this;
+                      that edit is visible in `git diff` on the ledger
+                      file itself and is a review matter, not a gate one.)
       Exits 1 if verbatim+modified+declined != the ledger's own row count,
       if any entry is missing a required field, or if any entry's claimed
       state does not hold against the current doc -- printing every
@@ -368,6 +384,22 @@ def check(mlrift_doc: Path, ledger_path: Path):
                     f"L{row['line_no']} ({section}): declared declined but the line is still present "
                     f"in that section: {row['original']!r} (declined means the line was actually "
                     f"removed, not just marked)"
+                )
+            # A row that moved modified -> declined without clearing its
+            # `replacement` cell still names reworded text that is supposed
+            # to be gone too -- if that text is still sitting in the doc,
+            # this is not a genuine decline, it's a mis-filed `modified`
+            # row (or worse, one edited to dodge the presence check
+            # `modified` would have applied). Only checked when the cell
+            # is non-empty: an empty `replacement` on a `declined` row is
+            # the normal, expected case and asserts nothing here.
+            if row["replacement"].strip() and row["replacement"] in section_lines:
+                problems.append(
+                    f"L{row['line_no']} ({section}): declared declined but its recorded replacement "
+                    f"text is still present in that section: {row['replacement']!r} -- a declined row "
+                    f"means nothing describing the same claim survives, reworded or not; either this "
+                    f"is really a 'modified' row or the replacement text needs to be removed from the "
+                    f"doc too"
                 )
 
     total = sum(counts.values())

@@ -197,7 +197,9 @@ once: shift binds *tighter* than every arithmetic operator (not looser);
 progressively looser ones; and — a direct consequence of the second
 point — `&`/`|`/`^` end up binding *tighter* than `==`/`!=` and the
 relational operators too, the reverse of C, where bitwise AND/OR/XOR are
-the *loosest* operators in the table (looser than every comparison).
+looser than every comparison — though not the loosest operators in the
+table overall there: `&&` and `||` are looser still (`1 | 0 && 0` is
+`(1 | 0) && 0` = `0` in real `gcc`, so `&&` binds looser than `|`).
 Verify the first point:
 
 <!-- fence: operator-precedence-counterexamples -->
@@ -241,12 +243,14 @@ fn main() {
 > C's reading (after it) disagree on all three lines above.
 
 `<`, `<=`, `>`, `>=` are **type-directed**, but the flag that drives it
-is measured to reliably follow only two operand shapes: a local
-variable or a function parameter declared `i8`..`i64`. The identical
-declared type does **not** carry the flag when read back from a
-`static` variable or an array element — both compare unsigned despite
-being `i64`. `==`/`!=` are always a bitwise compare, unaffected by
-signedness, in every case in this section.
+is measured to reliably follow at least these operand shapes: a local
+variable or a function parameter declared `i8`..`i64`, an expression
+built from one (e.g. `a + 0` where `a` is a flagged local), and the
+result of `f64_to_int`. The identical declared type does **not** carry
+the flag when read back from a `static` variable or an array element —
+both compare unsigned despite being `i64`. `==`/`!=` are always a
+bitwise compare, unaffected by signedness, in every case in this
+section.
 
 <!-- fence: signed-comparison-declaration-site -->
 ```mlr
@@ -256,10 +260,12 @@ static i64[2] sarr
 fn main() {
     i64 loc = -5
     sarr[0] = -5
-    println(g < 3)             // 0 -- static i64: no signed flag despite the type
-    println(sarr[0] < 3)       // 0 -- i64 array element: same gap
-    println(loc < 3)           // 1 -- local i64: flagged, compares correctly
-    println(signed_lt(g, 3))   // 1 -- forces a signed read regardless of the gap
+    println(g < 3)                  // 0 -- static i64: no signed flag despite the type
+    println(sarr[0] < 3)            // 0 -- i64 array element: same gap
+    println(loc < 3)                // 1 -- local i64: flagged, compares correctly
+    println(loc + 0 < 3)            // 1 -- arithmetic over a flagged local stays flagged
+    println(f64_to_int(-5.0) < 3)   // 1 -- f64_to_int's result is flagged too
+    println(signed_lt(g, 3))        // 1 -- forces a signed read regardless of the gap
     exit(0)
 }
 ```
@@ -353,15 +359,17 @@ from `f`, then the four stored values — confirming an indexed store's
 subscript runs before its value, an `unsafe` deref store's address
 expression runs before its value, and the same holds through a
 struct-array field write (`pts[pi()].x = fv4()`). Measured identical on
-the four host
-configurations tested here: `--arch=x86_64`, `--arch=x86_64 --legacy`,
-`--arch=arm64` and `--arch=arm64 --legacy` (the arm64 binaries run
-under `qemu-aarch64-static`; this repo also builds `--target=nvptx`,
-`--target=amdgpu-native`, `macos`, `windows`, `android`, and
-`--arch=riscv32|xtensa`, none of which this claim covers). `&&` and
-`||` still short-circuit (`src/ir.mlr:3549` and `:3570`) — verified
-separately: `0==1 && rhs()==1` never calls `rhs()` — so the right
-operand of those may not run at all.
+the four host configurations tested here: `--arch=x86_64`,
+`--arch=x86_64 --legacy`, `--arch=arm64` and `--arch=arm64 --legacy`
+(the arm64 binaries run under `qemu-aarch64-static`). This repo also
+builds `--target=nvptx`, `macos`, `windows`, `android`, `--arch=riscv32`,
+`--target=amdgpu-native` (real, `src/main.mlr:7228`, not runnable on
+this branch by policy), and `--arch=xtensa` — but only as
+`--freestanding`: plain `--arch=xtensa` and `--arch=xtensa --emit=obj`
+both fail ("not yet implemented") — and none of these are covered by
+this claim. `&&` and `||` still short-circuit (`src/ir.mlr:3549` and
+`:3570`) — verified separately: `0==1 && rhs()==1` never calls `rhs()`
+— so the right operand of those may not run at all.
 
 The last line above, `f(p(), q(), r())`, shows call arguments running
 in source order *when the callee reads every parameter*. That
