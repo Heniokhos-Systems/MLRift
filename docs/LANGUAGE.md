@@ -169,25 +169,158 @@ u8  byte   = 0xFF
 
 ## 4. Operators
 
-Expressions are parsed with a Pratt parser. Precedence from tightest to
-loosest:
+Expressions are parsed with a Pratt parser. The precedence levels below are
+read directly off `binop_precedence` in `src/parser.mlr:741-768` — every
+`if kind == N { return LEVEL }` branch in that function, not a list copied
+from anywhere else — from loosest to tightest:
 
-| Precedence | Operators                        | Notes                    |
-|------------|----------------------------------|--------------------------|
-| 110 (prefix) | `!`, `~`, `-`                  | Logical not, bitwise not, negation |
-| 100        | `*`, `/`, `%`                    | Multiply, divide, remainder |
-| 90         | `+`, `-`                         | Add, subtract            |
-| 80         | `<<`, `>>`                       | Shift                    |
-| 70         | `<`, `<=`, `>`, `>=`             | Unsigned comparison      |
-| 60         | `==`, `!=`                       | Equality                 |
-| 50         | `&`                              | Bitwise AND              |
-| 40         | `^`                              | Bitwise XOR              |
-| 30         | `\|`                             | Bitwise OR               |
-| 20         | `&&`                             | Logical AND              |
-| 10         | `\|\|`                           | Logical OR               |
+| Precedence | Operators               | Notes                                                          |
+|------------|--------------------------|------------------------------------------------------------------|
+| 1 (loosest) | `\|\|`                  | Logical OR                                                        |
+| 2          | `&&`                     | Logical AND                                                       |
+| 3          | `==`, `!=`               | Equality                                                          |
+| 4          | `<`, `<=`, `>`, `>=`     | Comparison — signedness follows operand types, see below         |
+| 5          | `+`, `-`                 | Add, subtract                                                     |
+| 6          | `*`, `/`, `%`            | Multiply, divide, remainder                                      |
+| 7          | `<<`, `>>`               | Shift                                                             |
+| 8 (tightest of the binary levels) | `&`, `\|`, `^` | Bitwise AND / OR / XOR — **one shared level**, left-associative |
 
-`<`, `<=`, `>`, `>=` compare **unsigned**. For signed comparisons, use the
-`signed_lt` / `signed_gt` / `signed_le` / `signed_ge` built-ins.
+Prefix `!`, `~`, `-` (logical not, bitwise not, negation) aren't part of
+this numbered scheme at all: `parse_primary()` consumes a unary operator's
+operand with a direct recursive call to itself before precedence climbing
+ever starts (`src/parser.mlr:349-359`), so they bind tighter than every
+binary operator above, unconditionally.
+
+This table contradicts what a C background predicts on two points at
+once: shift binds *tighter* than every arithmetic operator (not looser),
+and `&`, `|`, `^` all share **one** precedence level instead of three
+progressively looser ones. Verify it:
+
+<!-- fence: operator-precedence-counterexamples -->
+```mlr
+fn main() {
+    println(1 + 2 << 3)   // << (7) binds tighter than + (5): 1 + (2 << 3)
+    println(1 << 2 * 3)   // << (7) binds tighter than * (6): (1 << 2) * 3
+    println(4 | 1 ^ 5)    // |, ^ share level 8, left-to-right: (4 | 1) ^ 5
+    exit(0)
+}
+```
+
+Real output: `17`, `12`, `0`. A table built on C's rules — `+` binding
+tighter than `<<`, `*` binding tighter than `<<`, `^` binding tighter
+than `|` — reads the same three lines as `(1+2)<<3` = 24,
+`1<<(2*3)` = 64, and `4|(1^5)` = 4: every one wrong, and wrong in the
+direction that actually changes a running program's result, not just
+its readability. Parenthesize explicitly whenever mixing shift with
+`+ - * / %`, or mixing `&`/`|`/`^` in one expression.
+
+> **This differs from C.** Bitwise operators and shifts bind *tighter*
+> than arithmetic and comparisons here, which is the reverse of C:
+
+<!-- fence: operators-differ-from-c -->
+```mlr
+fn main() {
+    println(1 << 2 * 3)   // 12 here — C reads 1 << (2*3) = 64
+    println(2 + 3 & 4)    // 2 here — C reads (2+3) & 4 = 4
+    println(6 & 1 == 0)   // 1 (true) here — C reads 6 & (1==0) = 0 (false)
+    exit(0)
+}
+```
+
+> Real output: `12`, `2`, `1`. Parenthesize when porting C code across
+> `<<`/`>>`, `&`/`|`/`^`, arithmetic, or comparisons.
+
+`<`, `<=`, `>`, `>=` are **type-directed**, not unconditionally unsigned:
+the comparison is signed when either operand carries the compiler's
+signed flag (declared `i8`..`i64`, or the result of unary negate or an
+`f64`-to-int conversion), and unsigned otherwise. Equality and
+inequality (`==`, `!=`) are always a bitwise compare regardless of
+either side's signedness. The `signed_lt` / `signed_gt` / `signed_le` /
+`signed_ge` built-ins force a signed comparison even on a plain `u64`
+that never went through a signed-typed variable — useful when a signed
+value has been carried around as a raw bit pattern.
+
+<!-- fence: signed-comparison-type-directed -->
+```mlr
+fn main() {
+    i64 neg = -5
+    println(neg < 3)                 // 1 -- i64 forces a signed compare
+    u64 raw = 18446744073709551611   // same 64 raw bits as i64 -5
+    println(raw < 3)                 // 0 -- plain u64 defaults to unsigned
+    println(signed_lt(raw, 3))       // 1 -- forces a signed read of those bits
+    exit(0)
+}
+```
+
+Real output: `1`, `0`, `1` — identical on both the default IR backend and
+`--legacy` (`./build/mlrc <f> --arch=x86_64 -o <out>` vs.
+`./build/mlrc <f> --arch=x86_64 --legacy -o <out>`), and identical again
+on `--arch=arm64`. The IR backend tracks a per-vreg signed flag
+(`ir_vreg_signed_get`/`set` in `src/ir.mlr`); `--legacy` re-derives the
+same fact by walking the AST on every comparison
+(`legacy_node_is_signed` in `src/codegen.mlr`) since it has no vreg
+metadata to carry it in — two different mechanisms implementing the same
+rule, kept in sync by hand.
+
+### Evaluation order
+
+Evaluation is left to right, and in an assignment the destination address
+is evaluated before the value. Both operands of a binary operator, every
+call argument, and both sides of a store run in source order:
+
+<!-- fence: evaluation-order-examples -->
+```mlr
+struct Point { u64 x; u64 y }
+
+static u64[4] arr
+static u8[16]  raw_buf
+
+fn ai() -> u64  { println(1);  return 0 }
+fn fv() -> u64  { println(2);  return 99 }
+
+fn a() -> u64   { println(3);  return 1 }
+fn fv2() -> u64 { println(4);  return 10 }
+fn b() -> u64   { println(5);  return 5 }
+
+fn fa() -> u64  { println(6);  return raw_buf }
+fn fv3() -> u64 { println(7);  return 777 }
+
+fn pi() -> u64  { println(8);  return 3 }
+fn fv4() -> u64 { println(9);  return 555 }
+
+fn p() -> u64   { println(10); return 10 }
+fn q() -> u64   { println(11); return 20 }
+fn r() -> u64   { println(12); return 30 }
+fn f(u64 x, u64 y, u64 z) -> u64 { return x + y + z }
+
+fn main() {
+    arr[ai()] = fv()                       // destination address (ai) before value (fv)
+    arr[a()] = fv2() + b()                 // a(), then fv2(), then b() -- source order
+    unsafe { *(fa() as uint32) = fv3() }   // address expr (fa) before value (fv3)
+    Point[10] pts
+    pts[pi()].x = fv4()                    // pi() before fv4(), same rule through a field
+    println(f(p(), q(), r()))              // call arguments: p(), q(), r()
+
+    println(arr[0])
+    println(arr[1])
+    println(load32(raw_buf))
+    println(pts[3].x)
+    exit(0)
+}
+```
+
+Real output is the sequence `1` through `12` in source order, then `60`
+(the sum from `f`), then the four stored values `99`, `15`, `777`, `555`
+— confirming an indexed store's subscript runs before its value, an
+`unsafe` deref store's address expression runs before its value, the
+same holds through a struct-array field write (`pts[pi()].x = fv4()`),
+and call arguments run left to right. Measured identical across all four
+configurations this repo builds for: `--arch=x86_64`,
+`--arch=x86_64 --legacy`, `--arch=arm64` and `--arch=arm64 --legacy`
+(the arm64 binaries run under `qemu-aarch64-static`). `&&` and `||`
+still short-circuit (`src/ir.mlr:3549` and `:3570`) — verified separately:
+`0==1 && rhs()==1` never calls `rhs()` — so the right operand of those may
+not run at all.
 
 ---
 
