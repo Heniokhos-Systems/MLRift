@@ -716,14 +716,27 @@ fn inline_try_call(uint64 call_node, uint64 root) -> uint64 {
     // argument exactly once in source order. Cheap: the args of an
     // inline candidate are near-always Idents or literals.
     //
-    // Two honest limits of the predicate, both pre-existing and neither
-    // made worse here. It is a KIND whitelist, so (a) it still admits
-    // integer `/` and `%`, and a dropped `a / 0` therefore loses its
-    // SIGFPE — "pure" here means "no calls, loads, stores, field/index,
-    // f-strings or asm", not "cannot trap"; and (b) it rejects StrLit,
-    // FString, Index and FieldAccess arguments, which are pure reads, so
-    // those call sites stop being inlined. Both are perf/edge-case only,
-    // and the corpus contains no instance of either.
+    // Two honest limits of the predicate. It is a KIND whitelist, so:
+    //
+    // (a) it still admits integer `/` and `%`, so a dropped `a / 0` loses
+    //     its SIGFPE. "Pure" here means "no calls, loads, stores,
+    //     field/index, f-strings or asm", NOT "cannot trap". Pre-existing
+    //     and not made worse here.
+    //
+    // (b) it REJECTS StrLit, FString, Index and FieldAccess arguments,
+    //     which are pure reads, so `add3(counter, table[0], 2)` and
+    //     `f(s.field)` stop being inlined (verified: 1 call where the base
+    //     compiler left 0, same result). This is a missed optimisation and
+    //     it has real hits — the KernRift port of this fix measured 8 call
+    //     sites losing their inline to exactly that Index shape, with
+    //     behaviour unchanged. MLRift's own corpus has zero instances.
+    //
+    //     DO NOT "optimise" (b) back by whitelisting Index/FieldAccess.
+    //     That was ruled on deliberately: an index or field read can
+    //     fault, so admitting it would let the guard drop a trapping
+    //     expression — the same mistake as the `/` and `%` whitelist in
+    //     (a). The missed inline is the price of not dropping a fault,
+    //     and it is the right trade.
     uint64 eff_arg = wargs
     while eff_arg != 0 {
         if inline_expr_is_pure(eff_arg) == 0 { return 0 }
