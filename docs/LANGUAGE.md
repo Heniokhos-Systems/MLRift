@@ -45,7 +45,8 @@ something that doesn't work, it's a bug, not a typo in the docs.
 MLRift source files use the `.mlr` extension. One file is one module. A
 program starts execution at `fn main()` (unless you pass `--freestanding`).
 
-```kr
+<!-- fence: hello-world -->
+```mlr
 // Line comment
 
 /* Block comment.
@@ -94,7 +95,8 @@ library) live in §15.
 
 ### `bool` (strict since v2.8.3)
 
-```kr
+<!-- fence: bool-strict-example -->
+```mlr
 bool ok = true            // ok
 bool done = false         // ok
 bool b = 1                // compile error — int literal not assignable to bool
@@ -107,7 +109,8 @@ struct fields — it stops `uint64 flag = true` being silently coerced.
 
 ### `char` (strict since v2.8.3)
 
-```kr
+<!-- fence: char-strict-example -->
+```mlr
 char c = 'A'               // stored as byte 65
 char nl = '\n'             // stored as byte 10
 if c == 'A' { ... }        // mixing char with its int value works
@@ -131,7 +134,8 @@ char bad = 97              // compile error — int literal not assignable
 
 ## 3. Variables and assignment
 
-```kr
+<!-- fence: var-decl-syntax-template -->
+```mlr
 TYPE name = initializer
 TYPE name                    // uninitialized — garbage contents
 name = new_value
@@ -139,7 +143,8 @@ name = new_value
 
 The type precedes the name (C-style, not Rust-style).
 
-```kr
+<!-- fence: var-decl-concrete-example -->
+```mlr
 u32 status = 0
 u64 base   = 0x3F000000
 u8  byte   = 0xFF
@@ -190,7 +195,8 @@ loosest:
 
 ### if / else
 
-```kr
+<!-- fence: if-else-basic -->
+```mlr
 if x > 10 {
     println("big")
 } else {
@@ -200,7 +206,8 @@ if x > 10 {
 
 Parentheses around the condition are optional. `else if` works as a chain:
 
-```kr
+<!-- fence: if-elseif-chain -->
+```mlr
 if n < 0 {
     println("negative")
 } else if n == 0 {
@@ -214,7 +221,8 @@ if n < 0 {
 
 ### while
 
-```kr
+<!-- fence: while-loop-basic -->
+```mlr
 u64 i = 0
 while i < 10 {
     println(i)
@@ -224,7 +232,8 @@ while i < 10 {
 
 ### for (range)
 
-```kr
+<!-- fence: for-in-range -->
+```mlr
 for i in 0..n {
     println(i)
 }
@@ -235,7 +244,8 @@ is no inclusive `..=` form; use `0..n+1` when you need it.
 
 ### break and continue
 
-```kr
+<!-- fence: while-true-break-continue -->
+```mlr
 while true {
     if done { break }
     if skip { continue }
@@ -245,7 +255,8 @@ while true {
 
 ### match
 
-```kr
+<!-- fence: match-basic -->
+```mlr
 match opcode {
     1 => { println("one") }
     2 => { println("two") }
@@ -259,7 +270,8 @@ match is a no-op.
 
 ### return
 
-```kr
+<!-- fence: fn-return-forms -->
+```mlr
 fn get_value() -> u64 {
     return 42
 }
@@ -273,7 +285,8 @@ fn do_thing() {
 
 ## 6. Functions
 
-```kr
+<!-- fence: fn-signature-template -->
+```mlr
 fn name(TYPE param1, TYPE param2) -> RETURN_TYPE {
     // body
     return value
@@ -283,7 +296,8 @@ fn name(TYPE param1, TYPE param2) -> RETURN_TYPE {
 The return type after `->` is optional; omitting it means the function
 returns void. Parameters are `TYPE name` — type first.
 
-```kr
+<!-- fence: fn-add-greet -->
+```mlr
 fn add(u64 a, u64 b) -> u64 {
     return a + b
 }
@@ -300,7 +314,8 @@ matter.
 
 ### Calling functions
 
-```kr
+<!-- fence: fn-call-add-greet -->
+```mlr
 u64 r = add(2, 3)
 greet("world")
 ```
@@ -312,7 +327,8 @@ with more arguments pass the overflow on the stack.
 
 A function may declare type parameters with `<T>` or `<T, U>`:
 
-```kr
+<!-- fence: generic-max-t -->
+```mlr
 fn max_t<T>(T a, T b) -> T {
     if a > b { return a }
     return b
@@ -336,7 +352,8 @@ A function can return a pair of values and the caller can destructure
 them in one statement. First iteration is exactly two elements — three
 or more requires a struct (or an out-pointer parameter).
 
-```kr
+<!-- fence: divmod-tuple -->
+```mlr
 fn divmod(u64 x, u64 y) -> u64 {
     return (x / y, x % y)
 }
@@ -376,7 +393,8 @@ return registers — in practice, a call to a tuple-returning function.
 
 ### Structs
 
-```kr
+<!-- fence: struct-point-decl -->
+```mlr
 struct Point {
     u64 x
     u64 y
@@ -387,7 +405,8 @@ Field layout is packed — no alignment padding. Fields are stored in
 declaration order at increasing offsets. Field sizes are determined by
 their type (`u8` = 1 byte, `u32` = 4 bytes, `u64` = 8 bytes, etc.).
 
-```kr
+<!-- fence: struct-point-usage -->
+```mlr
 Point p            // stack-allocated struct value
 p.x = 10
 p.y = 20
@@ -400,7 +419,8 @@ A struct variable can also be initialized with an expression that
 returns a pointer — typically `alloc(size)`. When written this way,
 the variable holds the pointer and field access dereferences it:
 
-```kr
+<!-- fence: struct-node-linked-list -->
+```mlr
 struct Node {
     u64 value
     u64 next
@@ -434,7 +454,8 @@ patterns like `cur = cur.next` work as expected.
 
 Attach a function to a struct with `fn StructName.method_name(StructName self, ...)`:
 
-```kr
+<!-- fence: struct-method-point-sum -->
+```mlr
 struct Point {
     u64 x
     u64 y
@@ -459,7 +480,8 @@ stack — `self.field` reads and writes work normally.
 
 ### Enums
 
-```kr
+<!-- fence: enum-color-decl -->
+```mlr
 enum Color {
     Red = 0
     Green = 1
@@ -484,7 +506,8 @@ etc.). Enums are a compile-time convenience; no runtime object is created.
 
 ### Local arrays
 
-```kr
+<!-- fence: array-basic-decl -->
+```mlr
 u8[256]  buffer         // byte buffer
 u16[16]  samples        // 16 × 2-byte values
 u32[10]  pixels         // 10 × 4-byte values
@@ -505,7 +528,8 @@ alone evaluates to the base address. Indexing is unchecked.
 
 At module level, a static array gets storage in the data section:
 
-```kr
+<!-- fence: static-array-decl -->
+```mlr
 static u8[1024]  message_buf      // 1024 bytes
 static u16[16]   sensor_samples   // 32 bytes
 static u32[10]   pixel_row        // 40 bytes
@@ -533,7 +557,8 @@ Static arrays are zero-initialized by the loader.
 
 Fixed-size arrays of struct instances work both locally and statically:
 
-```kr
+<!-- fence: struct-array-decl -->
+```mlr
 struct Point { u64 x; u64 y }
 
 fn main() {
@@ -558,7 +583,8 @@ A slice parameter `[TYPE] name` is sugar for a fat pointer: a `(ptr, len)`
 pair passed as two separate arguments. Inside the function, `data.len`
 reads the length, and `data` is a plain pointer for indexing.
 
-```kr
+<!-- fence: slice-param-sum-bytes -->
+```mlr
 fn sum_bytes([u8] data) -> u64 {
     u64 total = 0
     u64 i = 0
@@ -592,7 +618,8 @@ the length inside the callee.
 
 ### static
 
-```kr
+<!-- fence: static-counter-tick -->
+```mlr
 static u64 counter = 0
 static u64 gpio_base = 0x3F200000
 
@@ -608,7 +635,8 @@ need a non-zero default).
 
 ### const
 
-```kr
+<!-- fence: const-baud-uart -->
+```mlr
 const u64 BAUD = 115200
 const u64 UART_BASE = 0x3F201000
 ```
@@ -625,7 +653,8 @@ read or write memory at an address, use the pointer built-ins:
 
 ### The easy way
 
-```kr
+<!-- fence: pointer-load-store -->
+```mlr
 u64 v = load64(addr)          // read a 64-bit value
 u32 x = load32(addr)          // read a 32-bit value
 u16 h = load16(addr)          // read a 16-bit value
@@ -644,7 +673,8 @@ builtins write exactly the specified width.
 
 You can also write the raw pointer syntax:
 
-```kr
+<!-- fence: unsafe-ptr-load-store -->
+```mlr
 u64 val = 0
 unsafe { *(addr as u32) -> val }     // load
 unsafe { *(addr as u8)  = some_byte } // store
@@ -667,7 +697,8 @@ prefer them unless you have a reason to use `unsafe` blocks.
 For memory-mapped I/O, the compiler must not reorder, elide, or cache the
 access, and the memory operation must complete before anything after it.
 
-```kr
+<!-- fence: volatile-load-store -->
+```mlr
 u32 v = vload32(mmio_addr)     // volatile load, barrier after
 vstore32(mmio_addr, 0x01)      // volatile store, barrier before
 ```
@@ -687,7 +718,8 @@ the same thing.
 
 Lock-free atomic primitives are available as builtins:
 
-```kr
+<!-- fence: atomic-ops -->
+```mlr
 u64 v = atomic_load(addr)
 atomic_store(addr, v)
 u64 old = atomic_cas(addr, expected, desired)   // compare-and-swap
@@ -710,7 +742,8 @@ For driver code, a `device` block describes a hardware register set at a
 fixed base address. Field reads and writes compile directly to volatile
 loads and stores of the right width — with the proper memory barriers.
 
-```kr
+<!-- fence: device-uart-block -->
+```mlr
 device UART0 at 0x3F201000 {
     Data   at 0x00 : u32
     Flag   at 0x18 : u32
@@ -750,7 +783,8 @@ The `asm` keyword emits raw machine instructions at the call site.
 
 ### Single instruction
 
-```kr
+<!-- fence: asm-basic-nop-cli-sti -->
+```mlr
 asm("nop")
 asm("cli")
 asm("sti")
@@ -758,7 +792,8 @@ asm("sti")
 
 ### Multi-instruction block
 
-```kr
+<!-- fence: asm-block-form -->
+```mlr
 asm {
     "cli";
     "mov rax, cr0";
@@ -770,7 +805,8 @@ asm {
 
 When the assembler doesn't recognize a mnemonic, drop to hex:
 
-```kr
+<!-- fence: asm-raw-hex-bytes -->
+```mlr
 asm("0x0F 0x01 0xD9")    // vmmcall (x86_64)
 asm("0xD503201F")        // nop (ARM64)
 ```
@@ -795,7 +831,8 @@ Any `asm(...)` or `asm { ... }` may be followed by `in(...)`, `out(...)`,
 and/or `clobbers(...)` clauses that describe how registers flow between
 the block and MLRift's local variables.
 
-```kr
+<!-- fence: asm-rdtsc-out-operands -->
+```mlr
 import "std/fmt.mlr"
 
 fn rdtsc_ns() -> u64 {
@@ -813,7 +850,8 @@ fn main() {
 
 A `cpuid` helper with both inputs and outputs:
 
-```kr
+<!-- fence: asm-cpuid-inout-operands -->
+```mlr
 fn cpuid_signature() -> u64 {
     u64 leaf = 0
     u64 zero = 0
@@ -869,7 +907,8 @@ arithmetic, use `f16_to_f32` / `f32_to_f16` for conversion).
 
 ### Literals
 
-```kr
+<!-- fence: float-literal-forms -->
+```mlr
 f64 x = 3.14          // f64 (default)
 f64 y = 0.001
 f32 w = 3.14f         // f32 (suffix)
@@ -877,7 +916,8 @@ f32 w = 3.14f         // f32 (suffix)
 
 ### Arithmetic
 
-```kr
+<!-- fence: float-arith-basic -->
+```mlr
 f64 a = int_to_f64(6)
 f64 b = int_to_f64(7)
 f64 c = a * b         // 42.0
@@ -890,7 +930,8 @@ explicit conversion builtins.
 
 ### Comparisons
 
-```kr
+<!-- fence: float-compare-elided -->
+```mlr
 if a < b { ... }
 if a == b { ... }
 ```
@@ -914,7 +955,8 @@ NaN follows IEEE 754: `NaN == NaN` is false. Test for NaN with
 
 ### Math library (`std/math_float.mlr`)
 
-```kr
+<!-- fence: float-math-import -->
+```mlr
 import "std/math_float.mlr"
 
 f64 r = sqrt(int_to_f64(49))   // 7.0 (hardware)
@@ -947,7 +989,8 @@ integer arguments:
 - **x86_64 SysV**: `xmm0`–`xmm7` for float args, return in `xmm0`
 - **ARM64 AAPCS**: `d0`–`d7` for float args, return in `d0`
 
-```kr
+<!-- fence: float-lerp-fn -->
+```mlr
 fn lerp(f64 a, f64 b, f64 t) -> f64 {
     return a + (b - a) * t
 }
@@ -965,7 +1008,8 @@ fn lerp(f64 a, f64 b, f64 t) -> f64 {
 
 ## 16. Allocators and memory management
 
-```kr
+<!-- fence: alloc-import-only -->
+```mlr
 import "std/alloc.mlr"
 ```
 
@@ -984,7 +1028,8 @@ Previous releases left `dealloc` as a no-op; it now frees for real.
 Bump-pointer allocator. Fast, no per-object free. Good for
 request-scoped or phase-scoped work where you free everything at once.
 
-```kr
+<!-- fence: arena-allocator-usage -->
+```mlr
 u64 a = arena_new(65536)          // 64 KiB slab
 u64 p1 = arena_alloc(a, 128)     // bump 128 bytes
 u64 p2 = arena_alloc(a, 256)     // bump 256 bytes
@@ -998,7 +1043,8 @@ arena_destroy(a)                  // munmap; warns if bytes still live
 Fixed-size slot allocator with an embedded free list. Constant-time
 alloc and free. Ideal for many same-sized objects (nodes, handles).
 
-```kr
+<!-- fence: pool-allocator-usage -->
+```mlr
 u64 pool = pool_new(64, 1024)     // 1024 slots of 64 bytes each
 u64 obj = pool_alloc(pool)
 pool_free(pool, obj)
@@ -1011,7 +1057,8 @@ pool_destroy(pool)                // warns if slots still in use
 General-purpose variable-size allocator. First-fit with forward
 coalescing on free. Use when allocation sizes vary.
 
-```kr
+<!-- fence: heap-allocator-usage -->
+```mlr
 u64 h = heap_new(1048576)         // 1 MiB slab
 u64 buf = heap_alloc(h, 4096)
 heap_free(h, buf)
@@ -1063,7 +1110,8 @@ All three allocators share the same hardening:
 Bring functions and declarations from another file into the current
 compilation unit:
 
-```kr
+<!-- fence: import-syntax-examples -->
+```mlr
 import "std/io.mlr"
 import "std/string.mlr"
 import "utils.mlr"
@@ -1105,7 +1153,8 @@ needed.
 `}}` escape braces. The surrounding string segments are emitted
 verbatim, so f-strings compose with variadic `println`:
 
-```kr
+<!-- fence: fstring-println -->
+```mlr
 println(f"result = {answer} ({percent}%)")
 ```
 
@@ -1158,7 +1207,8 @@ manually-built buffer — reach for `print_str` / `println_str`.
 The normal `<`, `<=`, `>`, `>=` operators are unsigned. For signed
 comparisons:
 
-```kr
+<!-- fence: signed-compare-builtins -->
+```mlr
 signed_lt(a, b)    signed_gt(a, b)
 signed_le(a, b)    signed_ge(a, b)
 ```
@@ -1207,7 +1257,8 @@ time. Off `--emit=pe` on x86-64, `call_ptr_win64` is exactly `call_ptr`.
 
 Example — passing a comparator to a generic sort-ish loop:
 
-```kr
+<!-- fence: call-ptr-sorted-example -->
+```mlr
 fn asc(u64 a, u64 b) -> u64 { return a < b }
 fn desc(u64 a, u64 b) -> u64 { return a > b }
 
@@ -1243,7 +1294,8 @@ Annotations appear immediately before a function or struct declaration.
 Marks a function for inclusion in the output binary's symbol table (for
 linking or ELF object introspection).
 
-```kr
+<!-- fence: annotation-export -->
+```mlr
 @export
 fn my_entry() { }
 ```
@@ -1256,7 +1308,8 @@ layouts. Under `--emit=asm` the listing emits a gas-style directive
 so the output round-trips through GNU as + ld with a user-supplied
 linker script.
 
-```kr
+<!-- fence: annotation-section-text-init -->
+```mlr
 @section(".text.init")
 fn _start() { /* placed in a separate section */ }
 ```
@@ -1270,7 +1323,8 @@ the roadmap.
 Emits a function with no prologue/epilogue. Useful for interrupt handlers
 and low-level entry points that manage their own stack.
 
-```kr
+<!-- fence: annotation-naked-isr -->
+```mlr
 @naked fn isr() {
     asm { "cli"; "nop"; "iretq" }
 }
@@ -1281,7 +1335,8 @@ and low-level entry points that manage their own stack.
 Marks a function that never returns (e.g. `panic`, infinite loops).
 The compiler omits the epilogue.
 
-```kr
+<!-- fence: annotation-noreturn-panic -->
+```mlr
 @noreturn fn panic() {
     write(2, "panic\n", 6)
     while true { asm("hlt") }
@@ -1294,7 +1349,8 @@ Accepted on struct declarations. MLRift structs are *already* packed
 (no alignment padding), so this annotation is currently a no-op that
 documents intent.
 
-```kr
+<!-- fence: annotation-packed-struct -->
+```mlr
 @packed struct Header {
     u8  kind
     u32 length
@@ -1306,7 +1362,8 @@ documents intent.
 
 Parses and records a linker section name. Used with `--emit=obj` output.
 
-```kr
+<!-- fence: annotation-section-early-start -->
+```mlr
 @section(".text.init") fn early_start() { }
 ```
 
@@ -1314,6 +1371,7 @@ Parses and records a linker section name. Used with `--emit=obj` output.
 
 ## 20. Compiler CLI
 
+<!-- fence: cli-flags-full-reference -->
 ```sh
 mlrc <file.mlr>                        # compile to <stem>.mlrbo (fat binary, all 8 slices)
 mlrc <file.mlr> -o out                 # specify output name
@@ -1360,6 +1418,7 @@ mlrc --help                           # usage info
 
 ### `mlr` runner
 
+<!-- fence: cli-mlr-runner -->
 ```sh
 mlr program.mlrbo                    # run a fat binary on any platform
 mlr program.mlrbo arg1 arg2          # forward args to the child
@@ -1387,6 +1446,7 @@ evolve without destroying compatibility.
 
 ### Basic report
 
+<!-- fence: lc-basic-report -->
 ```sh
 mlrc lc file.mlr
 ```
@@ -1397,6 +1457,7 @@ Patterns tagged `(auto-fix available)` can be rewritten mechanically.
 
 ### CI gating
 
+<!-- fence: lc-min-fitness-ci -->
 ```sh
 mlrc lc --min-fitness=60 file.mlr     # filter: only patterns with fitness >= 60
 mlrc lc --ci file.mlr                 # exit non-zero if any pattern fires
@@ -1405,6 +1466,7 @@ mlrc lc --ci --min-fitness=50 file.mlr  # gate only on patterns >= 50
 
 ### Migration engine (auto-fix)
 
+<!-- fence: lc-fix-dry-run -->
 ```sh
 mlrc lc --fix file.mlr                # rewrite in place
 mlrc lc --fix --dry-run file.mlr      # preview the rewritten source
@@ -1424,6 +1486,7 @@ The living compiler ships with a registry of candidate syntax evolutions,
 each tagged with a lifecycle state (`experimental`, `stable`, or
 `deprecated`):
 
+<!-- fence: lc-list-proposals -->
 ```sh
 mlrc lc --list-proposals
 ```
@@ -1438,6 +1501,7 @@ Under `#lang experimental`, experimental proposals also fire as
 Each project can override the compiler's baseline proposal states and
 store them in a `.kernrift/proposals` file at the project root:
 
+<!-- fence: lc-promote-deprecate-reject -->
 ```sh
 mlrc lc --promote <name>     # move a proposal to `stable`
 mlrc lc --deprecate <name>   # move a proposal to `deprecated`
@@ -1448,7 +1512,8 @@ The first invocation creates `.kernrift/proposals`. Subsequent runs of
 `mlrc lc` in that directory automatically load the overrides. The format
 is one line per proposal:
 
-```
+<!-- fence: lc-proposal-registry-output -->
+```text
 slice_for_buffer_params stable
 tail_call_intrinsic experimental
 extern_fn_decls deprecated
@@ -1467,7 +1532,8 @@ blueprint and the pipeline design.
 
 A source file may pin its required language profile on the first line:
 
-```kr
+<!-- fence: lang-profile-stable -->
+```mlr
 #lang stable
 
 fn main() {
@@ -1477,7 +1543,8 @@ fn main() {
 }
 ```
 
-```kr
+<!-- fence: lang-profile-experimental -->
+```mlr
 #lang experimental
 
 fn main() {
@@ -1516,6 +1583,7 @@ forever, even as new experimental features enter the language.
   keep `fn main()` as the trampoline and have it call into your
   entry function.
 
+<!-- fence: freestanding-build-command -->
 ```sh
 mlrc --freestanding --arch=arm64 kernel.mlr -o kernel.elf
 ```
@@ -1528,7 +1596,8 @@ interrupt handlers with `@naked` to suppress the prologue/epilogue.
 
 Freestanding example:
 
-```kr
+<!-- fence: freestanding-kernel-vga -->
+```mlr
 @noreturn
 fn main() {
     // kernel entry — set up your own state, never returns
@@ -1544,7 +1613,8 @@ fn main() {
 The compiler prints a warning to stderr when a function's stack frame
 exceeds 32768 bytes:
 
-```
+<!-- fence: freestanding-stack-warning-text -->
+```text
 warning: large stack frame (49000 bytes) in function 'parse_module'
 ```
 
@@ -1561,7 +1631,8 @@ enough to let those pass.
 link time. It has no body — the signature names an external symbol (typically
 from libc or another static library):
 
-```kr
+<!-- fence: extern-libc-strlen-write -->
+```mlr
 extern fn strlen(u64 s) -> u64
 extern fn write(u64 fd, u64 buf, u64 len) -> u64
 
@@ -1574,6 +1645,7 @@ fn main() {
 
 Compile to a relocatable object and link with the platform toolchain:
 
+<!-- fence: extern-libc-link-recipes -->
 ```sh
 # Linux
 mlrc --emit=obj extern_libc.mlr -o extern_libc.o
@@ -1609,7 +1681,8 @@ built-in `exit()` — the built-in uses a raw syscall that bypasses libc's
 stdio flush on exit. The safest pattern is to declare `extern fn exit`
 and use that:
 
-```kr
+<!-- fence: extern-libc-exit-puts -->
+```mlr
 extern fn exit(u64 code)
 extern fn puts(u64 s) -> u64
 
@@ -1815,6 +1888,7 @@ x86_64. `extern fn` call sites use relocations
 
 ### Linking with gcc or clang
 
+<!-- fence: appendix-c-emit-obj-recipe -->
 ```sh
 # Linux
 mlrc --emit=obj prog.mlr -o prog.o
@@ -1831,7 +1905,8 @@ The runtime format for `.mlrbo` files — directly parseable without any
 MLRift toolchain.
 
 **Layout**:
-```
+<!-- fence: mlrbo-header-layout-table -->
+```text
 offset  size  field
 0x00    8     magic:        "MLRBOFAT"
 0x08    4     version:      u32 = 2
@@ -1846,7 +1921,8 @@ offset  size  field
 > fields as informational only.
 
 **Arch descriptor** (48 bytes each, one per slice):
-```
+<!-- fence: mlrbo-slice-descriptor-table -->
+```text
 offset  size  field
 +0x00   4     arch_id:           u32 (see table below)
 +0x04   4     compression:       u32 (1 = LZ4 frame, preceded by BCJ filter)
@@ -1887,6 +1963,7 @@ safe — there is nothing to rewrite in either direction, so
 encode+decode remains a perfect round-trip.
 
 **Minimal Python decoder**:
+<!-- fence: mlrbo-python-parser -->
 ```python
 import struct, lz4.frame
 
