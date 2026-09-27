@@ -181,6 +181,15 @@ KNOWN_TRANSFORMS = {"uniquify-redeclarations"}
 
 BUDGETS = {"elided": 5, "extern-link": 2, "not-mlrift": 5, "placeholder": 3, "amd-only": 0}
 
+# Budgeted like the exempt classes above, and for the same reason: a mode
+# that compiles-but-never-runs is the exempt-side hole (F5) relocated to
+# the execution side (N1) -- a printing block quietly rerouted through
+# compile-only or freestanding drops both its execution AND its stdout pin
+# with nothing else to catch it. Checked against mode_counts, not
+# exempt_counts, but through the same override file/mechanism
+# (parse_budget_overrides) and the same "budget failure" reporting.
+MODE_BUDGETS = {"compile-only": 3, "freestanding": 1}
+
 MANIFEST_COLUMNS = ["label", "mode", "arch", "preamble_ref", "expect_stdout", "transform", "note"]
 
 RC_PREFIX_RE = re.compile(r"^rc=(\d+)(?:;(.*))?$", re.DOTALL)
@@ -309,36 +318,89 @@ def check_fence_tags(fences):
     return errors
 
 
+DECLARED_CENSUS_MODE_RE = re.compile(r"^#\s*declared_census:\s*mode\s+(.+)$")
+DECLARED_CENSUS_EXEMPT_RE = re.compile(r"^#\s*declared_census:\s*exempt\s+(.+)$")
+DECLARED_PINS_RE = re.compile(r"^#\s*declared_pins:\s*(.*)$")
+DECLARED_UNPINNABLE_RE = re.compile(r"^#\s*declared_unpinnable:\s*(.*)$")
+
+
+def _parse_kv_counts(s):
+    out = {}
+    for part in s.strip().split():
+        k, _, v = part.partition("=")
+        out[k] = int(v)
+    return out
+
+
 def parse_manifest(path: Path):
+    """Parses the manifest's declared census (N2: `# declared_census: mode
+    ...` / `exempt ...`, `# declared_pins: ...`, `# declared_unpinnable:
+    ...`) plus the ordinary tab-separated rows. The declared census is this
+    file's counterpart to the preservation ledger's `declared_total`: an
+    assertion, tracked in this file's own header, checked against this
+    file's own actual contents on every run -- so a mode drifting, an
+    exempt class drifting, or a required stdout pin quietly going empty all
+    fail loudly instead of the gate staying green through it."""
     rows = {}
     order = []
+    declared = {"mode": None, "exempt": None, "pins": None, "unpinnable": None}
     with open(path) as f:
-        header_line = f.readline().rstrip("\n")
-        header = header_line.split("\t")
-        if header != MANIFEST_COLUMNS:
-            raise SystemExit(f"{path}: header {header!r} != expected {MANIFEST_COLUMNS!r}")
-        for lineno, raw in enumerate(f, start=2):
-            line = raw.rstrip("\n")
-            if not line:
-                continue
-            parts = line.split("\t")
-            if len(parts) != len(header):
-                raise SystemExit(
-                    f"{path}:{lineno}: expected {len(header)} tab-separated columns, "
-                    f"got {len(parts)}: {line!r}"
-                )
-            row = dict(zip(header, parts))
-            label = row["label"]
-            if label in rows:
-                raise SystemExit(f"{path}:{lineno}: duplicate label {label!r}")
-            if row["transform"] and row["transform"] not in KNOWN_TRANSFORMS:
-                raise SystemExit(
-                    f"{path}:{lineno}: unknown transform {row['transform']!r}, "
-                    f"expected one of {sorted(KNOWN_TRANSFORMS)} or empty"
-                )
-            rows[label] = row
-            order.append(label)
-    return rows, order
+        lines = f.read().split("\n")
+    idx = 0
+    while idx < len(lines) and (not lines[idx] or lines[idx].startswith("#")):
+        line = lines[idx]
+        m = DECLARED_CENSUS_MODE_RE.match(line)
+        if m:
+            declared["mode"] = _parse_kv_counts(m.group(1))
+        m = DECLARED_CENSUS_EXEMPT_RE.match(line)
+        if m:
+            declared["exempt"] = _parse_kv_counts(m.group(1))
+        m = DECLARED_PINS_RE.match(line)
+        if m:
+            declared["pins"] = [s.strip() for s in m.group(1).split(",") if s.strip()]
+        m = DECLARED_UNPINNABLE_RE.match(line)
+        if m:
+            # Semicolon-separated entries (not comma: a reason may legitimately
+            # contain a comma, e.g. "..., nondeterministic by construction").
+            declared["unpinnable"] = [s.split("=", 1)[0].strip() for s in m.group(1).split(";") if s.strip()]
+        idx += 1
+    required_lines = {
+        "mode": "# declared_census: mode ...",
+        "exempt": "# declared_census: exempt ...",
+        "pins": "# declared_pins: ...",
+        "unpinnable": "# declared_unpinnable: ...",
+    }
+    for key, example in required_lines.items():
+        if declared[key] is None:
+            raise SystemExit(f"{path}: missing a {example!r}-style header line")
+
+    if idx >= len(lines):
+        raise SystemExit(f"{path}: no column header row found after the declared-census comments")
+    header = lines[idx].split("\t")
+    if header != MANIFEST_COLUMNS:
+        raise SystemExit(f"{path}: header {header!r} != expected {MANIFEST_COLUMNS!r}")
+
+    for lineno, line in enumerate(lines[idx + 1:], start=idx + 2):
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) != len(header):
+            raise SystemExit(
+                f"{path}:{lineno}: expected {len(header)} tab-separated columns, "
+                f"got {len(parts)}: {line!r}"
+            )
+        row = dict(zip(header, parts))
+        label = row["label"]
+        if label in rows:
+            raise SystemExit(f"{path}:{lineno}: duplicate label {label!r}")
+        if row["transform"] and row["transform"] not in KNOWN_TRANSFORMS:
+            raise SystemExit(
+                f"{path}:{lineno}: unknown transform {row['transform']!r}, "
+                f"expected one of {sorted(KNOWN_TRANSFORMS)} or empty"
+            )
+        rows[label] = row
+        order.append(label)
+    return rows, order, declared
 
 
 PREAMBLE_START_RE = re.compile(r"^//\s*===\s*preamble:\s*([A-Za-z0-9_-]+)\s*===\s*$")
@@ -565,6 +627,41 @@ def _archs(row):
     return [a.strip() for a in raw.split(",") if a.strip()]
 
 
+def _require_note(row, mode):
+    if not (row.get("note") or "").strip():
+        raise Fail(
+            row["label"], mode,
+            f"'{mode}' compiles but never executes a produced binary -- exactly like an "
+            f"exempt class, it needs a written, non-empty reason, not just a mode name",
+        )
+
+
+def _probe_confirms_unrunnable(mlrc, src_path, arch, workdir, label, mode, extra_flags=None, timeout=5):
+    """Empirically proves a 'compiled, not run' row is not simply hiding a
+    perfectly runnable (and thus wrongly-exempted) block: compiles, then
+    actually RUNS the artifact and requires it NOT exit cleanly at 0 --
+    a crash (killed by signal, non-zero exit) or a hang (timeout) all count
+    as evidence the block genuinely cannot be safely run by this checker;
+    a clean exit 0 means the row has no business skipping execution and
+    fails loudly instead of silently keeping whatever pin/exemption it
+    claims. This is the compile-only/freestanding mirror of `elided`'s
+    'no ... AND it actually fails to compile' probe.
+    """
+    out_path = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-probe-", dir=workdir)) / "probe_out"
+    rc, _out, err = run_cmd([mlrc, str(src_path), f"--arch={arch}"] + (extra_flags or []) + ["-o", str(out_path)], timeout=timeout)
+    if rc != 0:
+        raise Fail(label, mode, f"[{arch}] probe compile unexpectedly failed rc={rc}\nstderr:\n{err}")
+    run_rc, run_out, run_err = run_cmd([str(out_path)], timeout=timeout)
+    if run_rc == 0:
+        raise Fail(
+            label, mode,
+            f"[{arch}] probe: the artifact actually RAN CLEAN (exit 0, stdout={run_out!r}) -- "
+            f"this block has no reason to be compiled-only/freestanding instead of executed "
+            f"and pinned",
+        )
+    return run_rc, run_out, run_err
+
+
 def _require_no_expect_stdout(row, mode):
     if row.get("expect_stdout"):
         raise Fail(
@@ -658,8 +755,10 @@ def check_exec_row(row, fence, args, workdir, preambles, fences_by_label):
 
     if mode == "compile-only":
         _require_no_expect_stdout(row, mode)
+        _require_note(row, mode)
         preamble_ref = row.get("preamble_ref") or None
         pblock = preambles.get(preamble_ref) if preamble_ref else None
+        probes = []
         for arch in archs:
             tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-", dir=workdir))
             src_path = tmpdir / f"{label}.mlr"
@@ -669,10 +768,13 @@ def check_exec_row(row, fence, args, workdir, preambles, fences_by_label):
             res = compile_and_run(args.mlrc, src_path, arch, out_path, run=False)
             if not res["ok"]:
                 raise Fail(label, mode, f"[{arch}] compile failed rc={res['rc']}\nstderr:\n{res.get('stderr','')}")
-        return {"detail": f"compiled (not run) under --arch={'+'.join(archs)}"}
+            run_rc, _run_out, run_err = _probe_confirms_unrunnable(args.mlrc, src_path, arch, workdir, label, mode)
+            probes.append(f"{arch}: run_rc={run_rc} stderr={run_err.strip()!r}")
+        return {"detail": f"compiled (not run) under --arch={'+'.join(archs)}; probe: " + "; ".join(probes)}
 
     if mode == "freestanding":
         _require_no_expect_stdout(row, mode)
+        _require_note(row, mode)
         arch = archs[0]
         tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-", dir=workdir))
         src_path = tmpdir / f"{label}.mlr"
@@ -681,7 +783,10 @@ def check_exec_row(row, fence, args, workdir, preambles, fences_by_label):
         res = compile_and_run(args.mlrc, src_path, arch, out_path, extra_flags=["--freestanding"], run=False)
         if not res["ok"]:
             raise Fail(label, mode, f"compile failed rc={res['rc']}\nstderr:\n{res.get('stderr','')}")
-        return {"detail": f"compiled (not run) under --freestanding --arch={arch}"}
+        run_rc, _run_out, run_err = _probe_confirms_unrunnable(
+            args.mlrc, src_path, arch, workdir, label, mode, extra_flags=["--freestanding"]
+        )
+        return {"detail": f"compiled (not run) under --freestanding --arch={arch}; probe: run_rc={run_rc} stderr={run_err.strip()!r}"}
 
     if mode == "gpu-static":
         _require_no_expect_stdout(row, mode)
@@ -724,8 +829,9 @@ def parse_budget_overrides(path: Path):
             if len(parts) != 3:
                 raise SystemExit(f"{path}:{lineno}: expected 3 tab-separated columns: {line!r}")
             cls, allowed, reason = parts
-            if cls not in BUDGETS:
-                raise SystemExit(f"{path}:{lineno}: {cls!r} is not a budgeted class {sorted(BUDGETS)}")
+            all_budgeted = {**BUDGETS, **MODE_BUDGETS}
+            if cls not in all_budgeted:
+                raise SystemExit(f"{path}:{lineno}: {cls!r} is not a budgeted class {sorted(all_budgeted)}")
             if not reason.strip():
                 raise SystemExit(f"{path}:{lineno}: override for {cls!r} has an empty reason")
             overrides[cls] = (int(allowed), reason)
@@ -868,7 +974,7 @@ def main():
     preambles_path = Path(args.preambles)
 
     fences = parse_doc(doc_path)
-    manifest_rows, manifest_order = parse_manifest(manifest_path)
+    manifest_rows, manifest_order, declared_census = parse_manifest(manifest_path)
     preambles = parse_preambles(preambles_path)
 
     fence_labels = [f["label"] for f in fences]
@@ -890,6 +996,13 @@ def main():
         hard_errors.append(f"FAIL manifest row with no matching fence: {lbl!r}")
 
     hard_errors.extend(f"FAIL tag: {e}" for e in check_fence_tags(fences))
+
+    for lbl in declared_census["pins"] + declared_census["unpinnable"]:
+        if lbl not in manifest_label_set:
+            hard_errors.append(f"FAIL declared_pins/declared_unpinnable names {lbl!r}, which is not in the manifest")
+    overlap = set(declared_census["pins"]) & set(declared_census["unpinnable"])
+    if overlap:
+        hard_errors.append(f"FAIL declared_pins and declared_unpinnable overlap: {sorted(overlap)}")
 
     if hard_errors:
         for e in hard_errors:
@@ -944,6 +1057,27 @@ def main():
     total_exempt = sum(exempt_counts.values())
     total = len(fence_labels)
 
+    census_failures = []
+    for m, want in declared_census["mode"].items():
+        got = mode_counts.get(m, 0)
+        if got != want:
+            census_failures.append(f"declared_census: mode {m!r} declared {want}, actual {got}")
+    for m in mode_counts:
+        if m not in declared_census["mode"]:
+            census_failures.append(f"declared_census: mode {m!r} has {mode_counts[m]} row(s) but no declared count at all")
+    for c, want in declared_census["exempt"].items():
+        got = exempt_counts.get(c, 0)
+        if got != want:
+            census_failures.append(f"declared_census: exempt {c!r} declared {want}, actual {got}")
+    for c in exempt_counts:
+        if c not in declared_census["exempt"]:
+            census_failures.append(f"declared_census: exempt {c!r} has {exempt_counts[c]} row(s) but no declared count at all")
+    for lbl in declared_census["pins"]:
+        if not (manifest_rows[lbl].get("expect_stdout") or "").strip():
+            census_failures.append(f"declared_pins names {lbl!r}, but its expect_stdout is empty -- a required pin was dropped")
+    for e in census_failures:
+        print(f"FAIL  {e}", file=sys.stderr)
+
     overrides = parse_budget_overrides(Path(args.budget_overrides))
     budget_failures = []
     for cls, base_budget in BUDGETS.items():
@@ -955,6 +1089,20 @@ def main():
         if n > effective_budget:
             budget_failures.append(
                 f"exempt class {cls!r} has {n} row(s), budget is {effective_budget} "
+                f"(base {base_budget}{', overridden' if cls in overrides else ''}) -- "
+                f"needs a written reason in the task report"
+            )
+            print(f"FAIL  budget: {budget_failures[-1]}", file=sys.stderr)
+
+    for cls, base_budget in MODE_BUDGETS.items():
+        n = mode_counts.get(cls, 0)
+        effective_budget = base_budget
+        if cls in overrides:
+            effective_budget, reason = overrides[cls]
+            print(f"NOTE  budget override: {cls!r} allowed={effective_budget} (base {base_budget}): {reason}")
+        if n > effective_budget:
+            budget_failures.append(
+                f"execution mode {cls!r} has {n} row(s), budget is {effective_budget} "
                 f"(base {base_budget}{', overridden' if cls in overrides else ''}) -- "
                 f"needs a written reason in the task report"
             )
@@ -972,7 +1120,9 @@ def main():
     print(f"total fences:   {total}")
     print("executed by mode:")
     for m in sorted(EXEC_MODES):
-        print(f"  {m:20s} {mode_counts.get(m, 0)}")
+        budget = MODE_BUDGETS.get(m)
+        budget_str = f" (budget {budget})" if budget is not None else ""
+        print(f"  {m:20s} {mode_counts.get(m, 0)}{budget_str}")
     print(f"  {'(executed total)':20s} {total_executed}")
     print("exempt by class:")
     for c in sorted(EXEMPT_CLASSES):
@@ -982,6 +1132,10 @@ def main():
     print(f"  {'(exempt total)':20s} {total_exempt}")
     print(f"executed + exempt = {total_executed} + {total_exempt} = {total_executed + total_exempt} "
           f"(total fences = {total})")
+
+    print(f"declared pins: {len(declared_census['pins'])} required, all present" if not census_failures
+          else f"declared pins: {len(declared_census['pins'])} required (see FAIL lines above)")
+    print(f"declared unpinnable: {len(declared_census['unpinnable'])} ({', '.join(declared_census['unpinnable'])})")
 
     print("opt-in transforms used:", len(transforms_used))
     for lbl, tr in transforms_used:
@@ -1001,6 +1155,8 @@ def main():
         print(f"\n{len(failures)} row failure(s) (see FAIL lines above).", file=sys.stderr)
         ok = False
     if budget_failures:
+        ok = False
+    if census_failures:
         ok = False
     if not selftest_ok:
         ok = False
