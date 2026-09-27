@@ -197,9 +197,12 @@ byte-for-byte what Windows and WSL2 printed.
 The three stage-2 launchers print one `PASS` line per whole-buffer comparison
 (41, 37 and 4 of them), one `unlock-proof` line per unit and one
 `N comparisons (declared N)` line per unit, which is a hundred lines of detail
-rather than a transcript worth reproducing here; the full per-unit output for the
-run that seeded the manifest is in the stage-2 Task 7 report. Each launcher also
-prints its own totals, which must match the manifest: `41 run, 41 declared by the
+rather than a transcript worth reproducing here. Those per-unit lines come out of
+the launchers themselves and nothing pins them -- they are not in this document,
+no test row matches them and `tests/golden/nvptx_hw_validated.md5` holds hashes of
+the launcher sources and their PTX, not of their output. The only output this
+procedure pins is the totals lines named next and the three verdict lines below.
+Each launcher prints its own totals, which must read: `41 run, 41 declared by the
 11 units` and `1363208 bytes` of device memory for the norm launcher, `37 run, 37
 declared by the 6 units` and `253952 bytes` for n128, `4 run, 4 declared by the 1
 unit` and `15872 bytes` for qknorm. What matters is the last three lines, which

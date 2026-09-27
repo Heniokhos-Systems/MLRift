@@ -9531,12 +9531,15 @@ fi
 # three at `lane + 1024` -- out of range in every lane at every launch width, so
 # the store is suppressed and the load yields the poison -- and a reduce (region 0,
 # at the base) followed by staging (region 1, at base + 4096) in one kernel, which
-# is the examples/llm/qknorm_rope_qk_fused.mlr shape and the only kernel in the
-# tree that needs 8192 B. Region-1 addressing is `mov.u32` of the region name,
-# `add.u32 ..., 4096`, `cvt.u32.u64` of the uint64 index and `mad.lo.u32 ..., 4,
-# <base+4096>`; Task 1's probe measured all four on an RTX 5080 (610.62, Windows
-# native), and the cvt is not optional -- without it ptxas rejects the module with
-# "Arguments mismatch for instruction 'mad.lo'". The bound is `setp.lt.u64` against
+# is the examples/llm/qknorm_rope_qk_fused.mlr shape and the only examples/llm
+# kernel that needs 8192 B -- gemm_f32_lds.mlr and gemm_f16f32.mlr stage as well,
+# but both refuse at tid_local_y and so emit no block at all. It is NOT the only
+# kernel in the tree: three of this golden's four kernels take 8192, and so does
+# lds_oob_fixture in examples/nvptx_stage2_n128_exec.mlr. Region-1 addressing is
+# `mov.u32` of the region name, `add.u32 ..., 4096`, `cvt.u32.u64` of the uint64
+# index and `mad.lo.u32 ..., 4, <base+4096>`; Task 1's probe measured all four on
+# an RTX 5080 (610.62, Windows native), and the cvt is not optional -- without it
+# ptxas rejects the module with "Arguments mismatch for instruction 'mad.lo'". The bound is `setp.lt.u64` against
 # 1024 on the uint64 index, BEFORE the truncating cvt can wrap it. Not executed on
 # hardware by this row; Task 7 runs the emitter's output.
 nvptx_golden_row lds_region1
