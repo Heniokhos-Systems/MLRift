@@ -34,13 +34,20 @@
 #       examples/nvptx_stage1_exec.mlr -o nvptx_stage1_exec.exe
 #   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
 #       examples/nvptx_stage1_silu_mul_exec.mlr -o nvptx_stage1_silu_mul_exec.exe
-#   # copy each .exe WITH its .ptx sidecar to the GPU box and run all four;
-#   # all four must print GREEN and exit 0. On Linux, drop --emit=pe and run the
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+#       examples/nvptx_stage2_norm_exec.mlr -o nvptx_stage2_norm_exec.exe
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+#       examples/nvptx_stage2_n128_exec.mlr -o nvptx_stage2_n128_exec.exe
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+#       examples/nvptx_stage2_qknorm_exec.mlr -o nvptx_stage2_qknorm_exec.exe
+#   # copy each .exe WITH its .ptx sidecar to the GPU box and run all seven;
+#   # all seven must print GREEN and exit 0. On Linux, drop --emit=pe and run the
 #   # ELF the same way -- docs/CUDA_LINUX_PROCEDURE.md is the whole procedure.
 #   # then, and only then, recompute the hashes below — the suite's
 #   # nvptx_add_smoke_sidecar_is_golden, nvptx_golden_exec_runs_the_goldens,
-#   # nvptx_stage1_exec_runs_the_goldens and
-#   # nvptx_stage1_silu_mul_exec_runs_the_goldens rows print the values they
+#   # nvptx_stage1_exec_runs_the_goldens,
+#   # nvptx_stage1_silu_mul_exec_runs_the_goldens and the three
+#   # nvptx_stage2_*_runs_the_goldens rows print the values they
 #   # computed when they fail, so a legitimate
 #   # update is a copy of what the failing rows just printed.
 #
@@ -84,6 +91,10 @@
 #              its closing `}` line in the sidecar of the stage-1 launcher
 #              that runs it (nvptx_stage1_exec, or nvptx_stage1_silu_mul_exec
 #              for silu_mul_f32)
+#   block_stage2_norm_* / block_stage2_n128_* / block_stage2_qknorm_*
+#              the same, in the sidecar of the stage-2 launcher named by the
+#              tag. The tag is part of the key because three of the eleven
+#              stage-2 files declare a kernel named rmsnorm_f32 (S16)
 #
 # validated:  2026-09-08 (slice 0), RE-VALIDATED 2026-09-14
 #
@@ -275,6 +286,148 @@
 #
 # and exited 0.
 #
+# STAGE-2 LAUNCHERS, 2026-09-27 (nvptx slice-1 stage-2 branch, Task 7). Three
+# more launchers run the ELEVEN faithful stage-2 kernels, copied verbatim from
+# examples/llm, against references in examples/nvptx_stage2_ref.mlr (which has no
+# @kernel and which imports examples/nvptx_stage1_ref.mlr for its verbatim copy
+# of std/qwen3.mlr's exp_f32_fast rather than carrying a second copy):
+#
+#   examples/nvptx_stage2_norm_exec.mlr    layernorm_f32 at N=256 AND at
+#       bx = 1024 (see the probe note below -- at 1024 it is not a correct
+#       layernorm, but it IS a bit-exact comparison, because the reference is
+#       parametric in n and repeats the same 1/256 literal), rmsnorm_f32
+#       (N=256), residual_rmsnorm_f32 (N=1024), softmax_f32 at bx = 96 AND
+#       bx = 1024 (stage-2 mandate 2's two width gates), softmax_causal_f32
+#       (N=256, 256 rows so the causal triangle is swept), plus the three
+#       launcher-local fixtures lds_sum_fixture (bx = 1, 96, 256, 1024),
+#       lds_max_fixture (bx = 96 and 256, the maximum at a different lane in
+#       every row) and atomic_fixture (red.global.add.u64).
+#   examples/nvptx_stage2_n128_exec.mlr    layernorm_f32 (N=128), rmsnorm_f32
+#       (N=1024), softmax_f32 (N=128), softmax_causal_f32 (N=128),
+#       qknorm_rope_qk_fused_f32 (the only kernel with an 8192 B `.shared`
+#       block), plus the launcher-local lds_oob_fixture, which is the first time
+#       any lane has EXECUTED an out-of-range region-1 staging access.
+#   examples/nvptx_stage2_qknorm_exec.mlr  rmsnorm_f32 (qknorm_f32.mlr: N=128,
+#       eps 1e-6).
+#
+# THREE LAUNCHERS IS THE FLOOR, not a choice: the eleven files carry only six
+# distinct kernel names, rmsnorm_f32 appears three times, and every kernel is
+# also a host function (S17).
+#
+# THE BLOCK KEYS CARRY THE LAUNCHER NAME (S16), as block_stage2_norm_*,
+# block_stage2_n128_* and block_stage2_qknorm_*. A stage-1-style
+# block_stage2_<kernel> would be ONE key for three different rmsnorm_f32 blocks,
+# and the suite's `awk '$1==k{print $2}'` lookup would print two hashes and fail
+# the comparison only by accident. The row nvptx_hw_validated_no_duplicate_keys
+# now says that out loud for the whole file.
+#
+# Nothing above moved: no emitter, std module, slice-0 or stage-1 launcher or
+# reference changed in this task, so every earlier key is untouched and only the
+# stage-2 keys below were added. The builds were
+#
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_stage2_norm_exec.mlr   -o s2t7_norm.exe
+#   ./build/mlrc --arch=x86_64 --target=nvptx          examples/nvptx_stage2_norm_exec.mlr   -o s2t7_norm_l
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_stage2_n128_exec.mlr   -o s2t7_n128.exe
+#   ./build/mlrc --arch=x86_64 --target=nvptx          examples/nvptx_stage2_n128_exec.mlr   -o s2t7_n128_l
+#   ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_stage2_qknorm_exec.mlr -o s2t7_qk.exe
+#   ./build/mlrc --arch=x86_64 --target=nvptx          examples/nvptx_stage2_qknorm_exec.mlr -o s2t7_qk_l
+#
+# from source md5s 862fa1ad... (norm), 3473f8d0... (n128), 775e7964... (qknorm),
+# e8a9a0a5... (stage-2 reference module), d9cc194c... (stage-1 reference module,
+# unchanged) and the three std modules pinned below. Images: s2t7_norm.exe
+# 4185437a..., s2t7_norm_l f3365ce9...; s2t7_n128.exe 875b493b..., s2t7_n128_l
+# e7e28d8e...; s2t7_qk.exe db33ccba..., s2t7_qk_l 64ccce1a.... Each launcher's PE
+# and ELF sidecars are byte-identical (5c103f37..., f271d1e0... and 5ac00e75...),
+# and every one of the twelve files had the same md5 before transfer, as read
+# back on Windows, and (the ELFs and their sidecars) as copied into WSL2. Device
+# memory: 1363208 bytes (norm), 253952 (n128) and 15872 (qknorm), freed after
+# each unit. Comparison totals: 41 whole-buffer comparisons over 11 units (norm),
+# 37 over 6 (n128) and 4 over 1 (qknorm), each unit's count equal to the count it
+# declares. NO comparison took the NaN-by-NaN-ness arm: every reduce input is
+# either a windowed value (finite, non-zero, non-NaN, partial sums below 2^11),
+# or one of the two values that reach a max from elsewhere -- -inf from the max
+# identity and the causal mask, and +0.0 from one planted lane and the
+# dropped-lane perturbations. No -0.0 and no NaN ever enters a max and no two
+# zeros are ever compared, which is what keeps max.f32's unmeasured arms (Task 1
+# concern C3) out of reach; the comment-verification script checks that by
+# replaying all 1883 max reduces and counting each branch. All 568323 compared
+# lanes are strictly bitwise. Both platforms printed
+#
+#   NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures; 452995 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#   NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture; 109696 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#   NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel; 5632 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#
+# and exited 0.
+#
+# THE THREE DETERMINISTIC GATES AND THE TWO PROBES OF STAGE-2 MANDATE 3 were run
+# in the same session, as four extra builds of the norm launcher from four
+# one-line perturbations of src/format_ptx.mlr's composer (the host half is
+# untouched, so all four share s2t7_norm.exe's image md5 and differ only in the
+# sidecar). On BOTH platforms:
+#
+#   wrong pad identity (1.0f for sum, +inf for max instead of the identity):
+#       RED. sidecar 0017a5f2.... 8/11 units, 9 failures, exit 1. At bx = 96 the
+#       all--0.0 row of lds_sum_fixture came back 0x42000000 = 32.0f -- the 32
+#       pad slots, each holding 1.0f -- so the pad slots really are read, and the
+#       max fixture came back +inf in every lane.
+#   dropped broadcast (return the per-lane accumulator instead of re-reading
+#       slot 0): RED. sidecar 92626f95.... 1/11 units, 49 failures, exit 1 on
+#       both platforms, and the two transcripts are LINE FOR LINE IDENTICAL once
+#       WSL's own md5sum and sidecar-path lines are dropped -- every mismatch
+#       count and every reported device value the same. That is what a
+#       deterministic miscompile looks like, and it is the control probe 2 is read
+#       against.
+#   the static bar.sync count: the launchers' own sidecars carry exactly 3 per
+#       composer -- 6 / 3 / 3 / 6 / 6 / 3 / 3 / 0 for the norm launcher's eight
+#       entries, 30 in all for its ten composers (layernorm_f32's two composers
+#       are counted once: the kernel is emitted once and launched at two widths). The golden row
+#       nvptx_reduce_golden_bar_sync_count pins the same property in
+#       tests/golden/nvptx_reduce.ptx (12 = 4 composers x 3) and was shown red by
+#       deleting one of those lines in a scratch copy.
+#   PROBE 1, post-broadcast (S3c WAR) barrier removed: DID NOT REPRODUCE.
+#       sidecar 5628f497.... The launcher printed GREEN and exited 0 on both
+#       platforms, so on this driver and this GPU the race the barrier prevents
+#       did not materialise. Reported as not reproduced; the barrier stays on the
+#       argument in S3c, not on this measurement.
+#       THE SUBJECT IS THE SPEC'S OWN. Mandate 3 names layernorm_f32 at
+#       bx = 1024, and the launcher runs exactly that -- layernorm_f32's window
+#       between one composer's broadcast load and the next composer's store to
+#       slot 0 is a widen-multiply-narrow, a subtract and a multiply, the
+#       TIGHTEST window in the set. An earlier revision of this file claimed
+#       layernorm_f32 "cannot be bit-exact at 1024" and substituted softmax_f32;
+#       that was WRONG. s2ref_layernorm_f32_n256 is parametric in n and repeats
+#       the same 1/256 literal, so device and reference compute the same wrong
+#       layernorm and agree bit for bit -- which is all a race probe needs.
+#       Substituting softmax_f32 also WEAKENED the probe: its window is a
+#       subtract plus the whole inlined exp_f32 expansion, far longer for a slow
+#       lane to catch up in. Both subjects are now in the same launcher and both
+#       came back GREEN under the perturbation, on both platforms.
+#   PROBE 2, one per-step barrier removed, same launcher: REPRODUCED. sidecar
+#       7675e5c3.... 1/11 units, exit 1 on both platforms, with the divergence in
+#       the reduces themselves -- including layernorm_f32 at bx = 1024, so the
+#       spec's subject DOES go red when the barrier that matters is removed.
+#       ITS OUTPUT IS ALSO NOT REPRODUCIBLE ACROSS THE TWO PLATFORMS, which is
+#       CONSISTENT WITH a race. Six of the seven transcripts in this run -- the
+#       three baselines, both gates and probe 1 -- are LINE FOR LINE IDENTICAL
+#       between Windows native and WSL2 once WSL's own md5sum and sidecar-path
+#       lines are dropped. Probe 2's differ in 836 lines: the per-comparison
+#       mismatch counts and the reported device values are different, e.g.
+#       layernorm_f32 bx=256 base 512 differing elements on Windows against 320
+#       under WSL2, residual_rmsnorm_f32 norm base 2528 against 1824,
+#       softmax_f32 bx=1024 flip in 3072 against 2592. So the divergence is at
+#       ELEMENT level, not just in a total.
+#       TWO CAVEATS, because this is weaker than a demonstration. The two
+#       platforms run DIFFERENT user-mode JIT binaries -- nvcuda.dll against
+#       WSL's /usr/lib/wsl/lib/libcuda.so.1 -- so a difference between them could
+#       in principle be a codegen difference rather than nondeterminism; the clean
+#       test is a repeat on ONE platform, which was not run. And count equality
+#       alone discriminates nothing: round 0's probe 2 gave 43 failures on both
+#       platforms, so a matching total would not have been evidence of
+#       determinism either. THE BARRIER'S JUSTIFICATION IS THE MEMORY MODEL, not
+#       any of this: every lane ends the composer by reading slot 0 and the next
+#       composer's first action is a store to slot 0. These observations say which
+#       of the two perturbations the hardware happens to expose, nothing more.
+#
 # TWO PLATFORMS, AND THEY ARE NOT THE SAME EVIDENCE. Both were run from the
 # sources hashed below, both printed GREEN and exited 0.
 #
@@ -289,6 +442,11 @@
 #               NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture; 992689 lanes bitwise, 375 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 #               NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; 304764 lanes bitwise, 6 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 #               (2026-09-15; earlier stage-1 runs: STAGE1 EXEC GREEN 8/8, then 10/10 without the exp fixture)
+#               NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures; 452995 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#               NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture; 109696 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#               NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel; 5632 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#               (2026-09-27, stage 2; the norm line is from the fix-round-1 re-run,
+#                which added layernorm_f32 at bx = 1024 as an eleventh unit)
 #
 #   Linux under WSL2 (NOT proof for a native Linux driver)
 #     host:     Ubuntu-24.04 on that same machine, kernel
@@ -301,6 +459,11 @@
 #               NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture; 992689 lanes bitwise, 375 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 #               NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels; 304764 lanes bitwise, 6 NaN lanes by NaN-ness; all canaries intact; all input buffers load-bearing)
 #               (2026-09-15; earlier stage-1 runs: STAGE1 EXEC GREEN 8/8, then 10/10 without the exp fixture)
+#               NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures; 452995 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#               NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture; 109696 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#               NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel; 5632 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+#               (2026-09-27, stage 2; the norm line is from the fix-round-1 re-run,
+#                which added layernorm_f32 at bx = 1024 as an eleventh unit)
 #     CAVEAT:   WSL2's libcuda.so.1 is a passthrough shim over the WINDOWS
 #               kernel-mode driver. It is a real Driver API and a real GPU, and
 #               it does exercise the whole dlopen/dlsym/SysV-call path this
@@ -360,3 +523,25 @@ block_stage1_exp_f32_fixture            5ff86d2af727049a596dee29f43da0dd
 
 sidecar_nvptx_stage1_silu_mul_exec      3725932473135ab79cde033bdd27f1de
 block_stage1_silu_mul_f32               d8e936b01626ac7f61e4620ca92b7141
+source_nvptx_stage2_norm_exec            5ff08aaeb53e5a00f6d379da0e81d50f
+source_nvptx_stage2_n128_exec            0cee7c36326ced0127e82429f0fc54e5
+source_nvptx_stage2_qknorm_exec          775e7964760b0b8b6284773696f898c9
+source_nvptx_stage2_ref                  5b430b3e546aca41d92901e2f524349c
+sidecar_nvptx_stage2_norm_exec           5c103f37c4043d8a92ecab32e4e5c421
+block_stage2_norm_layernorm_f32          4d0513c563a1eaf42b86c6c310eabbbd
+block_stage2_norm_rmsnorm_f32            5d4b7c2c8e7d9317e7f07cadcd66b8fb
+block_stage2_norm_residual_rmsnorm_f32   61aed6bebe2c5f949d5615b8eee5dabd
+block_stage2_norm_softmax_f32            6970b114ba3c0edc57d05c4b7bf8971a
+block_stage2_norm_softmax_causal_f32     b17ff45e645f86c8d4147cfb0321cc85
+block_stage2_norm_lds_sum_fixture        035bf83d131e426a62fd4a86103f3799
+block_stage2_norm_lds_max_fixture        133d31bc446a1c39466f44970d871d53
+block_stage2_norm_atomic_fixture         64af9196d555b678acac18bc973edb42
+sidecar_nvptx_stage2_n128_exec           f271d1e03cd3650fec14fdca339cafe2
+block_stage2_n128_layernorm_f32          e64225853012af1445b1891bdb8d7a56
+block_stage2_n128_rmsnorm_f32            68d5b9e0918a2b81a34182180587f645
+block_stage2_n128_softmax_f32            a4f4addcec0b1a0fbbaf683366f24a31
+block_stage2_n128_softmax_causal_f32     7d7cca2d3b8c9a9163b9f119a01444e0
+block_stage2_n128_qknorm_rope_qk_fused_f32 48a2de459fbc3b326a68c9dea3fd840d
+block_stage2_n128_lds_oob_fixture        a4cae432f082f79912030b5a991ed849
+sidecar_nvptx_stage2_qknorm_exec         5ac00e75f0ef5d4a29cef316e80730f1
+block_stage2_qknorm_rmsnorm_f32          7640ae528226ff6b6bca117b56c5187d

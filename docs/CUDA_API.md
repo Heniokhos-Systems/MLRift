@@ -255,10 +255,33 @@ This is an 11-argument foreign call — four in registers and seven on the stack
 under Microsoft x64, six and five under SysV. On PE it is the only site in the
 project exercising the Win64 stack-overflow argument path.
 
-**There is no constraint on block size.** The PTX emitter writes the index
-multiplier as a literal, never `%ntid.x`, so the emitted module carries no
-requirement on your launch geometry. (A kernel that genuinely wants the runtime
-block dimension asks for it by name with `block_dim_x()`.)
+**The fused index form carries no constraint on block size.** The PTX emitter
+writes that multiplier as a literal — `mov.u32 %r, 256` — rather than reading
+`%ntid.x`, so a kernel built only from it puts no requirement on your launch
+geometry. (A kernel that genuinely wants the runtime block dimension asks for it
+by name with `block_dim_x()`.) **That is a statement about the fused index and
+nothing else.** Before stage 2 it was also true of the emitter as a whole, and
+this sentence used to say "never `%ntid.x`"; since stage 2 the reduce composer
+reads `%ntid.x` itself (next paragraph), so a module containing a reduce does
+contain `%ntid.x` and the width really is a runtime value.
+
+**A kernel containing a block reduction does constrain the launch.**
+`lds_reduce_sum_f32` / `lds_reduce_max_f32` read `%ntid.x` and `%tid.x`
+themselves — the width is whatever you launch, rounded up to a power of two, and
+the padding makes a non-power-of-two width correct — so those two names bring a
+1-D block contract with them: launch with `by = bz = 1`, and at most the
+driver's 1024 threads per block. Nothing in the module enforces the cap; the
+driver rejects the launch.
+
+**A shared-memory staging access is bounds-checked, and a failing one is
+silent.** `lds_store_f32(idx, v)` and `lds_load_f32(idx)` address a 1024-slot f32
+region, so `idx` must be below 1024. The emitter puts a predicate on every one of
+them rather than trusting the caller: at `idx >= 1024` the store is **suppressed**
+— it writes nothing, and is not redirected to some other slot — and the load
+yields a quiet NaN. Neither is a diagnostic; the kernel keeps running. An index
+derived from `tid_local_x()` is inside the region for any launch the driver will
+accept, so the check only ever fires on arithmetic that computed something the
+region does not hold.
 
 ### `fn cuda_sync()`
 
@@ -333,15 +356,29 @@ in `examples/llm/silu_f32.mlr` is also named `silu_f32`, which the host compiler
 cannot hold in one file. Together the two run all eleven faithful stage-1
 kernels.
 
-All four are dual-platform, and the sidecar discovery is the only part of them that
+Stage 2 adds three more, for the eleven faithful stage-2 kernels — the shared
+memory, reduction and barrier set. `examples/nvptx_stage2_norm_exec.mlr` runs
+`layernorm_f32` (at N=256 and, against the same reference and the same 1/256
+literal, at bx=1024), `rmsnorm_f32`, `residual_rmsnorm_f32`, `softmax_f32` at
+bx=96 and bx=1024, and `softmax_causal_f32` over all 256 mask widths, plus three
+launcher-local fixtures that exercise the sum composer, the max composer and
+`red.global.add.u64` directly. `examples/nvptx_stage2_n128_exec.mlr` runs the
+N=128 and N=1024 variants and `qknorm_rope_qk_fused_f32`, plus a fixture that is
+the only thing in the tree to EXECUTE an out-of-range shared-memory staging
+access. `examples/nvptx_stage2_qknorm_exec.mlr` runs `qknorm_f32.mlr`'s
+`rmsnorm_f32` alone. Three launchers is the floor, not a choice: the eleven files
+carry only six distinct kernel names, `rmsnorm_f32` appears three times, and every
+kernel is also a host function.
+
+All seven are dual-platform, and the sidecar discovery is the only part of them that
 had to learn a second OS — `std/exe_path.mlr` owns it.
 
 ### What has actually been run
 
 | | GPU / driver | library | status |
 |---|---|---|---|
-| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)`, `NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture)`, `NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels)` |
-| **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same four lines, same exit 0 |
+| **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)`, `NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture)`, `NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels)`, `NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures)`, `NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture)`, `NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel)` |
+| **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same seven lines, same exit 0 |
 | **Native Linux** | — | — | ❌ **not run** |
 
 > ⚠️ **WSL2 is not native Linux.** Its `libcuda.so.1` is a passthrough shim
@@ -353,6 +390,7 @@ had to learn a second OS — `std/exe_path.mlr` owns it.
 > closing that; it is about five minutes on a booted Linux box.
 
 The bytes that ran are pinned in `tests/golden/nvptx_hw_validated.md5` — the
-launcher sources, the two `std` modules they import, the emitted sidecar and
-each golden's `.visible .entry` block — so editing any of them turns the suite
+launcher sources, the reference modules, the three `std` modules they import
+(`cuda.mlr`, `exe_path.mlr`, `io.mlr`), the emitted sidecar and each golden's or
+each launcher kernel's `.visible .entry` block — so editing any of them turns the suite
 red asking for a fresh hardware run rather than silently re-certifying itself.

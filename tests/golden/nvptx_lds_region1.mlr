@@ -1,0 +1,136 @@
+// tests/golden/nvptx_lds_region1.mlr — golden fixture pinning the shared-memory
+// STAGING accesses: lds_store_f32(idx, v) and lds_barrier() in statement
+// position, lds_load_f32(idx) in value position, region 1 of the `.shared` block
+// and its bounds checks (S6, S7, S18).
+//
+// Four kernels:
+//   lds_barrier_golden       a bare lds_barrier() and nothing else. Pins TWO
+//                            things: that a statement-position call is LOWERED
+//                            rather than refused (stage 1 refused every
+//                            expression statement, and the dispatch is the seam
+//                            where that changed), and that a barrier does not
+//                            raise the allocation — this kernel has no `.shared`
+//                            line at all, so a reduce-free, staging-free kernel
+//                            keeps its text and its launcher's block hash.
+//   lds_stage_golden         store, barrier, load, all at an index taken from
+//                            tid_local_x() — the shape a real staging kernel has.
+//   lds_oob_golden           the same three at `lane + 1024`, which is >= 1024 in
+//                            every lane at every launch width, so the bound is
+//                            false everywhere: the store is SUPPRESSED and the
+//                            load keeps the poison. Its `mad.lo.u32` computes an
+//                            address past the 8192 B allocation, which is exactly
+//                            the point — the predicate means that address is never
+//                            dereferenced, and nothing is clamped back into a slot
+//                            that belongs to another lane.
+//   lds_reduce_stage_golden  a reduce AND staging in one kernel: the
+//                            examples/llm/qknorm_rope_qk_fused.mlr shape, and the
+//                            one that makes S6's 8192 B case real. The composer
+//                            addresses region 0 straight from the base
+//                            (`mad.lo.u32 %r11, %r10, 4, %r9`), the staging
+//                            accesses address region 1 (`add.u32 %r18, %r17,
+//                            4096` first), so the golden shows the two regions
+//                            disjoint side by side in one `.shared` block.
+//
+// Region-1 addressing is `mov.u32` of the region name, `add.u32 ..., 4096`,
+// `cvt.u32.u64` of the uint64 index, then `mad.lo.u32 ..., 4, <base+4096>`. Task 1
+// measured all four on an RTX 5080 (driver 610.62, Windows native), and the cvt is
+// REQUIRED: without it ptxas rejects the module with "Arguments mismatch for
+// instruction 'mad.lo'" (CUresult 218 out of cuModuleLoadDataEx).
+//
+// The bound is `setp.lt.u64 %p, <idx>, 1024` on the uint64 index, ahead of the
+// truncating cvt — a 32-bit compare would let an index of 2^32 arrive as 0 and
+// land in slot 0. A store carries it as `@%p st.shared.f32`, so an out-of-range
+// lane writes nothing; a load moves the poison 0f7FC00000 in FIRST and carries
+// `@%p ld.shared.f32` over it, so an out-of-range lane keeps the poison (Task 1
+// measured that a predicated-off ld.shared leaves its destination untouched). The
+// poison is a quiet NaN and stage 1 measured PTX f32 arithmetic canonicalising NaN
+// to 0x7FFFFFFF, so the gate on it is NaN-ness, not these bits.
+//
+// Counts in the generated golden, pinned by nvptx_lds_region1_golden_shape: six
+// `add.u32 ..., 4096` region-1 bases and six `setp.lt.u64 ..., 1024` bounds (one
+// per staging access, 3 kernels x one store + one load); four predicated
+// `st.shared.f32` (three staging stores plus the composer's own S3a pad store) and
+// two unpredicated ones (the composer's seed store and in-loop store back, both
+// into region 0, whose index is bounded by construction); three predicated
+// `ld.shared.f32` (the staging loads) and two unpredicated (the composer's step
+// load and broadcast); seven `bar.sync 0` (one lds_barrier() in each of the FOUR
+// kernels -- every kernel here calls it exactly once -- plus the composer's three
+// in lds_reduce_stage_golden, so 4 + 3 = 7); and three
+// `.shared .align 4 .b8 <kernel>_lds[8192]` lines — not four, because
+// lds_barrier_golden has none.
+//
+// Every staging access and every barrier sits at nonuniform depth 0: the three
+// `if row < m` guards compare block_idx_x() against a kernel parameter and so are
+// lane-uniform (S8a), and lds_barrier_golden's call is at the top level. A barrier
+// under a per-lane guard is refused instead, by its own suite rows.
+//
+// Kernel-only and imports nothing, like the other golden fixtures. The stub bodies
+// are identities and are never read — every intrinsic here is lowered by name. Not
+// executed on hardware by this row; Task 7 runs the emitter's output. This golden
+// detects change.
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
+fn lds_barrier() { return }                        // intrinsic stub, body ignored
+fn lds_store_f32(uint64 idx, f32 v) { return }     // intrinsic stub, body ignored
+fn lds_load_f32(uint64 idx) -> f32 { return 0.0f } // intrinsic stub, body ignored
+
+@kernel
+fn lds_barrier_golden(uint64 m) {
+    lds_barrier()
+}
+
+@kernel
+fn lds_stage_golden(uint64 in_ptr, uint64 out_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    if row < m {
+        uint64 idx = row * n + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        lds_store_f32(lane, x)
+        lds_barrier()
+        f32 y = lds_load_f32(lane)
+        unsafe { *(op as f32) = y }
+    }
+}
+
+@kernel
+fn lds_oob_golden(uint64 in_ptr, uint64 out_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    if row < m {
+        uint64 idx = row * n + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        uint64 far = lane + 1024
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        lds_store_f32(far, x)
+        lds_barrier()
+        f32 y = lds_load_f32(far)
+        unsafe { *(op as f32) = y }
+    }
+}
+
+@kernel
+fn lds_reduce_stage_golden(uint64 in_ptr, uint64 out_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    if row < m {
+        uint64 idx = row * n + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 s = lds_reduce_sum_f32(x)
+        lds_store_f32(lane, s)
+        lds_barrier()
+        f32 y = lds_load_f32(lane)
+        unsafe { *(op as f32) = y }
+    }
+}
+
+fn main() { exit(0) }

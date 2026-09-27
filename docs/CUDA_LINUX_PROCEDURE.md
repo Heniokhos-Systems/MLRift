@@ -50,7 +50,7 @@ is fine.
 
 ---
 
-## 1. Build the compiler, then the four launchers
+## 1. Build the compiler, then the seven launchers
 
 ```sh
 cd /path/to/MLRift
@@ -64,6 +64,12 @@ make build                                     # self-hosts build/mlrc
     examples/nvptx_stage1_exec.mlr  -o /tmp/nvptx_stage1_exec
 ./build/mlrc --arch=x86_64 --target=nvptx \
     examples/nvptx_stage1_silu_mul_exec.mlr -o /tmp/nvptx_stage1_silu_mul_exec
+./build/mlrc --arch=x86_64 --target=nvptx \
+    examples/nvptx_stage2_norm_exec.mlr   -o /tmp/nvptx_stage2_norm_exec
+./build/mlrc --arch=x86_64 --target=nvptx \
+    examples/nvptx_stage2_n128_exec.mlr   -o /tmp/nvptx_stage2_n128_exec
+./build/mlrc --arch=x86_64 --target=nvptx \
+    examples/nvptx_stage2_qknorm_exec.mlr -o /tmp/nvptx_stage2_qknorm_exec
 ```
 
 Each build prints a line like
@@ -97,6 +103,9 @@ Expected: `sidecar == golden`, and nothing else.
 /tmp/nvptx_golden_exec; echo "EXITCODE=$?"
 /tmp/nvptx_stage1_exec; echo "EXITCODE=$?"
 /tmp/nvptx_stage1_silu_mul_exec; echo "EXITCODE=$?"
+/tmp/nvptx_stage2_norm_exec;   echo "EXITCODE=$?"
+/tmp/nvptx_stage2_n128_exec;   echo "EXITCODE=$?"
+/tmp/nvptx_stage2_qknorm_exec; echo "EXITCODE=$?"
 ```
 
 Expected output, exactly:
@@ -185,6 +194,56 @@ EXITCODE=0
 The sidecar line will name wherever you put the binaries. Everything else is
 byte-for-byte what Windows and WSL2 printed.
 
+The three stage-2 launchers print one `PASS` line per whole-buffer comparison
+(41, 37 and 4 of them), one `unlock-proof` line per unit and one
+`N comparisons (declared N)` line per unit, which is a hundred lines of detail
+rather than a transcript worth reproducing here. Those per-unit lines come out of
+the launchers themselves and nothing pins them -- they are not in this document,
+no test row matches them and `tests/golden/nvptx_hw_validated.md5` holds hashes of
+the launcher sources and their PTX, not of their output. The only output this
+procedure pins is the totals lines named next and the three verdict lines below.
+Each launcher prints its own totals, which must read: `41 run, 41 declared by the
+11 units` and `1363208 bytes` of device memory for the norm launcher, `37 run, 37
+declared by the 6 units` and `253952 bytes` for n128, `4 run, 4 declared by the 1
+unit` and `15872 bytes` for qknorm. What matters is the last three lines, which
+must appear exactly:
+
+```
+NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures; 452995 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+EXITCODE=0
+```
+
+```
+NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture; 109696 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+EXITCODE=0
+```
+
+```
+NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel; 5632 lanes bitwise, 0 NaN lanes; all canaries intact; all inputs load-bearing)
+EXITCODE=0
+```
+
+**`0 NaN lanes` is part of the claim, not a footnote.** Almost every stage-2
+reduce input comes from a generator whose values are finite, non-zero, non-NaN and
+small enough that no partial sum of 1024 of them overflows; the two that come from
+elsewhere are `-inf` (the max composer's identity, and every lane the causal mask
+masks) and `+0.0` (one planted lane, and the dropped-lane perturbations). No
+`-0.0` and no NaN ever reaches a max, and no two zeros are ever compared: that
+keeps `max.f32`'s two unmeasured arms out of reach, and it says nothing about
+whether a result is a NaN. What makes no f32 result a NaN is a separate chain — no
+NaN operand enters any kernel, no partial sum overflows to an infinity, and every
+causal row keeps at least one unmasked lane, so `max_x` is finite and a masked
+lane's `xm = -inf - max_x` is never `-inf - (-inf)`. Every one of the 568323
+compared lanes — 452995 + 109696 + 5632 — is therefore compared STRICTLY BITWISE,
+and the `0 NaN lanes` in each verdict line above verifies that conclusion. The
+launchers fail if the NaN-by-NaN-ness count is anything but 0 — the inherited NaN
+rule is available and deliberately never used here.
+
+The eleven faithful stage-2 kernels need three launchers because the eleven files
+carry only six distinct kernel names (`rmsnorm_f32` appears three times) and
+every kernel is also a host function, so no one file can hold two of a name.
+
+
 `nvptx_stage1_exec` also runs `exp_f32_fixture`, a launcher-local kernel (not
 from `examples/llm`) that compares `exp_f32` directly, because through `silu`
 alone the lower clamp, small `exp` results and the NaN handling of the clamps
@@ -195,7 +254,7 @@ The two stage-1 launchers together run all eleven faithful stage-1 kernels:
 `silu_f32(g)`, and `examples/llm/silu_f32.mlr` names its kernel `silu_f32`, so
 the host compiler cannot hold both in one file.
 
-**There is no partial pass.** All four programs exit non-zero and say why on
+**There is no partial pass.** All seven programs exit non-zero and say why on
 any mismatch: a wrong lane prints the index and the two f32 bit patterns, a
 clobbered canary says the `gid < n` guard is missing, and a rejected PTX image
 is printed together with the driver's own JIT compile log.
@@ -210,17 +269,19 @@ Steps 0 through 2 are already a script:
 ./scripts/cuda_linux_gate.sh
 ```
 
-It checks the host, self-hosts the compiler, builds the four launchers,
-compares the smoke launcher's sidecar against the golden, runs all four, and
+It checks the host, self-hosts the compiler, builds the seven launchers,
+compares the smoke launcher's sidecar against the golden, runs all seven, and
 exits 0 only if all of that passed. `set -e` is what makes it a gate rather than a transcript: every
 command in it exits non-zero on failure, so the closing line is only ever
 reached after all of them succeeded.
 
-**It checks the checkout against the manifest before anything else.** The nine
-`source_*` hashes in `tests/golden/nvptx_hw_validated.md5` must match
+**It checks the checkout against the manifest before anything else.** The
+thirteen `source_*` hashes in `tests/golden/nvptx_hw_validated.md5` must match
 `examples/nvptx_add_smoke.mlr`, `examples/nvptx_golden_exec.mlr`,
 `examples/nvptx_golden_ref.mlr`, `examples/nvptx_stage1_exec.mlr`,
 `examples/nvptx_stage1_silu_mul_exec.mlr`, `examples/nvptx_stage1_ref.mlr`,
+`examples/nvptx_stage2_norm_exec.mlr`, `examples/nvptx_stage2_n128_exec.mlr`,
+`examples/nvptx_stage2_qknorm_exec.mlr`, `examples/nvptx_stage2_ref.mlr`,
 `std/cuda.mlr`, `std/exe_path.mlr` and `std/io.mlr`, or it stops with exit 1. Step 4 below
 tells you to fill in the native block *without* re-seeding, and that is only
 sound if the sources that ran are the sources those hashes describe — otherwise
@@ -248,7 +309,7 @@ change together:
 
 1. `tests/golden/nvptx_hw_validated.md5` — add a native-Linux block beside the
    Windows and WSL2 ones, with the kernel version, the distro, the driver
-   version and the four GREEN lines. **Do not touch the hashes**: a native run
+   version and the seven GREEN lines. **Do not touch the hashes**: a native run
    from an unmodified checkout reproduces exactly the pinned bytes, and if it
    does not, the right response is to find out why, not to re-seed.
 2. `docs/CUDA_API.md` — the "What has actually been run" table.
@@ -257,8 +318,11 @@ change together:
 If any hash *did* move, something in `examples/`, `std/cuda.mlr`,
 `std/exe_path.mlr` or the emitter changed since the pin was written; the suite
 rows `nvptx_add_smoke_sidecar_is_golden`, `nvptx_golden_exec_runs_the_goldens`,
-`nvptx_stage1_exec_runs_the_goldens` and
-`nvptx_stage1_silu_mul_exec_runs_the_goldens` print both the value they computed
+`nvptx_stage1_exec_runs_the_goldens`,
+`nvptx_stage1_silu_mul_exec_runs_the_goldens`,
+`nvptx_stage2_norm_exec_runs_the_goldens`,
+`nvptx_stage2_n128_exec_runs_the_goldens` and
+`nvptx_stage2_qknorm_exec_runs_the_goldens` print both the value they computed
 and the value they wanted.
 
 ---

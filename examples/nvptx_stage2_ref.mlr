@@ -1,0 +1,1063 @@
+// examples/nvptx_stage2_ref.mlr — CPU references and shared host plumbing for
+// the three stage-2 launchers (examples/nvptx_stage2_norm_exec.mlr,
+// examples/nvptx_stage2_n128_exec.mlr, examples/nvptx_stage2_qknorm_exec.mlr).
+//
+// WHY THE REFERENCES LIVE HERE AND NOT IN A LAUNCHER. A reference written beside
+// the kernel it checks can arrive as a copy of the device formula through the
+// same file, and then a wrong answer shared by both sides passes (parent spec
+// mandate 3). So the launchers import this module, this module never holds a
+// @kernel (the suite row nvptx_ref_modules_have_no_kernel enforces that), and
+// the manifest pins this file's md5 as source_nvptx_stage2_ref, so an edit here
+// is red until a hardware run re-seeds it.
+//
+// THE REDUCE REFERENCE IS WRITTEN FROM THE SPEC (S3, S3a, S3d, S3e, S4), NOT
+// FROM THE EMITTER. S4 requires the CPU tree to mirror the device's association
+// order exactly, because a sequential f32 sum does not equal a tree sum:
+//
+//   P     = ntid rounded UP to a power of two (S3e's clz sequence, written here
+//           as a doubling loop so the two derivations are independent).
+//   pads  = slots [ntid, P) hold the OPERATOR'S IDENTITY: +0.0 for sum,
+//           0xFF800000 (-inf) for max (S3a). They are explicit ADDENDS at their
+//           tree positions, never skipped -- that is what S4 means by "this
+//           matters for -0.0": at ntid = 96, P = 128, lane 40's first partner is
+//           pad slot 104, and (-0.0) + (+0.0) = +0.0, so a lane's -0.0 is
+//           canonicalised by a pad. A reference that skipped pad addends would
+//           keep -0.0 and disagree with the device in the sign bit alone.
+//   tree  = for s = P/2, P/4, ... 1:  for i < s:  v[i] = v[i] OP v[i+s].
+//           Result = v[0], which is what every lane reads back from slot 0.
+//   ntid = 1 gives P = 1 and s = 0, so no step runs and the result is the lane's
+//           own value -- the same thing the device's do-while produces (S3e).
+//
+// EVERY f32 OPERATION IS ONE HOST OPERATION PER STATEMENT, over values read
+// straight out of memory, so the host has nothing to contract or reorder:
+// src/ir.mlr lowers an f32 op to one addss/subss/mulss/divss/sqrtss (its FFMA
+// peephole is gated to f64), and the device's own steps are add.rn.f32 /
+// max.f32 / sub.rn.f32 / mul.rn.f32 / sqrt.rn.f32 / div.rn.f32.
+//
+// max.f32's SEMANTICS ARE THE MEASURED ONES, not `a > b ? a : b`. Task 1 read
+// the instruction's bits off the RTX 5080: max.f32(NaN, 1.0) and max.f32(1.0,
+// NaN) both give 0x3F800000, and max.f32(+0.0, -0.0) and max.f32(-0.0, +0.0)
+// BOTH give 0x00000000. A host reference written as a compare returns -0.0 for
+// the first of those, because +0.0 > -0.0 is false in IEEE-754 -- a one-bit
+// divergence no tolerance check would see. So s2ref_max_bits implements
+// IEEE-754 maxNum explicitly, on bits.
+//
+// THE PER-N LITERALS ARE WRITTEN OUT, ONE REFERENCE PER WIDTH, AND THAT IS
+// DELIBERATE. Each kernel body hardcodes its own 1/N and its own eps as BARE
+// (f64) literals, and src/ir.mlr widens an f32-vs-f64-literal operation to f64
+// and narrows the result -- exactly what the emitter does on the device
+// (cvt.f64.f32, mul.rn.f64 or add.rn.f64, cvt.rn.f32.f64). Passing eps in as an
+// f32 PARAMETER would make the host do a single f32 add where the device does a
+// widen-add-narrow, and 1e-5 is not representable in f32, so the two would
+// differ. Every reference below therefore repeats its kernel's literal text
+// verbatim: 0.00390625 (1/256), 0.0078125 (1/128), 0.0009765625 (1/1024),
+// 0.00001 (1e-5) and 0.000001 (1e-6).
+//
+// exp_f32_fast COMES FROM examples/nvptx_stage1_ref.mlr, imported rather than
+// copied. That module already carries the verbatim copy of std/qwen3.mlr's
+// exp_f32_fast that the suite row nvptx_stage1_ref_exp_copy_verbatim pins, and
+// stage 2's device exp_f32 is the same inlined expansion. A second copy here
+// could drift from it; an import cannot. That import also brings the stage-1
+// sref_* functions, which stage 2 does not call.
+//
+// THE HOST PLUMBING BELOW IS SHARED TOO (the prefill pattern, the LCG, the
+// whole-buffer comparison, the mandate-6 movement check and the verdict
+// counters). Stage 1 copied those between its two launchers and needed a suite
+// row to keep the copies identical; three launchers would need a three-way
+// version of that row. One copy in the module all three import cannot drift.
+// Nothing here calls std/cuda.mlr: the launchers own every device call.
+
+import "nvptx_stage1_ref.mlr"
+
+// ---------------------------------------------------------------------------
+// Bits and diagnostics
+// ---------------------------------------------------------------------------
+
+static u64 s2ref_bitbuf = 0
+
+fn s2ref_bitbuf_init() {
+    if s2ref_bitbuf == 0 {
+        s2ref_bitbuf = alloc(8)
+        if s2ref_bitbuf == 0 {
+            print("[s2ref] out of memory allocating the bit buffer\n")
+            exit(1)
+        }
+    }
+}
+
+fn s2ref_bits_f32(u64 b) -> f32 {
+    s2ref_bitbuf_init()
+    store32(s2ref_bitbuf, b)
+    f32 v = 0.0f
+    unsafe { *(s2ref_bitbuf as f32) -> v }
+    return v
+}
+
+fn s2ref_f32_bits(f32 v) -> u64 {
+    s2ref_bitbuf_init()
+    store64(s2ref_bitbuf, 0)
+    unsafe { *(s2ref_bitbuf as f32) = v }
+    return load32(s2ref_bitbuf)
+}
+
+fn s2_is_nan(u64 v) -> u64 {
+    if ((v >> 23) & 0xFF) != 0xFF { return 0 }
+    if (v & 0x7FFFFF) == 0 { return 0 }
+    return 1
+}
+
+fn s2_halloc(u64 nbytes) -> u64 {
+    u64 p = alloc(nbytes)
+    if p == 0 {
+        print("[s2ref] out of memory allocating a host buffer\n")
+        exit(1)
+    }
+    return p
+}
+
+fn s2_print_hex32(u64 v) {
+    u64 b = alloc(16)
+    if b == 0 {
+        print("<oom>")
+    } else {
+        store8(b, 48)
+        store8(b + 1, 120)
+        u64 i = 0
+        while i < 8 {
+            u64 nib = (v >> ((7 - i) * 4)) & 15
+            u64 c = 48 + nib
+            if nib > 9 { c = 87 + nib }
+            store8(b + 2 + i, c)
+            i = i + 1
+        }
+        store8(b + 10, 0)
+        print_str(b)
+        dealloc(b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The S3/S4 reduction tree
+// ---------------------------------------------------------------------------
+
+// P: ntid rounded up to a power of two. S3e computes it on the device as
+// 1 << (32 - clz(ntid - 1)); this doubling loop is the same function derived
+// independently. ntid = 1 gives 1, 96 gives 128, 256 gives 256, 1024 gives 1024.
+fn s2ref_pow2_ceil(u64 ntid) -> u64 {
+    u64 p = 1
+    while p < ntid {
+        p = p * 2
+    }
+    return p
+}
+
+// IEEE-754 maxNum on bits, which is what Task 1 measured max.f32 to be.
+//   - exactly one NaN operand: the OTHER operand.
+//   - both zero: +0.0 if either is +0.0, else -0.0.
+//   - otherwise: the larger operand. Equal operands have equal bits, so the
+//     branch that returns `bb` on a tie returns the same bits as `ab` would.
+//
+// TWO OF THOSE ARMS REST ON NO MEASUREMENT, and the property that keeps them out
+// of reach is narrower than "the inputs are all windowed values". Task 1 measured
+// max.f32 on a canonical quiet NaN in both orderings and on the two +-0.0
+// orderings, so max(NaN, NaN) and max(-0.0, -0.0) are UNMEASURED (its concern
+// C3). What the launchers actually guarantee is:
+//
+//   NO -0.0 AND NO NaN EVER ENTERS A MAX, AND NO TWO ZEROS ARE EVER COMPARED.
+//
+// Values outside the windowed generator DO enter a max: -inf, from the max
+// identity in the pad slots (S3a) and from every lane causal_mask_f32 masks; and
+// +0.0, from softmax_causal_f32's planted row-0 lane-0 input and from every
+// dropped-lane perturbation. Both are covered by the measured table. -inf meets
+// -inf when two masked lanes pair, which is an equal-operand case with equal
+// bits; +0.0 is at most one per reduced row, so it only ever pairs with a
+// windowed value or with -inf, an ordered compare either way. So the (-0.0, -0.0)
+// arm, the (+0.0, -0.0) tie and both NaN arms are never taken -- which the
+// comment-verification script checks by replaying every max-reduce input set the
+// launchers build and counting each branch, rather than by this argument alone.
+fn s2ref_max_bits(u64 ab, u64 bb) -> u64 {
+    if s2_is_nan(ab) != 0 {
+        if s2_is_nan(bb) != 0 { return ab }
+        return bb
+    }
+    if s2_is_nan(bb) != 0 { return ab }
+    if (ab & 0x7FFFFFFF) == 0 && (bb & 0x7FFFFFFF) == 0 {
+        if ab == 0 { return 0x00000000 }
+        if bb == 0 { return 0x00000000 }
+        return 0x80000000
+    }
+    f32 a = s2ref_bits_f32(ab)
+    f32 b = s2ref_bits_f32(bb)
+    if a > b { return ab }
+    return bb
+}
+
+static u64 s2ref_tree_buf = 0
+
+// The padded halving tree of S3/S3a/S4, over the `ntid` f32 words at `src`.
+// op 0 = sum (identity +0.0, step add.rn.f32), op 1 = max (identity -inf, step
+// max.f32). Returns the RESULT BITS, so no f32 return value can lose a payload.
+// `src` is not modified.
+fn s2ref_tree(u64 src, u64 ntid, u64 op) -> u64 {
+    if ntid == 0 || ntid > 1024 {
+        print("[s2ref] s2ref_tree: ntid out of range (1..1024): ")
+        print(ntid)
+        print("\n")
+        exit(1)
+    }
+    if s2ref_tree_buf == 0 {
+        s2ref_tree_buf = s2_halloc(1024 * 4)
+    }
+    u64 v = s2ref_tree_buf
+    u64 i = 0
+    while i < ntid {
+        store32(v + i * 4, load32(src + i * 4))
+        i = i + 1
+    }
+    u64 ident = 0x00000000
+    if op == 1 { ident = 0xFF800000 }
+    u64 p_total = s2ref_pow2_ceil(ntid)
+    while i < p_total {
+        store32(v + i * 4, ident)
+        i = i + 1
+    }
+    u64 s = p_total / 2
+    while s > 0 {
+        u64 j = 0
+        while j < s {
+            u64 pj = v + j * 4
+            u64 pk = v + (j + s) * 4
+            if op == 1 {
+                store32(pj, s2ref_max_bits(load32(pj), load32(pk)))
+            } else {
+                f32 a = 0.0f
+                f32 b = 0.0f
+                unsafe { *(pj as f32) -> a }
+                unsafe { *(pk as f32) -> b }
+                f32 r = a + b
+                unsafe { *(pj as f32) = r }
+            }
+            j = j + 1
+        }
+        s = s / 2
+    }
+    return load32(v)
+}
+
+// The lane staging buffer every reference gathers its reduce input into. Kept
+// separate from s2ref_tree_buf, which s2ref_tree overwrites.
+static u64 s2ref_lane_buf = 0
+
+fn s2ref_lane_slot() -> u64 {
+    if s2ref_lane_buf == 0 {
+        s2ref_lane_buf = s2_halloc(1024 * 4)
+    }
+    return s2ref_lane_buf
+}
+
+// causal_mask_f32(x, lane, row) = lane > row ? -inf : x, on bits (S12). The
+// device lowers it as setp.gt.u64 plus a predicated mov of 0fFF800000, so it is
+// a bit select and never touches the value.
+fn s2ref_causal_mask_bits(u64 xb, u64 lane, u64 row) -> u64 {
+    if lane > row { return 0xFF800000 }
+    return xb
+}
+
+// rsqrt_f32(x) = 1.0f / sqrt_f32(x) (S10) and rcp_f32(x) = 1.0f / x (S11), both
+// correctly rounded on both sides.
+fn s2ref_rsqrt(f32 x) -> f32 {
+    f32 one = 1.0f
+    f32 r = one / sqrt_f32(x)
+    return r
+}
+
+fn s2ref_rcp(f32 x) -> f32 {
+    f32 one = 1.0f
+    f32 r = one / x
+    return r
+}
+
+// ---------------------------------------------------------------------------
+// layernorm_f32 — examples/llm/layernorm_f32.mlr (N = 256) and
+//                 examples/llm/layernorm_f32_N128.mlr (N = 128)
+//
+//   sum_x = reduce_sum(x);   mean = sum_x * (1/N)
+//   dx    = x - mean;        dxsq = dx * dx
+//   sumsq = reduce_sum(dxsq); var = sumsq * (1/N);  ve = var + 1e-5
+//   out   = dx * rsqrt(ve)
+//
+// Two functions, one per width, because the two 1/N literals and nothing else
+// differ and both must be written as the kernel writes them.
+// ---------------------------------------------------------------------------
+
+fn s2ref_layernorm_f32_n256(u64 in_buf, u64 out_buf, u64 rows, u64 n) {
+    u64 lane_buf = s2ref_lane_slot()
+    u64 r = 0
+    while r < rows {
+        u64 base = r * n
+        u64 j = 0
+        while j < n {
+            store32(lane_buf + j * 4, load32(in_buf + (base + j) * 4))
+            j = j + 1
+        }
+        f32 sum_x = s2ref_bits_f32(s2ref_tree(lane_buf, n, 0))
+        f32 mean = sum_x * 0.00390625
+        j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            f32 x = 0.0f
+            unsafe { *(ip as f32) -> x }
+            f32 dx = x - mean
+            f32 dxsq = dx * dx
+            u64 lp = lane_buf + j * 4
+            unsafe { *(lp as f32) = dxsq }
+            j = j + 1
+        }
+        f32 sumsq = s2ref_bits_f32(s2ref_tree(lane_buf, n, 0))
+        f32 var_v = sumsq * 0.00390625
+        f32 ve = var_v + 0.00001
+        f32 rrms = s2ref_rsqrt(ve)
+        j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            u64 op = out_buf + (base + j) * 4
+            f32 x = 0.0f
+            unsafe { *(ip as f32) -> x }
+            f32 dx = x - mean
+            f32 rv = dx * rrms
+            unsafe { *(op as f32) = rv }
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+fn s2ref_layernorm_f32_n128(u64 in_buf, u64 out_buf, u64 rows, u64 n) {
+    u64 lane_buf = s2ref_lane_slot()
+    u64 r = 0
+    while r < rows {
+        u64 base = r * n
+        u64 j = 0
+        while j < n {
+            store32(lane_buf + j * 4, load32(in_buf + (base + j) * 4))
+            j = j + 1
+        }
+        f32 sum_x = s2ref_bits_f32(s2ref_tree(lane_buf, n, 0))
+        f32 mean = sum_x * 0.0078125
+        j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            f32 x = 0.0f
+            unsafe { *(ip as f32) -> x }
+            f32 dx = x - mean
+            f32 dxsq = dx * dx
+            u64 lp = lane_buf + j * 4
+            unsafe { *(lp as f32) = dxsq }
+            j = j + 1
+        }
+        f32 sumsq = s2ref_bits_f32(s2ref_tree(lane_buf, n, 0))
+        f32 var_v = sumsq * 0.0078125
+        f32 ve = var_v + 0.00001
+        f32 rrms = s2ref_rsqrt(ve)
+        j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            u64 op = out_buf + (base + j) * 4
+            f32 x = 0.0f
+            unsafe { *(ip as f32) -> x }
+            f32 dx = x - mean
+            f32 rv = dx * rrms
+            unsafe { *(op as f32) = rv }
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rmsnorm_f32 — examples/llm/rmsnorm_f32.mlr (N = 256, eps 1e-5),
+//               examples/llm/rmsnorm_f32_1024.mlr (N = 1024, eps 1e-5) and
+//               examples/llm/qknorm_f32.mlr (N = 128, eps 1e-6)
+//
+//   sumsq = reduce_sum(x * x);  mean = sumsq * (1/N);  me = mean + eps
+//   out   = (x * rsqrt(me)) * gamma[lane]
+//
+// Three functions: three (1/N, eps) pairs, each written as its kernel writes it.
+// gamma is indexed by LANE, not by (row, lane): every row shares one gamma row.
+// ---------------------------------------------------------------------------
+
+fn s2ref_rmsnorm_f32_n256(u64 in_buf, u64 out_buf, u64 gamma_buf, u64 rows, u64 n) {
+    u64 lane_buf = s2ref_lane_slot()
+    u64 r = 0
+    while r < rows {
+        u64 base = r * n
+        u64 j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            f32 x = 0.0f
+            unsafe { *(ip as f32) -> x }
+            f32 xsq = x * x
+            u64 lp = lane_buf + j * 4
+            unsafe { *(lp as f32) = xsq }
+            j = j + 1
+        }
+        f32 sumsq = s2ref_bits_f32(s2ref_tree(lane_buf, n, 0))
+        f32 mean = sumsq * 0.00390625
+        f32 me = mean + 0.00001
+        f32 rrms = s2ref_rsqrt(me)
+        j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            u64 op = out_buf + (base + j) * 4
+            u64 gp = gamma_buf + j * 4
+            f32 x = 0.0f
+            f32 g = 0.0f
+            unsafe { *(ip as f32) -> x }
+            unsafe { *(gp as f32) -> g }
+            f32 xr = x * rrms
+            f32 rv = xr * g
+            unsafe { *(op as f32) = rv }
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+fn s2ref_rmsnorm_f32_n1024(u64 in_buf, u64 out_buf, u64 gamma_buf, u64 rows, u64 n) {
+    u64 lane_buf = s2ref_lane_slot()
+    u64 r = 0
+    while r < rows {
+        u64 base = r * n
+        u64 j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            f32 x = 0.0f
+            unsafe { *(ip as f32) -> x }
+            f32 xsq = x * x
+            u64 lp = lane_buf + j * 4
+            unsafe { *(lp as f32) = xsq }
+            j = j + 1
+        }
+        f32 sumsq = s2ref_bits_f32(s2ref_tree(lane_buf, n, 0))
+        f32 mean = sumsq * 0.0009765625
+        f32 me = mean + 0.00001
+        f32 rrms = s2ref_rsqrt(me)
+        j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            u64 op = out_buf + (base + j) * 4
+            u64 gp = gamma_buf + j * 4
+            f32 x = 0.0f
+            f32 g = 0.0f
+            unsafe { *(ip as f32) -> x }
+            unsafe { *(gp as f32) -> g }
+            f32 xr = x * rrms
+            f32 rv = xr * g
+            unsafe { *(op as f32) = rv }
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+fn s2ref_qknorm_f32_n128(u64 in_buf, u64 out_buf, u64 gamma_buf, u64 rows, u64 n) {
+    u64 lane_buf = s2ref_lane_slot()
+    u64 r = 0
+    while r < rows {
+        u64 base = r * n
+        u64 j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            f32 x = 0.0f
+            unsafe { *(ip as f32) -> x }
+            f32 xsq = x * x
+            u64 lp = lane_buf + j * 4
+            unsafe { *(lp as f32) = xsq }
+            j = j + 1
+        }
+        f32 sumsq = s2ref_bits_f32(s2ref_tree(lane_buf, n, 0))
+        f32 mean = sumsq * 0.0078125
+        f32 me = mean + 0.000001
+        f32 rrms = s2ref_rsqrt(me)
+        j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            u64 op = out_buf + (base + j) * 4
+            u64 gp = gamma_buf + j * 4
+            f32 x = 0.0f
+            f32 g = 0.0f
+            unsafe { *(ip as f32) -> x }
+            unsafe { *(gp as f32) -> g }
+            f32 xr = x * rrms
+            f32 rv = xr * g
+            unsafe { *(op as f32) = rv }
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// residual_rmsnorm_f32 — examples/llm/residual_rmsnorm_f32.mlr (N = 1024)
+//
+//   x = a + b                 -> out_resid
+//   sumsq = reduce_sum(x * x);  mean = sumsq * (1/1024);  me = mean + 1e-5
+//   out_norm = (x * rsqrt(me)) * gamma[lane]
+// ---------------------------------------------------------------------------
+
+fn s2ref_residual_rmsnorm_f32_n1024(u64 a_buf, u64 b_buf, u64 resid_buf, u64 norm_buf,
+                                    u64 gamma_buf, u64 rows, u64 n) {
+    u64 lane_buf = s2ref_lane_slot()
+    u64 r = 0
+    while r < rows {
+        u64 base = r * n
+        u64 j = 0
+        while j < n {
+            u64 ap = a_buf + (base + j) * 4
+            u64 bp = b_buf + (base + j) * 4
+            u64 rp = resid_buf + (base + j) * 4
+            f32 a = 0.0f
+            f32 b = 0.0f
+            unsafe { *(ap as f32) -> a }
+            unsafe { *(bp as f32) -> b }
+            f32 x = a + b
+            unsafe { *(rp as f32) = x }
+            f32 xsq = x * x
+            u64 lp = lane_buf + j * 4
+            unsafe { *(lp as f32) = xsq }
+            j = j + 1
+        }
+        f32 sumsq = s2ref_bits_f32(s2ref_tree(lane_buf, n, 0))
+        f32 mean = sumsq * 0.0009765625
+        f32 me = mean + 0.00001
+        f32 rrms = s2ref_rsqrt(me)
+        j = 0
+        while j < n {
+            u64 rp = resid_buf + (base + j) * 4
+            u64 op = norm_buf + (base + j) * 4
+            u64 gp = gamma_buf + j * 4
+            f32 x = 0.0f
+            f32 g = 0.0f
+            unsafe { *(rp as f32) -> x }
+            unsafe { *(gp as f32) -> g }
+            f32 xr = x * rrms
+            f32 rv = xr * g
+            unsafe { *(op as f32) = rv }
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// softmax_f32 — examples/llm/softmax_f32.mlr and
+//               examples/llm/softmax_f32_N128.mlr
+//
+//   max_x  = reduce_max(x)
+//   ex     = exp_f32(x - max_x)
+//   sum_ex = reduce_sum(ex)
+//   out    = ex * rcp(sum_ex)
+//
+// NEITHER FILE HOLDS A RECIPROCAL LITERAL, so one width-generic reference serves
+// both, and the launchers run it at bx = 96, 128, 256 and 1024.
+// ---------------------------------------------------------------------------
+
+fn s2ref_softmax_f32(u64 in_buf, u64 out_buf, u64 rows, u64 n) {
+    u64 lane_buf = s2ref_lane_slot()
+    u64 r = 0
+    while r < rows {
+        u64 base = r * n
+        u64 j = 0
+        while j < n {
+            store32(lane_buf + j * 4, load32(in_buf + (base + j) * 4))
+            j = j + 1
+        }
+        f32 max_x = s2ref_bits_f32(s2ref_tree(lane_buf, n, 1))
+        j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            f32 x = 0.0f
+            unsafe { *(ip as f32) -> x }
+            f32 xm = x - max_x
+            f32 ex = exp_f32_fast(xm)
+            u64 lp = lane_buf + j * 4
+            unsafe { *(lp as f32) = ex }
+            j = j + 1
+        }
+        f32 sum_ex = s2ref_bits_f32(s2ref_tree(lane_buf, n, 0))
+        f32 inv = s2ref_rcp(sum_ex)
+        j = 0
+        while j < n {
+            u64 ip = in_buf + (base + j) * 4
+            u64 op = out_buf + (base + j) * 4
+            f32 x = 0.0f
+            unsafe { *(ip as f32) -> x }
+            f32 xm = x - max_x
+            f32 ex = exp_f32_fast(xm)
+            f32 rv = ex * inv
+            unsafe { *(op as f32) = rv }
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// softmax_causal_f32 — examples/llm/softmax_causal_f32.mlr and
+//                      examples/llm/softmax_causal_f32_N128.mlr
+//
+//   xm_in  = causal_mask_f32(x, lane, row)    // lane > row ? -inf : x
+//   max_x  = reduce_max(xm_in)
+//   ex     = exp_f32(xm_in - max_x)
+//   sum_ex = reduce_sum(ex)
+//   out    = ex * rcp(sum_ex)
+//
+// A MASKED LANE'S OUTPUT IS NOT ZERO. xm_in - max_x is -inf there, and stage 1's
+// exp_f32 clamps its argument at -87.0f, so exp_f32(-inf) = exp_f32_fast(-87.0f)
+// = 0x00B3368B ~ 1.6458e-38. The masked lane's output is that times inv, which
+// the launchers assert explicitly so the check cannot be mistaken for a zero
+// test (spec Faithfulness).
+// ---------------------------------------------------------------------------
+
+fn s2ref_softmax_causal_f32(u64 in_buf, u64 out_buf, u64 rows, u64 n) {
+    u64 lane_buf = s2ref_lane_slot()
+    u64 r = 0
+    while r < rows {
+        u64 base = r * n
+        u64 j = 0
+        while j < n {
+            store32(lane_buf + j * 4,
+                    s2ref_causal_mask_bits(load32(in_buf + (base + j) * 4), j, r))
+            j = j + 1
+        }
+        f32 max_x = s2ref_bits_f32(s2ref_tree(lane_buf, n, 1))
+        j = 0
+        while j < n {
+            f32 xm_in = s2ref_bits_f32(
+                s2ref_causal_mask_bits(load32(in_buf + (base + j) * 4), j, r))
+            f32 xm = xm_in - max_x
+            f32 ex = exp_f32_fast(xm)
+            u64 lp = lane_buf + j * 4
+            unsafe { *(lp as f32) = ex }
+            j = j + 1
+        }
+        f32 sum_ex = s2ref_bits_f32(s2ref_tree(lane_buf, n, 0))
+        f32 inv = s2ref_rcp(sum_ex)
+        j = 0
+        while j < n {
+            f32 xm_in = s2ref_bits_f32(
+                s2ref_causal_mask_bits(load32(in_buf + (base + j) * 4), j, r))
+            f32 xm = xm_in - max_x
+            f32 ex = exp_f32_fast(xm)
+            f32 rv = ex * inv
+            u64 op = out_buf + (base + j) * 4
+            unsafe { *(op as f32) = rv }
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// qknorm_rope_qk_fused_f32 — examples/llm/qknorm_rope_qk_fused.mlr
+//
+// One block per head over nh_q + nh_k heads, 128 lanes each, IN PLACE on the q
+// or k buffer:
+//   phase 1 (all 128 lanes)  sumsq = reduce_sum(x*x); mean = sumsq * (1/128);
+//                            me = mean + 1e-6; x_norm = (x * rsqrt(me)) * gamma
+//                            staged in shared memory region 1
+//   phase 2 (lanes 0..63)    a = stage[lane], b = stage[lane+64],
+//                            c = cos[lane], s = sin[lane]
+//                            base[.. + lane]      = a*c - b*s
+//                            base[.. + lane + 64] = a*s + b*c
+//
+// The staged values are read back out of shared memory, so writing base in place
+// cannot disturb them; the reference stages into its own 128-slot array for the
+// same reason. cos and sin are HEAD-SHARED: they are indexed by lane alone.
+// ---------------------------------------------------------------------------
+
+static u64 s2ref_stage_buf = 0
+
+fn s2ref_qknorm_rope_qk_fused(u64 q_inout, u64 k_inout, u64 q_gamma, u64 k_gamma,
+                              u64 cos_buf, u64 sin_buf, u64 nh_q, u64 nh_k) {
+    if s2ref_stage_buf == 0 {
+        s2ref_stage_buf = s2_halloc(128 * 4)
+    }
+    u64 lane_buf = s2ref_lane_slot()
+    u64 stage = s2ref_stage_buf
+    u64 total = nh_q + nh_k
+    u64 head = 0
+    while head < total {
+        u64 base = q_inout
+        u64 gamma = q_gamma
+        u64 head_in_set = head
+        if head >= nh_q {
+            head_in_set = head - nh_q
+            base = k_inout
+            gamma = k_gamma
+        }
+        u64 row_off = head_in_set * 128
+        u64 lane = 0
+        while lane < 128 {
+            u64 ip = base + (row_off + lane) * 4
+            f32 x = 0.0f
+            unsafe { *(ip as f32) -> x }
+            f32 xsq = x * x
+            u64 lp = lane_buf + lane * 4
+            unsafe { *(lp as f32) = xsq }
+            lane = lane + 1
+        }
+        f32 sumsq = s2ref_bits_f32(s2ref_tree(lane_buf, 128, 0))
+        f32 mean = sumsq * 0.0078125
+        f32 me = mean + 0.000001
+        f32 rrms = s2ref_rsqrt(me)
+        lane = 0
+        while lane < 128 {
+            u64 ip = base + (row_off + lane) * 4
+            u64 gp = gamma + lane * 4
+            f32 x = 0.0f
+            f32 g = 0.0f
+            unsafe { *(ip as f32) -> x }
+            unsafe { *(gp as f32) -> g }
+            f32 xr = x * rrms
+            f32 x_norm = xr * g
+            u64 sp = stage + lane * 4
+            unsafe { *(sp as f32) = x_norm }
+            lane = lane + 1
+        }
+        lane = 0
+        while lane < 64 {
+            u64 pa = stage + lane * 4
+            u64 pb = stage + (lane + 64) * 4
+            u64 pc = cos_buf + lane * 4
+            u64 ps = sin_buf + lane * 4
+            f32 a = 0.0f
+            f32 b = 0.0f
+            f32 c = 0.0f
+            f32 s = 0.0f
+            unsafe { *(pa as f32) -> a }
+            unsafe { *(pb as f32) -> b }
+            unsafe { *(pc as f32) -> c }
+            unsafe { *(ps as f32) -> s }
+            f32 t1 = a * c
+            f32 t2 = b * s
+            f32 ra = t1 - t2
+            f32 t3 = a * s
+            f32 t4 = b * c
+            f32 rb = t3 + t4
+            u64 qa = base + (row_off + lane) * 4
+            u64 qb = base + (row_off + lane + 64) * 4
+            unsafe { *(qa as f32) = ra }
+            unsafe { *(qb as f32) = rb }
+            lane = lane + 1
+        }
+        head = head + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The launcher-local fixtures
+// ---------------------------------------------------------------------------
+
+// lds_sum_fixture / lds_max_fixture: out[row*n + lane] = reduce(x over the row),
+// the same broadcast value in every lane of the row, so the whole-buffer compare
+// also sees a broadcast that is not uniform.
+fn s2ref_lds_reduce_fixture(u64 in_buf, u64 out_buf, u64 rows, u64 n, u64 op) {
+    u64 lane_buf = s2ref_lane_slot()
+    u64 r = 0
+    while r < rows {
+        u64 base = r * n
+        u64 j = 0
+        while j < n {
+            store32(lane_buf + j * 4, load32(in_buf + (base + j) * 4))
+            j = j + 1
+        }
+        u64 rb = s2ref_tree(lane_buf, n, op)
+        j = 0
+        while j < n {
+            store32(out_buf + (base + j) * 4, rb)
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+// lds_oob_fixture: three staging accesses per lane into shared-memory region 1
+// (S7). `lane` is in range, `lane + 1024` and `lane + 4294967296` are not, at
+// every launch width this file is used at.
+//   near[i] = x[i]                 the in-range store and load round-trip, and
+//                                  they are UNDISTURBED by the two suppressed
+//                                  stores -- a 32-bit bound would truncate
+//                                  4294967296 + lane to lane and clobber this.
+//   far[i]  = wrap[i] = 0x7FC00000 the poison a suppressed load leaves behind.
+// Nothing here is arithmetic on the poison, so both compare strictly bitwise.
+fn s2ref_lds_oob_fixture(u64 in_buf, u64 near_buf, u64 far_buf, u64 wrap_buf,
+                         u64 rows, u64 n) {
+    u64 r = 0
+    while r < rows {
+        u64 base = r * n
+        u64 j = 0
+        while j < n {
+            store32(near_buf + (base + j) * 4, load32(in_buf + (base + j) * 4))
+            store32(far_buf + (base + j) * 4, 0x7FC00000)
+            store32(wrap_buf + (base + j) * 4, 0x7FC00000)
+            j = j + 1
+        }
+        r = r + 1
+    }
+}
+
+// atomic_fixture(counter, n): every lane of every block adds
+// block_idx_x() * n + tid_local_x() (S13). Summed here lane by lane rather than
+// in closed form; the launcher also checks the closed form separately.
+fn s2ref_atomic_total(u64 gx, u64 bx, u64 n) -> u64 {
+    u64 t = 0
+    u64 b = 0
+    while b < gx {
+        u64 l = 0
+        while l < bx {
+            t = t + b * n + l
+            l = l + 1
+        }
+        b = b + 1
+    }
+    return t
+}
+
+// ---------------------------------------------------------------------------
+// Shared host plumbing: inputs, prefill, the whole-buffer comparison and the
+// verdict counters. One copy for all three launchers.
+// ---------------------------------------------------------------------------
+
+static u64 s2_fail     = 0   // failed comparisons, reference checks and load-bearing checks
+static u64 s2_checks   = 0   // comparisons run; each launcher requires its own exact count
+static u64 s2_bitwise  = 0   // elements compared bitwise, over all comparisons
+static u64 s2_nanness  = 0   // elements NaN on both sides
+static u64 s2_buf_all  = 0   // input perturbations attempted
+static u64 s2_buf_live = 0   // input perturbations that moved the output
+
+fn s2_fail_count() -> u64 { return s2_fail }
+fn s2_checks_count() -> u64 { return s2_checks }
+fn s2_bitwise_count() -> u64 { return s2_bitwise }
+fn s2_nanness_count() -> u64 { return s2_nanness }
+fn s2_buf_all_count() -> u64 { return s2_buf_all }
+fn s2_buf_live_count() -> u64 { return s2_buf_live }
+fn s2_fail_bump() { s2_fail = s2_fail + 1 }
+
+static u64 s2_lcg = 0
+
+fn s2_lcg_seed(u64 s) {
+    s2_lcg = s
+}
+
+// A raw 32-bit draw (Knuth's MMIX constants, high 32 bits).
+fn s2_lcg_raw() -> u64 {
+    s2_lcg = s2_lcg * 6364136223846793005 + 1442695040888963407
+    return (s2_lcg >> 32) & 0xFFFFFFFF
+}
+
+// A FINITE, NON-ZERO, NON-NaN f32 with a random sign, a random mantissa and an
+// exponent in [120, 127], i.e. a magnitude in [2^-7, 2^1). Task 1 chose that
+// 8-wide window for the composer probe and the reason carries over: every
+// partial sum of 1024 such values stays below 2^11, so no reduce overflows, and
+// the widest exponent gap a single add sees is 18, so an f32 sum of two of them
+// needs at most 42 significand bits -- fewer than f64 holds -- and any f64
+// intermediate on either side is exact rather than a second rounding.
+//
+// Excluding +-0.0 and NaN is what makes the max reduce well defined on both
+// sides: Task 1 measured max.f32 only on a canonical quiet NaN and on the two
+// +-0.0 orderings, so max(NaN, NaN) and max(-0.0, -0.0) are unmeasured (concern
+// C3) and no fixture may reach them (S3d).
+fn s2_lcg_window() -> u64 {
+    u64 v = s2_lcg_raw()
+    u64 sign = v & 0x80000000
+    u64 mant = v & 0x7FFFFF
+    u64 ex = 120 + ((v >> 24) & 7)
+    return sign | (ex << 23) | mant
+}
+
+fn s2_fill_window(u64 buf, u64 elems) {
+    u64 i = 0
+    while i < elems {
+        store32(buf + i * 4, s2_lcg_window())
+        i = i + 1
+    }
+}
+
+// The output prefill: element i holds (4*i) XOR 0xDEADBEEF, a byte-offset
+// pattern that is never a NaN and never zero at these sizes.
+fn s2_pat(u64 i) -> u64 {
+    return (i * 4) ^ 0xDEADBEEF
+}
+
+fn s2_fill_prefill(u64 buf, u64 elems) {
+    u64 i = 0
+    while i < elems {
+        store32(buf + i * 4, s2_pat(i))
+        i = i + 1
+    }
+}
+
+// Compares all `elems` elements of `got` against `want`. With nan_ok, an element
+// that is NaN on both sides counts as equal (and in s2_nanness); every other
+// element compares bitwise. First checks the reference against the geometry:
+// exactly elems - written positions of `want` must still hold the prefill, so a
+// reference that wrote a value equal to the prefill (a store nobody could
+// observe) or wrote the wrong number of elements is a FAIL. Returns 1 on a pass,
+// 0 on a failure (already counted in s2_fail).
+fn s2_verify(u64 name, u64 tag, u64 got, u64 want, u64 elems, u64 written, u64 nan_ok) -> u64 {
+    s2_checks = s2_checks + 1
+    u64 held = 0
+    u64 i = 0
+    while i < elems {
+        if load32(want + i * 4) == s2_pat(i) { held = held + 1 }
+        i = i + 1
+    }
+    u64 ok = 1
+    if held != elems - written {
+        print("  ")
+        print_str(name)
+        print_str(tag)
+        print(": FAIL — reference leaves ")
+        print(held)
+        print(" elements holding the prefill, the geometry says ")
+        print(elems - written)
+        print("\n")
+        ok = 0
+    }
+
+    u64 nbit = 0
+    u64 nnan = 0
+    u64 bad = 0
+    u64 bad_canary = 0
+    i = 0
+    while i < elems {
+        u64 gv = load32(got + i * 4)
+        u64 wv = load32(want + i * 4)
+        if nan_ok != 0 && s2_is_nan(gv) != 0 && s2_is_nan(wv) != 0 {
+            nnan = nnan + 1
+        } else {
+            nbit = nbit + 1
+            if gv != wv {
+                if bad < 16 {
+                    print("    ")
+                    print_str(name)
+                    print_str(tag)
+                    print(": element ")
+                    print(i)
+                    print(" expected ")
+                    s2_print_hex32(wv)
+                    print(" actual ")
+                    s2_print_hex32(gv)
+                    if wv == s2_pat(i) { print(" (unwritten element)") }
+                    print("\n")
+                }
+                if wv == s2_pat(i) { bad_canary = bad_canary + 1 }
+                bad = bad + 1
+            }
+        }
+        i = i + 1
+    }
+    s2_bitwise = s2_bitwise + nbit
+    s2_nanness = s2_nanness + nnan
+
+    if bad != 0 {
+        print("  ")
+        print_str(name)
+        print_str(tag)
+        print(": FAIL — ")
+        print(bad)
+        print(" of ")
+        print(elems)
+        print(" elements differ (")
+        print(bad_canary)
+        print(" of them unwritten elements: gaps or tail)\n")
+        ok = 0
+    } else if ok != 0 {
+        print("  ")
+        print_str(name)
+        print_str(tag)
+        print(": PASS (")
+        print(elems)
+        print(" elements: ")
+        print(nbit)
+        print(" bitwise, ")
+        print(nnan)
+        print(" NaN by NaN-ness; ")
+        print(elems - written)
+        print(" unwritten elements intact)\n")
+    }
+    if ok == 0 { s2_fail = s2_fail + 1 }
+    return ok
+}
+
+// A reference value that must equal a stated constant. Counted as a failure when
+// it does not; never exits, so the device comparison is still printed.
+fn s2_ref_is(u64 name, u64 what, u64 got, u64 want) -> u64 {
+    if got == want { return 1 }
+    print("  ")
+    print_str(name)
+    print(": FAIL — reference ")
+    print_str(what)
+    print(" = ")
+    s2_print_hex32(got)
+    print(", stated value ")
+    s2_print_hex32(want)
+    print("\n")
+    s2_fail = s2_fail + 1
+    return 0
+}
+
+// The same, for a u64 (the atomic counter and the geometry).
+fn s2_ref_is_u64(u64 name, u64 what, u64 got, u64 want) -> u64 {
+    if got == want { return 1 }
+    print("  ")
+    print_str(name)
+    print(": FAIL — ")
+    print_str(what)
+    print(" = ")
+    print(got)
+    print(", stated value ")
+    print(want)
+    print("\n")
+    s2_fail = s2_fail + 1
+    return 0
+}
+
+// Mandate 6 (and mandate 1): element `e` must differ between the baseline and
+// the perturbed output on the device AND in the reference, by the same XOR.
+fn s2_moved(u64 name, u64 bufname, u64 d0, u64 d1, u64 r0, u64 r1, u64 e) -> u64 {
+    u64 a0 = load32(d0 + e * 4)
+    u64 a1 = load32(d1 + e * 4)
+    u64 b0 = load32(r0 + e * 4)
+    u64 b1 = load32(r1 + e * 4)
+    if a0 != a1 && b0 != b1 && (a0 ^ a1) == (b0 ^ b1) { return 1 }
+    print("  ")
+    print_str(name)
+    print(": FAIL — perturbing ")
+    print_str(bufname)
+    print(" did not move output element ")
+    print(e)
+    print(" the same way on both sides: gpu ")
+    s2_print_hex32(a0)
+    print(" -> ")
+    s2_print_hex32(a1)
+    print(", cpu ")
+    s2_print_hex32(b0)
+    print(" -> ")
+    s2_print_hex32(b1)
+    print("\n")
+    return 0
+}
+
+fn s2_unlock_proof(u64 name, u64 live, u64 all) {
+    print("  unlock-proof ")
+    print_str(name)
+    print(": ")
+    print(live)
+    print("/")
+    print(all)
+    print(" input perturbations change the output\n")
+    s2_buf_all = s2_buf_all + all
+    s2_buf_live = s2_buf_live + live
+}

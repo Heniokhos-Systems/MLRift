@@ -8345,6 +8345,34 @@ nvptx_refuse_row() {
     rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
 }
 
+# Same contract as nvptx_refuse_row, but the first stderr line must be EXACTLY
+# the refusal: the kernel prefix, the WANT, and nothing after it. Every fixture
+# that uses this names its kernel `k`.
+#
+# The arity refusals need the stricter form. "...exactly one argument" is a
+# SUBSTRING of the buggy "...exactly one arguments", so a substring row cannot
+# tell a correct singular from a plural-suffix regression, and the row passed
+# while the emitter printed the wrong word. Fix round 1, MINOR 2.
+# $1 = row name, $2 = expected construct text, $3.. = mlrc flags.
+nvptx_refuse_row_exact() {
+    local NAME="$1"; local WANT="$2"; shift 2
+    TOTAL=$((TOTAL + 1))
+    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+    local ERR
+    ERR=$( (cd "$DIR/.." && $MLRC "$@" "$NVR_SRC" -o /tmp/nvptx_r_$$ 2>&1 >/dev/null) )
+    local RC=$?
+    local FIRST
+    FIRST=$(printf '%s' "$ERR" | head -1)
+    local FULL="error: --target=nvptx: unsupported construct in @kernel 'k': $WANT"
+    if [ $RC -ne 0 ] && [ ! -e /tmp/nvptx_r_$$.ptx ] && [ "$FIRST" = "$FULL" ]; then
+        PASS=$((PASS + 1)); echo "  $NAME: PASS"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $NAME (want rc!=0, no .ptx, first stderr line exactly '$FULL'; got rc=$RC first='$FIRST')"
+    fi
+    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+}
+
 # MAJOR 1: no --arch/--emit takes the fat-binary path, which never calls
 # compile() and so never wrote a .ptx -- it emitted an 8-slice MLRB at rc=0.
 #
@@ -8748,6 +8776,567 @@ for NVI_FN in exp_f32 silu silu_f32; do
       'fn main() { exit(0) }' > "$NVR_SRC"
     nvptx_refuse_row "nvptx_refuses_${NVI_FN}_no_args" "$NVI_FN called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
 done
+# ── Stage 2, Task 2: the named refusals for every stage-2 intrinsic ───
+#
+# NOTHING below is lowered yet. Stage 2 recognises nine intrinsic names plus
+# four deferred ones, validates each call's arguments, applies the uniformity
+# rule, and then refuses. These rows pin the validation and its wording now,
+# so the lowering tasks that follow cannot quietly drop a check: a lowering
+# added later still has to keep every row below red-for-the-right-reason.
+#
+# Every fixture is a standalone file whose host stubs MATCH its calls, so the
+# host always accepts the file and the emitter is the only thing that can
+# refuse it. A stub that disagreed with its call would fail on the host and
+# the row would pass for the wrong reason -- the trap the relu_f32 rows above
+# record.
+
+# lds_reduce_sum_f32 takes exactly one f32 (S19). The stub is the real one
+# from the tree, and `v * 0.5` is what a kernel author actually writes: a bare
+# float literal is f64 on the host, so the product is f64-typed, and the host
+# accepts it for the f32 parameter. Only the emitter, which types the argument
+# itself, can refuse it.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 2.0f
+    f32 _s = lds_reduce_sum_f32(v * 0.5)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_reduce_sum_f64_arg "f64-typed argument to lds_reduce_sum_f32 (write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_sum_f32(f32 x, f32 y) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 a = 0.0f
+    f32 b = 1.0f
+    f32 _s = lds_reduce_sum_f32(a, b)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_reduce_sum_two_args "lds_reduce_sum_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_reduce_sum_f32(uint64 x) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    uint64 lane = tid_local_x()
+    f32 _s = lds_reduce_sum_f32(lane)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_reduce_sum_u64_arg "uint64 argument to lds_reduce_sum_f32" --arch=x86_64 --emit=pe --target=nvptx
+
+# lds_reduce_max_f32 has the same signature, so it gets the same two shapes.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_max_f32() -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = lds_reduce_max_f32()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_reduce_max_no_args "lds_reduce_max_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_max_f32(uint64 x) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = lds_reduce_max_f32(n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_reduce_max_u64_arg "uint64 argument to lds_reduce_max_f32" --arch=x86_64 --emit=pe --target=nvptx
+
+# rsqrt_f32 and rcp_f32 are one-f32 intrinsics too (S10, S11): a wrong count,
+# a uint64 argument and an f64-typed one each get their own reason.
+cat > "$NVR_SRC" <<'EOF'
+fn rsqrt_f32(f32 x, f32 y) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 1.0f
+    f32 _s = rsqrt_f32(v, v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rsqrt_two_args "rsqrt_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rsqrt_f32(uint64 x) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = rsqrt_f32(n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rsqrt_u64_arg "uint64 argument to rsqrt_f32" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rsqrt_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 1.0f
+    f32 _s = rsqrt_f32(v + 1.5)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rsqrt_f64_arg "f64-typed argument to rsqrt_f32 (write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rcp_f32() -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = rcp_f32()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rcp_no_args "rcp_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rcp_f32(uint64 x) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = rcp_f32(n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rcp_u64_arg "uint64 argument to rcp_f32" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rcp_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 1.0f
+    f32 _s = rcp_f32(v + 1.5)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_rcp_f64_arg "f64-typed argument to rcp_f32 (write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
+# lds_load_f32(uint64) -> f32: the index is an integer, so an f32 index is a
+# class refusal and not a narrowing.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_load_f32(uint64 i, uint64 j) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _s = lds_load_f32(n, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_lds_load_two_args "lds_load_f32 called with other than exactly one argument" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_load_f32(f32 i) -> f32 { return i }
+@kernel
+fn k(uint64 n) {
+    f32 v = 2.0f
+    f32 _s = lds_load_f32(v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_load_f32_index "f32 argument to lds_load_f32 (the shared-memory index is uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+# lds_store_f32(uint64, f32) is a STATEMENT (S18), so its arity and class
+# refusals are reached through the statement path, not through ptx_class_of.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_store_f32(uint64 i) { }
+@kernel
+fn k(uint64 n) {
+    lds_store_f32(n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_lds_store_one_arg "lds_store_f32 called with other than exactly two arguments" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_store_f32(f32 i, f32 v) { }
+@kernel
+fn k(uint64 n) {
+    f32 v = 3.0f
+    lds_store_f32(v, v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_store_f32_index "first argument to lds_store_f32 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_store_f32(uint64 i, uint64 v) { }
+@kernel
+fn k(uint64 n) {
+    lds_store_f32(n, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_store_u64_value "second argument to lds_store_f32 is uint64 (that position takes f32)" --arch=x86_64 --emit=pe --target=nvptx
+
+# The tree carries a second stub shape, lds_store_f32(uint64, f32) -> uint64
+# (the two stage-3 gemm files). The device store produces nothing, so reading
+# the result is refused by name (S19).
+cat > "$NVR_SRC" <<'EOF'
+fn lds_store_f32(uint64 i, f32 v) -> uint64 { return 0 }
+@kernel
+fn k(uint64 n) {
+    f32 v = 3.0f
+    uint64 _r = lds_store_f32(n, v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_store_value_position "result of lds_store_f32 is not available (the store returns nothing on the device; use it as a statement)" --arch=x86_64 --emit=pe --target=nvptx
+
+# lds_barrier() takes no arguments and produces no value.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_barrier(uint64 p) { }
+@kernel
+fn k(uint64 p) {
+    lds_barrier(p)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_barrier_with_args "lds_barrier called with arguments" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_barrier() -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _y = lds_barrier()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_lds_barrier_value_position "lds_barrier() used in value position (it returns nothing on the device)" --arch=x86_64 --emit=pe --target=nvptx
+
+# causal_mask_f32(f32, uint64, uint64) (S12): one arity refusal and one per
+# position, so a swapped argument list is named for the position it got wrong.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn causal_mask_f32(f32 x, uint64 lane) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    uint64 lane = tid_local_x()
+    f32 x = 4.0f
+    f32 _r = causal_mask_f32(x, lane)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_causal_mask_two_args "causal_mask_f32 called with other than exactly three arguments" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn causal_mask_f32(uint64 x, uint64 lane, uint64 row) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    f32 _r = causal_mask_f32(n, n, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_u64_value "first argument to causal_mask_f32 is uint64 (that position takes f32)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn causal_mask_f32(f32 x, f32 lane, uint64 row) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 x = 4.0f
+    f32 _r = causal_mask_f32(x, x, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_f32_lane "second argument to causal_mask_f32 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn causal_mask_f32(f32 x, uint64 lane, f32 row) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 x = 4.0f
+    f32 _r = causal_mask_f32(x, n, x)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_f32_row "third argument to causal_mask_f32 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+# The f-suffix hint is repair advice, and it is only repair advice where the
+# position wants an f32. These two rows pin both halves of that condition, so
+# neither dropping the hint nor printing it everywhere can pass. Fix round 1,
+# MINOR 3: an f64-typed value in the uint64 row position used to be told to
+# write an f suffix, which produces an f32 -- still the wrong class.
+cat > "$NVR_SRC" <<'EOF'
+fn causal_mask_f32(f32 x, uint64 lane, f32 row) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 x = 4.0f
+    f32 _r = causal_mask_f32(x, n, x * 0.5)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_f64_row_no_suffix_hint "third argument to causal_mask_f32 is f64-typed (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn causal_mask_f32(f32 x, uint64 lane, uint64 row) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 x = 4.0f
+    f32 _r = causal_mask_f32(x * 0.5, n, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_causal_mask_f64_value_suffix_hint "first argument to causal_mask_f32 is f64-typed (that position takes f32; write the literal with an f suffix)" --arch=x86_64 --emit=pe --target=nvptx
+
+# rsqrt_f32, rcp_f32 and causal_mask_f32 (S10, S11, S12) and the two block
+# reductions lds_reduce_sum_f32 and lds_reduce_max_f32 (S2, S3) ARE lowered, and
+# all five only in value position. The three scalars produce a value and have no
+# other effect; the two reduces produce the value the whole block cooperated to
+# compute, and S2 admits them in value position only. Either way a bare call
+# statement asks for a computation whose result nothing can read, and the
+# statement path refuses it under its own reason.
+#
+# These five rows exist because the message the statement path used to print for
+# each name -- the interim "stage-2 intrinsic; not yet lowered" -- stopped being
+# true the moment that name's lowering landed, and a refusal that misstates why is
+# the failure mode the refuse-by-name rule exists to prevent. The three scalars
+# made that transition when Task 3 added their lowering; the two reduces made it
+# when Task 4's composer landed and ptx_stage2_is_f32_lowered gained their
+# indices. The exact form is used, so the reason cannot be a prefix of some other
+# one.
+#
+# The two reduce rows also have to get past the uniformity rule to reach the
+# position check at all -- the gate runs arguments, then uniformity, then the
+# position refusals (three value-position ones, and the statement-position refusal
+# shared by the six names that have an f32 value lowering) -- so their kernels keep
+# the call at depth 0, outside any `if`. A reduce under a per-lane guard has its
+# own rows further down.
+cat > "$NVR_SRC" <<'EOF'
+fn rsqrt_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 4.0f
+    rsqrt_f32(v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_rsqrt_statement "rsqrt_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn rcp_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 4.0f
+    rcp_f32(v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_rcp_statement "rcp_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn causal_mask_f32(f32 x, uint64 lane, uint64 row) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    uint64 lane = tid_local_x()
+    f32 v = 4.0f
+    causal_mask_f32(v, lane, n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_causal_mask_statement "causal_mask_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 4.0f
+    lds_reduce_sum_f32(v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_lds_reduce_sum_statement "lds_reduce_sum_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_max_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 n) {
+    f32 v = 4.0f
+    lds_reduce_max_f32(v)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_lds_reduce_max_statement "lds_reduce_max_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+# lds_load_f32 joins that family in Task 5: it gains an f32 value lowering, so
+# ptx_stage2_is_f32_lowered claims its index and the gate stops reporting the
+# interim "not yet lowered" for a bare call statement. A shared-memory load whose
+# result nothing reads is the same mistake as a discarded reduce -- the load is
+# emitted, the poison or the value lands in a register, and nothing can read it --
+# so it gets the same reason. lds_store_f32 and lds_barrier keep their OWN
+# statement position, which this row must not be confused with: they lower there.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_load_f32(uint64 i) -> f32 { return 0.0f }
+@kernel
+fn k(uint64 n) {
+    lds_load_f32(n)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_lds_load_statement "lds_load_f32 in statement position (its result is discarded; use it in an expression)" --arch=x86_64 --emit=pe --target=nvptx
+
+# atomic_add_u64(uint64, uint64) is statement-only (S13).
+cat > "$NVR_SRC" <<'EOF'
+fn atomic_add_u64(uint64 p) { }
+@kernel
+fn k(uint64 p) {
+    atomic_add_u64(p)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_atomic_add_u64_one_arg "atomic_add_u64 called with other than exactly two arguments" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn atomic_add_u64(f32 p, uint64 v) { }
+@kernel
+fn k(uint64 p) {
+    f32 x = 5.0f
+    atomic_add_u64(x, p)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_atomic_add_u64_f32_addr "first argument to atomic_add_u64 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn atomic_add_u64(uint64 p, f32 v) { }
+@kernel
+fn k(uint64 p) {
+    f32 x = 5.0f
+    atomic_add_u64(p, x)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_atomic_add_u64_f32_value "second argument to atomic_add_u64 is f32 (that position takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn atomic_add_u64(uint64 p, uint64 v) -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _v = atomic_add_u64(p, 1)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_atomic_add_u64_value_position "result of atomic_add_u64 is not available (lowered as a reduction; use it as a statement)" --arch=x86_64 --emit=pe --target=nvptx
+
+# S8a, the uniformity rule. `if lane < 64` is per-lane, the `if` is a
+# branch-around, so the lanes that fail the guard never reach the reduction's
+# barriers and the block hangs. Refused rather than emitted.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 p) {
+    uint64 lane = tid_local_x()
+    f32 v = 6.0f
+    if lane < 64 {
+        f32 _s = lds_reduce_sum_f32(v)
+    }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_reduce_under_nonuniform_if "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
+
+# The hole S8a closes: `flag` is a uniform 0 until an assignment UNDER a
+# per-lane guard makes it per-lane. Without the flag-clearing at the Assign
+# site this compiles and deadlocks, because the second condition reads a
+# variable whose declaration looked uniform.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 p) {
+    uint64 lane = tid_local_x()
+    uint64 flag = 0
+    f32 v = 7.0f
+    if lane < 64 {
+        flag = 1
+    }
+    if flag == 1 {
+        f32 _s = lds_reduce_sum_f32(v)
+    }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_reduce_under_poisoned_assignment "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
+
+# The uniformity rule must hold in STATEMENT position too, and this row is the
+# one that keeps it holding once Tasks 5 and 6 turn lds_barrier() into a
+# lowering. The statement path gates before it dispatches, so a lowered
+# lds_barrier() still meets the rule; if the two are ever reversed, this row
+# is what goes red instead of a kernel hanging on the device. Fix round 1,
+# IMPORTANT 1.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_barrier() { }
+@kernel
+fn k(uint64 p) {
+    uint64 lane = tid_local_x()
+    if lane < 64 {
+        lds_barrier()
+    }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_stmt_barrier_under_nonuniform_if "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
+
+# S14's four deferrals. Each is refused with its OWN reason rather than being
+# swept into the generic unknown-call message, so a kernel author learns why
+# the name is out of scope instead of only that it is.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_x() -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _i = tid_x()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_tid_x "tid_x (three incompatible AMD lowerings; deferred until one is chosen)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn block_id_x() -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _i = block_id_x()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_block_id_x "block_id_x (no lowering exists on any backend)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_y() -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _i = tid_local_y()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_tid_local_y "tid_local_y (deferred to stage 3, where its callers arrive)" --arch=x86_64 --emit=pe --target=nvptx
+
+cat > "$NVR_SRC" <<'EOF'
+fn sync_block() { }
+@kernel
+fn k(uint64 p) {
+    sync_block()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_sync_block_stmt "sync_block (deferred to stage 3, where its callers arrive)" --arch=x86_64 --emit=pe --target=nvptx
+
+# sync_block's host stub returns uint64 in the two gemm files that call it, so
+# a value-position use is a second, distinct mistake and gets its own reason.
+cat > "$NVR_SRC" <<'EOF'
+fn sync_block() -> uint64 { return 0 }
+@kernel
+fn k(uint64 p) {
+    uint64 _y = sync_block()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row nvptx_refuses_sync_block_value_position "sync_block() used in value position (it returns nothing on the device)" --arch=x86_64 --emit=pe --target=nvptx
+
 printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 
 # MINOR 3: ptx_path_buf is 1024 bytes. A >1019-char -o overflowed the stack
@@ -8876,6 +9465,140 @@ nvptx_golden_row relu
 # kernels, and nvptx_stage1_exec.mlr's launcher-local exp_f32_fixture kernel
 # observes exp_f32 directly.
 nvptx_golden_row exp_silu
+# stage2_scalar pins the three stage-2 scalar intrinsics: rsqrt_f32(x) as
+# `sqrt.rn.f32` then `div.rn.f32` of a fresh 1.0f, rcp_f32(x) as that divide
+# alone, and causal_mask_f32(x, lane, row) as `setp.gt.u64` on the two uint64
+# arguments plus an unpredicated `mov.f32` of x and a predicated `mov.f32` of
+# -inf (0fFF800000) over it. No approximate form (`rsqrt.approx.f32`,
+# `rcp.approx.f32`) may appear. TWO of its spellings are the only ones in any
+# golden that no hardware run has accepted yet: `sqrt.rn.f32`, which Task 1's
+# probe did not carry, and `setp.gt.u64`, which appears in no other golden and
+# whose only other emitter source is an inverted `<=` guard that no launcher or
+# fixture contains (hardware has run `setp.gt.s64` and `setp.{ge,lt,le}.u64`).
+# This golden pins both documented spellings, and the first module load of a
+# kernel calling rsqrt_f32 or causal_mask_f32 is what confirms them.
+# From Task 6 the same fixture also pins atomic_add_u64(counter, gid) in
+# STATEMENT position as `red.global.add.u64 [%rd<addr>], %rd<addend>;` (S13) --
+# the destination-less `red`, with NO `.sem` and NO `.scope` qualifier, so the
+# PTX defaults (relaxed, `.gpu`) apply. That spelling IS hardware-accepted:
+# Task 1 ran it on an RTX 5080 (610.62, Windows native) and got the triangular
+# numbers 0 / 4560 / 32640 / 523776 at widths 1 / 96 / 256 / 1024. This golden
+# itself is not executed on hardware; Task 7's launcher-local atomic_fixture
+# runs the emitter's own output.
+nvptx_golden_row stage2_scalar
+# reduce pins the LDS reduce composer (S3) and the by-need `.shared` allocation
+# (S6). Four composers over three kernels: one sum, one max, and two consecutive
+# sums whose second input depends on the first (the layernorm_f32 shape). Each is
+# the pinned schedule -- the six-instruction S3e `P` sequence, a FRESH `mov.f32`
+# accumulator, `st.shared.f32` at `tid*4`, the S3a predicated pad store of the
+# identity at `(tid + ntid)*4`, `bar.sync 0`, the halving loop with `@!%p bra`
+# around its guarded load/op/store plus its own `bar.sync 0`, `shr` and `@%p bra`
+# back, the broadcast `ld.shared.f32` from offset 0, and the trailing
+# `bar.sync 0`. Task 1 ran this exact sum schedule by hand on an RTX 5080,
+# bit-exact against a host tree at bx = 1, 96, 256 and 1024; the max form shares
+# the shape and differs only in the identity (`0fFF800000`) and the step
+# (`max.f32`). Task 7 executes the emitter's own output.
+nvptx_golden_row reduce
+
+# nvptx_reduce_golden_bar_sync_count: mandate 5 pins the STATIC bar.sync count at
+# 3 per composer -- post-store, in-loop, post-broadcast. The fixture holds four
+# composers (1 + 1 + 2), so tests/golden/nvptx_reduce.ptx carries exactly 12
+# `bar.sync 0` lines. The number is a literal here rather than something counted
+# off the emitter's own output, so a composer that emits a barrier twice or drops
+# one, and a call site that emits TWO composers, each turn this row red. The
+# golden compare above would also go red; this row names the reason. A missing
+# golden is a FAIL, not a skip.
+TOTAL=$((TOTAL + 1))
+NVBS_WANT=12
+NVBS_PTX="$DIR/golden/nvptx_reduce.ptx"
+NVBS_N=-1
+if [ -f "$NVBS_PTX" ]; then
+    NVBS_N=$(LC_ALL=C grep -c '^    bar\.sync 0;$' "$NVBS_PTX")
+fi
+if [ "$NVBS_N" = "$NVBS_WANT" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_reduce_golden_bar_sync_count: PASS ($NVBS_N 'bar.sync 0' lines = 4 composers x 3)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_reduce_golden_bar_sync_count (found $NVBS_N 'bar.sync 0' lines in tests/golden/nvptx_reduce.ptx, want exactly $NVBS_WANT = 4 composers x 3)"
+fi
+
+# lds_region1 pins the shared-memory STAGING accesses and the barrier:
+# lds_store_f32(idx, v) and lds_barrier() in statement position, lds_load_f32(idx)
+# in value position, region 1 of the `.shared` block at offset 4096, and S7's
+# bounds checks. Four kernels: a bare lds_barrier() (one `bar.sync 0` and NO
+# `.shared` line -- a barrier touches no shared memory, so it must not raise the
+# allocation), a store/barrier/load at an index taken from tid_local_x(), the same
+# three at `lane + 1024` -- out of range in every lane at every launch width, so
+# the store is suppressed and the load yields the poison -- and a reduce (region 0,
+# at the base) followed by staging (region 1, at base + 4096) in one kernel, which
+# is the examples/llm/qknorm_rope_qk_fused.mlr shape and the only examples/llm
+# kernel that needs 8192 B -- gemm_f32_lds.mlr and gemm_f16f32.mlr stage as well,
+# but both refuse at tid_local_y and so emit no block at all. It is NOT the only
+# kernel in the tree: three of this golden's four kernels take 8192, and so does
+# lds_oob_fixture in examples/nvptx_stage2_n128_exec.mlr. Region-1 addressing is
+# `mov.u32` of the region name, `add.u32 ..., 4096`, `cvt.u32.u64` of the uint64
+# index and `mad.lo.u32 ..., 4, <base+4096>`; Task 1's probe measured all four on
+# an RTX 5080 (610.62, Windows native), and the cvt is not optional -- without it
+# ptxas rejects the module with "Arguments mismatch for instruction 'mad.lo'".
+# The bound is `setp.lt.u64` against 1024 on the uint64 index, BEFORE the
+# truncating cvt can wrap it. Not executed on hardware by this row; Task 7 runs
+# the emitter's output.
+nvptx_golden_row lds_region1
+
+# nvptx_lds_region1_golden_shape: the properties of tests/golden/
+# nvptx_lds_region1.ptx that S6 and S7 fix, each as its own literal count.
+#
+# WHAT THIS ROW CATCHES THAT THE COMPARE ABOVE DOES NOT. nvptx_golden_lds_region1
+# goes red when the emitter changes and the golden does not. It goes GREEN again
+# the moment someone regenerates the golden, which is the one keystroke between a
+# broken bounds check and a green suite. These counts are literals here, written
+# from the spec rather than read off the emitter, so a REGENERATED golden that has
+# lost region 1's offset or a bounds predicate still fails -- and fails naming the
+# figure that moved. Verified that way: with the emitter perturbed AND the golden
+# regenerated from it, the compare passes and this row is the only failure.
+#   1. SIX region-1 bases: `add.u32 %r<n>, %r<m>, 4096;`, one per staging access
+#      (3 kernels x one store + one load). Region 1 starts at 4096, so pointing it
+#      at offset 0 -- on top of the reduce's own tree -- drops this to 0.
+#   2. SIX bounds predicates: `setp.lt.u64 %p<n>, %rd<m>, 1024;`, one per staging
+#      access, compared on the uint64 index. Dropping them drops this to 0.
+#   3. FOUR predicated shared stores and THREE predicated shared loads. Three of
+#      the four stores and all three loads are the staging accesses; the fourth
+#      store is the reduce composer's own S3a pad store in
+#      lds_reduce_stage_golden, which carries `@%p` for a different reason (the
+#      pad slot may be outside [0, P)). The composer's other two stores -- the
+#      seed store and the in-loop store back -- are UNPREDICATED, which is the
+#      bare-store count of 2: they address region 0, whose index is `%tid.x` or
+#      `tid + s` and so bounded by construction. Letting the suppressed store
+#      write unpredicates ALL THREE staging stores, since they come off one
+#      emitter site, so the two figures go 4 -> 1 and 2 -> 5.
+#   4. SEVEN `bar.sync 0`: one lds_barrier() in each of the FOUR kernels -- every
+#      kernel in the file calls it exactly once -- plus the composer's own three
+#      in lds_reduce_stage_golden (mandate 5). 4 + 3 = 7.
+#   5. THREE `.shared` lines, all 8192 B -- the three staging kernels. The
+#      barrier-only kernel has none, because a barrier touches no shared memory,
+#      so the count is 3, not 4.
+# A missing golden is a FAIL, not a skip.
+TOTAL=$((TOTAL + 1))
+NVR1_PTX="$DIR/golden/nvptx_lds_region1.ptx"
+NVR1_BASE=-1; NVR1_PRED=-1; NVR1_PST=-1; NVR1_PLD=-1; NVR1_UST=-1; NVR1_BAR=-1; NVR1_SH=-1
+if [ -f "$NVR1_PTX" ]; then
+    NVR1_BASE=$(LC_ALL=C grep -c '^    add\.u32 %r[0-9]*, %r[0-9]*, 4096;$' "$NVR1_PTX")
+    NVR1_PRED=$(LC_ALL=C grep -c '^    setp\.lt\.u64 %p[0-9]*, %rd[0-9]*, 1024;$' "$NVR1_PTX")
+    NVR1_PST=$(LC_ALL=C grep -c '^    @%p[0-9]* st\.shared\.f32 \[%r[0-9]*\], %f[0-9]*;$' "$NVR1_PTX")
+    NVR1_PLD=$(LC_ALL=C grep -c '^    @%p[0-9]* ld\.shared\.f32 %f[0-9]*, \[%r[0-9]*\];$' "$NVR1_PTX")
+    NVR1_UST=$(LC_ALL=C grep -c '^    st\.shared\.f32 ' "$NVR1_PTX")
+    NVR1_BAR=$(LC_ALL=C grep -c '^    bar\.sync 0;$' "$NVR1_PTX")
+    NVR1_SH=$(LC_ALL=C grep -c '^    \.shared \.align 4 \.b8 [A-Za-z_][A-Za-z0-9_]*_lds\[8192\];$' "$NVR1_PTX")
+fi
+if [ "$NVR1_BASE" = "6" ] && [ "$NVR1_PRED" = "6" ] && [ "$NVR1_PST" = "4" ] \
+   && [ "$NVR1_PLD" = "3" ] && [ "$NVR1_UST" = "2" ] && [ "$NVR1_BAR" = "7" ] \
+   && [ "$NVR1_SH" = "3" ]; then
+    PASS=$((PASS + 1))
+    echo "  nvptx_lds_region1_golden_shape: PASS (6 region-1 bases at +4096, 6 setp.lt.u64 bounds, 4 predicated st.shared + 3 predicated ld.shared, 2 unpredicated composer stores, 7 bar.sync, 3 .shared[8192])"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_lds_region1_golden_shape (base+4096=$NVR1_BASE want 6; setp.lt.u64<1024=$NVR1_PRED want 6; @p st.shared=$NVR1_PST want 4; @p ld.shared=$NVR1_PLD want 3; bare st.shared=$NVR1_UST want 2; bar.sync=$NVR1_BAR want 7; .shared[8192]=$NVR1_SH want 3)"
+fi
 
 # nvptx_intrinsic_ignores_stub_body: an intrinsic is lowered by name, never from
 # its host stub body. Changing relu_f32's stub from `return x` to
@@ -8969,19 +9692,24 @@ fi
 rm -f "$NVES_SRC" /tmp/nvstub_es_a_$$ /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$$ /tmp/nvstub_es_b_$$.ptx
 
 # nvptx_goldens_use_rn_and_no_neg: no golden may carry a float op without a
-# rounding modifier (the driver may contract those into an FMA) or a `neg`
-# (the host negates as 0.0 - x, which differs on +0.0). The file count is
+# rounding modifier (the driver may contract those into an FMA), a `neg`
+# (the host negates as 0.0 - x, which differs on +0.0), or ANY `.approx` form.
+# The approximate instructions are about 1 ULP off and match no host oracle, so
+# S10 and S11 forbid rsqrt.approx.f32 and rcp.approx.f32 by name; the pattern
+# covers every `.approx` spelling, since a bitwise gate can accept none of them.
+# The bare-mnemonic pattern does not catch them -- `div.approx.f32` is not
+# `div.f32` -- so they are matched in their own alternative. The file count is
 # EXACT, so deleting a golden -- the cheapest way to make a grep pass -- is red,
 # and each task that adds goldens bumps the number in the same commit.
 TOTAL=$((TOTAL + 1))
-NVRN_WANT=10
+NVRN_WANT=13
 NVRN_N=$(ls "$DIR"/golden/nvptx_*.ptx 2>/dev/null | wc -l)
-NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
+NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b|\.approx\.' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
 if [ "$NVRN_N" = "$NVRN_WANT" ] && [ -z "$NVRN_HITS" ]; then
-    PASS=$((PASS + 1)); echo "  nvptx_goldens_use_rn_and_no_neg: PASS ($NVRN_N goldens, no bare float op, no neg)"
+    PASS=$((PASS + 1)); echo "  nvptx_goldens_use_rn_and_no_neg: PASS ($NVRN_N goldens, no bare float op, no neg, no .approx)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_goldens_use_rn_and_no_neg (goldens=$NVRN_N want exactly $NVRN_WANT; bare-op/neg lines follow)"
+    echo "FAIL: nvptx_goldens_use_rn_and_no_neg (goldens=$NVRN_N want exactly $NVRN_WANT; bare-op/neg/.approx lines follow)"
     printf '%s\n' "$NVRN_HITS" | head -10 | sed 's/^/    /'
 fi
 
@@ -8990,11 +9718,13 @@ fi
 # reference cannot arrive as a copy of the device formula through the same
 # file. Every examples/nvptx_*_ref.mlr must contain no `@kernel` line, and at
 # least the expected modules must exist -- zero files would otherwise pass.
-# Two are expected: nvptx_golden_ref.mlr (nvptx_golden_exec) and
+# Three are expected: nvptx_golden_ref.mlr (nvptx_golden_exec),
 # nvptx_stage1_ref.mlr (shared by nvptx_stage1_exec and
-# nvptx_stage1_silu_mul_exec).
+# nvptx_stage1_silu_mul_exec) and nvptx_stage2_ref.mlr (shared by all three
+# stage-2 launchers, and itself importing nvptx_stage1_ref.mlr for its verbatim
+# copy of std/qwen3.mlr's exp_f32_fast).
 TOTAL=$((TOTAL + 1))
-NVREF_MIN=2
+NVREF_MIN=3
 NVREF_N=0
 NVREF_BAD=""
 for NVREF_F in "$RR"/examples/nvptx_*_ref.mlr; do
@@ -10412,6 +11142,228 @@ else
 fi
 rm -f /tmp/nvs1_exp_a_$$ /tmp/nvs1_exp_b_$$
 
+# --- the stage-2 Tier-3 launchers -----------------------------------------
+#
+# The eleven faithful stage-2 kernels run across THREE launchers, and three is
+# the floor rather than a choice: the admitted files carry only SIX distinct
+# kernel names (layernorm_f32 x2, rmsnorm_f32 x3, softmax_f32 x2,
+# softmax_causal_f32 x2, residual_rmsnorm_f32, qknorm_rope_qk_fused_f32), every
+# kernel is also a host function, and rmsnorm_f32 appears three times, so no
+# file can hold more than one of it (S17).
+#
+#   examples/nvptx_stage2_norm_exec.mlr    layernorm_f32 (layernorm_f32.mlr),
+#       rmsnorm_f32 (rmsnorm_f32.mlr), residual_rmsnorm_f32, softmax_f32
+#       (softmax_f32.mlr), softmax_causal_f32 (softmax_causal_f32.mlr), and the
+#       three launcher-local fixtures lds_sum_fixture, lds_max_fixture and
+#       atomic_fixture.
+#   examples/nvptx_stage2_n128_exec.mlr    layernorm_f32 (layernorm_f32_N128.mlr),
+#       rmsnorm_f32 (rmsnorm_f32_1024.mlr), softmax_f32 (softmax_f32_N128.mlr),
+#       softmax_causal_f32 (softmax_causal_f32_N128.mlr),
+#       qknorm_rope_qk_fused_f32, and the launcher-local lds_oob_fixture.
+#   examples/nvptx_stage2_qknorm_exec.mlr  rmsnorm_f32 (qknorm_f32.mlr).
+#
+# All three share examples/nvptx_stage2_ref.mlr, which holds no @kernel and which
+# imports examples/nvptx_stage1_ref.mlr for its verbatim copy of std/qwen3.mlr's
+# exp_f32_fast rather than carrying a second copy that could drift.
+#
+# EVERY KERNEL LIST BELOW IS name:file PAIRS, NEVER BARE NAMES, because three
+# files declare rmsnorm_f32 and two declare each of layernorm_f32, softmax_f32
+# and softmax_causal_f32: a bare name could not say which file a launcher's copy
+# must match. `-` marks a launcher-local fixture with no examples/llm original.
+NVS2A_KERNELS="layernorm_f32:layernorm_f32 rmsnorm_f32:rmsnorm_f32 residual_rmsnorm_f32:residual_rmsnorm_f32 softmax_f32:softmax_f32 softmax_causal_f32:softmax_causal_f32 lds_sum_fixture:- lds_max_fixture:- atomic_fixture:-"
+NVS2B_KERNELS="layernorm_f32:layernorm_f32_N128 rmsnorm_f32:rmsnorm_f32_1024 softmax_f32:softmax_f32_N128 softmax_causal_f32:softmax_causal_f32_N128 qknorm_rope_qk_fused_f32:qknorm_rope_qk_fused lds_oob_fixture:-"
+NVS2C_KERNELS="rmsnorm_f32:qknorm_f32"
+
+# Each launcher builds as PE with --target=nvptx, all its kernel names survive
+# into the image, the sidecar holds exactly those entries and the source looks
+# each name up exactly once. Same helper as the stage-1 rows; its one-lookup and
+# exactly-$WANT-entries checks are what keep a launcher from holding a name twice.
+nvs1_pe_builds_row nvptx_stage2_norm_exec_pe_builds nvptx_stage2_norm_exec "$NVS2A_KERNELS" 8
+nvs1_pe_builds_row nvptx_stage2_n128_exec_pe_builds nvptx_stage2_n128_exec "$NVS2B_KERNELS" 6
+nvs1_pe_builds_row nvptx_stage2_qknorm_exec_pe_builds nvptx_stage2_qknorm_exec "$NVS2C_KERNELS" 1
+
+# nvptx_stage2_kernels_verbatim: the launchers' kernels ARE the examples/llm
+# kernels, all eleven across the three launchers, each against the file its
+# name:file pair names. The four launcher-local fixtures (marked `-`) have no
+# original and are skipped BY NAME; any other `-` entry is a failure. Detects an
+# edited kernel in either copy, and a launcher kernel that drifted from the file
+# it vouches for.
+TOTAL=$((TOTAL + 1))
+S2VB_N=0
+S2VB_MISS=""
+S2VB_SKIP=""
+for S2VB_SET in "nvptx_stage2_norm_exec|$NVS2A_KERNELS" "nvptx_stage2_n128_exec|$NVS2B_KERNELS" "nvptx_stage2_qknorm_exec|$NVS2C_KERNELS"; do
+    S2VB_L=${S2VB_SET%%|*}
+    for S2VB_PAIR in ${S2VB_SET#*|}; do
+        S2VB_K=${S2VB_PAIR%%:*}
+        S2VB_F=${S2VB_PAIR#*:}
+        if [ "$S2VB_F" = "-" ]; then
+            case "$S2VB_K" in
+                lds_sum_fixture|lds_max_fixture|atomic_fixture|lds_oob_fixture)
+                    S2VB_SKIP="$S2VB_SKIP $S2VB_K" ;;
+                *)
+                    S2VB_MISS="$S2VB_MISS $S2VB_K(no examples/llm file and not a named fixture)" ;;
+            esac
+            continue
+        fi
+        nvs1_kernel_range "$S2VB_K" "$RR/examples/$S2VB_L.mlr" > /tmp/nvs2_vb_l_$$ 2>/dev/null
+        S2VB_LRC=$?
+        nvs1_kernel_range "$S2VB_K" "$RR/examples/llm/$S2VB_F.mlr" > /tmp/nvs2_vb_r_$$ 2>/dev/null
+        S2VB_RRC=$?
+        if [ $S2VB_LRC -ne 0 ] || [ ! -s /tmp/nvs2_vb_l_$$ ]; then
+            S2VB_MISS="$S2VB_MISS $S2VB_K(no range in $S2VB_L.mlr)"
+        elif [ $S2VB_RRC -ne 0 ] || [ ! -s /tmp/nvs2_vb_r_$$ ]; then
+            S2VB_MISS="$S2VB_MISS $S2VB_K(no range in examples/llm/$S2VB_F.mlr)"
+        elif cmp -s /tmp/nvs2_vb_l_$$ /tmp/nvs2_vb_r_$$; then
+            S2VB_N=$((S2VB_N + 1))
+        else
+            S2VB_MISS="$S2VB_MISS $S2VB_K(differs from examples/llm/$S2VB_F.mlr)"
+        fi
+        rm -f /tmp/nvs2_vb_l_$$ /tmp/nvs2_vb_r_$$
+    done
+done
+if [ "$S2VB_N" = "11" ] && [ -z "$S2VB_MISS" ] \
+   && [ "$S2VB_SKIP" = " lds_sum_fixture lds_max_fixture atomic_fixture lds_oob_fixture" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_stage2_kernels_verbatim: PASS (11/11 launcher kernels byte-identical to examples/llm, across all three stage-2 launchers; excluded by name: lds_sum_fixture lds_max_fixture atomic_fixture lds_oob_fixture)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_stage2_kernels_verbatim (matched=$S2VB_N/11 skipped:${S2VB_SKIP:- none} problems:$S2VB_MISS)"
+fi
+
+# nvptx_hw_validated_no_duplicate_keys: S16's explicit duplicate check. The key
+# lookup used by every row that reads tests/golden/nvptx_hw_validated.md5 is
+# `awk '$1==k{print $2}'`, which on a duplicated key prints TWO hashes separated
+# by a newline and then fails the string comparison only by accident -- the row
+# would go red with a message about a drifted hash rather than about a broken
+# manifest. Stage 2 makes that its own named row, because stage 2 is where the
+# collision became possible: four files declare rmsnorm_f32, so a
+# block_stage1-style key without the launcher in it WOULD collide.
+TOTAL=$((TOTAL + 1))
+S2DK_MAN="$DIR/golden/nvptx_hw_validated.md5"
+# NF >= 1, not NF >= 2: a key line with no hash at all (NF == 1) is exactly the
+# malformed shape this check exists for, and requiring NF >= 2 to look at a line
+# skipped it -- the PASS text claimed "each exactly key+hash" while a bare key
+# passed. Every non-blank, non-comment line is a key line, and each must have
+# exactly two fields.
+S2DK_DUP=$(LC_ALL=C awk 'NF >= 1 && $1 !~ /^#/ { print $1 }' "$S2DK_MAN" 2>/dev/null | sort | uniq -d)
+S2DK_KEYS=$(LC_ALL=C awk 'NF >= 1 && $1 !~ /^#/ { print $1 }' "$S2DK_MAN" 2>/dev/null | wc -l)
+S2DK_BAD=$(LC_ALL=C awk 'NF >= 1 && $1 !~ /^#/ && NF != 2 { print $1 }' "$S2DK_MAN" 2>/dev/null)
+if [ -s "$S2DK_MAN" ] && [ -z "$S2DK_DUP" ] && [ -z "$S2DK_BAD" ] && [ "$S2DK_KEYS" -ge 1 ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_hw_validated_no_duplicate_keys: PASS ($S2DK_KEYS keys, each once, each exactly key+hash)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: nvptx_hw_validated_no_duplicate_keys (keys=$S2DK_KEYS duplicated:${S2DK_DUP:- none} malformed:${S2DK_BAD:- none})"
+    echo "      A duplicated key makes awk '\$1==k{print \$2}' print two hashes, so every row"
+    echo "      that reads this file would report a drifted hash instead of a broken manifest."
+fi
+
+# nvptx_stage2_exec_runs_the_goldens: what runs on the GPU is what was validated
+# on one. Every check reads tests/golden/nvptx_hw_validated.md5, and an absent key
+# is a failure, never an empty string equal to another:
+#
+#   SIDECAR   the launcher's whole .ptx sidecar (sidecar_<launcher>, parent spec
+#             mandate 4: a per-block hash is blind to anything added between or
+#             around the blocks).
+#   BLOCKS    each kernel's `.visible .entry NAME(` through `}` run of lines,
+#             under block_<tag>_<kernel> -- the TAG is the launcher's, per S16,
+#             because three of these files declare a kernel named rmsnorm_f32 and
+#             a stage1-style block_stage2_rmsnorm_f32 would be one key for three
+#             different blocks. nvptx_hw_validated_no_duplicate_keys above is the
+#             backstop that says so out loud.
+#   SOURCE    the launcher (source_<launcher>), the shared reference module
+#             (source_nvptx_stage2_ref) AND the stage-1 reference module it
+#             imports for exp_f32_fast (source_nvptx_stage1_ref): the host half
+#             decides the geometry, the inputs and what the output is compared
+#             against, and leaves no trace in the sidecar.
+#   IMPORTS   the std modules, through cuda_support_sources_drift, AND every
+#             `import "../std/X.mlr"` line in the launcher or either reference
+#             module must have its own source_std_X key that matches. Any other
+#             import form is refused outright, except the two examples-relative
+#             reference imports.
+# $1 = row name, $2 = launcher basename, $3 = manifest tag, $4 = kernel list,
+# $5 = its count.
+nvs2_goldens_row() {
+    local ROW="$1" L="$2" TAG="$3" KS="$4" WANT="$5"
+    TOTAL=$((TOTAL + 1))
+    local OUT=/tmp/nvptx_s2sc_${L}_$$
+    local MAN="$DIR/golden/nvptx_hw_validated.md5"
+    rm -f "$OUT" "$OUT.ptx"
+    (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+        "examples/$L.mlr" -o "$OUT" >/dev/null 2>&1)
+    local RC=$?
+    local MISS="" NB=0 PAIR K SWANT SGOT BWANT BGOT KEY REL
+    if [ $RC -eq 0 ] && [ -s "$OUT.ptx" ]; then
+        SWANT=$(LC_ALL=C awk -v k="sidecar_$L" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        SGOT=$(LC_ALL=C md5sum < "$OUT.ptx" | cut -d' ' -f1)
+        if [ -z "$SWANT" ] || [ "$SGOT" != "$SWANT" ]; then
+            MISS="$MISS sidecar(md5 $SGOT != pinned ${SWANT:-<absent>})"
+        fi
+        for PAIR in $KS; do
+            K=${PAIR%%:*}
+            LC_ALL=C awk -v e=".visible .entry $K(" \
+                'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
+                "$OUT.ptx" > /tmp/nvs2_blk_$$
+            BWANT=$(LC_ALL=C awk -v k="block_${TAG}_$K" '$1==k{print $2}' "$MAN" 2>/dev/null)
+            if [ ! -s /tmp/nvs2_blk_$$ ] || [ "$(tail -1 /tmp/nvs2_blk_$$)" != "}" ]; then
+                MISS="$MISS $K(no block in the sidecar)"
+            else
+                BGOT=$(LC_ALL=C md5sum < /tmp/nvs2_blk_$$ | cut -d' ' -f1)
+                if [ -n "$BWANT" ] && [ "$BGOT" = "$BWANT" ]; then
+                    NB=$((NB + 1))
+                else
+                    MISS="$MISS $K(md5 $BGOT != pinned ${BWANT:-<absent>})"
+                fi
+            fi
+            rm -f /tmp/nvs2_blk_$$
+        done
+    else
+        MISS="$MISS build(rc=$RC or empty sidecar)"
+    fi
+    for PAIR in "source_$L:examples/$L.mlr" \
+                "source_nvptx_stage2_ref:examples/nvptx_stage2_ref.mlr" \
+                "source_nvptx_stage1_ref:examples/nvptx_stage1_ref.mlr"; do
+        KEY=${PAIR%%:*}; REL=${PAIR#*:}
+        SWANT=$(LC_ALL=C awk -v k="$KEY" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        SGOT=""
+        if [ -f "$DIR/../$REL" ]; then SGOT=$(LC_ALL=C md5sum < "$DIR/../$REL" | cut -d' ' -f1); fi
+        if [ -z "$SWANT" ] || [ "$SGOT" != "$SWANT" ]; then
+            MISS="$MISS $REL(md5 ${SGOT:-<missing file>} != pinned ${SWANT:-<absent>})"
+        fi
+    done
+    local SUP; SUP=$(cuda_support_sources_drift "$MAN")
+    if [ -n "$SUP" ]; then MISS="$MISS imports:$SUP"; fi
+    local NIMP=0 MOD IWANT IGOT
+    for MOD in $(LC_ALL=C sed -n 's/^import "\.\.\/std\/\([A-Za-z0-9_]*\)\.mlr"$/\1/p' \
+            "$DIR/../examples/$L.mlr" "$DIR/../examples/nvptx_stage2_ref.mlr" \
+            "$DIR/../examples/nvptx_stage1_ref.mlr" 2>/dev/null | sort -u); do
+        NIMP=$((NIMP + 1))
+        IWANT=$(LC_ALL=C awk -v k="source_std_$MOD" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        IGOT=$(LC_ALL=C md5sum < "$DIR/../std/$MOD.mlr" 2>/dev/null | cut -d' ' -f1)
+        if { [ -z "$IWANT" ] || [ "$IGOT" != "$IWANT" ]; } \
+           && ! printf '%s' "$SUP" | grep -qF " std/$MOD.mlr("; then
+            MISS="$MISS std/$MOD.mlr(md5 $IGOT != pinned ${IWANT:-<absent>})"
+        fi
+    done
+    local ODD; ODD=$(LC_ALL=C grep -h '^[[:space:]]*import ' \
+        "$DIR/../examples/$L.mlr" "$DIR/../examples/nvptx_stage2_ref.mlr" \
+        "$DIR/../examples/nvptx_stage1_ref.mlr" 2>/dev/null \
+        | LC_ALL=C grep -v -x -E 'import "\.\./std/[A-Za-z0-9_]+\.mlr"|import "nvptx_stage2_ref\.mlr"|import "nvptx_stage1_ref\.mlr"')
+    if [ -n "$ODD" ]; then MISS="$MISS unpinnable-import($ODD)"; fi
+    if [ "$NIMP" -lt 3 ]; then MISS="$MISS imports(found $NIMP std imports, want >= 3)"; fi
+    if [ $RC -eq 0 ] && [ "$NB" = "$WANT" ] && [ -z "$MISS" ]; then
+        PASS=$((PASS + 1)); echo "  $ROW: PASS (sidecar, $WANT/$WANT kernel blocks under block_${TAG}_*, launcher source, both reference modules and $NIMP imported std modules match the hardware pin)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $ROW (rc=$RC blocks=$NB/$WANT problems:$MISS)"
+        echo "      what runs on the GPU is no longer what was validated on one."
+        echo "      RE-RUN examples/$L.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
+    fi
+    rm -f "$OUT" "$OUT.ptx"
+}
+nvs2_goldens_row nvptx_stage2_norm_exec_runs_the_goldens nvptx_stage2_norm_exec stage2_norm "$NVS2A_KERNELS" 8
+nvs2_goldens_row nvptx_stage2_n128_exec_runs_the_goldens nvptx_stage2_n128_exec stage2_n128 "$NVS2B_KERNELS" 6
+nvs2_goldens_row nvptx_stage2_qknorm_exec_runs_the_goldens nvptx_stage2_qknorm_exec stage2_qknorm "$NVS2C_KERNELS" 1
+
 # --- PE byte-freeze for the Windows file-I/O shim --------------------------
 #
 # THE LEGACY PE EMITTER HAS NO OTHER COVERAGE. Nothing in this suite can RUN a
@@ -10811,13 +11763,17 @@ else
         NCOMP=$(LC_ALL=C awk -F'\t' '$3=="compiles"' "$COV_TMP" | wc -l)
         NALL=$(LC_ALL=C awk -F'\t' 'NR>1' "$COV_TMP" | wc -l)
         # The second count drops every row whose file is examples/nvptx_*. The
-        # only such files holding a @kernel are the Tier-3 launchers
-        # nvptx_add_smoke, nvptx_golden_exec, nvptx_stage1_exec and
-        # nvptx_stage1_silu_mul_exec (20 rows). Eleven of the two stage-1
-        # launchers' twelve kernels are copies, of examples/llm kernels that
-        # both figures also count, so the first figure counts those eleven
-        # twice; exp_f32_fixture and the other two launchers' kernels are
-        # their own.
+        # only such files holding a @kernel are the seven Tier-3 launchers --
+        # nvptx_add_smoke (1 row), nvptx_golden_exec (7), nvptx_stage1_exec (11),
+        # nvptx_stage1_silu_mul_exec (1), nvptx_stage2_norm_exec (8),
+        # nvptx_stage2_n128_exec (6) and nvptx_stage2_qknorm_exec (1), so 35 rows
+        # in all. TWENTY-TWO of those 35 are copies of examples/llm kernels that
+        # both figures also count, so the first figure counts those 22 twice:
+        # eleven in the two stage-1 launchers and eleven across the three stage-2
+        # launchers. The remaining 13 are the launchers' own -- nvptx_add_smoke's
+        # add_f32, nvptx_golden_exec's seven, stage 1's exp_f32_fixture and stage
+        # 2's four fixtures (lds_sum_fixture, lds_max_fixture, atomic_fixture and
+        # lds_oob_fixture).
         NCOMP_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/ && $3=="compiles"' "$COV_TMP" | wc -l)
         NALL_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/' "$COV_TMP" | wc -l)
         PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile incl. the examples/nvptx_* launchers; $NCOMP_NL of $NALL_NL excluding them)"

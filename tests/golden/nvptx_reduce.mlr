@@ -1,0 +1,107 @@
+// tests/golden/nvptx_reduce.mlr — golden fixture pinning the LDS reduce
+// composer and the by-need `.shared` allocation.
+//
+// Three kernels, four composers:
+//   reduce_sum_golden  one lds_reduce_sum_f32
+//   reduce_max_golden  one lds_reduce_max_f32
+//   reduce_two_golden  two consecutive lds_reduce_sum_f32 whose second input
+//                      depends on the first — the examples/llm/layernorm_f32.mlr
+//                      shape, and the one that makes S3c's trailing barrier
+//                      load-bearing: the second composer's first store goes to
+//                      the same slot 0 the first composer's broadcast read.
+//
+// Each composer is the S3 schedule, and nothing else: the six-instruction S3e
+// `P` sequence, the shared base and this lane's slot, a FRESH accumulator via
+// `mov.f32` (the argument's register is never written), `st.shared.f32` at
+// `tid*4`, the S3a predicated pad store of the identity at `(tid + ntid)*4`,
+// `bar.sync 0`, the halving loop with `@!%p bra` around its guarded
+// load/op/store and its own `bar.sync 0`, `shr` plus `@%p bra` back, the
+// broadcast `ld.shared.f32` from offset 0, and the trailing `bar.sync 0`.
+// Three static `bar.sync 0` per composer (mandate 5), so twelve in this file —
+// pinned by its own suite row, nvptx_reduce_golden_bar_sync_count.
+//
+// The identity is `0f00000000` for sum and `0fFF800000` (-inf) for max, and the
+// step operator is `add.rn.f32` for sum and `max.f32` for max (S3d). `max.f32`
+// carries no rounding modifier: PTX does not take one on it.
+//
+// `tid` feeds neither `P` nor `s` — both come from `%ntid.x` and constants — so
+// `@%p bra` back to the loop head is taken uniformly and every lane executes the
+// same number of barriers (S3).
+//
+// reduce_two_golden also pins the SINGLE-EMISSION property from two different
+// call-site shapes. `f32 mean = lds_reduce_sum_f32(x) * 0.00390625` reaches the
+// composer through ptx_eval_to_f32 -> ptx_eval_f64 -> ptx_eval_as_f64 (the bare
+// literal makes the product f64-typed on the host, so the declaration narrows
+// with cvt.rn.f32.f64), while `f32 sumsq = lds_reduce_sum_f32(dxsq)` reaches it
+// straight through ptx_eval_to_f32. Both paths classify the call with
+// ptx_class_of first, which emits nothing, so each call site yields exactly one
+// composer — three `bar.sync 0`, not six.
+//
+// reduce_sum_golden and reduce_max_golden hold one composer each, so the
+// `.shared` line and the register counts can be read against a single tree, and
+// the sum and max forms sit side by side where the only differences between them
+// — the identity and the step operator — are one diff apart.
+//
+// Every reduce sits under `if row < m`, whose operands are block_idx_x() and a
+// kernel parameter and so is lane-uniform (S8a): a barrier under it is reached
+// by every lane of the block or by none.
+//
+// Kernel-only and imports nothing, like the other golden fixtures. The stub
+// bodies are identities and are never read — the composer is lowered by name.
+// Not executed on hardware by this row: Task 1's probe ran this exact schedule,
+// by hand, bit-exactly against a host tree at bx = 1, 96, 256 and 1024, and
+// Task 7 runs the emitter's output. This golden detects change.
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
+fn lds_reduce_max_f32(f32 x) -> f32 { return x }   // intrinsic stub, body ignored
+
+@kernel
+fn reduce_sum_golden(uint64 in_ptr, uint64 out_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    if row < m {
+        uint64 idx = row * n + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 s = lds_reduce_sum_f32(x)
+        unsafe { *(op as f32) = s }
+    }
+}
+
+@kernel
+fn reduce_max_golden(uint64 in_ptr, uint64 out_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    if row < m {
+        uint64 idx = row * n + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 s = lds_reduce_max_f32(x)
+        unsafe { *(op as f32) = s }
+    }
+}
+
+@kernel
+fn reduce_two_golden(uint64 in_ptr, uint64 out_ptr, uint64 m, uint64 n) {
+    uint64 row = block_idx_x()
+    uint64 lane = tid_local_x()
+    if row < m {
+        uint64 idx = row * n + lane
+        uint64 ip = in_ptr + idx * 4
+        uint64 op = out_ptr + idx * 4
+        f32 x = 0.0
+        unsafe { *(ip as f32) -> x }
+        f32 mean = lds_reduce_sum_f32(x) * 0.00390625
+        f32 dx = x - mean
+        f32 dxsq = dx * dx
+        f32 sumsq = lds_reduce_sum_f32(dxsq)
+        unsafe { *(op as f32) = sumsq }
+    }
+}
+
+fn main() { exit(0) }

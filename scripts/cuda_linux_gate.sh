@@ -1,9 +1,10 @@
 #!/bin/sh
-# scripts/cuda_linux_gate.sh — the NVIDIA Tier-3 gate (the two slice-0 launchers
-# and the two stage-1 launchers), on native Linux.
+# scripts/cuda_linux_gate.sh — the NVIDIA Tier-3 gate (the two slice-0
+# launchers, the two stage-1 launchers and the three stage-2 launchers), on
+# native Linux.
 #
-# Builds the compiler and the four Tier-3 launchers, checks the smoke
-# launcher's emitted PTX against the checked-in golden, and runs all four on
+# Builds the compiler and all SEVEN Tier-3 launchers, checks the smoke
+# launcher's emitted PTX against the checked-in golden, and runs all seven on
 # the GPU. Exits 0 only if everything passed. The full write-up, including
 # what each failure message means and what to update after a green run, is
 # docs/CUDA_LINUX_PROCEDURE.md.
@@ -48,6 +49,10 @@ for PAIR in \
     "source_nvptx_stage1_exec:examples/nvptx_stage1_exec.mlr" \
     "source_nvptx_stage1_silu_mul_exec:examples/nvptx_stage1_silu_mul_exec.mlr" \
     "source_nvptx_stage1_ref:examples/nvptx_stage1_ref.mlr" \
+    "source_nvptx_stage2_norm_exec:examples/nvptx_stage2_norm_exec.mlr" \
+    "source_nvptx_stage2_n128_exec:examples/nvptx_stage2_n128_exec.mlr" \
+    "source_nvptx_stage2_qknorm_exec:examples/nvptx_stage2_qknorm_exec.mlr" \
+    "source_nvptx_stage2_ref:examples/nvptx_stage2_ref.mlr" \
     "source_std_cuda:std/cuda.mlr" \
     "source_std_exe_path:std/exe_path.mlr" \
     "source_std_io:std/io.mlr"; do
@@ -77,8 +82,9 @@ fi
 
 # WSL2 IS DETECTED AND SAID OUT LOUD, and this is not decoration. This script
 # was first run under WSL2 and cheerfully printed "NATIVE LINUX: both launchers
-# GREEN" -- a claim it had no way to support. WSL2's libcuda.so.1 is a
-# passthrough shim over the WINDOWS kernel-mode driver: a real Driver API on a
+# GREEN" (there were two launchers then) -- a claim it had no way to support.
+# WSL2's libcuda.so.1 is a passthrough shim over the WINDOWS kernel-mode driver:
+# a real Driver API on a
 # real GPU, exercising every line of the Linux path this project owns, and no
 # evidence at all about a native Linux driver. The script must not be able to
 # generate that sentence on the wrong machine.
@@ -123,7 +129,8 @@ nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null \
 echo "=== build ==="
 make build
 
-for f in nvptx_add_smoke nvptx_golden_exec nvptx_stage1_exec nvptx_stage1_silu_mul_exec; do
+for f in nvptx_add_smoke nvptx_golden_exec nvptx_stage1_exec nvptx_stage1_silu_mul_exec \
+         nvptx_stage2_norm_exec nvptx_stage2_n128_exec nvptx_stage2_qknorm_exec; do
     ./build/mlrc --arch=x86_64 --target=nvptx "examples/$f.mlr" -o "/tmp/$f"
 done
 
@@ -138,10 +145,13 @@ echo "=== run ==="
 /tmp/nvptx_golden_exec
 /tmp/nvptx_stage1_exec
 /tmp/nvptx_stage1_silu_mul_exec
+/tmp/nvptx_stage2_norm_exec
+/tmp/nvptx_stage2_n128_exec
+/tmp/nvptx_stage2_qknorm_exec
 
 echo
 if [ "$IS_WSL" = "1" ]; then
-    echo "WSL2: all four launchers GREEN."
+    echo "WSL2: all seven launchers GREEN."
     echo "  signals:$WSL_SIGNALS"
     echo "This is NOT native-Linux evidence. WSL2's libcuda.so.1 is a passthrough shim"
     echo "over the Windows kernel-mode driver. Run this on a booted Linux kernel with"
@@ -150,7 +160,7 @@ if [ "$IS_WSL" = "1" ]; then
     echo "block and a separate, still-empty native-Linux one."
     exit 0
 fi
-echo "NATIVE LINUX: all four launchers GREEN"
+echo "NATIVE LINUX: all seven launchers GREEN"
 echo "  platform label for the record: $PLATFORM_LABEL"
 echo "Record it: tests/golden/nvptx_hw_validated.md5, docs/CUDA_API.md, README.md."
 echo "Do NOT re-seed the hashes -- an unmodified checkout reproduces the pinned bytes."
