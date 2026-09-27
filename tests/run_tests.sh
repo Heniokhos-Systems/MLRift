@@ -12301,6 +12301,188 @@ fi
 rm -f "$GUARD_SRC" "$GUARD_BIN"
 trap - EXIT
 
+echo ""
+echo "--- inliner: argument side effects survive parameter substitution ---"
+# src/inliner.mlr replaces a Call with the callee's return expression, cloning
+# each argument's AST into the position(s) where its parameter appears
+# (inline_clone_subst, driven by inline_try_call). Eligibility only demanded
+# that each parameter be used AT MOST once -- and zero satisfies "at most one"
+# -- so an argument whose parameter never appears in the body was never cloned
+# anywhere and its side effects were deleted with it:
+#
+#   fn f(u64 x, u64 y, u64 z) -> u64 { return x }
+#   println(f(p(), q(), r()))     // printed "10 10": q() and r() never ran
+#
+# The defect hid behind the callee's SIZE, not its source: enlarge the body past
+# the inline threshold and the identical program is correct. It also hid in the
+# RETURN VALUE, which stayed 10 -- only the missing printed lines showed it. So
+# every row below asserts the whole transcript, never just the exit status.
+#
+# Two siblings share the one mechanism and are covered here too: parameters read
+# out of parameter order swap their arguments' evaluation order (body
+# `return y - x` ran q() before p()), and a parameter on the rhs of `&&`/`||`
+# makes its argument conditional (body `return a || b` never ran b's argument).
+#
+# inline_try_call now refuses to inline a call site any of whose arguments is
+# not effect-free, so the real call is emitted and evaluates every argument
+# exactly once in source order. The two objdump rows at the end of the section
+# are the vacuity guard: they prove the guard did not simply switch the inliner
+# off for everything.
+INLA_SRC="/tmp/mlr_inline_argeff_$$.mlr"
+INLA_SIB="/tmp/mlr_inline_argsib_$$.mlr"
+INLA_BIN="/tmp/mlr_inline_argeff_$$.bin"
+INLA_OBJ="/tmp/mlr_inline_argeff_$$.o"
+cat > "$INLA_SRC" <<'MLREOF'
+import "std/io.mlr"
+fn p() -> u64 { println(10); return 10 }
+fn q() -> u64 { println(11); return 20 }
+fn r() -> u64 { println(12); return 30 }
+fn f(u64 x, u64 y, u64 z) -> u64 { return x }
+fn main() { println(f(p(), q(), r())); exit(0) }
+MLREOF
+INLA_WANT='10
+11
+12
+10'
+# Sibling shapes, one transcript: an 8-argument call using only the 4th
+# parameter; an unused parameter in the MIDDLE and at the END; parameters read
+# out of order; a parameter behind `||`; and arguments that are side-effecting
+# EXPRESSIONS (e1() + 1) rather than bare calls. Pre-fix this printed
+# "4 4 / 1 3 4 / 1 2 3 / 3 1 2 / 1 1 / 1 2" -- seven dropped calls in the first
+# line alone, and a swapped pair in the fourth.
+cat > "$INLA_SIB" <<'MLREOF'
+import "std/io.mlr"
+fn e1() -> u64 { println(1); return 1 }
+fn e2() -> u64 { println(2); return 2 }
+fn e3() -> u64 { println(3); return 3 }
+fn e4() -> u64 { println(4); return 4 }
+fn e5() -> u64 { println(5); return 5 }
+fn e6() -> u64 { println(6); return 6 }
+fn e7() -> u64 { println(7); return 7 }
+fn e8() -> u64 { println(8); return 8 }
+fn take8(u64 p1, u64 p2, u64 p3, u64 p4, u64 p5, u64 p6, u64 p7, u64 p8) -> u64 { return p4 }
+fn mid(u64 x, u64 y, u64 z) -> u64 { return x + z }
+fn tail(u64 x, u64 y, u64 z) -> u64 { return x + y }
+fn swap(u64 x, u64 y) -> u64 { return y - x }
+fn sc(u64 a, u64 b) -> u64 { return a || b }
+fn one(u64 x, u64 y) -> u64 { return x }
+fn main() {
+    println(take8(e1(), e2(), e3(), e4(), e5(), e6(), e7(), e8()))
+    println(mid(e1(), e2(), e3()))
+    println(tail(e1(), e2(), e3()))
+    println(swap(e1(), e3()))
+    println(sc(e1(), e2()))
+    println(one(e1() + 1, e2() * 2))
+    exit(0)
+}
+MLREOF
+INLA_SIBWANT='1
+2
+3
+4
+5
+6
+7
+8
+4
+1
+2
+3
+4
+1
+2
+3
+3
+1
+3
+2
+1
+2
+1
+1
+2
+2'
+# --O0 and --legacy are in the matrix on purpose. The inliner runs at every
+# optimisation level and on both the IR and the legacy direct-codegen backend,
+# so a fix that only reached one of them would leave the defect live on the
+# others -- and a reader who assumes -O0 is the safe harbour would be wrong.
+INLA_QEMU="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"
+for INLA_CFG in "host::$RUN_ARCH:" "host_O0::$RUN_ARCH:--O0" "host_legacy::$RUN_ARCH:--legacy" \
+                "arm64:qemu:arm64:" "arm64_O0:qemu:arm64:--O0" "arm64_legacy:qemu:arm64:--legacy"; do
+    INLA_TAG="${INLA_CFG%%:*}"
+    INLA_REST="${INLA_CFG#*:}"
+    INLA_VIA="${INLA_REST%%:*}"
+    INLA_REST="${INLA_REST#*:}"
+    INLA_ARCH="${INLA_REST%%:*}"
+    INLA_FLAG="${INLA_REST#*:}"
+    # On an aarch64 runner RUN_ARCH is already arm64, so the host rows cover
+    # that backend natively and the qemu rows below are the cross-check.
+    if [ "$INLA_VIA" = "qemu" ] && [ -z "$INLA_QEMU" ]; then continue; fi
+    for INLA_CASE in repro siblings; do
+        if [ "$INLA_CASE" = "repro" ]; then INLA_F="$INLA_SRC"; INLA_W="$INLA_WANT"; else INLA_F="$INLA_SIB"; INLA_W="$INLA_SIBWANT"; fi
+        TOTAL=$((TOTAL + 1))
+        rm -f "$INLA_BIN"
+        INLA_ERR=$($MLRC --arch=$INLA_ARCH $INLA_FLAG "$INLA_F" -o "$INLA_BIN" 2>&1)
+        if [ $? != 0 ] || [ ! -s "$INLA_BIN" ]; then
+            echo "FAIL: inline_argeff_${INLA_CASE}_${INLA_TAG} (should compile: '$(echo $INLA_ERR | head -c 200)')"
+            FAIL=$((FAIL + 1)); continue
+        fi
+        chmod +x "$INLA_BIN"
+        if [ "$INLA_VIA" = "qemu" ]; then INLA_GOT=$("$INLA_QEMU" "$INLA_BIN" 2>&1); else INLA_GOT=$("$INLA_BIN" 2>&1); fi
+        if [ "$INLA_GOT" = "$INLA_W" ]; then
+            PASS=$((PASS + 1)); echo "  inline_argeff_${INLA_CASE}_${INLA_TAG}: PASS ($(echo $INLA_W | wc -w) lines, --arch=$INLA_ARCH $INLA_FLAG)"
+        else
+            echo "FAIL: inline_argeff_${INLA_CASE}_${INLA_TAG} (--arch=$INLA_ARCH $INLA_FLAG: want '$(echo $INLA_W)', got '$(echo $INLA_GOT)' -- a short transcript means the inliner dropped an argument's side effects)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+# Vacuity guard, part 1: effect-free arguments MUST still be inlined. Without
+# this, "decline to inline when an argument has effects" could regress into
+# "never inline", every transcript row above would still be green, and the
+# inliner would be silently dead. Asked of the disassembler, not inferred.
+INLA_OD=""
+printf 'fn pick(u64 x, u64 y, u64 z) -> u64 { return x }\nfn main() { u64 a = 7\n u64 b = 8\n exit(pick(a, b + 1, 9)) }\n' > "$INLA_SRC"
+TOTAL=$((TOTAL + 1))
+if $MLRC --arch=$RUN_ARCH --emit=obj "$INLA_SRC" -o "$INLA_OBJ" >/dev/null 2>&1 && [ -s "$INLA_OBJ" ]; then
+    for INLA_CAND in objdump llvm-objdump x86_64-linux-gnu-objdump aarch64-linux-gnu-objdump; do
+        command -v "$INLA_CAND" >/dev/null 2>&1 || continue
+        if "$INLA_CAND" -d "$INLA_OBJ" 2>/dev/null | grep -q 'Disassembly of section .text'; then
+            INLA_OD="$INLA_CAND"; break
+        fi
+    done
+    if [ -z "$INLA_OD" ]; then
+        # Not a pass. This is the only check that the inliner still fires, so
+        # excusing it would make the whole section vacuous -- the same stance
+        # many_args_emit_obj_x86 takes.
+        echo "FAIL: inline_pure_args_still_inlined (no objdump on PATH can disassemble $RUN_ARCH -- install binutils; this row is the vacuity guard for the section above it)"
+        FAIL=$((FAIL + 1))
+    elif "$INLA_OD" -d "$INLA_OBJ" 2>/dev/null | grep -qE '(call|bl)[^:]*<pick>'; then
+        echo "FAIL: inline_pure_args_still_inlined (pick(a, b + 1, 9) has only effect-free arguments and must still be inlined -- a real call means the argument-effect guard disabled inlining outright)"
+        FAIL=$((FAIL + 1))
+    else
+        PASS=$((PASS + 1)); echo "  inline_pure_args_still_inlined: PASS (no call to pick, $RUN_ARCH via $INLA_OD)"
+    fi
+else
+    echo "FAIL: inline_pure_args_still_inlined (--emit=obj should compile)"; FAIL=$((FAIL + 1))
+fi
+# Vacuity guard, part 2: the same call with ONE effecting argument must emit a
+# real call. This is the guard firing, observed in the artifact rather than
+# inferred from the transcripts -- pre-fix this object contained no call at all.
+printf 'fn side() -> u64 { return 7 }\nfn pick(u64 x, u64 y, u64 z) -> u64 { return x }\nfn main() { exit(pick(7, side(), 9)) }\n' > "$INLA_SRC"
+if [ -n "$INLA_OD" ]; then
+    TOTAL=$((TOTAL + 1))
+    rm -f "$INLA_OBJ"
+    if $MLRC --arch=$RUN_ARCH --emit=obj "$INLA_SRC" -o "$INLA_OBJ" >/dev/null 2>&1 && \
+       "$INLA_OD" -d "$INLA_OBJ" 2>/dev/null | grep -qE '(call|bl)[^:]*<pick>'; then
+        PASS=$((PASS + 1)); echo "  inline_effecting_arg_emits_real_call: PASS (pick(7, side(), 9) keeps its call)"
+    else
+        echo "FAIL: inline_effecting_arg_emits_real_call (an argument with a side effect must block the inline and leave a real call to pick)"
+        FAIL=$((FAIL + 1))
+    fi
+fi
+rm -f "$INLA_SRC" "$INLA_SIB" "$INLA_BIN" "$INLA_OBJ"
+
 # --- Summary ---
 echo ""
 echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
