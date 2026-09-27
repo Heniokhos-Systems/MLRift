@@ -701,9 +701,9 @@ fn inline_try_call(uint64 call_node, uint64 root) -> uint64 {
 
     // Argument-effect guard. Inlining works by substituting each
     // argument's AST into the position(s) where its parameter appears
-    // in the callee body. That relocation is only sound for arguments
-    // with no side effects, because substitution can change *whether*,
-    // *when* and *how often* an argument runs:
+    // in the callee body. That relocation is only sound for an argument
+    // that inline_expr_is_pure accepts, because substitution can change
+    // *whether*, *when* and *how often* an argument runs:
     //   - a parameter used 0 times drops its argument entirely
     //     (f(p(), q(), r()) with body `return x` never ran q()/r())
     //   - parameters used out of parameter order swap the evaluation
@@ -711,10 +711,19 @@ fn inline_try_call(uint64 call_node, uint64 root) -> uint64 {
     //   - a parameter on the rhs of `&&`/`||` makes its argument
     //     conditional (body `return a || b` skipped b's argument)
     // Rather than model the body's evaluation order, require every
-    // argument to be effect-free; when one isn't, we decline to inline
-    // and the real call is emitted, which evaluates every argument
-    // exactly once in source order. Cheap: the args of an inline
-    // candidate are near-always Idents or literals.
+    // argument to pass inline_expr_is_pure; when one doesn't, we decline
+    // to inline and the real call is emitted, which evaluates every
+    // argument exactly once in source order. Cheap: the args of an
+    // inline candidate are near-always Idents or literals.
+    //
+    // Two honest limits of the predicate, both pre-existing and neither
+    // made worse here. It is a KIND whitelist, so (a) it still admits
+    // integer `/` and `%`, and a dropped `a / 0` therefore loses its
+    // SIGFPE — "pure" here means "no calls, loads, stores, field/index,
+    // f-strings or asm", not "cannot trap"; and (b) it rejects StrLit,
+    // FString, Index and FieldAccess arguments, which are pure reads, so
+    // those call sites stop being inlined. Both are perf/edge-case only,
+    // and the corpus contains no instance of either.
     uint64 eff_arg = wargs
     while eff_arg != 0 {
         if inline_expr_is_pure(eff_arg) == 0 { return 0 }
@@ -791,13 +800,6 @@ fn inline_walk(uint64 node, uint64 root) {
     uint32 k = ast_kind(node)
     uint64 wk = k
 
-    if wk == 35 {
-        // Try to inline before we recurse — children get substituted
-        // into the new tree and don't need a second visit.
-        uint64 ok = inline_try_call(node, root)
-        if ok != 0 { return }
-    }
-
     // Children list (linked via `next`).
     uint32 c = ast_child(node)
     while c != 0 {
@@ -867,6 +869,22 @@ fn inline_walk(uint64 node, uint64 root) {
             inline_current_fn_tok = saved
         }
     }
+
+    // A Call is tried LAST, after its own arguments have been walked.
+    // The order matters because inline_try_call declines a call site
+    // whose arguments are not side-effect-free: walking arguments first
+    // gives an argument that is itself an inlinable call the chance to
+    // become a plain expression, so the OUTER call stays inlinable.
+    // Visiting the call first instead pessimised the `outer(inner(x))`
+    // helper idiom — `f(g(3), 5)` used to inline f and leave a real call
+    // to g, and after the argument-effect guard it would have declined f
+    // and left a real call to f. Bottom-up inlines both and leaves none.
+    //
+    // Nothing needs a second visit after a successful inline: a
+    // candidate body is call-free by construction, and the only other
+    // material in the substituted tree is the cloned arguments, which
+    // the guard has already established are call-free too.
+    if wk == 35 { inline_try_call(node, root) }
 }
 
 // Top-level entry point. Call after sema has validated the AST and

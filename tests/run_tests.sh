@@ -12407,6 +12407,18 @@ INLA_SIBWANT='1
 # so a fix that only reached one of them would leave the defect live on the
 # others -- and a reader who assumes -O0 is the safe harbour would be wrong.
 INLA_QEMU="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"
+# A row that disappears is not a row that passed. Without qemu the six arm64
+# rows below would `continue` and the section's total would silently shrink from
+# 14 to 8 while still reporting green -- the vacuous-gate shape this suite
+# exists to refuse. The defect was live on the arm64 backend, so losing that
+# half of the matrix is a real loss of coverage and is reported as one. This box
+# and CI both have qemu-aarch64-static, so the branch below is the diagnostic,
+# not the normal path.
+if [ -z "$INLA_QEMU" ]; then
+    TOTAL=$((TOTAL + 1))
+    echo "FAIL: inline_argeff_arm64_matrix_unavailable (no qemu-aarch64-static / qemu-aarch64 on PATH, so the six arm64 rows of this section cannot run -- install qemu-user-static. The inliner defect these rows cover was live on the arm64 backend; skipping them quietly would hide it)"
+    FAIL=$((FAIL + 1))
+fi
 for INLA_CFG in "host::$RUN_ARCH:" "host_O0::$RUN_ARCH:--O0" "host_legacy::$RUN_ARCH:--legacy" \
                 "arm64:qemu:arm64:" "arm64_O0:qemu:arm64:--O0" "arm64_legacy:qemu:arm64:--legacy"; do
     INLA_TAG="${INLA_CFG%%:*}"
@@ -12467,19 +12479,87 @@ else
     echo "FAIL: inline_pure_args_still_inlined (--emit=obj should compile)"; FAIL=$((FAIL + 1))
 fi
 # Vacuity guard, part 2: the same call with ONE effecting argument must emit a
-# real call. This is the guard firing, observed in the artifact rather than
-# inferred from the transcripts -- pre-fix this object contained no call at all.
-printf 'fn side() -> u64 { return 7 }\nfn pick(u64 x, u64 y, u64 z) -> u64 { return x }\nfn main() { exit(pick(7, side(), 9)) }\n' > "$INLA_SRC"
-if [ -n "$INLA_OD" ]; then
-    TOTAL=$((TOTAL + 1))
-    rm -f "$INLA_OBJ"
-    if $MLRC --arch=$RUN_ARCH --emit=obj "$INLA_SRC" -o "$INLA_OBJ" >/dev/null 2>&1 && \
-       "$INLA_OD" -d "$INLA_OBJ" 2>/dev/null | grep -qE '(call|bl)[^:]*<pick>'; then
-        PASS=$((PASS + 1)); echo "  inline_effecting_arg_emits_real_call: PASS (pick(7, side(), 9) keeps its call)"
+# real call, AND the effect must actually happen. This is the guard firing,
+# observed in the artifact and at runtime rather than inferred from the
+# transcripts above.
+#
+# `side()` writes a static ON PURPOSE. The first version of this row used
+# `fn side() -> u64 { return 7 }`, which has no effect at all and is itself an
+# inline candidate: it only produced a call because inline_walk happened to try
+# the outer call before walking its arguments, so the row pinned a walk-order
+# accident -- and it FAILED against the correct bottom-up walk, which inlines
+# `side()` into a literal and then legitimately inlines `pick` too. A callee that
+# stores to a static is not a candidate (its body is not a single return) and is
+# genuinely effecting, so this row tests the guard under either walk order.
+#
+# The runtime leg is the point: SINK must be 1. Against the base compiler this
+# program exits 1, because the dropped argument never ran the store -- the same
+# defect as the transcript rows, reached through a store instead of a println.
+printf 'static u64 SINK = 0\nfn side() -> u64 { SINK = SINK + 1\n return 7 }\nfn pick(u64 x, u64 y, u64 z) -> u64 { return x }\nfn main() { u64 v = pick(7, side(), 9)\n if SINK != 1 { exit(1) }\n if v != 7 { exit(2) }\n exit(0) }\n' > "$INLA_SRC"
+TOTAL=$((TOTAL + 1))
+rm -f "$INLA_BIN"
+if $MLRC --arch=$RUN_ARCH "$INLA_SRC" -o "$INLA_BIN" >/dev/null 2>&1 && [ -s "$INLA_BIN" ]; then
+    chmod +x "$INLA_BIN"; "$INLA_BIN"; INLA_RC=$?
+    if [ "$INLA_RC" = "0" ]; then
+        PASS=$((PASS + 1)); echo "  inline_effecting_arg_runs_once: PASS (SINK == 1 after pick(7, side(), 9))"
+    elif [ "$INLA_RC" = "1" ]; then
+        echo "FAIL: inline_effecting_arg_runs_once (SINK != 1 -- the inliner dropped the store in side(); an argument whose parameter is unused must still run exactly once)"
+        FAIL=$((FAIL + 1))
     else
-        echo "FAIL: inline_effecting_arg_emits_real_call (an argument with a side effect must block the inline and leave a real call to pick)"
+        echo "FAIL: inline_effecting_arg_runs_once (exit $INLA_RC, want 0; 2 means the returned value was wrong)"
         FAIL=$((FAIL + 1))
     fi
+else
+    echo "FAIL: inline_effecting_arg_runs_once (should compile)"; FAIL=$((FAIL + 1))
+fi
+# The artifact leg. Counted unconditionally: guarding it behind $INLA_OD made it
+# vanish from the total on a host without a usable disassembler (14 -> 13) while
+# the section still reported green, which is the same disappearing-row problem
+# as the qemu branch above.
+TOTAL=$((TOTAL + 1))
+rm -f "$INLA_OBJ"
+if [ -z "$INLA_OD" ]; then
+    echo "FAIL: inline_effecting_arg_emits_real_call (no objdump on PATH can disassemble $RUN_ARCH -- install binutils; together with inline_pure_args_still_inlined this pair is what proves the guard fires exactly where it should and nowhere else)"
+    FAIL=$((FAIL + 1))
+elif $MLRC --arch=$RUN_ARCH --emit=obj "$INLA_SRC" -o "$INLA_OBJ" >/dev/null 2>&1 && \
+     "$INLA_OD" -d "$INLA_OBJ" 2>/dev/null | grep -qE '(call|bl)[^:]*<pick>'; then
+    PASS=$((PASS + 1)); echo "  inline_effecting_arg_emits_real_call: PASS (pick(7, side(), 9) keeps its call, $RUN_ARCH via $INLA_OD)"
+else
+    echo "FAIL: inline_effecting_arg_emits_real_call (an argument with a side effect must block the inline and leave a real call to pick)"
+    FAIL=$((FAIL + 1))
+fi
+# Vacuity guard, part 3: the walk ORDER. inline_walk visits a Call after
+# walking its arguments, so an argument that is itself an inlinable call becomes
+# a plain expression first and no longer blocks the outer inline. Visiting the
+# call first instead pessimised `outer(inner(x))`: with the argument-effect guard
+# in place, f(g(3), 5) declined f (because g(3) is a call) and then inlined g,
+# leaving a real call to f -- worse than the base compiler, which at least
+# inlined f. Bottom-up inlines both and emits no call at all. Asserted because
+# it is otherwise invisible: every other row in this section is green under
+# either order.
+printf 'fn g(u64 a) -> u64 { return a + 1 }\nfn f(u64 x, u64 y) -> u64 { return x * 2 }\nfn main() { exit(f(g(3), 5)) }\n' > "$INLA_SRC"
+TOTAL=$((TOTAL + 1))
+rm -f "$INLA_BIN"
+if $MLRC --arch=$RUN_ARCH "$INLA_SRC" -o "$INLA_BIN" >/dev/null 2>&1 && [ -s "$INLA_BIN" ]; then
+    chmod +x "$INLA_BIN"; "$INLA_BIN"; INLA_RC=$?
+    if [ "$INLA_RC" != "8" ]; then
+        echo "FAIL: inline_nested_candidates_both_inlined (f(g(3), 5) must be (3+1)*2 == 8, got exit $INLA_RC)"
+        FAIL=$((FAIL + 1))
+    elif [ -z "$INLA_OD" ]; then
+        echo "FAIL: inline_nested_candidates_both_inlined (no objdump on PATH can disassemble $RUN_ARCH -- install binutils; the exit code alone cannot tell an inlined nest from a called one)"
+        FAIL=$((FAIL + 1))
+    else
+        rm -f "$INLA_OBJ"
+        if $MLRC --arch=$RUN_ARCH --emit=obj "$INLA_SRC" -o "$INLA_OBJ" >/dev/null 2>&1 && \
+           "$INLA_OD" -d "$INLA_OBJ" 2>/dev/null | grep -qE '(call|bl)[^:]*<(f|g)>'; then
+            echo "FAIL: inline_nested_candidates_both_inlined (f(g(3), 5) has two nested inline candidates and effect-free leaves, so neither call should survive -- a leftover call means inline_walk is visiting a Call before its arguments)"
+            FAIL=$((FAIL + 1))
+        else
+            PASS=$((PASS + 1)); echo "  inline_nested_candidates_both_inlined: PASS (f(g(3), 5) == 8 with no call to f or g)"
+        fi
+    fi
+else
+    echo "FAIL: inline_nested_candidates_both_inlined (should compile)"; FAIL=$((FAIL + 1))
 fi
 rm -f "$INLA_SRC" "$INLA_SIB" "$INLA_BIN" "$INLA_OBJ"
 
