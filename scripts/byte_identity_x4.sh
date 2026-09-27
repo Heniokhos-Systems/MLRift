@@ -23,18 +23,42 @@
 # println of a float outright, so such a program would fail two of the four
 # configs by design, not by a real regression.
 #
-# Usage: scripts/byte_identity_x4.sh [--mlrc PATH] [-o OUTFILE]
+# Usage:
+#   scripts/byte_identity_x4.sh [--mlrc PATH] [-o OUTFILE]
+#   scripts/byte_identity_x4.sh --check [BASELINE]   # diff against a saved baseline
+#   scripts/byte_identity_x4.sh --update-baseline [BASELINE]   # (re)write it
+#
+# The tracked baseline lives at tests/golden/byte_identity_x4_baseline.txt.
+# `--check` (no BASELINE arg) reads that file, runs the corpus fresh, and
+# fails with a line-by-line diff if any (source, config) md5 changed or if
+# a pair present in one side is missing from the other -- this is the "diff
+# a later run's output against a saved baseline" step the paragraph above
+# promises, made a real, re-runnable command instead of a step a person
+# has to remember and do by hand.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MLRC="$REPO_ROOT/build/mlrc"
 OUTFILE=""
+DEFAULT_BASELINE="$REPO_ROOT/tests/golden/byte_identity_x4_baseline.txt"
+MODE="run"
+BASELINE="$DEFAULT_BASELINE"
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --mlrc) MLRC="$2"; shift 2 ;;
         -o) OUTFILE="$2"; shift 2 ;;
-        *) echo "usage: $0 [--mlrc PATH] [-o OUTFILE]" >&2; exit 2 ;;
+        --check)
+            MODE="check"
+            shift
+            if [ $# -gt 0 ] && [[ "$1" != -* ]]; then BASELINE="$1"; shift; fi
+            ;;
+        --update-baseline)
+            MODE="update-baseline"
+            shift
+            if [ $# -gt 0 ] && [[ "$1" != -* ]]; then BASELINE="$1"; shift; fi
+            ;;
+        *) echo "usage: $0 [--mlrc PATH] [-o OUTFILE] | --check [BASELINE] | --update-baseline [BASELINE]" >&2; exit 2 ;;
     esac
 done
 
@@ -66,6 +90,7 @@ emit "# mlrc: $MLRC"
 declare -A SIZE
 declare -A MD5
 FAIL=0
+RECORD_LINES=()
 
 for src in "${CORPUS[@]}"; do
     src_path="$REPO_ROOT/$src"
@@ -88,7 +113,9 @@ for src in "${CORPUS[@]}"; do
         md5=$(md5sum "$out" | cut -d' ' -f1)
         SIZE["$src|$cfgname"]=$sz
         MD5["$src|$cfgname"]=$md5
-        emit "$(printf '%-32s %-14s size=%-8s md5=%s' "$src" "$cfgname" "$sz" "$md5")"
+        record="$(printf '%-32s %-14s size=%-8s md5=%s' "$src" "$cfgname" "$sz" "$md5")"
+        RECORD_LINES+=("$record")
+        emit "$record"
     done
 done
 
@@ -127,4 +154,56 @@ if [ "$FAIL" -ne 0 ]; then
     emit "byte_identity_x4: FAIL"
     exit 1
 fi
+
+if [ "$MODE" = "update-baseline" ]; then
+    mkdir -p "$(dirname "$BASELINE")"
+    printf '%s\n' "${RECORD_LINES[@]}" > "$BASELINE"
+    echo "byte_identity_x4: wrote $(( ${#CORPUS[@]} * ${#CONFIGS[@]} )) record(s) to $BASELINE"
+    exit 0
+fi
+
+if [ "$MODE" = "check" ]; then
+    if [ ! -f "$BASELINE" ]; then
+        echo "FAIL: baseline file not found: $BASELINE" >&2
+        exit 1
+    fi
+    # Compare per (source, config) md5, not raw text: robust to whitespace/
+    # column-width differences, and pinpoints exactly which pair moved.
+    CHECK_FAIL=0
+    declare -A BASE_MD5
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        bsrc=$(awk '{print $1}' <<<"$line")
+        bcfg=$(awk '{print $2}' <<<"$line")
+        bmd5=$(awk '{print $4}' <<<"$line" | sed 's/^md5=//')
+        BASE_MD5["$bsrc|$bcfg"]="$bmd5"
+    done < "$BASELINE"
+    for src in "${CORPUS[@]}"; do
+        for cfgspec in "${CONFIGS[@]}"; do
+            IFS='|' read -r cfgname _ _ <<<"$cfgspec"
+            key="$src|$cfgname"
+            cur="${MD5[$key]:-MISSING}"
+            base="${BASE_MD5[$key]:-MISSING}"
+            if [ "$base" = "MISSING" ]; then
+                echo "FAIL: $src config=$cfgname has no baseline entry in $BASELINE" >&2
+                CHECK_FAIL=1
+            elif [ "$cur" != "$base" ]; then
+                echo "FAIL: $src config=$cfgname md5 changed: baseline=$base current=$cur" >&2
+                CHECK_FAIL=1
+            fi
+            unset 'BASE_MD5[$key]'
+        done
+    done
+    for leftover in "${!BASE_MD5[@]}"; do
+        echo "FAIL: baseline has $leftover but the current corpus/config set does not" >&2
+        CHECK_FAIL=1
+    done
+    if [ "$CHECK_FAIL" -ne 0 ]; then
+        echo "byte_identity_x4 --check: FAIL (diff against $BASELINE)" >&2
+        exit 1
+    fi
+    echo "byte_identity_x4 --check: PASS (matches $BASELINE, $(( ${#CORPUS[@]} * ${#CONFIGS[@]} )) pairs)"
+    exit 0
+fi
+
 emit "byte_identity_x4: PASS ($(( ${#CORPUS[@]} * ${#CONFIGS[@]} )) (source, config) pairs)"

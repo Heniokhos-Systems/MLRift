@@ -1,63 +1,149 @@
 #!/usr/bin/env python3
 """Fence checker for docs/LANGUAGE.md: every code sample in the language
 reference either actually compiles (and, where the doc claims output, runs
-and matches it), or is recorded as exempt with a written reason. This is the
-thing that stops the reference from rotting silently the way it had before:
-a doc claim is worth nothing if nothing ever tries to run it.
+and matches it byte-for-byte), or is recorded as exempt with a written,
+mechanically-enforced reason. This is what stops the reference from rotting
+silently the way it had before: a doc claim is worth nothing if nothing
+ever tries to run it.
 
 Every fenced code block in docs/LANGUAGE.md is preceded by an HTML comment
 naming it: `<!-- fence: some-label -->`. This script cross-checks that
 naming against a manifest (tests/golden/language_md_fences.tsv, keyed by
 that label, never by index or line number -- a positional key breaks
 silently the moment an edit shifts the file, exempting whatever fence
-happens to land on the old index instead of failing loudly). Every fence
-either RUNS (one of seven execution modes below) or is recorded as one of
-five EXEMPT classes with a required, written reason:
+happens to land on the old index instead of failing loudly). Every fence's
+own code-fence tag must be one of the recognized set (```mlr, ```sh,
+```text) or an explicitly-approved one-off (```python, only for the one
+fence documented below); anything else is a hard error, so a fence that
+gets retagged back to the old ```kr spelling -- or to anything bogus -- is
+caught instead of silently passing.
 
-  elided       -- the fence's own text contains a literal `...` placeholder
-                  and cannot be compiled as written (budget 5)
-  extern-link  -- needs an external link step (a separate `sh` fence shows
-                  the real recipe); not runnable via a plain single-file
-                  compile (budget 2)
-  not-mlrift   -- the fence's content is not source code at all: example
+Every fence either RUNS (one of eight execution modes below) or is recorded
+as one of five EXEMPT classes with a required, written reason that this
+script also mechanically checks against the fence's own content -- an
+exempt row is not just "has a non-empty note", each class asserts something
+concrete:
+
+  elided       -- the fence's own text must contain a literal `...`
+                  placeholder (budget 5)
+  extern-link  -- the fence must contain an `extern fn` declaration (needs
+                  an external link step; a separate `sh` fence shows the
+                  real recipe) (budget 2)
+  not-mlrift   -- the fence's own code-fence tag must not be `mlr` (example
                   CLI/program output, a byte-layout table, third-party glue
-                  code in another language
-  placeholder  -- the fence is illustrative pseudocode/grammar-template
-                  text (ALL-CAPS type-position placeholders like TYPE /
-                  RETURN_TYPE with no real declaration, or an import naming
-                  a file presented as "your own project file" that does not
-                  exist in this repo) that was never meant to compile
-                  verbatim, confirmed by trying to compile it as written
-                  (budget 3)
-  amd-only     -- needs `--target=amdgpu-native`, which this checker never
-                  invokes (no real hardware dispatch from a doc-verification
-                  script)
+                  code in another language) (budget 5)
+  placeholder  -- the fence must contain the literal token `TYPE` (an
+                  ALL-CAPS grammar-template placeholder) or the literal
+                  string `import "utils.mlr"` (an import naming a
+                  known-nonexistent placeholder file) -- illustrative text
+                  that was never meant to compile verbatim, each instance
+                  confirmed by trying to compile it as written (budget 3)
+  amd-only     -- the fence must reference the AMD-only target (contain
+                  `amdgpu-native` or `hip-amd`); needs `--target=amdgpu-
+                  native`, which this checker never invokes -- no real
+                  hardware dispatch from a doc-verification script
+                  (budget 0 until a task adds the GPU section)
 
-A class with a numeric budget (see BUDGETS below) can only exceed it via an
-explicit, on-disk override in tests/golden/language_md_fence_budget_overrides.tsv
-that states why -- never silently, and never by just editing the number here.
+A class's budget (BUDGETS below) can only be exceeded via an explicit,
+on-disk override in tests/golden/language_md_fence_budget_overrides.tsv
+that states why -- never silently, and never by just editing the number
+here.
+
+Execution modes (manifest columns: label, mode, arch, preamble_ref,
+expect_stdout, transform, note):
+
+  whole-program     -- the fence has its own `fn main`; compiled and run as-is.
+  fragment-wrapped  -- a statement-level snippet; wrapped in `fn main() {
+                       ... exit(0) }`, with the preamble block named by
+                       `preamble_ref` (see tests/golden/language_md_preambles.mlr)
+                       hoisted in: its imports first, then its top-level
+                       declarations, then its `@local` values, in that
+                       fixed order -- an import placed after a declaration
+                       is silently dropped by the real compiler (see
+                       `check_import_order_refusal` below, which asserts
+                       this is still true on every run), so getting this
+                       order right is exactly the point of a dedicated
+                       wrapper instead of ad hoc string concatenation.
+  top-level-decl    -- a struct/static/device/enum/fn declaration with no
+                       `fn main`; a trivial `fn main() { exit(0) }` is
+                       appended. Never produces stdout (the appended main
+                       never calls anything), so `expect_stdout` is refused
+                       here.
+  arch-asm          -- like whole-program, but the `arch` column may name
+                       more than one architecture (comma-separated); each
+                       is compiled and run and must independently pass.
+  compile-only      -- like fragment-wrapped, but the artifact is only
+                       compiled, never executed (for source that is legal
+                       MLRift and does compile, but whose *execution* this
+                       checker cannot safely observe -- e.g. a ring-0-
+                       privileged instruction that SIGSEGVs a normal
+                       process). `expect_stdout` is refused here for the
+                       same reason as top-level-decl.
+  freestanding      -- compiled with `--freestanding`, never executed (a
+                       freestanding image is not a process this checker can
+                       safely run). `expect_stdout` refused.
+  gpu-static        -- compiled with `--target=nvptx`, never executed (no
+                       GPU hardware dispatch from this script).
+                       `expect_stdout` refused. This is the *only* mode
+                       that inspects a `@kernel` body's contents at all --
+                       see the `synthetic-gpu-*` demo fences below and
+                       Step 6(c) in the task report for the measured
+                       contrast against plain `--arch`.
+  sh-executed       -- every real command line in the fence is run for
+                       real (with generic placeholder filenames like
+                       `<file.mlr>` substituted for a real fixture),
+                       except lines an explicit, hard-coded SH_SKIP_RULES
+                       entry names as destructive/unrunnable with a reason.
+
+`arch` may be a comma-separated list (e.g. `x86_64,arm64`); every named
+arch is tried independently for the modes that take one, and all must pass.
+
+`transform` is normally empty. Some manifest rows opt into a named source
+transform when the fence's own text, though real, cannot be compiled by
+naive concatenation -- currently only `uniquify-redeclarations` (see
+`build_fragment_source_uniquified`'s docstring for exactly which fence
+needs it and why: it is a real, filed finding about the doc, not a
+transform applied silently or automatically to whatever needs it).
+Transform usage is always printed in the default census output, never only
+in a report.
+
+`expect_stdout` is honoured by every mode that actually runs a produced
+binary (whole-program, fragment-wrapped, arch-asm) and refused (hard
+failure, not silent skip) by every mode that cannot compare it
+(top-level-decl, compile-only, freestanding, gpu-static). Syntax: either
+literal expected stdout (implies exit code 0), or `rc=<N>` /
+`rc=<N>;<literal stdout>` when the block's documented behaviour is a
+specific non-zero exit code (e.g. `exit(max_t(3,42))` legitimately exits
+42 -- that is the block's point, not a failure).
+
+Besides the fence-by-fence checks, this script also runs one standing,
+content-independent self-test on every invocation:
+`check_import_order_refusal` proves, empirically, that an import placed
+after a declaration really is silently dropped by the compiler this
+checker calls -- the load-bearing fact `fragment-wrapped`'s fixed emit
+order depends on. If that assumption ever stops being true, this fails
+loudly instead of the wrapper's ordering quietly becoming unnecessary
+without anyone noticing.
 
 Invariant: executed + exempt == total fences. Exit non-zero if that fails,
 if any executed block fails, if an exempt class exceeds its budget without
-an override, or if the fence set and the manifest disagree (a fence with no
-manifest row, or a manifest row with no matching fence).
+an override, if the fence set and the manifest disagree (a fence with no
+manifest row, or a manifest row with no matching fence), if a fence's own
+tag is not recognized, or if the import-order self-test fails.
 
 Usage:
     scripts/doc_fence_check.py [--doc PATH] [--manifest PATH] [--preambles PATH]
                                 [--sh-fixtures DIR] [--mlrc PATH] [--mlr PATH]
                                 [--keep-workdir] [-v]
 
-To regenerate the manifest after adding/removing a fence: add a
-`<!-- fence: your-label -->` comment above the new fence and a matching row
-to tests/golden/language_md_fences.tsv (columns: label, mode, arch,
-preamble_ref, expect_stdout, note); this script has no auto-generation mode
-by design, since classifying a fence's execution mode is a judgment call a
-human should make once, not something to re-derive every run.
+To add a fence: put a `<!-- fence: your-label -->` comment immediately
+above it and a matching manifest row (this script has no auto-generation
+mode by design -- classifying a fence's execution mode is a judgment call a
+human should make once, not something to re-derive every run).
 """
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import shlex
 import shutil
@@ -70,25 +156,33 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 LABEL_COMMENT_RE = re.compile(r"^<!--\s*fence:\s*([A-Za-z0-9_-]+)\s*-->\s*$")
 
+# Recognized fence tags. `python` is not general-purpose -- it is approved
+# for exactly the one fence named here (third-party glue code demonstrating
+# the .mlrbo format from outside MLRift; kept in its native language on
+# purpose, see mlrbo-python-parser's manifest note), and nothing else may
+# use it without extending this set explicitly.
+ALLOWED_TAGS = {"mlr", "sh", "text"}
+PYTHON_TAG_ALLOWED_LABELS = {"mlrbo-python-parser"}
+
 EXEMPT_CLASSES = {"elided", "extern-link", "not-mlrift", "placeholder", "amd-only"}
 EXEC_MODES = {
     "whole-program",
     "fragment-wrapped",
     "top-level-decl",
     "arch-asm",
+    "compile-only",
     "freestanding",
     "gpu-static",
     "sh-executed",
 }
-BUDGETS = {"elided": 5, "extern-link": 2, "placeholder": 3}
+# Modes that run a produced binary and can therefore honour `expect_stdout`.
+STDOUT_CAPABLE_MODES = {"whole-program", "fragment-wrapped", "arch-asm"}
+KNOWN_TRANSFORMS = {"uniquify-redeclarations"}
 
-MANIFEST_COLUMNS = ["label", "mode", "arch", "preamble_ref", "expect_stdout", "note"]
+BUDGETS = {"elided": 5, "extern-link": 2, "not-mlrift": 5, "placeholder": 3, "amd-only": 0}
 
-# expect_stdout syntax: either literal expected stdout (implies exit code 0),
-# or "rc=<N>" / "rc=<N>;<literal expected stdout>" when a block's documented
-# behaviour is to exit with a specific non-zero code (e.g. `exit(max_t(3,42))`
-# in generic-max-t legitimately exits 42 -- that is the block's point, not a
-# failure).
+MANIFEST_COLUMNS = ["label", "mode", "arch", "preamble_ref", "expect_stdout", "transform", "note"]
+
 RC_PREFIX_RE = re.compile(r"^rc=(\d+)(?:;(.*))?$", re.DOTALL)
 
 
@@ -119,16 +213,12 @@ SH_FILE_SUBST = {
 }
 
 # (label, substring-or-None, reason). substring None means "skip every line
-# in this fence". Matched against the line AFTER file substitution.
+# in this fence". Matched against the line AFTER file substitution. Kept
+# deliberately short: `check_sh` runs in a scratch tmpdir (cwd=tmpdir), so a
+# command that only writes state into its own working directory is safe to
+# run for real and does not belong here -- see lc-promote-deprecate-reject's
+# manifest note for the one row this used to (wrongly) skip.
 SH_SKIP_RULES = [
-    (
-        "lc-promote-deprecate-reject",
-        None,
-        "mutates the living-compiler proposal registry (.kernrift/proposals) in the "
-        "invoking directory; with the literal placeholder <name> the command exits 0 "
-        "and writes real governance state (measured), so it is recorded as "
-        "destructive and not run for real, same as an unrunnable sh line",
-    ),
     (
         "extern-libc-link-recipes",
         "clang extern_libc",
@@ -157,29 +247,35 @@ class Fail(Exception):
 # Parsing
 
 def parse_doc(path: Path):
-    """Return an ordered list of {label, tag, content(list[str]), start, end}."""
+    """Return an ordered list of {label, tag, content(list[str]), start, end}.
+    Fences may be indented (e.g. inside a bullet list item); the fence
+    delimiter and its label comment are matched after stripping leading
+    whitespace, so an indented fence is never silently invisible to the
+    manifest cross-check."""
     lines = path.read_text().split("\n")
     fences = []
     i = 0
     n = len(lines)
     while i < n:
-        if lines[i].startswith("```"):
-            tag = lines[i][3:].strip()
+        stripped = lines[i].lstrip()
+        if stripped.startswith("```"):
+            tag = stripped[3:].strip()
             start = i
             j = i + 1
             content = []
-            while j < n and not lines[j].startswith("```"):
+            while j < n and not lines[j].lstrip().startswith("```"):
                 content.append(lines[j])
                 j += 1
             if j >= n:
                 raise SystemExit(f"{path}:{start+1}: unterminated fence")
             end = j
-            if start == 0 or not LABEL_COMMENT_RE.match(lines[start - 1]):
+            label_line = lines[start - 1].strip() if start > 0 else ""
+            if start == 0 or not LABEL_COMMENT_RE.match(label_line):
                 raise SystemExit(
                     f"{path}:{start+1}: fence (tag={tag!r}) has no "
                     f"'<!-- fence: LABEL -->' comment immediately above it"
                 )
-            label = LABEL_COMMENT_RE.match(lines[start - 1]).group(1)
+            label = LABEL_COMMENT_RE.match(label_line).group(1)
             fences.append(
                 {"label": label, "tag": tag, "content": content, "start": start + 1, "end": end + 1}
             )
@@ -187,6 +283,30 @@ def parse_doc(path: Path):
             continue
         i += 1
     return fences
+
+
+def check_fence_tags(fences):
+    """Enforce ALLOWED_TAGS (plus the one documented `python` exception).
+    Returns a list of error strings (empty if all tags are fine)."""
+    errors = []
+    for f in fences:
+        tag, label = f["tag"], f["label"]
+        if tag in ALLOWED_TAGS:
+            continue
+        if tag == "python" and label in PYTHON_TAG_ALLOWED_LABELS:
+            continue
+        if tag == "python":
+            errors.append(
+                f"fence {label!r}: tag 'python' is only approved for "
+                f"{sorted(PYTHON_TAG_ALLOWED_LABELS)}, not here"
+            )
+            continue
+        errors.append(
+            f"fence {label!r}: unrecognized tag {tag!r} (allowed: {sorted(ALLOWED_TAGS)} "
+            f"plus 'python' for {sorted(PYTHON_TAG_ALLOWED_LABELS)}) -- if this is the "
+            f"upstream ```kr spelling reappearing, that is exactly what this check exists to catch"
+        )
+    return errors
 
 
 def parse_manifest(path: Path):
@@ -211,6 +331,11 @@ def parse_manifest(path: Path):
             label = row["label"]
             if label in rows:
                 raise SystemExit(f"{path}:{lineno}: duplicate label {label!r}")
+            if row["transform"] and row["transform"] not in KNOWN_TRANSFORMS:
+                raise SystemExit(
+                    f"{path}:{lineno}: unknown transform {row['transform']!r}, "
+                    f"expected one of {sorted(KNOWN_TRANSFORMS)} or empty"
+                )
             rows[label] = row
             order.append(label)
     return rows, order
@@ -288,18 +413,24 @@ DECL_LHS_RE = re.compile(r"^(?P<type>[A-Za-z_][\w\[\]]*)\s+(?P<name>[A-Za-z_]\w*
 
 
 def build_fragment_source_uniquified(fragment_lines, preamble_block):
-    """Fallback for fragments whose lines are independent one-liner examples
-    that happen to reuse the same result-variable name for brevity (e.g.
-    `u64 old = atomic_cas(...)`, then `u64 old = atomic_add(...)`, six times
-    in a row -- each value is illustrative and never read again). MLRift has
-    flat scoping (no per-block scope: confirmed separately -- a bare `{ }`
-    does not open a new scope), so naively concatenating them is a genuine
-    'redefinition of variable in same scope' error, not a doc bug and not
-    fixable by nesting. Fix: give every *repeat* declaration of the same
-    name a numbered suffix (`old` -> `old__2`, `old__3`, ...) so the
-    generated program still runs as one flat `fn main`, in the original
-    order, with every other identifier (e.g. a value declared once and read
-    by a later line, like `v` here) untouched.
+    """`uniquify-redeclarations` transform -- opt-in per manifest row only
+    (currently just `atomic-ops`, see its manifest `note`): the fence
+    declares `u64 old = ...` six times in a row, one per builtin, each
+    value illustrative and never read again. MLRift has flat scoping (no
+    per-block scope -- confirmed separately: a bare `{ }` does not open a
+    new scope, and a same-level redeclaration like this is rejected even
+    though a redeclaration nested inside an `if`/`while` body is accepted),
+    so naively concatenating the six lines is a genuine 'redefinition of
+    variable in same scope' error: a reader who copies this exact block
+    into one file and compiles it hits that error too. That is a real
+    finding about the doc (filed, not silently worked around -- see the
+    manifest note), but Task 0 does not edit doc prose, so this transform
+    lets the block's six *individual* builtin calls still be verified
+    end-to-end: give every *repeat* declaration of the same name a numbered
+    suffix (`old` -> `old__2`, `old__3`, ...) so the generated program still
+    runs as one flat `fn main`, in the original order, with every other
+    identifier (e.g. a value declared once and read by a later line)
+    untouched.
     """
     seen_counts = {}
 
@@ -312,10 +443,6 @@ def build_fragment_source_uniquified(fragment_lines, preamble_block):
         if seen_counts[name] == 1:
             return line
         new_name = f"{name}__{seen_counts[name]}"
-        # Replace only the declaration site (first occurrence of the bare
-        # name after the type keyword) -- the value is illustrative and not
-        # referenced again by a later line in any of this document's
-        # fragments, which is what makes this transform safe here.
         return line.replace(f"{m.group('type')} {name} =", f"{m.group('type')} {new_name} =", 1)
 
     frag_imports, frag_rest = split_imports(fragment_lines)
@@ -371,13 +498,18 @@ def sh_lines(content):
     return out
 
 
-def check_sh(label, fence, row, args, tmpdir):
+def check_sh(label, fence, row, args, tmpdir, fences_by_label):
     lines = sh_lines(fence["content"])
     fixtures = args.sh_fixtures
     shutil.copy(fixtures / "stub.mlr", tmpdir / "f.mlr")
-    extern_fixture = fixtures / "extern_libc_stub.mlr"
-    if extern_fixture.exists():
-        shutil.copy(extern_fixture, tmpdir / "extern_libc.mlr")
+    if label == "extern-libc-link-recipes":
+        # Generated live from the extern-libc-exit-puts fence's own current
+        # content -- never a separately-maintained fixture file that could
+        # drift out of sync with the doc (see F16 in the review history).
+        src_fence = fences_by_label.get("extern-libc-exit-puts")
+        if src_fence is None:
+            raise Fail(label, "sh-executed", "extern-libc-exit-puts fence not found to source extern_libc.mlr from")
+        (tmpdir / "extern_libc.mlr").write_text("\n".join(src_fence["content"]) + "\n")
 
     if label == "cli-mlr-runner":
         rc, out, err = run_cmd([args.mlrc, "f.mlr", "-o", "program.mlrbo"], cwd=tmpdir)
@@ -428,73 +560,123 @@ def check_sh(label, fence, row, args, tmpdir):
 # ---------------------------------------------------------------------------
 # Row checking
 
-def check_exec_row(row, fence, args, workdir, preambles):
+def _archs(row):
+    raw = (row.get("arch") or "x86_64").strip()
+    return [a.strip() for a in raw.split(",") if a.strip()]
+
+
+def _require_no_expect_stdout(row, mode):
+    if row.get("expect_stdout"):
+        raise Fail(
+            row["label"], mode,
+            f"'{mode}' never runs a produced binary, so it cannot honour expect_stdout "
+            f"(got {row['expect_stdout']!r}) -- this is a manifest error, not a silent skip",
+        )
+
+
+def check_exec_row(row, fence, args, workdir, preambles, fences_by_label):
     label = row["label"]
     mode = row["mode"]
-    arch = row.get("arch") or "x86_64"
-    tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-", dir=workdir))
-    src_path = tmpdir / f"{label}.mlr"
-    out_path = tmpdir / "out"
+    archs = _archs(row)
+    transform = row.get("transform") or ""
 
     if mode == "whole-program":
         expect_rc, want_stdout = parse_expect_stdout(row.get("expect_stdout", ""))
-        src_path.write_text(build_verbatim_source(fence["content"]))
-        res = compile_and_run(args.mlrc, src_path, arch, out_path, expect_rc=expect_rc)
-        if not res["ok"]:
-            raise Fail(
-                label, mode,
-                f"{res['stage']} failed rc={res.get('rc')} (wanted {expect_rc})\nstderr:\n{res.get('stderr','')}",
-            )
-        if want_stdout is not None and res["stdout"] != want_stdout:
-            raise Fail(label, mode, f"stdout mismatch: got {res['stdout']!r} want {want_stdout!r}")
-        return {"detail": f"compiled+ran under --arch={arch} (expect_rc={expect_rc})"}
+        for arch in archs:
+            tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-", dir=workdir))
+            src_path = tmpdir / f"{label}.mlr"
+            out_path = tmpdir / "out"
+            src_path.write_text(build_verbatim_source(fence["content"]))
+            res = compile_and_run(args.mlrc, src_path, arch, out_path, expect_rc=expect_rc)
+            if not res["ok"]:
+                raise Fail(
+                    label, mode,
+                    f"[{arch}] {res['stage']} failed rc={res.get('rc')} (wanted {expect_rc})\n"
+                    f"stderr:\n{res.get('stderr','')}",
+                )
+            if want_stdout is not None and res["stdout"] != want_stdout:
+                raise Fail(label, mode, f"[{arch}] stdout mismatch: got {res['stdout']!r} want {want_stdout!r}")
+        return {"detail": f"compiled+ran under --arch={'+'.join(archs)} (expect_rc={expect_rc})"}
+
+    if mode == "arch-asm":
+        expect_rc, want_stdout = parse_expect_stdout(row.get("expect_stdout", ""))
+        for arch in archs:
+            tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-", dir=workdir))
+            src_path = tmpdir / f"{label}.mlr"
+            out_path = tmpdir / "out"
+            src_path.write_text(build_verbatim_source(fence["content"]))
+            res = compile_and_run(args.mlrc, src_path, arch, out_path, expect_rc=expect_rc)
+            if not res["ok"]:
+                raise Fail(label, mode, f"[{arch}] {res['stage']} failed rc={res.get('rc')}\nstderr:\n{res.get('stderr','')}")
+            if want_stdout is not None and res["stdout"] != want_stdout:
+                raise Fail(label, mode, f"[{arch}] stdout mismatch: got {res['stdout']!r} want {want_stdout!r}")
+        return {"detail": f"compiled+ran under --arch={'+'.join(archs)}"}
 
     if mode == "fragment-wrapped":
+        expect_rc, want_stdout = parse_expect_stdout(row.get("expect_stdout", ""))
         preamble_ref = row.get("preamble_ref") or None
         pblock = preambles.get(preamble_ref) if preamble_ref else None
         if preamble_ref and pblock is None:
             raise Fail(label, mode, f"preamble_ref {preamble_ref!r} not found in preambles file")
-        src = build_fragment_source(fence["content"], pblock)
-        src_path.write_text(src)
-        res = compile_and_run(args.mlrc, src_path, arch, out_path)
-        if not res["ok"] and res["stage"] == "compile" and "redefinition of variable in same scope" in res.get("stderr", ""):
-            # Auto-recovery: independent one-liner examples that happen to
-            # reuse the same result-variable name. See
-            # build_fragment_source_uniquified's docstring.
-            src = build_fragment_source_uniquified(fence["content"], pblock)
+        used_transform = None
+        for arch in archs:
+            tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-", dir=workdir))
+            src_path = tmpdir / f"{label}.mlr"
+            out_path = tmpdir / "out"
+            if transform == "uniquify-redeclarations":
+                src = build_fragment_source_uniquified(fence["content"], pblock)
+                used_transform = transform
+            else:
+                src = build_fragment_source(fence["content"], pblock)
             src_path.write_text(src)
-            res = compile_and_run(args.mlrc, src_path, arch, out_path)
+            res = compile_and_run(args.mlrc, src_path, arch, out_path, expect_rc=expect_rc)
             if not res["ok"]:
                 raise Fail(
                     label, mode,
-                    f"{res['stage']} failed rc={res.get('rc')} even after redeclaration-uniquifying "
-                    f"fallback\nstderr:\n{res.get('stderr','')}\n--- generated source ---\n{src}",
+                    f"[{arch}] {res['stage']} failed rc={res.get('rc')} (wanted {expect_rc})\n"
+                    f"stderr:\n{res.get('stderr','')}\n--- generated source ---\n{src}",
                 )
-            return {"detail": f"wrapped(uniquified redeclarations)+compiled+ran under --arch={arch}"}
-        if not res["ok"]:
-            raise Fail(
-                label, mode,
-                f"{res['stage']} failed rc={res.get('rc')}\nstderr:\n{res.get('stderr','')}\n"
-                f"--- generated source ---\n{src}",
-            )
-        return {"detail": f"wrapped+compiled+ran under --arch={arch}"}
+            if want_stdout is not None and res["stdout"] != want_stdout:
+                raise Fail(label, mode, f"[{arch}] stdout mismatch: got {res['stdout']!r} want {want_stdout!r}")
+        detail = f"wrapped+compiled+ran under --arch={'+'.join(archs)}"
+        if used_transform:
+            detail += f" (transform={used_transform})"
+        return {"detail": detail, "transform": used_transform}
 
     if mode == "top-level-decl":
-        src = build_topleveldecl_source(fence["content"])
-        src_path.write_text(src)
-        res = compile_and_run(args.mlrc, src_path, arch, out_path)
-        if not res["ok"]:
-            raise Fail(label, mode, f"{res['stage']} failed rc={res['rc']}\nstderr:\n{res.get('stderr','')}")
-        return {"detail": f"declared+trivial-main compiled+ran under --arch={arch}"}
+        _require_no_expect_stdout(row, mode)
+        for arch in archs:
+            tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-", dir=workdir))
+            src_path = tmpdir / f"{label}.mlr"
+            out_path = tmpdir / "out"
+            src = build_topleveldecl_source(fence["content"])
+            src_path.write_text(src)
+            res = compile_and_run(args.mlrc, src_path, arch, out_path)
+            if not res["ok"]:
+                raise Fail(label, mode, f"[{arch}] {res['stage']} failed rc={res['rc']}\nstderr:\n{res.get('stderr','')}")
+        return {"detail": f"declared+trivial-main compiled+ran under --arch={'+'.join(archs)}"}
 
-    if mode == "arch-asm":
-        src_path.write_text(build_verbatim_source(fence["content"]))
-        res = compile_and_run(args.mlrc, src_path, arch, out_path)
-        if not res["ok"]:
-            raise Fail(label, mode, f"{res['stage']} failed rc={res['rc']}\nstderr:\n{res.get('stderr','')}")
-        return {"detail": f"compiled+ran under --arch={arch}"}
+    if mode == "compile-only":
+        _require_no_expect_stdout(row, mode)
+        preamble_ref = row.get("preamble_ref") or None
+        pblock = preambles.get(preamble_ref) if preamble_ref else None
+        for arch in archs:
+            tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-", dir=workdir))
+            src_path = tmpdir / f"{label}.mlr"
+            out_path = tmpdir / "out"
+            src = build_fragment_source(fence["content"], pblock)
+            src_path.write_text(src)
+            res = compile_and_run(args.mlrc, src_path, arch, out_path, run=False)
+            if not res["ok"]:
+                raise Fail(label, mode, f"[{arch}] compile failed rc={res['rc']}\nstderr:\n{res.get('stderr','')}")
+        return {"detail": f"compiled (not run) under --arch={'+'.join(archs)}"}
 
     if mode == "freestanding":
+        _require_no_expect_stdout(row, mode)
+        arch = archs[0]
+        tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-", dir=workdir))
+        src_path = tmpdir / f"{label}.mlr"
+        out_path = tmpdir / "out"
         src_path.write_text(build_verbatim_source(fence["content"]))
         res = compile_and_run(args.mlrc, src_path, arch, out_path, extra_flags=["--freestanding"], run=False)
         if not res["ok"]:
@@ -502,6 +684,11 @@ def check_exec_row(row, fence, args, workdir, preambles):
         return {"detail": f"compiled (not run) under --freestanding --arch={arch}"}
 
     if mode == "gpu-static":
+        _require_no_expect_stdout(row, mode)
+        arch = archs[0]
+        tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-", dir=workdir))
+        src_path = tmpdir / f"{label}.mlr"
+        out_path = tmpdir / "out"
         src_path.write_text(build_verbatim_source(fence["content"]))
         res = compile_and_run(args.mlrc, src_path, arch, out_path, extra_flags=["--target=nvptx"], run=False)
         if not res["ok"]:
@@ -509,7 +696,9 @@ def check_exec_row(row, fence, args, workdir, preambles):
         return {"detail": f"emitted (not run) under --arch={arch} --target=nvptx"}
 
     if mode == "sh-executed":
-        return check_sh(label, fence, row, args, tmpdir)
+        _require_no_expect_stdout(row, mode)
+        tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-", dir=workdir))
+        return check_sh(label, fence, row, args, tmpdir, fences_by_label)
 
     raise Fail(label, mode, f"unknown execution mode {mode!r}")
 
@@ -543,13 +732,111 @@ def parse_budget_overrides(path: Path):
     return overrides
 
 
-def check_exempt_row(row, fence):
+def check_exempt_row(row, fence, args, workdir):
     label = row["label"]
     cls = row["mode"]
     note = row.get("note", "")
-    if not note:
+    if not note.strip():
         raise Fail(label, cls, "exempt row is missing a required 'note' reason")
+    text = "\n".join(fence["content"])
+
+    if cls == "elided":
+        if "..." not in text:
+            # No literal placeholder -- the only other legitimate reason a
+            # fence is unelidable is that it genuinely does not compile
+            # (e.g. a filed parser defect). Prove that empirically instead
+            # of trusting the note: a fence that actually compiles fine has
+            # no business being exempt from execution.
+            tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-elidedcheck-", dir=workdir))
+            src_path = tmpdir / f"{label}.mlr"
+            out_path = tmpdir / "out"
+            src_path.write_text(build_topleveldecl_source(fence["content"]))
+            rc, _out, _err = run_cmd([args.mlrc, str(src_path), "--arch=x86_64", "-o", str(out_path)])
+            if rc == 0:
+                raise Fail(
+                    label, cls,
+                    "marked elided but the fence contains no literal '...' AND compiles "
+                    "clean (rc=0) when wrapped as a top-level declaration -- it has no "
+                    "reason to be exempt from execution",
+                )
+    elif cls == "extern-link":
+        if "extern fn" not in text:
+            raise Fail(label, cls, "marked extern-link but the fence has no 'extern fn' declaration")
+        # Exempt from a full run (needs an external linker), but NOT from being
+        # compiled at all: --emit=obj proves the fence's own content is real,
+        # syntactically valid MLRift, which nothing previously verified.
+        tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-objcheck-", dir=workdir))
+        src_path = tmpdir / f"{label}.mlr"
+        obj_path = tmpdir / "out.o"
+        src_path.write_text(build_verbatim_source(fence["content"]))
+        rc, out, err = run_cmd([args.mlrc, str(src_path), "--emit=obj", "-o", str(obj_path)])
+        if rc != 0:
+            raise Fail(label, cls, f"marked extern-link but '--emit=obj' failed rc={rc}\nstderr:\n{err}")
+    elif cls == "not-mlrift":
+        if fence["tag"] == "mlr":
+            raise Fail(label, cls, "marked not-mlrift but the fence's own tag is 'mlr' (real MLRift source)")
+    elif cls == "placeholder":
+        if "TYPE" not in text and 'import "utils.mlr"' not in text:
+            raise Fail(
+                label, cls,
+                "marked placeholder but the fence contains neither the ALL-CAPS TYPE "
+                "placeholder nor the literal import \"utils.mlr\"",
+            )
+    elif cls == "amd-only":
+        if "amdgpu-native" not in text and "hip-amd" not in text:
+            raise Fail(label, cls, "marked amd-only but the fence does not reference amdgpu-native or hip-amd")
+
     return {"detail": f"exempt: {cls}"}
+
+
+# ---------------------------------------------------------------------------
+# Standing self-test: proves the fragment-wrapped emit order is load-bearing
+
+def check_import_order_refusal(mlrc, workdir):
+    """Empirically proves, on every run, that a real std import used by name
+    (str_len is a compiler *builtin* on both backends and would give a false
+    pass here -- str_cat is a genuine std/string.mlr-only function, per
+    langaudit-core.md's own re-tested probe) is silently unresolved when
+    placed after a declaration, and resolved fine when placed first. This is
+    the exact fact `build_fragment_source`'s fixed emit order depends on;
+    if a future compiler change ever makes import placement stop mattering,
+    this fails loudly rather than the wrapper's ordering silently becoming
+    unnecessary and nobody noticing.
+    """
+    tmpdir = Path(tempfile.mkdtemp(prefix="import-order-selftest-", dir=workdir))
+    good_src = tmpdir / "import_first.mlr"
+    good_src.write_text(
+        'import "std/string.mlr"\n\n'
+        "struct S { u64 x }\n\n"
+        'fn main() {\n    u64 r = str_cat("a", "b")\n    println_str(r)\n    exit(0)\n}\n'
+    )
+    bad_src = tmpdir / "import_after.mlr"
+    bad_src.write_text(
+        "struct S { u64 x }\n\n"
+        'import "std/string.mlr"\n\n'
+        'fn main() {\n    u64 r = str_cat("a", "b")\n    println_str(r)\n    exit(0)\n}\n'
+    )
+
+    good_out = tmpdir / "good"
+    res_good = compile_and_run(mlrc, good_src, "x86_64", good_out)
+    if not res_good["ok"] or res_good["stdout"] != "ab\n":
+        return False, (
+            f"import-first control case failed to compile+run+print 'ab' as expected: "
+            f"{res_good}"
+        )
+
+    bad_out = tmpdir / "bad"
+    rc, out, err = run_cmd([mlrc, str(bad_src), "--arch=x86_64", "-o", str(bad_out)])
+    if rc == 0:
+        return False, (
+            "import-after-declaration was expected to FAIL to compile (undefined function "
+            f"'str_cat'), but it compiled clean (rc=0). Either the compiler no longer has "
+            f"this footgun (good news, but the doc's warning about it and this wrapper's "
+            f"fixed emit order both need revisiting), or something else changed."
+        )
+    if "undefined function" not in err:
+        return False, f"import-after-declaration failed as expected, but not with 'undefined function': {err!r}"
+    return True, f"control: 'ab' printed; import-after-declaration: rc={rc}, stderr={err.strip()!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -567,6 +854,7 @@ def main():
     )
     ap.add_argument("--mlrc", default=str(REPO_ROOT / "build/mlrc"))
     ap.add_argument("--mlr", default=str(REPO_ROOT / "build/mlr"))
+    ap.add_argument("--skip-selftest", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--keep-workdir", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
@@ -601,6 +889,8 @@ def main():
     for lbl in sorted(no_fence):
         hard_errors.append(f"FAIL manifest row with no matching fence: {lbl!r}")
 
+    hard_errors.extend(f"FAIL tag: {e}" for e in check_fence_tags(fences))
+
     if hard_errors:
         for e in hard_errors:
             print(e, file=sys.stderr)
@@ -614,6 +904,8 @@ def main():
     exempt_counts = {}
     failures = []
     passes = []
+    transforms_used = []
+    sh_transcripts = {}
 
     for label in fence_labels:  # doc order
         row = manifest_rows[label]
@@ -622,8 +914,12 @@ def main():
         if mode in EXEC_MODES:
             mode_counts[mode] = mode_counts.get(mode, 0) + 1
             try:
-                info = check_exec_row(row, fence, args, workdir, preambles)
+                info = check_exec_row(row, fence, args, workdir, preambles, fences_by_label)
                 passes.append((label, mode, info.get("detail", "")))
+                if info.get("transform"):
+                    transforms_used.append((label, info["transform"]))
+                if mode == "sh-executed" and "transcript" in info:
+                    sh_transcripts[label] = info
                 if args.verbose:
                     print(f"PASS  {label:40s} [{mode}] {info.get('detail','')}")
             except Fail as e:
@@ -632,7 +928,7 @@ def main():
         elif mode in EXEMPT_CLASSES:
             exempt_counts[mode] = exempt_counts.get(mode, 0) + 1
             try:
-                info = check_exempt_row(row, fence)
+                info = check_exempt_row(row, fence, args, workdir)
                 passes.append((label, mode, info.get("detail", "")))
                 if args.verbose:
                     print(f"EXEMPT {label:39s} [{mode}]")
@@ -655,9 +951,6 @@ def main():
         effective_budget = base_budget
         if cls in overrides:
             effective_budget, reason = overrides[cls]
-            if n <= base_budget:
-                # override present but not needed -- still fine, just noted.
-                pass
             print(f"NOTE  budget override: {cls!r} allowed={effective_budget} (base {base_budget}): {reason}")
         if n > effective_budget:
             budget_failures.append(
@@ -666,6 +959,13 @@ def main():
                 f"needs a written reason in the task report"
             )
             print(f"FAIL  budget: {budget_failures[-1]}", file=sys.stderr)
+
+    selftest_ok = True
+    if not args.skip_selftest:
+        selftest_ok, selftest_detail = check_import_order_refusal(args.mlrc, workdir)
+        status = "PASS" if selftest_ok else "FAIL"
+        stream = sys.stdout if selftest_ok else sys.stderr
+        print(f"{status}  import-order self-test: {selftest_detail}", file=stream)
 
     print()
     print("=== census ===")
@@ -683,6 +983,16 @@ def main():
     print(f"executed + exempt = {total_executed} + {total_exempt} = {total_executed + total_exempt} "
           f"(total fences = {total})")
 
+    print("opt-in transforms used:", len(transforms_used))
+    for lbl, tr in transforms_used:
+        print(f"  {lbl}: {tr}")
+
+    print("sh-executed lines: RUN / SKIP per row:")
+    for lbl, info in sh_transcripts.items():
+        print(f"  {lbl}: {info['executed']} run, {info['skipped']} skipped")
+        for line in info["transcript"]:
+            print(f"    {line}")
+
     ok = True
     if total_executed + total_exempt != total:
         print("FAIL  invariant violated: executed + exempt != total fences", file=sys.stderr)
@@ -691,6 +1001,8 @@ def main():
         print(f"\n{len(failures)} row failure(s) (see FAIL lines above).", file=sys.stderr)
         ok = False
     if budget_failures:
+        ok = False
+    if not selftest_ok:
         ok = False
 
     if args.keep_workdir:

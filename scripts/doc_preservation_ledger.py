@@ -213,48 +213,75 @@ def emit_inventory(mlrift_doc: Path, kernrift_doc: Path, out):
     return total
 
 
-LEDGER_HEADER = [
-    "# Preservation ledger -- MLRift-only lines in docs/LANGUAGE.md.",
-    "#",
-    "# Regenerate the seed (every row starts `verbatim`) with:",
-    "#   scripts/doc_preservation_ledger.py --emit-ledger-seed docs/LANGUAGE.md <kernrift-docs-LANGUAGE.md>",
-    "# against a checkout of the sibling project this doc forked from. Checked with:",
-    "#   scripts/doc_preservation_ledger.py --check docs/LANGUAGE.md",
-    "#",
-    "# Six tab-separated columns per row: line_no, section, state, original, replacement, reason.",
-    "# `original`, `replacement`, `reason` are backslash-escaped (\\\\ \\t \\n) so each row is one",
-    "# physical line -- see escape_cell/unescape_cell in this script. State is exactly one of:",
-    "#   verbatim  -- `original` must be present unchanged in the current doc",
-    "#   modified  -- `replacement` must be present, and `reason` explains the edit",
-    "#   declined  -- `reason` explains why the line was deliberately dropped (no presence check)",
-    "# A git diff of this file shows exactly which line's state or text changed.",
-    "line_no\tsection\tstate\toriginal\treplacement\treason",
-]
+DECLARED_TOTAL_RE = re.compile(r"^#\s*declared_total:\s*(\d+)\s*$")
+
+
+def ledger_header(declared_total: int):
+    return [
+        "# Preservation ledger -- MLRift-only lines in docs/LANGUAGE.md.",
+        "#",
+        "# Regenerate the seed (every row starts `verbatim`) with:",
+        "#   scripts/doc_preservation_ledger.py --emit-ledger-seed docs/LANGUAGE.md <kernrift-docs-LANGUAGE.md>",
+        "# against a checkout of the sibling project this doc forked from. Checked with:",
+        "#   scripts/doc_preservation_ledger.py --check docs/LANGUAGE.md",
+        "#",
+        f"# declared_total: {declared_total}",
+        "# The line above is the invariant, not a comment: it is a measured fact about a",
+        "# specific upstream comparison (this many MLRift-only lines existed the day this file",
+        "# was generated), asserted against this file's own row count on every --check run so",
+        "# that deleting a row (with or without also deleting the doc line it tracks) fails",
+        "# loudly instead of the total silently following the row count down. A full",
+        "# --emit-ledger-seed regeneration sets it to match its own fresh measurement; a hand",
+        "# edit that adds or declines one row (without regenerating) must bump it by hand too,",
+        "# in its own reviewable diff line -- that is what makes a dropped row visible.",
+        "#",
+        "# Six tab-separated columns per row: line_no, section, state, original, replacement, reason.",
+        "# `original`, `replacement`, `reason` are backslash-escaped (\\\\ \\t \\n) so each row is one",
+        "# physical line -- see escape_cell/unescape_cell in this script. State is exactly one of:",
+        "#   verbatim  -- `original` must be present, UNCHANGED, in its OWN SECTION of the current",
+        "#                doc (presence is scoped to `section`, not the whole file: several tracked",
+        "#                lines are short fragments like `failure.` or `comparisons:` that later",
+        "#                prose could easily recreate by accident elsewhere in the document)",
+        "#   modified  -- `original` must be ABSENT from its own section (the old text is really",
+        "#                gone, not just supplemented), `replacement` must be PRESENT in that same",
+        "#                section, and `reason` explains the edit",
+        "#   declined  -- `original` must be ABSENT from its own section (the line was actually",
+        "#                removed, not merely still sitting in the doc under a passing label), and",
+        "#                `reason` explains why",
+        "# A git diff of this file shows exactly which line's state or text changed.",
+        "line_no\tsection\tstate\toriginal\treplacement\treason",
+    ]
 
 
 def emit_ledger_seed(mlrift_doc: Path, kernrift_doc: Path, out):
     """Build the initial ledger: every inventory line starts `verbatim`,
     which is the correct state exactly when nothing has edited the section
-    it came from yet."""
+    it came from yet. Two passes: first measure the total so it can be
+    declared in the header, then emit the header followed by the rows."""
     by_section, _skipped = _preserved_lines_by_section(mlrift_doc, kernrift_doc)
+    total = sum(len(only_lines) for only_lines in by_section.values())
 
-    for line in LEDGER_HEADER:
+    for line in ledger_header(total):
         print(line, file=out)
 
-    total = 0
     for title, only_lines in by_section.items():
         for lineno, raw in only_lines:
             print(f"{lineno}\t{escape_cell(title)}\tverbatim\t{escape_cell(raw)}\t\t", file=out)
-            total += 1
     return total
 
 
 def parse_ledger(path: Path):
     rows = []
+    declared_total = None
     with open(path) as f:
         for lineno, raw in enumerate(f, start=1):
             line = raw.rstrip("\n")
-            if not line or line.startswith("#"):
+            if not line:
+                continue
+            if line.startswith("#"):
+                m = DECLARED_TOTAL_RE.match(line)
+                if m:
+                    declared_total = int(m.group(1))
                 continue
             if line == "line_no\tsection\tstate\toriginal\treplacement\treason":
                 continue
@@ -273,48 +300,88 @@ def parse_ledger(path: Path):
                     "reason": unescape_cell(reason),
                 }
             )
-    return rows
+    if declared_total is None:
+        raise SystemExit(f"{path}: missing '# declared_total: N' header line")
+    return rows, declared_total
 
 
 def check(mlrift_doc: Path, ledger_path: Path):
-    doc_lines = set(mlrift_doc.read_text().split("\n"))
-    rows = parse_ledger(ledger_path)
-    expected_total = len(rows)
+    """Directional, section-scoped: `verbatim` requires the original line
+    present in its OWN section; `modified` requires the original ABSENT
+    from that section and the replacement PRESENT in it; `declined`
+    requires the original ABSENT from that section. Presence is scoped to
+    the row's recorded `section` (not the whole file) so a short fragment
+    like `failure.` or `comparisons:` that unrelated later prose happens to
+    recreate elsewhere in the document does not count."""
+    doc_sections = split_sections(mlrift_doc.read_text().split("\n"))
+    section_line_sets = {title: {raw for (_, raw) in lines} for title, lines in doc_sections.items()}
+
+    rows, declared_total = parse_ledger(ledger_path)
 
     counts = {"verbatim": 0, "modified": 0, "declined": 0}
     problems = []
 
     for row in rows:
         state = row["state"]
+        section = row["section"]
         if state not in counts:
-            problems.append(f"L{row['line_no']} ({row['section']}): unrecognized state {state!r}")
+            problems.append(f"L{row['line_no']} ({section}): unrecognized state {state!r}")
             continue
         counts[state] += 1
+
+        if section not in section_line_sets:
+            problems.append(
+                f"L{row['line_no']}: recorded section {section!r} does not exist in the current "
+                f"doc (renamed or removed?) -- this row needs to be re-pointed, not silently passed"
+            )
+            continue
+        section_lines = section_line_sets[section]
+
         if state == "verbatim":
-            if row["original"] not in doc_lines:
+            if row["original"] not in section_lines:
                 problems.append(
-                    f"L{row['line_no']} ({row['section']}): declared verbatim but not found in current doc: "
-                    f"{row['original']!r}"
+                    f"L{row['line_no']} ({section}): declared verbatim but not found in that section "
+                    f"of the current doc: {row['original']!r}"
                 )
         elif state == "modified":
-            if not row["replacement"].strip():
-                problems.append(f"L{row['line_no']} ({row['section']}): modified but 'replacement' is empty")
-            elif row["replacement"] not in doc_lines:
-                problems.append(
-                    f"L{row['line_no']} ({row['section']}): declared modified but replacement text not found: "
-                    f"{row['replacement']!r}"
-                )
             if not row["reason"].strip():
-                problems.append(f"L{row['line_no']} ({row['section']}): modified but 'reason' is empty")
+                problems.append(f"L{row['line_no']} ({section}): modified but 'reason' is empty")
+            if not row["replacement"].strip():
+                problems.append(f"L{row['line_no']} ({section}): modified but 'replacement' is empty")
+            else:
+                if row["original"] in section_lines:
+                    problems.append(
+                        f"L{row['line_no']} ({section}): declared modified but the ORIGINAL text is "
+                        f"still present in that section: {row['original']!r} (modified means replaced, "
+                        f"not supplemented)"
+                    )
+                if row["replacement"] not in section_lines:
+                    problems.append(
+                        f"L{row['line_no']} ({section}): declared modified but replacement text not "
+                        f"found in that section: {row['replacement']!r}"
+                    )
         elif state == "declined":
             if not row["reason"].strip():
-                problems.append(f"L{row['line_no']} ({row['section']}): declined but 'reason' is empty")
+                problems.append(f"L{row['line_no']} ({section}): declined but 'reason' is empty")
+            if row["original"] in section_lines:
+                problems.append(
+                    f"L{row['line_no']} ({section}): declared declined but the line is still present "
+                    f"in that section: {row['original']!r} (declined means the line was actually "
+                    f"removed, not just marked)"
+                )
 
     total = sum(counts.values())
     print(f"verbatim={counts['verbatim']} modified={counts['modified']} declined={counts['declined']} total={total}")
     ok = True
-    if total != expected_total:
-        print(f"FAIL: verbatim + modified + declined = {total}, expected {expected_total} (ledger row count)", file=sys.stderr)
+    if len(rows) != declared_total:
+        print(
+            f"FAIL: ledger has {len(rows)} row(s) but declares total={declared_total} in its header "
+            f"-- a row was added or removed without updating declared_total",
+            file=sys.stderr,
+        )
+        ok = False
+    if total != declared_total:
+        print(f"FAIL: verbatim + modified + declined = {total}, expected declared_total={declared_total}", file=sys.stderr)
         ok = False
     if problems:
         for p in problems:
