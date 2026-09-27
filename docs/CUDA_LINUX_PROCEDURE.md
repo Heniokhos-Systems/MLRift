@@ -225,10 +225,16 @@ reduce input comes from a generator whose values are finite, non-zero, non-NaN a
 small enough that no partial sum of 1024 of them overflows; the two that come from
 elsewhere are `-inf` (the max composer's identity, and every lane the causal mask
 masks) and `+0.0` (one planted lane, and the dropped-lane perturbations). No
-`-0.0` and no NaN ever reaches a max, so no f32 result is ever a NaN and every one
-of the 568323 compared lanes — 452995 + 109696 + 5632 — is compared STRICTLY
-BITWISE. The launchers fail if the NaN-by-NaN-ness count is anything but 0 — the
-inherited NaN rule is available and deliberately never used here.
+`-0.0` and no NaN ever reaches a max, and no two zeros are ever compared: that
+keeps `max.f32`'s two unmeasured arms out of reach, and it says nothing about
+whether a result is a NaN. What makes no f32 result a NaN is a separate chain — no
+NaN operand enters any kernel, no partial sum overflows to an infinity, and every
+causal row keeps at least one unmasked lane, so `max_x` is finite and a masked
+lane's `xm = -inf - max_x` is never `-inf - (-inf)`. Every one of the 568323
+compared lanes — 452995 + 109696 + 5632 — is therefore compared STRICTLY BITWISE,
+and the `0 NaN lanes` in each verdict line above verifies that conclusion. The
+launchers fail if the NaN-by-NaN-ness count is anything but 0 — the inherited NaN
+rule is available and deliberately never used here.
 
 The eleven faithful stage-2 kernels need three launchers because the eleven files
 carry only six distinct kernel names (`rmsnorm_f32` appears three times) and
