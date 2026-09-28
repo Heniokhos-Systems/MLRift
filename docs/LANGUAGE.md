@@ -199,23 +199,31 @@ literal like `S { flag: 1 }`.
 The strictness is narrower than it looks, though: it only rejects a
 literal of the **other** tagged literal kind, never a plain (untagged)
 integer literal or an integer-typed variable. `bool b = 1` and
-`bool c = some_u64_var` both compile clean, and `println(b)` for
-`bool b = 1` prints `true` (any nonzero value reads as true, same as the
-`if`/`while` coercion above). What genuinely gets rejected is a *char*
-literal used to initialise a `bool`: `bool b = 'A'` produces two errors at
-once — `type mismatch: expected bool` and `type mismatch: char requires
-explicit cast` — because the bool-vs-other-literal check and the
-char-vs-non-char check both fire on the same line.
+`bool c = some_u64_var` both compile clean on every backend. What
+genuinely gets rejected is a *char* literal used to initialise a `bool`:
+`bool b = 'A'` produces two errors at once — `type mismatch: expected
+bool` and `type mismatch: char requires explicit cast` — because the
+bool-vs-other-literal check and the char-vs-non-char check both fire on
+the same line.
+
+`println(b)` for `bool b = 1` is **backend-dependent**: the default IR
+backend prints `true` (any nonzero value reads as true, same as the
+`if`/`while` coercion above), but `--legacy` prints the raw integer `1`
+instead, on both `--arch=x86_64` and `--arch=arm64` — filed as defect
+36. The same split applies to `char`, below. Run a claim like this on
+all four configs (`--arch=x86_64`/`--arch=arm64`, each with and without
+`--legacy`) before trusting a single `println` result.
 
 Despite the wording, there is **no cast operator** to follow that advice
 with. `as` is not a general expression keyword here — it only appears
 inside the unsafe pointer-cast syntax (§11) — so `u64 y = x as u64`
 fails with `error: use of undeclared identifier 'as'`, not a narrower
-diagnostic. The actual way around the rejection is to store the literal
-in a same-kind local first, then read it back through a no-op arithmetic
-expression, which strips the literal's type tag:
-`char tmp = 'A'; u64 x = tmp + 0; bool b = x` compiles clean and gives
-`b` the value `true`.
+diagnostic. The actual way around the rejection needs no cast and no
+arithmetic: the literal-type tag lives only on a literal AST node
+(`src/analysis.mlr:1408`), so any plain variable reference already
+carries none — `char tmp = 'A'; bool b = tmp` compiles clean (IR prints
+`true`, `--legacy` prints the raw byte `65`, per the backend split
+above).
 
 ### `char` (strict since v2.8.3)
 
@@ -228,13 +236,14 @@ char bad = 97              // ok -- a plain int literal is NOT type-checked, see
 ```
 
 Same asymmetry as `bool` above: a plain int literal (`char bad = 97`)
-compiles clean and prints `a` — it is only a **bool** literal that a
+compiles clean on every backend — it is only a **bool** literal that a
 `char` declaration rejects, and the check is declaration-only, not a
-struct-field check either (same as `bool`, above). `char bad = true`
-produces `type mismatch: bool requires explicit cast` and
-`type mismatch: expected char` together, the mirror image of the
-`bool b = 'A'` case — and the same "there is no real cast operator"
-caveat applies (see above).
+struct-field check either (same as `bool`, above). `println(bad)` is
+backend-dependent too (defect 36, same as `bool`): the default backend
+prints `a`, `--legacy` prints the raw `97`. `char bad = true` produces
+`type mismatch: bool requires explicit cast` and `type mismatch: expected
+char` together, the mirror image of the `bool b = 'A'` case — and the
+same "there is no real cast operator" caveat applies (see above).
 
 ### `sizeof` and `type` aliases
 
@@ -259,8 +268,16 @@ fn main() {
 
 `sizeof(TYPE)` gives the byte size of a primitive type keyword or a
 struct name — and, shown above, of an ordinary variable too
-(`sizeof(v)` works, not just a type name). Struct sizes are the packed
-sum of field sizes (§7) — no alignment padding.
+(`sizeof(v)` works, not just a type name; the compiler emits a spurious
+`warning: unused variable 'v'` on that declaration even though `v` is
+read as the `sizeof` argument on the very next line — a second trigger
+of defect 30, alongside the `narrow-int-store-truncates` fence above).
+Struct sizes are the packed sum of field sizes (§7) — no alignment
+padding, **except an `f32` field**: `sizeof(f32)` is `4`, but a struct
+containing one still costs a full `8` for that field, not `4` —
+`struct { f32 a; u64 b }` sizes to `16` (not `12`), and
+`struct { f32 a; f32 b }` also sizes to `16` (not `8`). Filed as defect
+37.
 
 It is **not**, however, a genuine compile-time constant, usable
 everywhere a literal is required. `static u64 s = sizeof(u64)` is refused
@@ -273,10 +290,10 @@ evaluating to 0). Use a plain integer literal in any of those three
 positions instead of `sizeof`.
 
 `type Alias = TargetType` declares a name-only alias, but it is **not
-transparent**: `sizeof(Age)` above is `8`, not `u32`'s `4` — an aliased
-type always occupies a full 8-byte slot, everywhere, regardless of the
-target type's real width. This is not cosmetic. `struct Real { u32 a;
-u64 b }` sizes to `12`; the identical layout written through the alias,
+transparent**: it always resolves to a full 8-byte scalar slot, whatever
+its target's real width — `sizeof(Age)` above is `8`, not `u32`'s `4`.
+This is not cosmetic. `struct Real { u32 a; u64 b }` sizes to `12`; the
+identical layout written through the alias,
 `struct Aliased { Age a; u64 b }`, sizes to `16`:
 
 <!-- fence: type-alias-struct-layout-defect -->
@@ -298,9 +315,25 @@ structs and reading it back gives the correctly-truncated `1` through a
 real `u32` field, but the full, untruncated `4294967297` through an
 `Age` field (`struct S1 { u32 a }` vs. `struct S2 { Age a }`,
 `s1.a = big; println(s1.a)` → `1`, `s2.a = big; println(s2.a)` →
-`4294967297`). Filed as defect 28. Do not treat `type` as a zero-cost
-alias for anything narrower than `u64` — it costs the full 8 bytes and
-silently drops every narrowing behaviour of its target.
+`4294967297`). Filed as defect 28.
+
+The struct case is worse, not better: aliasing a whole **struct type**
+also collapses to one 8-byte scalar slot, silently losing every field
+past the first. `struct Pt { u64 x; u64 y }; type PA = Pt` gives
+`sizeof(PA)` = `8`, not `16` — and a `PA`-typed variable behaves like a
+single `u64`, not a two-field struct: `PA q; q.x = 1; q.y = 2;
+println(q.x); println(q.y)` reads back `0` and `0`, on every one of the
+four configs — the writes are simply lost, same defect 28. Do not treat
+`type` as a zero-cost alias for **any** target, wide or narrow, scalar
+or struct — it always resolves to a single 64-bit scalar slot.
+
+A narrow-typed alias does not even get the compiler's own (already
+misleading, see above) overflow warning that a real narrow type gets:
+`type B = u8; B x = 300` compiles with **no** diagnostic at all and
+prints the full `300` — compare the real `u8 x = 300`, which at least
+warns, even though the warning is itself false. And an aliased type
+cannot be used as an array element type either: `B[2] arr` is a parse
+error, `expected identifier, got '['`.
 
 ### Literals
 
@@ -319,13 +352,16 @@ silently drops every narrowing behaviour of its target.
   (27, ESC — ANSI colour sequences), and `'\xHH'`, a two-hex-digit byte
   escape (`'\x41'` is `'A'`, 65).
 - `\xHH` has four silent failure modes, all unchecked: an invalid hex
-  digit pair reads as `0` (`'\xZZ'` → `0`), a single-digit form reads the
-  literal's closing quote as the second hex digit instead of erroring
-  (`'\x4'` → `64`, filed as defect 32), a `\x00` embedded in a string
-  quietly truncates everything after it when printed (filed as defect
-  33), and an unrecognized escape letter silently drops the backslash
-  and keeps the letter instead of erroring (`"a\qb"` prints `aqb`, filed
-  as defect 34). Always use exactly two valid hex digits and treat every
+  digit pair reads as `0` (`'\xZZ'` → `0`, filed as defect 38), a
+  single-digit form reads the literal's closing quote as the second hex
+  digit instead of erroring (`'\x4'` → `64`, filed as defect 32), a
+  `\x00` embedded in a string quietly truncates everything after it when
+  printed (filed as defect 33), and an unrecognized escape letter
+  silently drops the backslash and keeps the letter instead of erroring
+  (`"a\qb"` prints `aqb`, filed as defect 34). Modes 1 and 3 combine
+  inside a string literal: an invalid hex pair becomes an embedded NUL
+  byte, so `println("\xZZ|")` prints an empty line — the `|` after it
+  never appears. Always use exactly two valid hex digits and treat every
   other escape as unchecked input.
 - f-string: `f"pi = {3.14}, answer = {x}"` — `{expr}` interpolates with type-directed
   formatting (integers, floats, bools, chars, `@string` slots), `{{`/`}}` escape.
