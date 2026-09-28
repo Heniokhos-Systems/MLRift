@@ -980,7 +980,7 @@ fn a64_nyi_op(uint64 op) {
     write(2, nbuf, nlen)
     uint64 post = " not yet implemented\n"
     write(2, post, str_len(post))
-    exit(1)
+    cg_exit(1)
 }
 
 fn ir_emit_arm64_insn(uint64 ii) {
@@ -1278,7 +1278,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
     if op == 137 {
         if imm != 32 && imm != 64 {
             write(2, "error: arm64: IR_ROR width must be 32 or 64\n", 44)
-            exit(1)
+            cg_exit(1)
         }
         uint64 ror_a = ir_a64_resolve_src(s1_v, 9)
         uint64 ror_b = ir_a64_resolve_src(s2_v, 10)
@@ -1495,7 +1495,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
             // Loud-fail on a width/shift pair the encodings above don't
             // cover — a future producer must not silently miscompile.
             write(2, "error: arm64: IR_LOAD_BIS width must be 4 or 8\n", 47)
-            exit(1)
+            cg_exit(1)
         }
         uint64 lb_base = ir_a64_resolve_src(s1_v, 9)
         uint64 lb_idx = ir_a64_resolve_src(s2_v, 10)
@@ -1532,7 +1532,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
         uint64 sb_w = dest_v
         if sb_w != 4 && sb_w != 8 {
             write(2, "error: arm64: IR_STORE_BIS width must be 4 or 8\n", 48)
-            exit(1)
+            cg_exit(1)
         }
         uint64 sb_base = ir_a64_resolve_src(s1_v, 9)
         uint64 sb_idx = ir_a64_resolve_src(imm, 10)
@@ -1671,7 +1671,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
         // into a register number past 31, silently. Refuse instead.
         if imm >= IR_ARG_WIN64_BASE {
             write(2, "error: a64: Win64 IR_ARG marker reached the AAPCS64 emitter (call_ptr_win64 is x86-64/PE only)\n", 95)
-            exit(1)
+            cg_exit(1)
         }
         if imm < 8 {
             uint64 target = imm
@@ -1715,7 +1715,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
             // note above gives: it was once `oi < 16` with no else.
             if oi >= 56 {
                 write(2, "error: a64 overflow args overflow (max 56 slots = 64 args)\n", 59)
-                exit(1)
+                cg_exit(1)
             }
             uint64 src_reg = ir_a64_resolve_src(s1_v, 9)
             ir_a64_str_sp(src_reg, oi * 8)
@@ -1734,7 +1734,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
         // overflow silently wrote past the allocation and smashed the heap).
         if fixup_count >= 131072 {
             write(2, "error: fixup_table overflow (max 131072)\n", 41)
-            exit(1)
+            cg_exit(1)
         }
         // Record fixup: imm holds the callee token
         uint64 fentry = fixup_table + fixup_count * 8
@@ -1775,6 +1775,30 @@ fn ir_emit_arm64_insn(uint64 ii) {
         emit_a64_syscall_nr(real_nr)
         emit_a64_svc()
         // Result in x0
+        if dst_r != 0xFFFFFFFF && dst_r != 0 {
+            emit_a64_mov(dst_r, 0)
+        }
+        if dst_r == 0xFFFFFFFF {
+            ir_a64_emit_store_spill(0, dest_v)
+        }
+        return
+    }
+
+    // ----- IR_WIN_LOADLIB (151) / IR_WIN_PROCADDR (152): Windows ARM64 -----
+    // dest = LoadLibraryA(src1) / GetProcAddress(src1, src2), through the
+    // IAT slots every PE already imports (16 and 17). Emitted only for a
+    // Windows target (ir_win_loader_active). Microsoft ARM64 passes these
+    // integer/pointer arguments in x0/x1 exactly as AAPCS64 does. Neither op
+    // is in ir_a64_op_widesafe, so no live value sits in a caller-saved
+    // register across the call.
+    if op == 151 || op == 152 {
+        uint64 wl_a = ir_a64_resolve_src(s1_v, 9)
+        if op == 152 {
+            uint64 wl_b = ir_a64_resolve_src(s2_v, 10)
+            if wl_b != 1 { emit_a64_mov(1, wl_b) }
+        }
+        if wl_a != 0 { emit_a64_mov(0, wl_a) }
+        if op == 151 { emit_a64_win_call_iat(16) } else { emit_a64_win_call_iat(17) }
         if dst_r != 0xFFFFFFFF && dst_r != 0 {
             emit_a64_mov(dst_r, 0)
         }

@@ -572,7 +572,7 @@ fn get_module_path(uint64 buf, uint64 size) -> uint64 { return 0 }
 // Deliberate, annotated shadow -- see the builtin-shadow check in
 // src/analysis.mlr.
 @builtin_fallback
-fn exec_process(uint64 path) { exit(1) }
+fn exec_process(uint64 path) { cg_exit(1) }
 
 fn import_read_home() -> uint64 {
     // Read HOME from /proc/self/environ (Linux-specific)
@@ -746,7 +746,7 @@ fn import_check_file(uint64 path) {
         write(2, "error: cannot open '", 20)
         write(2, path, str_len(path))
         write(2, "': file not found\n", 18)
-        exit(1)
+        cg_exit(1)
     }
     file_close(fd)
 }
@@ -1066,7 +1066,7 @@ fn riscv32_nyi(uint64 what) {
     write(2, what, str_len(what))
     uint64 post = " not yet implemented\n"
     write(2, post, str_len(post))
-    exit(1)
+    cg_exit(1)
 }
 
 // xtensa (arch==3) backend: Track A ports the freestanding raw Elf32 boot-image
@@ -1080,7 +1080,7 @@ fn xtensa_nyi(uint64 what) {
     write(2, what, str_len(what))
     uint64 post = " not yet implemented\n"
     write(2, post, str_len(post))
-    exit(1)
+    cg_exit(1)
 }
 
 fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 source, uint64 tokens) {
@@ -2483,7 +2483,7 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
         }
         fi = fi + 1
     }
-    file_close(fd)
+    cg_out_close(fd)
 }
 
 // time_ns — monotonic nanoseconds. Recognized as a built-in by krc ≥ 2.6.2
@@ -2619,7 +2619,7 @@ fn emit_amdgpu_sidecar(uint64 output_path) {
     if opl_an + 4 > 1024 {
         uint64 anlong = "mlrc: -o path too long for the .co sidecar (max 1020 bytes)\n"
         write(2, anlong, str_len(anlong))
-        exit(1)
+        cg_exit(1)
     }
     uint8[1024] co_path_buf
     uint64 ai_cp = 0
@@ -2647,7 +2647,7 @@ fn emit_amdgpu_sidecar(uint64 output_path) {
         // target_amdgpu_native is set, and that target forces a single
         // non-fat host slice.
         write(2, "mlrc: internal: no AST snapshot for the .co sidecar\n", 52)
-        exit(1)
+        cg_exit(1)
     }
     uint64 saved_ast_buf_an = ast_buf
     ast_buf = amd_snap_buf
@@ -2665,15 +2665,15 @@ fn emit_amdgpu_sidecar(uint64 output_path) {
     if anrc == 1 {
         // emit_amdgpu_from_module already printed a pointed-at-shape
         // diagnostic naming the offending kernel.
-        exit(1)
+        cg_exit(1)
     }
     if anrc == 2 {
         write(2, "mlrc: failed to write .co for --target=amdgpu-native\n", 53)
-        exit(1)
+        cg_exit(1)
     }
     if anrc == 4 {
         write(2, "mlrc: amdgpu-native: found @kernel fns but lowered none; no .co written\n", 72)
-        exit(1)
+        cg_exit(1)
     }
     write(1, "wrote ", 6)
     write(1, co_path_buf, opl_an + 3)
@@ -2686,115 +2686,6 @@ fn nvptx_snapshot_ast(uint64 root, uint64 source) {
     memcpy(nvptx_snap_buf, ast_buf, bytes)
     nvptx_snap_root = root
     nvptx_snap_src = source
-}
-
-// 1 when writing output_path would destroy the input: -o spells the input
-// path, or an existing file at -o is byte-identical to the input (the same
-// file reached through another spelling such as ./x.mlr, or a link). A real
-// build product is never byte-identical to its own .mlr source. An
-// unreadable comparison also answers 1, the side that destroys nothing.
-fn output_is_input(uint64 input_path, uint64 output_path) -> uint64 {
-    if input_path == 0 || output_path == 0 { return 0 }
-    if str_eq_full(input_path, output_path) != 0 { return 1 }
-    uint64 ofd = file_open(output_path, 0)
-    if ofd > 0xFFFFFFFFFFFFF000 { return 0 }
-    uint64 ifd = file_open(input_path, 0)
-    if ifd > 0xFFFFFFFFFFFFF000 { file_close(ofd)  return 0 }
-    uint64 osz = file_size(ofd)
-    uint64 isz = file_size(ifd)
-    uint64 same = 0
-    // Two empty files: overwriting an empty file destroys nothing (and an
-    // earlier failed compile leaves exactly such an empty output behind).
-    if isz == osz && isz != 0 {
-        uint64 cb = 65536
-        uint64 ba = cg_alloc(cb)
-        uint64 bb = cg_alloc(cb)
-        same = 1
-        uint64 done = 0
-        while done < isz && same != 0 {
-            uint64 want = isz - done
-            if want > cb { want = cb }
-            uint64 ga = file_read(ifd, ba, want)
-            uint64 gb = file_read(ofd, bb, want)
-            if ga != want || gb != want {
-                done = isz
-            } else {
-                uint64 k = 0
-                while k < want {
-                    if load8(ba + k) != load8(bb + k) { same = 0  k = want }
-                    k = k + 1
-                }
-                done = done + want
-            }
-        }
-        dealloc(ba)
-        dealloc(bb)
-    }
-    file_close(ifd)
-    file_close(ofd)
-    return same
-}
-
-// A failed compile must not leave a previous build's output at -o, where it
-// could be mistaken for the product of this one (the same hazard as a stale
-// .ptx sidecar). main() calls this ONCE, just before dispatching to
-// compile() / compile_fat(), after the output_is_input refusal: it
-// truncates an existing output file to zero bytes, so every way the compile
-// can end short of writing the output -- any error exit(1), an
-// out-of-memory stop, even a crash -- leaves an empty file rather than the
-// old binary. A successful compile then writes the output as before. Doing
-// it here, up front, is what makes it cover every exit path without
-// touching any of them. output_is_input is re-checked here so this function
-// can never be the thing that destroys the input, whatever calls it.
-//
-// Only a file this compiler could have written is touched (the same "never
-// destroy a file we cannot prove we wrote" rule as the .ptx sidecar): it
-// must start with the magic of one of its outputs -- ELF, the MLRB fat
-// container, PE (MZ), Mach-O (32/64-bit, either byte order, or fat), a COFF
-// x86_64/arm64 object, an esp-image (0xE9), or the --emit=asm listing's
-// header. Anything else -- including every .mlr source -- is left alone. A
-// raw freestanding flat image has no magic and is therefore never
-// truncated: the safe side.
-fn stale_output_is_ours(uint64 fd) -> uint64 {
-    uint8[32] hb
-    uint64 got = file_read(fd, hb, 27)
-    if got > 0xFFFFFFFFFFFFF000 { return 0 }
-    if got < 2 { return 0 }
-    uint64 b0 = load8(hb)
-    uint64 b1 = load8(hb + 1)
-    if b0 == 0x4D && b1 == 0x5A { return 1 }                   // MZ (PE)
-    if b0 == 0x64 && (b1 == 0x86 || b1 == 0xAA) { return 1 }   // COFF x64 / arm64 .obj
-    if b0 == 0xE9 { return 1 }                                  // esp-image
-    if got < 4 { return 0 }
-    uint64 w = load8(hb) | (load8(hb + 1) << 8) | (load8(hb + 2) << 16) | (load8(hb + 3) << 24)
-    if w == 0x464C457F { return 1 }                             // \x7fELF
-    if w == 0x42524C4D { return 1 }                             // MLRB
-    if w == 0xFEEDFACF || w == 0xCFFAEDFE { return 1 }          // Mach-O 64
-    if w == 0xFEEDFACE || w == 0xCEFAEDFE { return 1 }          // Mach-O 32
-    if w == 0xBEBAFECA || w == 0xCAFEBABE { return 1 }          // Mach-O fat
-    if got >= 27 {
-        uint64 lm = "; KernRift assembly listing"
-        uint64 i = 0
-        while i < 27 {
-            if load8(hb + i) != load8(lm + i) { return 0 }
-            i = i + 1
-        }
-        return 1
-    }
-    return 0
-}
-
-fn truncate_stale_output(uint64 input_path, uint64 output_path) {
-    if output_path == 0 { return }
-    if output_is_input(input_path, output_path) != 0 { return }
-    uint64 ofd = file_open(output_path, 0)
-    if ofd > 0xFFFFFFFFFFFFF000 { return }
-    uint64 ours = stale_output_is_ours(ofd)
-    file_close(ofd)
-    if ours == 0 { return }
-    uint64 tfd = file_open(output_path, 1)
-    if tfd > 0xFFFFFFFFFFFFF000 { return }
-    file_close(tfd)
 }
 
 // A build WITHOUT --target=nvptx must not leave a sidecar from an EARLIER
@@ -2884,7 +2775,7 @@ fn clear_stale_ptx_sidecar(uint64 output_path) {
     uint64 tfd = file_open(cs_path_buf, 1)
     if tfd > 0xFFFFFFFFFFFFF000 {
         write(2, "mlrc: cannot truncate the stale .ptx sidecar beside this output\n", 64)
-        exit(1)
+        cg_exit(1)
     }
     file_close(tfd)
     write(1, "truncated stale ", 16)
@@ -2901,7 +2792,7 @@ fn emit_nvptx_sidecar(uint64 output_path) {
     if opl_nv + 5 > 1024 {
         uint64 nvlong = "mlrc: -o path too long for the .ptx sidecar (max 1019 bytes)\n"
         write(2, nvlong, str_len(nvlong))
-        exit(1)
+        cg_exit(1)
     }
     uint8[1024] ptx_path_buf
     uint64 ai_px = 0
@@ -2931,7 +2822,7 @@ fn emit_nvptx_sidecar(uint64 output_path) {
         // target_nvptx is set, and every path that skips compile() is
         // refused by the pre-dispatch guards in main().
         write(2, "mlrc: internal: no AST snapshot for the .ptx sidecar\n", 53)
-        exit(1)
+        cg_exit(1)
     }
 
     // 1 MiB. The whole PTX for the slice-0 kernel is a few hundred bytes;
@@ -2968,13 +2859,13 @@ fn emit_nvptx_sidecar(uint64 output_path) {
     uint64 pfd = file_open(ptx_path_buf, 1)
     if pfd > 0xFFFFFFFFFFFFF000 {
         write(2, "mlrc: cannot open .ptx sidecar for writing\n", 43)
-        exit(1)
+        cg_exit(1)
     }
     uint64 pwr = file_write(pfd, ptx_src_ptr, ptx_out_n)
     file_close(pfd)
     if pwr != ptx_out_n {
         write(2, "mlrc: short write on .ptx sidecar\n", 34)
-        exit(1)
+        cg_exit(1)
     }
     write(1, "wrote ", 6)
     write(1, ptx_path_buf, opl_nv + 4)
@@ -3111,7 +3002,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     parser_init(my_tokens, tcount)
     if nvptx_dump_lits != 0 {
         nvptx_dump_literals(source, tcount, input_path)
-        exit(0)
+        cg_exit(0)
     }
     uint64 root = parse_module()
 
@@ -3123,7 +3014,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         uint64 elen = fmt_uint(ebuf, sema_errs)
         write(2, ebuf, elen)
         write(2, " error(s) found\n", 16)
-        exit(1)
+        cg_exit(1)
     }
 
     // Track D: structural type checker (advisory-first; fatal only when
@@ -3131,7 +3022,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     uint64 tc_errs = tc_check_module(root)
     if tc_errs != 0 {
         write(2, "type check failed\n", 18)
-        exit(1)
+        cg_exit(1)
     }
 
     // @dynamic extern fn count: the parser registered these in
@@ -3157,7 +3048,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             write(2, "mlrc: --target=hip-amd but no @kernel functions found\n", 55)
         } else if hrc == 2 {
             write(2, "mlrc: failed to write HIP side-file\n", 36)
-            exit(1)
+            cg_exit(1)
         } else {
             uint64 opl = str_len(output_path)
             write(1, "wrote ", 6)
@@ -3180,14 +3071,14 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                 write(1, ".co\n", 4)
             } else if cc >= 1000 {
                 // invoke_hipcc already printed a diagnostic
-                exit(1)
+                cg_exit(1)
             } else {
                 write(2, "mlrc: hipcc exited with status ", 31)
                 uint8[24] cbuf
                 uint64 cln = fmt_uint(cbuf, cc)
                 write(2, cbuf, cln)
                 write(2, "\n", 1)
-                exit(1)
+                cg_exit(1)
             }
         }
     }
@@ -3309,7 +3200,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         uint64 nl2 = fmt_uint(nb, ast_count)
         write(1, nb, nl2)
         write(1, " nodes -> IR dump\n", 18)
-        exit(0)
+        cg_exit(0)
     }
 
     // Emit headers based on format (skip for .o — code goes at offset 0)
@@ -3439,7 +3330,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if rv_entry_node == 0 {
             uint64 rve_msg = "error: freestanding riscv32 needs an entry function ('_start' or 'main')\n"
             write(2, rve_msg, str_len(rve_msg))
-            exit(1)
+            cg_exit(1)
         }
         uint32 rve_ename = ast_data1(rv_entry_node)
         uint64 rve_wen = rve_ename
@@ -3490,7 +3381,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if xt_entry_node == 0 {
             uint64 xte_msg = "error: freestanding xtensa needs an entry function ('_start' or 'main')\n"
             write(2, xte_msg, str_len(xte_msg))
-            exit(1)
+            cg_exit(1)
         }
         // Assign the __xt_pcbase name token BEFORE the emit loop so every
         // `call0 __xt_pcbase` fixup recorded during PIC emission carries the
@@ -3611,7 +3502,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         uint64 xt_entry_code = fn_lookup(xt_wen)
         if xt_entry_code == 0xFFFFFFFF {
             write(2, "error: xtensa: entry function has no code offset\n", 49)
-            exit(1)
+            cg_exit(1)
         }
 
         // ===== ESP32 (--target=esp32): two-segment esp-image finalize =====
@@ -3660,13 +3551,13 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
                     write(2, "error: --model: cannot open ", 28)
                     write(2, machine_model_path, str_len(machine_model_path))
                     write(2, "\n", 1)
-                    exit(1)
+                    cg_exit(1)
                 }
                 esp_model_len = file_size(esp_mfd)
                 if esp_model_len == 0 {
                     file_close(esp_mfd)
                     write(2, "error: --model: file is empty\n", 30)
-                    exit(1)
+                    cg_exit(1)
                 }
                 esp_model_ptr = cg_alloc(esp_model_len)
                 file_read(esp_mfd, esp_model_ptr, esp_model_len)
@@ -3738,14 +3629,14 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
             // executable: no set_executable.
             uint64 esp_fd = open_output_or_die(output_path)
             write(esp_fd, esp_image_buf, esp_image_len)
-            file_close(esp_fd)
+            cg_out_close(esp_fd)
             uint8[64] esnb
             uint64 estl = fmt_uint(esnb, esp_image_len)
             write(1, esnb, estl)
             write(1, " bytes -> ", 10)
             write(1, output_path, str_len(output_path))
             write(1, "\n", 1)
-            exit(0)
+            cg_exit(0)
         }
 
         patch_u32(24, 0xd0000000 + xt_entry_code)      // Elf32_Ehdr e_entry
@@ -3807,7 +3698,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         write(1, " bytes -> ", 10)
         write(1, output_path, str_len(output_path))
         write(1, "\n", 1)
-        exit(0)
+        cg_exit(0)
     }
 
     // arch 3: the only supported xtensa image path (freestanding Elf32 boot
@@ -3986,7 +3877,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         if entry_off == 0xFFFFFFFF {
             write(2, "error: no 'main' function found\n", 32)
             write(2, "Every KernRift program needs: fn main() { ... }\n", 49)
-            exit(1)
+            cg_exit(1)
         }
     }
 
@@ -4163,7 +4054,7 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
         // import_failed, and this path used to skip that check entirely.
         uint64 ofd = open_output_or_die(output_path)
         file_write(ofd, edyn_buf_ptr(), elf_size)
-        file_close(ofd)
+        cg_out_close(ofd)
         set_executable(output_path)
 
         // Stats line + dyn-call report (matches the normal codepath's format)
@@ -4746,14 +4637,14 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
         uint64 elen2 = fmt_uint(ebuf2, sema_errs)
         write(2, ebuf2, elen2)
         write(2, " error(s) found\n", 16)
-        exit(1)
+        cg_exit(1)
     }
 
     // Track D: structural type checker (advisory-first).
     uint64 tc_errs2 = tc_check_module(root)
     if tc_errs2 != 0 {
         write(2, "type check failed\n", 18)
-        exit(1)
+        cg_exit(1)
     }
 
     // Inline + Dead code elimination
@@ -4816,7 +4707,7 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     if entry_off == 0xFFFFFFFF {
         write(2, "error: no 'main' function found\n", 32)
         write(2, "Every KernRift program needs: fn main() { ... }\n", 49)
-        exit(1)
+        cg_exit(1)
     }
     uint64 entry_va = 0x400000 + entry_off
     patch_u32(24, entry_va & 0xFFFFFFFF)
@@ -6140,10 +6031,83 @@ fn parse_uint_arg(uint64 s) -> uint64 {
 }
 
 @export
+// Does this command line ask for a compile whose job is to write -o? Scanned
+// once, before the real argument loop, so that an error anywhere later -- an
+// unknown --arch value, a bad --emit=, a refused flag combination, a
+// compile error -- finds the output path already registered for the
+// failure cleanup (cg_out_fail_cleanup deletes a regular file there, the gcc
+// convention). Runs that do not write -o are not registered, so even their
+// failures leave -o alone:
+//   check / lc / fmt and the lc proposal flags  -- subcommands, no -o output
+//   --emit=ir                                   -- dumps IR to stdout
+//   --nvptx-dump-literals                       -- prints a table, exits
+//   --emit-amdgpu-*=PATH                        -- writes PATH, not -o
+//   --help / -h / --version                     -- print and exit 0
+// A success never touches -o except by writing it (temp file + rename), so
+// this list only decides what a FAILURE may delete.
+fn cli_run_writes_output() -> uint64 {
+    uint64 i = 1
+    while i < cli_argc {
+        uint64 a = load64(cli_argv + i * 8)
+        if str_starts_with(a, "-o", 2) != 0 {
+            if str_len(a) == 2 { i = i + 1 }
+        } else {
+            if str_eq_full(a, "check") != 0 || str_eq_full(a, "lc") != 0 || str_eq_full(a, "fmt") != 0 { return 0 }
+            if str_starts_with(a, "--list-proposals", 16) != 0 || str_starts_with(a, "--promote", 9) != 0 { return 0 }
+            if str_starts_with(a, "--deprecate", 11) != 0 || str_starts_with(a, "--reject", 8) != 0 { return 0 }
+            if str_eq_full(a, "--emit=ir") != 0 || str_eq_full(a, "--nvptx-dump-literals") != 0 { return 0 }
+            if str_starts_with(a, "--emit-amdgpu-", 14) != 0 { return 0 }
+            if str_eq_full(a, "--help") != 0 || str_eq_full(a, "-h") != 0 || str_eq_full(a, "--version") != 0 { return 0 }
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// The explicit -o value on the command line, or 0 (same parse as the main
+// argument loop: `-o PATH` or `-oPATH`).
+fn cli_explicit_output() -> uint64 {
+    uint64 out = 0
+    uint64 i = 1
+    while i < cli_argc {
+        uint64 a = load64(cli_argv + i * 8)
+        if str_starts_with(a, "-o", 2) != 0 {
+            if str_len(a) == 2 {
+                i = i + 1
+                if i < cli_argc { out = load64(cli_argv + i * 8) }
+            } else {
+                out = a + 2
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
 fn main() {
     // Windows: parse raw GetCommandLineA result into argc/argv
     if cli_argc == 0xFFFFFFFF {
         win_init_args()
+    }
+
+    // Register an explicit -o for the failure cleanup before anything can
+    // fail (see cli_run_writes_output). The input is registered once known.
+    uint64 cli_writes_out = cli_run_writes_output()
+    if cli_writes_out != 0 {
+        uint64 early_out = cli_explicit_output()
+        if early_out != 0 { cg_out_register(0, early_out) }
+        // Until the argument loop has picked out the input, protect every
+        // non-flag argument: none of them may be deleted by a failure.
+        uint64 pi = 1
+        while pi < cli_argc {
+            uint64 pa = load64(cli_argv + pi * 8)
+            if str_starts_with(pa, "-o", 2) != 0 {
+                if str_len(pa) == 2 { pi = pi + 1 }
+            } else if load8(pa) != 45 {
+                cg_out_protect(pa)
+            }
+            pi = pi + 1
+        }
     }
 
     uint64 input_path = 0
@@ -6180,7 +6144,7 @@ fn main() {
                     arch = 2
                 } else if str_eq_full(arch_str, "riscv64") != 0 {
                     write(2, "mlrc: --arch=riscv64: RV64 is not supported yet. This compiler targets RV32; use --arch=riscv32.\n", 97)
-                    exit(1)
+                    cg_exit(1)
                 } else if str_eq_full(arch_str, "xtensa") != 0 {
                     arch = 3
                 } else if str_eq_full(arch_str, "x86_64") != 0 {
@@ -6193,7 +6157,7 @@ fn main() {
                     arch = 0
                 } else {
                     write(2, "mlrc: unknown --arch (use x86_64|arm64|riscv32|xtensa)\n", 55)
-                    exit(1)
+                    cg_exit(1)
                 }
             } else if str_starts_with(arg, "--emit=", 7) != 0 {
                 emit_set = 1
@@ -6247,7 +6211,7 @@ fn main() {
                     write(2, emit_str, esl)
                     write(2, "'\n", 2)
                     write(2, "valid: elfexe, elf, linux, macho, mac, darwin, pe, windows, win, obj, android, asm, ir\n", 87)
-                    exit(1)
+                    cg_exit(1)
                 }
             } else if str_eq_full(arg, "-c") != 0 {
                 emit_set = 1
@@ -6264,13 +6228,13 @@ fn main() {
                 uint64 ad_rc = emit_amdgpu_atomic_demo_blob(ad_path)
                 if ad_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-atomic-demo failed\n", 39)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 apl = str_len(ad_path)
                 write(1, ad_path, apl)
                 write(1, " (amdgpu atomic-demo code object)\n", 34)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-wzma-fwd-mega-v2=", 31) != 0 {
                 // F2.2 (fuse-fwd): fused WZMA forward megakernel —
                 // embed→U→V→combine→gate→pool→L2 in ONE persistent-WG
@@ -6279,13 +6243,13 @@ fn main() {
                 uint64 wfm_rc = emit_amdgpu_wzma_fwd_mega_blob(wfm_path)
                 if wfm_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-wzma-fwd-mega-v2 failed\n", 44)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 wfml = str_len(wfm_path)
                 write(1, wfm_path, wfml)
                 write(1, " (amdgpu wzma_fwd_mega code object)\n", 36)
-                exit(0)
+                cg_exit(0)
             // --emit-amdgpu-gemv-f32= deleted — Phase 3c-2 owns AST path.
             // Build via: mlrc --target=amdgpu-native examples/llm/gemv_f32.mlr -o /tmp/gemv_f32
             } else if str_starts_with(arg, "--emit-amdgpu-gemv-coop-f32=", 28) != 0 {
@@ -6297,49 +6261,49 @@ fn main() {
                 uint64 gc_rc = emit_amdgpu_gemv_coop_f32_blob(gc_path)
                 if gc_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemv-coop-f32 failed\n", 41)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gcl = str_len(gc_path)
                 write(1, gc_path, gcl)
                 write(1, " (amdgpu gemv-coop-f32 code object)\n", 36)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemv-coop-f32-batched=", 36) != 0 {
                 uint64 gvb_path = arg + 36
                 uint64 gvb_rc = emit_amdgpu_gemv_coop_f32_batched_blob(gvb_path)
                 if gvb_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemv-coop-f32-batched failed\n", 49)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gvbl = str_len(gvb_path)
                 write(1, gvb_path, gvbl)
                 write(1, " (amdgpu gemv-coop-f32-batched code object, grid=(N,batch))\n", 61)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemv-coop-q4-0-f32-batched=", 41) != 0 {
                 uint64 gqb_path = arg + 41
                 uint64 gqb_rc = emit_amdgpu_gemv_coop_q4_0_f32_batched_blob(gqb_path)
                 if gqb_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemv-coop-q4-0-f32-batched failed\n", 54)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gqbl = str_len(gqb_path)
                 write(1, gqb_path, gqbl)
                 write(1, " (amdgpu gemv-coop-q4_0-f32-batched code object, grid=(N,batch))\n", 66)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemv-coop-bf16-f32-batched=", 41) != 0 {
                 uint64 gbb_path = arg + 41
                 uint64 gbb_rc = emit_amdgpu_gemv_coop_bf16_f32_batched_blob(gbb_path)
                 if gbb_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemv-coop-bf16-f32-batched failed\n", 54)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gbbl = str_len(gbb_path)
                 write(1, gbb_path, gbbl)
                 write(1, " (amdgpu gemv-coop-bf16-f32-batched code object, grid=(N,batch))\n", 66)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemv-coop-bf16-f32-cputree=", 41) != 0 {
                 // Phase 1 of Llama-3B bit-exactness project (2026-05-14).
                 // Standalone validator: mimics CPU AVX2 8-lane vhaddps
@@ -6348,13 +6312,13 @@ fn main() {
                 uint64 gbct_rc = emit_amdgpu_gemv_coop_bf16_f32_cputree_blob(gbct_path)
                 if gbct_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemv-coop-bf16-f32-cputree failed\n", 54)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gbctl = str_len(gbct_path)
                 write(1, gbct_path, gbctl)
                 write(1, " (amdgpu gemv-coop-bf16-f32-cputree code object)\n", 49)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemv-coop-f32-f32-cputree=", 40) != 0 {
                 // Phase F3a of Llama-3B fp32 bit-exactness (2026-05-14).
                 // fp32 weight × fp32 act gemv, same CPU-vhaddps tree as the
@@ -6363,13 +6327,13 @@ fn main() {
                 uint64 gfct_rc = emit_amdgpu_gemv_coop_f32_f32_cputree_blob(gfct_path)
                 if gfct_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemv-coop-f32-f32-cputree failed\n", 53)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gfctl = str_len(gfct_path)
                 write(1, gfct_path, gfctl)
                 write(1, " (amdgpu gemv-coop-f32-f32-cputree code object)\n", 48)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemv-coop-bf16-f32=", 33) != 0 {
                 // bf16-direct cooperative gemv (task #76).  Reads bf16
                 // weights directly, halves A bandwidth + skips dequant.
@@ -6377,49 +6341,49 @@ fn main() {
                 uint64 gb_rc = emit_amdgpu_gemv_coop_bf16_f32_blob(gb_path)
                 if gb_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemv-coop-bf16-f32 failed\n", 46)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gbl = str_len(gb_path)
                 write(1, gb_path, gbl)
                 write(1, " (amdgpu gemv-coop-bf16-f32 code object)\n", 41)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-attn-decode-f32-14b=", 34) != 0 {
                 uint64 ad14_path = arg + 34
                 uint64 ad14_rc = emit_amdgpu_attn_decode_f32_14b_blob(ad14_path)
                 if ad14_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-attn-decode-f32-14b failed\n", 47)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 ad14l = str_len(ad14_path)
                 write(1, ad14_path, ad14l)
                 write(1, " (amdgpu attn-decode-f32-14b code object, nh=40 nkv=8)\n", 56)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qkv-split-f32-14b=", 32) != 0 {
                 uint64 qs14_path = arg + 32
                 uint64 qs14_rc = emit_amdgpu_qkv_split_f32_14b_blob(qs14_path)
                 if qs14_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qkv-split-f32-14b failed\n", 45)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 qs14l = str_len(qs14_path)
                 write(1, qs14_path, qs14l)
                 write(1, " (amdgpu qkv-split-f32-14b code object, q_dim=5120)\n", 53)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qkv-split-f32-batched-14b=", 40) != 0 {
                 uint64 qsb14_path = arg + 40
                 uint64 qsb14_rc = emit_amdgpu_qkv_split_f32_batched_14b_blob(qsb14_path)
                 if qsb14_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qkv-split-f32-batched-14b failed\n", 53)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 qsb14l = str_len(qsb14_path)
                 write(1, qsb14_path, qsb14l)
                 write(1, " (amdgpu qkv-split-f32-batched-14b code object)\n", 49)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-attn-decode-f32=", 30) != 0 {
                 // Fused decode-shape attention kernel (Qwen3-0.6B
                 // hardcoded shape: nh=16, nkv=8, hd=128).  Single
@@ -6430,13 +6394,13 @@ fn main() {
                 uint64 ad_rc = emit_amdgpu_attn_decode_f32_blob(ad_path)
                 if ad_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-attn-decode-f32 failed\n", 43)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 adl = str_len(ad_path)
                 write(1, ad_path, adl)
                 write(1, " (amdgpu attn-decode-f32 code object)\n", 38)
-                exit(0)
+                cg_exit(0)
             // --emit-amdgpu-gemm-f32= deleted — Phase 3c-3 owns AST path.
             } else if str_starts_with(arg, "--emit-amdgpu-gemm-f32-lds=", 27) != 0 {
                 // LLM Phase A milestone 3 native-emit (task #70).
@@ -6445,13 +6409,13 @@ fn main() {
                 uint64 gl_rc = emit_amdgpu_gemm_f32_lds_blob(gl_path)
                 if gl_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemm-f32-lds failed\n", 40)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gll = str_len(gl_path)
                 write(1, gl_path, gll)
                 write(1, " (amdgpu gemm-f32-lds code object)\n", 35)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemm-f32-grouped-rb2=", 35) != 0 {
                 // RB2 variant: 2x2 register-blocked grouped GEMM (32x32 output
                 // tile).  Halves the redundant global A/B panel traffic; ~2-5%
@@ -6460,7 +6424,7 @@ fn main() {
                 uint64 grb_rc = emit_amdgpu_gemm_f32_grouped_rb2_blob(grb_path)
                 if grb_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemm-f32-grouped-rb2 failed\n", 48)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 grbl = str_len(grb_path)
@@ -6476,13 +6440,13 @@ fn main() {
                 uint64 ggv_rc = emit_amdgpu_gemm_f32_grouped_blob(ggv_path)
                 if ggv_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemm-f32-grouped-v2 failed\n", 47)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 ggvl = str_len(ggv_path)
                 write(1, ggv_path, ggvl)
                 write(1, " (amdgpu gemm-f32-grouped sentinel code object)\n", 48)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-adamw-fused-v2=", 29) != 0 {
                 // Fusion F1.2: fused AdamW — collapses the 6 standalone
                 // adamw_step_f32 dispatches (U/V/gate_w/gate_b/bias/embed) into
@@ -6493,13 +6457,13 @@ fn main() {
                 uint64 afv_rc = emit_amdgpu_adamw_fused_blob(afv_path)
                 if afv_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-adamw-fused-v2 failed\n", 42)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 afvl = str_len(afv_path)
                 write(1, afv_path, afvl)
                 write(1, " (amdgpu adamw-fused code object)\n", 34)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemm-bf16-grouped-v2=", 35) != 0 {
                 // Task 1B.1: gemm_bf16_grouped emitter scaffolding.  For
                 // 1B.1 the body is identical to the f32 grouped path (same
@@ -6511,13 +6475,13 @@ fn main() {
                 uint64 gbv_rc = emit_amdgpu_gemm_bf16_grouped_blob(gbv_path)
                 if gbv_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemm-bf16-grouped-v2 failed\n", 48)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gbvl = str_len(gbv_path)
                 write(1, gbv_path, gbvl)
                 write(1, " (amdgpu gemm-bf16-grouped scaffolding code object)\n", 52)
-                exit(0)
+                cg_exit(0)
             // --emit-amdgpu-layernorm-f32= deleted — Phase 3b-3 owns AST path.
             // --emit-amdgpu-rmsnorm-f32= (non-parametric N=256) deleted —
             // Phase 3b owns the AST-walker path; for production sizes use
@@ -6537,7 +6501,7 @@ fn main() {
                     if rpd_c == 0 || rpd_c == 58 { break }
                     if rpd_c < 48 || rpd_c > 57 {
                         write(2, "mlrc: --emit-amdgpu-rope-f32-D: expected <D>:<path>\n", 53)
-                        exit(1)
+                        cg_exit(1)
                     }
                     rpd_D = rpd_D * 10 + (rpd_c - 48)
                     rpd_i = rpd_i + 1
@@ -6546,85 +6510,85 @@ fn main() {
                 uint64 rpd_rc = emit_amdgpu_rope_f32_D_blob(rpd_path, rpd_D)
                 if rpd_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-rope-f32-D failed\n", 39)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 rpdl = str_len(rpd_path)
                 write(1, rpd_path, rpdl)
                 write(1, " (amdgpu rope-f32 code object, D-parametric)\n", 46)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-kv-broadcast-f32=", 31) != 0 {
                 uint64 kvb_path = arg + 31
                 uint64 kvb_rc = emit_amdgpu_kv_broadcast_f32_blob(kvb_path)
                 if kvb_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-kv-broadcast-f32 failed\n", 45)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 kvbl = str_len(kvb_path)
                 write(1, kvb_path, kvbl)
                 write(1, " (amdgpu kv-broadcast-f32 code object)\n", 40)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-head-extract-f32=", 31) != 0 {
                 uint64 he_path = arg + 31
                 uint64 he_rc = emit_amdgpu_head_extract_f32_blob(he_path)
                 if he_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-head-extract-f32 failed\n", 45)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 hel = str_len(he_path)
                 write(1, he_path, hel)
                 write(1, " (amdgpu head-extract-f32 code object)\n", 40)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-head-insert-f32=", 30) != 0 {
                 uint64 hi_path = arg + 30
                 uint64 hi_rc = emit_amdgpu_head_insert_f32_blob(hi_path)
                 if hi_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-head-insert-f32 failed\n", 44)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 hil = str_len(hi_path)
                 write(1, hi_path, hil)
                 write(1, " (amdgpu head-insert-f32 code object)\n", 39)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-transpose-f32=", 28) != 0 {
                 uint64 tr_path = arg + 28
                 uint64 tr_rc = emit_amdgpu_transpose_f32_blob(tr_path)
                 if tr_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-transpose-f32 failed\n", 42)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 trl = str_len(tr_path)
                 write(1, tr_path, trl)
                 write(1, " (amdgpu transpose-f32 code object)\n", 37)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-embedding-lookup-f32=", 35) != 0 {
                 uint64 emb_path = arg + 35
                 uint64 emb_rc = emit_amdgpu_embedding_lookup_f32_blob(emb_path)
                 if emb_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-embedding-lookup-f32 failed\n", 49)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 embl = str_len(emb_path)
                 write(1, emb_path, embl)
                 write(1, " (amdgpu embedding-lookup-f32 code object)\n", 44)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-argmax-logits-f32=", 32) != 0 {
                 uint64 am_path = arg + 32
                 uint64 am_rc = emit_amdgpu_argmax_logits_f32_blob(am_path)
                 if am_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-argmax-logits-f32 failed\n", 46)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 aml = str_len(am_path)
                 write(1, am_path, aml)
                 write(1, " (amdgpu argmax-logits-f32 code object)\n", 41)
-                exit(0)
+                cg_exit(0)
             // --emit-amdgpu-softmax-causal-f32= (non-parametric N=256)
             // deleted — Phase 3b-4 owns the AST-walker path.  For
             // production sizes use --emit-amdgpu-softmax-causal-f32-N=.
@@ -6641,7 +6605,7 @@ fn main() {
                     if scn_c == 0 || scn_c == 58 { break }
                     if scn_c < 48 || scn_c > 57 {
                         write(2, "mlrc: --emit-amdgpu-softmax-causal-f32-N: expected <N>:<path>\n", 63)
-                        exit(1)
+                        cg_exit(1)
                     }
                     scn_N = scn_N * 10 + (scn_c - 48)
                     scn_i = scn_i + 1
@@ -6650,26 +6614,26 @@ fn main() {
                 uint64 scn_rc = emit_amdgpu_softmax_causal_f32_N_blob(scn_path, scn_N)
                 if scn_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-softmax-causal-f32-N failed\n", 49)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 scnl = str_len(scn_path)
                 write(1, scn_path, scnl)
                 write(1, " (amdgpu softmax-causal-f32 code object, N-parametric)\n", 56)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qknorm-rope-qk-fused-f32=", 39) != 0 {
                 // Slice 2c: fused qknorm + rope_qk over Q+K heads in one launch.
                 uint64 qrf_path = arg + 39
                 uint64 qrf_rc = emit_amdgpu_qknorm_rope_qk_fused_f32_blob(qrf_path)
                 if qrf_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qknorm-rope-qk-fused-f32 failed\n", 52)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 qrfl = str_len(qrf_path)
                 write(1, qrf_path, qrfl)
                 write(1, " (amdgpu qknorm+rope-qk fused, slice 2c)\n", 41)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-residual-rmsnorm-f32-N=", 37) != 0 {
                 // Slice 2b: fused residual_add + rmsnorm.  Format:
                 //   --emit-amdgpu-residual-rmsnorm-f32-N=<N>:<path>
@@ -6683,7 +6647,7 @@ fn main() {
                     if rrn_c == 0 || rrn_c == 58 { break }
                     if rrn_c < 48 || rrn_c > 57 {
                         write(2, "mlrc: --emit-amdgpu-residual-rmsnorm-f32-N: expected <N>:<path>\n", 64)
-                        exit(1)
+                        cg_exit(1)
                     }
                     rrn_N = rrn_N * 10 + (rrn_c - 48)
                     rrn_i = rrn_i + 1
@@ -6692,13 +6656,13 @@ fn main() {
                 uint64 rrn_rc = emit_amdgpu_residual_rmsnorm_f32_N_blob(rrn_path, rrn_N)
                 if rrn_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-residual-rmsnorm-f32-N failed\n", 50)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 rrnl = str_len(rrn_path)
                 write(1, rrn_path, rrnl)
                 write(1, " (amdgpu residual+rmsnorm-f32 fused, N-parametric)\n", 51)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-rmsnorm-f32-N=", 28) != 0 {
                 // Format: --emit-amdgpu-rmsnorm-f32-N=<N>:<path>
                 uint64 rnn_arg = arg + 28
@@ -6711,7 +6675,7 @@ fn main() {
                     if rnn_c == 0 || rnn_c == 58 { break }
                     if rnn_c < 48 || rnn_c > 57 {
                         write(2, "mlrc: --emit-amdgpu-rmsnorm-f32-N: expected <N>:<path>\n", 56)
-                        exit(1)
+                        cg_exit(1)
                     }
                     rnn_N = rnn_N * 10 + (rnn_c - 48)
                     rnn_i = rnn_i + 1
@@ -6720,125 +6684,125 @@ fn main() {
                 uint64 rnn_rc = emit_amdgpu_rmsnorm_f32_N_blob(rnn_path, rnn_N)
                 if rnn_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-rmsnorm-f32-N failed\n", 41)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 rnnl = str_len(rnn_path)
                 write(1, rnn_path, rnnl)
                 write(1, " (amdgpu rmsnorm-f32 code object, N-parametric)\n", 49)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qknorm-f32=", 25) != 0 {
                 // Per-head N=128 RMSNorm with eps=1e-6 (Qwen3 spec).
                 uint64 qkn_path = arg + 25
                 uint64 qkn_rc = emit_amdgpu_rmsnorm_f32_N_eps_blob(qkn_path, 128, 0x358637BD)
                 if qkn_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qknorm-f32 failed\n", 38)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 qknl = str_len(qkn_path)
                 write(1, qkn_path, qknl)
                 write(1, " (amdgpu qknorm-f32 code object, N=128, eps=1e-6)\n", 51)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qkv-split-f32-batched=", 36) != 0 {
                 uint64 qsb_path = arg + 36
                 uint64 qsb_rc = emit_amdgpu_qkv_split_f32_batched_blob(qsb_path)
                 if qsb_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qkv-split-f32-batched failed\n", 49)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 qsbl = str_len(qsb_path)
                 write(1, qsb_path, qsbl)
                 write(1, " (amdgpu qkv-split-f32-batched code object, grid=(8,batch))\n", 61)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-attn-decode-f32-speck4=", 37) != 0 {
                 uint64 sk_path = arg + 37
-                if emit_amdgpu_attn_decode_f32_speck4_blob(sk_path) != 0 { exit(1) }
+                if emit_amdgpu_attn_decode_f32_speck4_blob(sk_path) != 0 { cg_exit(1) }
                 write(1, "mlrc: wrote ", 12); write(1, sk_path, str_len(sk_path))
-                write(1, " (attn-decode-f32-speck4)\n", 26); exit(0)
+                write(1, " (attn-decode-f32-speck4)\n", 26); cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qkv-split-f32-speck4=", 35) != 0 {
                 uint64 qsk_path = arg + 35
                 if emit_amdgpu_qkv_split_f32_speck4_blob(qsk_path) != 0 {
                     write(2, "mlrc: --emit-amdgpu-qkv-split-f32-speck4 failed\n", 48)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12); write(1, qsk_path, str_len(qsk_path))
-                write(1, " (qkv-split-f32-speck4, grid=(8,K) per-pos stride 4096)\n", 56); exit(0)
+                write(1, " (qkv-split-f32-speck4, grid=(8,K) per-pos stride 4096)\n", 56); cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-silu-mul-f32-batched=", 35) != 0 {
                 uint64 sm_path = arg + 35
-                if emit_amdgpu_silu_mul_f32_batched_blob(sm_path) != 0 { exit(1) }
+                if emit_amdgpu_silu_mul_f32_batched_blob(sm_path) != 0 { cg_exit(1) }
                 write(1, "mlrc: wrote ", 12); write(1, sm_path, str_len(sm_path))
-                write(1, " (silu-mul-f32-batched)\n", 24); exit(0)
+                write(1, " (silu-mul-f32-batched)\n", 24); cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-extract-k-qwen3-f32-speck4=", 41) != 0 {
                 uint64 eks_path = arg + 41
-                if emit_amdgpu_extract_k_qwen3_f32_speck4_blob(eks_path) != 0 { exit(1) }
+                if emit_amdgpu_extract_k_qwen3_f32_speck4_blob(eks_path) != 0 { cg_exit(1) }
                 write(1, "mlrc: wrote ", 12); write(1, eks_path, str_len(eks_path))
-                write(1, " (extract-k-qwen3-f32-speck4)\n", 30); exit(0)
+                write(1, " (extract-k-qwen3-f32-speck4)\n", 30); cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-insert-k-qwen3-f32-speck4=", 40) != 0 {
                 uint64 iks_path = arg + 40
-                if emit_amdgpu_insert_k_qwen3_f32_speck4_blob(iks_path) != 0 { exit(1) }
+                if emit_amdgpu_insert_k_qwen3_f32_speck4_blob(iks_path) != 0 { cg_exit(1) }
                 write(1, "mlrc: wrote ", 12); write(1, iks_path, str_len(iks_path))
-                write(1, " (insert-k-qwen3-f32-speck4)\n", 29); exit(0)
+                write(1, " (insert-k-qwen3-f32-speck4)\n", 29); cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-extract-k-qwen3-f32=", 34) != 0 {
                 uint64 ekp_path = arg + 34
-                if emit_amdgpu_extract_k_qwen3_f32_blob(ekp_path) != 0 { exit(1) }
+                if emit_amdgpu_extract_k_qwen3_f32_blob(ekp_path) != 0 { cg_exit(1) }
                 write(1, "mlrc: wrote ", 12); write(1, ekp_path, str_len(ekp_path))
-                write(1, " (extract-k-qwen3-f32)\n", 23); exit(0)
+                write(1, " (extract-k-qwen3-f32)\n", 23); cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-insert-k-qwen3-f32=", 33) != 0 {
                 uint64 ikp_path = arg + 33
-                if emit_amdgpu_insert_k_qwen3_f32_blob(ikp_path) != 0 { exit(1) }
+                if emit_amdgpu_insert_k_qwen3_f32_blob(ikp_path) != 0 { cg_exit(1) }
                 write(1, "mlrc: wrote ", 12); write(1, ikp_path, str_len(ikp_path))
-                write(1, " (insert-k-qwen3-f32)\n", 22); exit(0)
+                write(1, " (insert-k-qwen3-f32)\n", 22); cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-extract-q-qwen3-f32=", 34) != 0 {
                 uint64 eqp_path = arg + 34
                 uint64 eqp_rc = emit_amdgpu_extract_q_qwen3_f32_blob(eqp_path)
                 if eqp_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-extract-q-qwen3-f32 failed\n", 47)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 eqpl = str_len(eqp_path)
                 write(1, eqp_path, eqpl)
                 write(1, " (amdgpu extract-q-qwen3-f32 code object, grid=(16,batch))\n", 60)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-attn-decode-f32-batched=", 38) != 0 {
                 uint64 adb_path = arg + 38
                 uint64 adb_rc = emit_amdgpu_attn_decode_f32_batched_blob(adb_path)
                 if adb_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-attn-decode-f32-batched failed\n", 51)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 adbl = str_len(adb_path)
                 write(1, adb_path, adbl)
                 write(1, " (amdgpu attn-decode-f32-batched code object, grid=(nh,batch))\n", 64)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qkv-split-f32=", 28) != 0 {
                 uint64 qsp_path = arg + 28
                 uint64 qsp_rc = emit_amdgpu_qkv_split_f32_blob(qsp_path)
                 if qsp_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qkv-split-f32 failed\n", 41)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 qspl = str_len(qsp_path)
                 write(1, qsp_path, qspl)
                 write(1, " (amdgpu qkv-split-f32 code object, q=2048 kv=1024)\n", 53)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-rope-qwen3=", 25) != 0 {
                 // Per-head RoPE for Qwen3 decode (shared cos/sin, head_dim=128).
                 uint64 rp_path = arg + 25
                 uint64 rp_rc = emit_amdgpu_rope_qwen3_f32_blob(rp_path)
                 if rp_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-rope-qwen3 failed\n", 38)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 rpl = str_len(rp_path)
                 write(1, rp_path, rpl)
                 write(1, " (amdgpu rope-qwen3 code object, head_dim=128)\n", 48)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-layernorm-f32-N=", 30) != 0 {
                 // Format: --emit-amdgpu-layernorm-f32-N=<N>:<path>
                 uint64 lnn_arg = arg + 30
@@ -6851,7 +6815,7 @@ fn main() {
                     if lnn_c == 0 || lnn_c == 58 { break }
                     if lnn_c < 48 || lnn_c > 57 {
                         write(2, "mlrc: --emit-amdgpu-layernorm-f32-N: expected <N>:<path>\n", 58)
-                        exit(1)
+                        cg_exit(1)
                     }
                     lnn_N = lnn_N * 10 + (lnn_c - 48)
                     lnn_i = lnn_i + 1
@@ -6860,13 +6824,13 @@ fn main() {
                 uint64 lnn_rc = emit_amdgpu_layernorm_f32_N_blob(lnn_path, lnn_N)
                 if lnn_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-layernorm-f32-N failed\n", 43)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 lnnl = str_len(lnn_path)
                 write(1, lnn_path, lnnl)
                 write(1, " (amdgpu layernorm-f32 code object, N-parametric)\n", 51)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-softmax-f32-N=", 28) != 0 {
                 // Format: --emit-amdgpu-softmax-f32-N=<N>:<path>
                 // e.g.    --emit-amdgpu-softmax-f32-N=512:/tmp/softmax_n512.co
@@ -6881,7 +6845,7 @@ fn main() {
                     if sxn_c == 0 || sxn_c == 58 { break }
                     if sxn_c < 48 || sxn_c > 57 {
                         write(2, "mlrc: --emit-amdgpu-softmax-f32-N: expected <N>:<path>\n", 56)
-                        exit(1)
+                        cg_exit(1)
                     }
                     sxn_N = sxn_N * 10 + (sxn_c - 48)
                     sxn_i = sxn_i + 1
@@ -6890,13 +6854,13 @@ fn main() {
                 uint64 sxn_rc = emit_amdgpu_softmax_f32_N_blob(sxn_path, sxn_N)
                 if sxn_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-softmax-f32-N failed\n", 41)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 sxnl = str_len(sxn_path)
                 write(1, sxn_path, sxnl)
                 write(1, " (amdgpu softmax-f32 code object, N-parametric)\n", 49)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qwen3-megakernel-skeleton=", 40) != 0 {
                 // Slice 4.2 — native-emitted cross-WG barrier scaffold.
                 // Bytewise port of the slice 4.1 hipcc microbench;
@@ -6905,13 +6869,13 @@ fn main() {
                 uint64 ms_rc = emit_amdgpu_qwen3_megakernel_skeleton_blob(ms_path)
                 if ms_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qwen3-megakernel-skeleton failed\n", 53)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 msl = str_len(ms_path)
                 write(1, ms_path, msl)
                 write(1, " (slice 4.2 mega-kernel skeleton, gfx1100)\n", 43)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qwen3-megakernel-v2=", 34) != 0 {
                 // Slice 4.19.0+ — AST-walker mega-kernel (sole emit path
                 // since slice 4.19.11; the slice-4.18 v1 byte-wrapper
@@ -6923,13 +6887,13 @@ fn main() {
                 uint64 mk2_rc = emit_amdgpu_qwen3_megakernel_blob_v2(mk2_path)
                 if mk2_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qwen3-megakernel-v2 failed\n", 47)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mk2l = str_len(mk2_path)
                 write(1, mk2_path, mk2l)
                 write(1, " (slice 4.19.11 qwen3 mega-kernel v2 phase1+phase3+phase5+phase7+phase9+phase11+phase13+phase15+phase17, gfx1100)\n", 114)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qwen3-megakernel-speck4-v2=", 41) != 0 {
                 // Slice 4.20.0+ — AST-walker speck4 mega-kernel (M_EFF=4
                 // multi-query variant).  Emits a v2 .co by walking the
@@ -6940,13 +6904,13 @@ fn main() {
                 uint64 mk4_rc = emit_amdgpu_qwen3_megakernel_speck4_blob_v2(mk4_path)
                 if mk4_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qwen3-megakernel-speck4-v2 failed\n", 54)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mk4l = str_len(mk4_path)
                 write(1, mk4_path, mk4l)
                 write(1, " (slice 4.20.0 qwen3 speck4 mega-kernel v2 scaffold, gfx1100)\n", 62)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qwen3-megakernel-speck8-v2=", 41) != 0 {
                 // Slice 4.21 — AST-walker M_EFF=8 speck8 mega-kernel.  Same
                 // 9-phase body as speck4, but megakernel_dispatch_arch reads
@@ -6956,26 +6920,26 @@ fn main() {
                 uint64 mk8_rc = emit_amdgpu_qwen3_megakernel_speck8_blob_v2(mk8_path)
                 if mk8_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qwen3-megakernel-speck8-v2 failed\n", 54)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mk8l = str_len(mk8_path)
                 write(1, mk8_path, mk8l)
                 write(1, " (slice 4.21 qwen3 speck8 mega-kernel v2, gfx1100)\n", 51)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-qwen3-megakernel-speck16-v2=", 42) != 0 {
                 // Slice 4.22 — AST-walker M_EFF=16 speck16 mega-kernel.
                 uint64 mk16_path = arg + 42
                 uint64 mk16_rc = emit_amdgpu_qwen3_megakernel_speck16_blob_v2(mk16_path)
                 if mk16_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-qwen3-megakernel-speck16-v2 failed\n", 55)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mk16l = str_len(mk16_path)
                 write(1, mk16_path, mk16l)
                 write(1, " (slice 4.22 qwen3 speck16 mega-kernel v2, gfx1100)\n", 52)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-llama-megakernel-v2=", 34) != 0 {
                 // Slice 5.8 — AST-walker Llama-3.2-1B M=1 mega-kernel.
                 // Emits a v2 .co by walking the @kernel AST in
@@ -6987,13 +6951,13 @@ fn main() {
                 uint64 mkl_rc = emit_amdgpu_llama_megakernel_blob_v2(mkl_path)
                 if mkl_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-llama-megakernel-v2 failed\n", 47)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mkll = str_len(mkl_path)
                 write(1, mkl_path, mkll)
                 write(1, " (slice 5.8 llama-3.2-1B M=1 mega-kernel v2, gfx1100)\n", 54)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-mistral-megakernel-v2=", 36) != 0 {
                 // Slice 7.0 — AST-walker Mistral-7B-Instruct-v0.3 M=1
                 // mega-kernel.  Emits a v2 .co by walking the @kernel AST in
@@ -7005,13 +6969,13 @@ fn main() {
                 uint64 mkm_rc = emit_amdgpu_mistral_megakernel_blob_v2(mkm_path)
                 if mkm_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-mistral-megakernel-v2 failed\n", 49)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mkml = str_len(mkm_path)
                 write(1, mkm_path, mkml)
                 write(1, " (slice 7.0 mistral-7B M=1 mega-kernel v2, gfx1100)\n", 52)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-llama-3b-megakernel-v2-f32-swexp=", 47) != 0 {
                 // Slice 8.3 path-B + F3b combined — fp32 weights AND
                 // software exp polynomial.  CLI flag must be matched BEFORE
@@ -7021,13 +6985,13 @@ fn main() {
                 uint64 mk3bfs_rc = emit_amdgpu_llama_3b_megakernel_v2_f32_swexp_blob(mk3bfs_path)
                 if mk3bfs_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-llama-3b-megakernel-v2-f32-swexp failed\n", 60)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mk3bfsl = str_len(mk3bfs_path)
                 write(1, mk3bfs_path, mk3bfsl)
                 write(1, " (slice 8.3 path-B+F3b llama-3.2-3B M=1 mega-kernel v2 fp32+swexp, gfx1100)\n", 76)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-llama-3b-megakernel-v2-swexp=", 43) != 0 {
                 // Slice 8.3 path-B — software-exp variant of the Llama-3.2-3B
                 // M=1 mega-kernel.  Same AST + recognizer path as the bf16
@@ -7038,13 +7002,13 @@ fn main() {
                 uint64 mk3bs_rc = emit_amdgpu_llama_3b_megakernel_v2_swexp_blob(mk3bs_path)
                 if mk3bs_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-llama-3b-megakernel-v2-swexp failed\n", 56)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mk3bsl = str_len(mk3bs_path)
                 write(1, mk3bs_path, mk3bsl)
                 write(1, " (slice 8.3 path-B llama-3.2-3B M=1 mega-kernel v2 swexp, gfx1100)\n", 67)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-llama-3b-megakernel-v2-f32=", 41) != 0 {
                 // Slice 8.3 F3b — fp32-weight variant of the Llama-3.2-3B
                 // M=1 mega-kernel.  Same AST + recognizer path as the bf16
@@ -7058,13 +7022,13 @@ fn main() {
                 uint64 mk3bf_rc = emit_amdgpu_llama_3b_megakernel_v2_f32_blob(mk3bf_path)
                 if mk3bf_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-llama-3b-megakernel-v2-f32 failed\n", 54)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mk3bfl = str_len(mk3bf_path)
                 write(1, mk3bf_path, mk3bfl)
                 write(1, " (slice 8.3 F3b llama-3.2-3B M=1 mega-kernel v2 fp32, gfx1100)\n", 63)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-llama-3b-megakernel-v2=", 37) != 0 {
                 // Slice 8.0 — AST-walker Llama-3.2-3B-Instruct M=1
                 // mega-kernel.  Emits a v2 .co by walking the @kernel AST in
@@ -7077,13 +7041,13 @@ fn main() {
                 uint64 mk3b_rc = emit_amdgpu_llama_3b_megakernel_blob_v2(mk3b_path)
                 if mk3b_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-llama-3b-megakernel-v2 failed\n", 50)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mk3bl = str_len(mk3b_path)
                 write(1, mk3b_path, mk3bl)
                 write(1, " (slice 8.0 llama-3.2-3B M=1 mega-kernel v2, gfx1100)\n", 54)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-llama-megakernel-speck4-v2=", 41) != 0 {
                 // Slice 6.3 — AST-walker Llama-3.2-1B SPECK4 (M_EFF=4)
                 // mega-kernel.  Emits a v2 .co by walking the @kernel AST
@@ -7096,13 +7060,13 @@ fn main() {
                 uint64 mlk4_rc = emit_amdgpu_llama_megakernel_speck4_blob_v2(mlk4_path)
                 if mlk4_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-llama-megakernel-speck4-v2 failed\n", 54)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mlk4l = str_len(mlk4_path)
                 write(1, mlk4_path, mlk4l)
                 write(1, " (slice 6.3 llama-3.2-1B speck4 mega-kernel v2, gfx1100)\n", 57)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemm-f16f32-wmma=", 31) != 0 {
                 // LLM Phase A milestone 5 native-emit (task #72).
                 // WMMA-tiled f16/f32 GEMM, 1 wave per 16x16 output tile.
@@ -7110,13 +7074,13 @@ fn main() {
                 uint64 gw_rc = emit_amdgpu_gemm_f16f32_wmma_blob(gw_path)
                 if gw_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemm-f16f32-wmma failed\n", 44)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gwl = str_len(gw_path)
                 write(1, gw_path, gwl)
                 write(1, " (amdgpu gemm-f16f32 WMMA code object)\n", 39)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemm-bf16f32-wmma=", 32) != 0 {
                 // Destroy-PyTorch slice — bf16-input WMMA GEMM via
                 // v_wmma_f32_16x16x16_bf16. Same layout as the f16
@@ -7127,13 +7091,13 @@ fn main() {
                 uint64 gwb_rc = emit_amdgpu_gemm_bf16f32_wmma_blob(gwb_path)
                 if gwb_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemm-bf16f32-wmma failed\n", 45)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gwbl = str_len(gwb_path)
                 write(1, gwb_path, gwbl)
                 write(1, " (amdgpu gemm-bf16f32 WMMA code object)\n", 40)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemm-f16f32=", 26) != 0 {
                 // LLM Phase A milestone 4 native-emit (task #71).
                 // f16-storage GEMM with f32 accumulator. Same 16x16
@@ -7142,26 +7106,26 @@ fn main() {
                 uint64 gh_rc = emit_amdgpu_gemm_f16f32_blob(gh_path)
                 if gh_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemm-f16f32 failed\n", 39)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 ghl = str_len(gh_path)
                 write(1, gh_path, ghl)
                 write(1, " (amdgpu gemm-f16f32 code object)\n", 34)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-gemm-f32-lds-debug=", 33) != 0 {
                 // Debug variant: same KD, but kernel body just stores 1.0.
                 uint64 gd_path = arg + 33
                 uint64 gd_rc = emit_amdgpu_gemm_f32_lds_debug_blob(gd_path)
                 if gd_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-gemm-f32-lds-debug failed\n", 46)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 gdl = str_len(gd_path)
                 write(1, gd_path, gdl)
                 write(1, " (amdgpu gemm-f32-lds DEBUG code object)\n", 41)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-f64-atomic-add=", 29) != 0 {
                 // Stage-1 M1p smoke: f64-atomic-add CAS loop. Composes
                 // the M1o cmpswap_b64 encoder with v_add_f64 + a
@@ -7173,13 +7137,13 @@ fn main() {
                 uint64 fa_rc = emit_amdgpu_f64_atomic_add_blob(fa_path)
                 if fa_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-f64-atomic-add failed\n", 42)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 fpl = str_len(fa_path)
                 write(1, fa_path, fpl)
                 write(1, " (amdgpu f64-atomic-add code object)\n", 37)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-csr-scatter-demo=", 31) != 0 {
                 // Stage-1 M1q smoke: CSR scatter demo. Composes the
                 // SALU loop (M1m), EXEC-narrowing per-lane guard (M1n),
@@ -7190,13 +7154,13 @@ fn main() {
                 uint64 cs_rc = emit_amdgpu_csr_scatter_demo_blob(cs_path)
                 if cs_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-csr-scatter-demo failed\n", 44)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 cpl = str_len(cs_path)
                 write(1, cs_path, cpl)
                 write(1, " (amdgpu csr-scatter-demo code object)\n", 39)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-csr-i-deliver=", 28) != 0 {
                 // Stage-1 M1r: full csr_i_deliver shape. Scatter with
                 // cell_type==1 and release>0 guards + w*rel multiply.
@@ -7204,13 +7168,13 @@ fn main() {
                 uint64 ci_rc = emit_amdgpu_csr_i_deliver_blob(ci_path)
                 if ci_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-csr-i-deliver failed\n", 41)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 cipl = str_len(ci_path)
                 write(1, ci_path, cipl)
                 write(1, " (amdgpu csr-i-deliver code object)\n", 36)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-csr-e-deliver=", 28) != 0 {
                 // Stage-1 M1s: full csr_e_deliver shape. Extends M1r
                 // with the STDP LTD branch (is_ee guard, fma + clamp,
@@ -7219,13 +7183,13 @@ fn main() {
                 uint64 ce_rc = emit_amdgpu_csr_e_deliver_blob(ce_path)
                 if ce_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-csr-e-deliver failed\n", 41)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 cepl = str_len(ce_path)
                 write(1, ce_path, cepl)
                 write(1, " (amdgpu csr-e-deliver code object)\n", 36)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-lif-integrate=", 28) != 0 {
                 // Stage-1 M1t (sub-milestone 1): LIF integrate kernel
                 // — refractory branch + membrane integration with the
@@ -7235,13 +7199,13 @@ fn main() {
                 uint64 li_rc = emit_amdgpu_lif_integrate_blob(li_path)
                 if li_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-lif-integrate failed\n", 41)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 lipl = str_len(li_path)
                 write(1, li_path, lipl)
                 write(1, " (amdgpu lif-integrate code object)\n", 36)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-lif-spike=", 24) != 0 {
                 // Stage-1 M1t (sub-milestone 2): LIF + spike detection.
                 // Extends lif_integrate with v_new>=V_thresh check
@@ -7250,13 +7214,13 @@ fn main() {
                 uint64 ls_rc = emit_amdgpu_lif_spike_blob(ls_path)
                 if ls_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-lif-spike failed\n", 37)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 lspl = str_len(ls_path)
                 write(1, ls_path, lspl)
                 write(1, " (amdgpu lif-spike code object)\n", 32)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-lif-stp=", 22) != 0 {
                 // Stage-1 M1t (sub-milestone 3): LIF + spike + traces +
                 // STP update (u *= 1 + U_baseline*(1-u_old)).
@@ -7264,13 +7228,13 @@ fn main() {
                 uint64 lp_rc = emit_amdgpu_lif_stp_blob(lp_path)
                 if lp_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-lif-stp failed\n", 35)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 lppl = str_len(lp_path)
                 write(1, lp_path, lppl)
                 write(1, " (amdgpu lif-stp code object)\n", 30)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-lif-full=", 23) != 0 {
                 // Stage-1 M1t (sub-milestone 4, Stage 1 exit):
                 // lif_full — lif_stp + ring-buffer scatter for E cells.
@@ -7278,13 +7242,13 @@ fn main() {
                 uint64 lf_rc = emit_amdgpu_lif_full_blob(lf_path)
                 if lf_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-lif-full failed\n", 36)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 lfpl = str_len(lf_path)
                 write(1, lf_path, lfpl)
                 write(1, " (amdgpu lif-full code object)\n", 31)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-mt-lif-integrate=", 31) != 0 {
                 // Path B2 sub-milestone M1u-1: multi-thread LIF
                 // integrate. Per-lane state via tid-indexed VMEM loads.
@@ -7292,13 +7256,13 @@ fn main() {
                 uint64 mt_rc = emit_amdgpu_mt_lif_integrate_blob(mt_path)
                 if mt_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-mt-lif-integrate failed\n", 44)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mtpl = str_len(mt_path)
                 write(1, mt_path, mtpl)
                 write(1, " (amdgpu mt-lif-integrate code object)\n", 39)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-mt-lif-full=", 26) != 0 {
                 // Path B2 sub-milestone M1u-2: multi-thread LIF + spike
                 // + STP + ring-buffer scatter. Per-lane EXEC-mask branches.
@@ -7306,86 +7270,86 @@ fn main() {
                 uint64 mf_rc = emit_amdgpu_mt_lif_full_blob(mf_path)
                 if mf_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-mt-lif-full failed\n", 39)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mfpl = str_len(mf_path)
                 write(1, mf_path, mfpl)
                 write(1, " (amdgpu mt-lif-full code object)\n", 34)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-mt-csr-i-deliver=", 31) != 0 {
                 // Path B3: multi-thread inhibitory CSR delivery.
                 uint64 mci_path = arg + 31
                 uint64 mci_rc = emit_amdgpu_mt_csr_i_deliver_blob(mci_path)
                 if mci_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-mt-csr-i-deliver failed\n", 44)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mcipl = str_len(mci_path)
                 write(1, mci_path, mcipl)
                 write(1, " (amdgpu mt-csr-i-deliver code object)\n", 39)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-mt-csr-e-delayed=", 31) != 0 {
                 uint64 mce_path = arg + 31
                 uint64 mce_rc = emit_amdgpu_mt_csr_e_delayed_blob(mce_path)
                 if mce_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-mt-csr-e-delayed failed\n", 44)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 mcepl = str_len(mce_path)
                 write(1, mce_path, mcepl)
                 write(1, " (amdgpu mt-csr-e-delayed code object)\n", 39)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-decay-step=", 25) != 0 {
                 uint64 ds_path = arg + 25
                 uint64 ds_rc = emit_amdgpu_decay_step_blob(ds_path)
                 if ds_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-decay-step failed\n", 38)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 dspl = str_len(ds_path)
                 write(1, ds_path, dspl)
                 write(1, " (amdgpu decay-step code object)\n", 33)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-relax-step=", 25) != 0 {
                 uint64 rs_path = arg + 25
                 uint64 rs_rc = emit_amdgpu_relax_step_blob(rs_path)
                 if rs_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-relax-step failed\n", 38)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 rspl = str_len(rs_path)
                 write(1, rs_path, rspl)
                 write(1, " (amdgpu relax-step code object)\n", 33)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-fill-step=", 24) != 0 {
                 uint64 fs_path = arg + 24
                 uint64 fs_rc = emit_amdgpu_fill_step_blob(fs_path)
                 if fs_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-fill-step failed\n", 37)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 fspl = str_len(fs_path)
                 write(1, fs_path, fspl)
                 write(1, " (amdgpu fill-step code object)\n", 32)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-pack-f32-to-bf16=", 31) != 0 {
                 uint64 pk_path = arg + 31
                 uint64 pk_rc = emit_amdgpu_pack_f32_to_bf16_blob(pk_path)
                 if pk_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-pack-f32-to-bf16 failed\n", 44)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 pkpl = str_len(pk_path)
                 write(1, pk_path, pkpl)
                 write(1, " (amdgpu pack-f32-to-bf16 code object)\n", 39)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-per-lane-loop=", 28) != 0 {
                 // Stage-1 M1n smoke: hand-crafted kernel using the
                 // VALU divergent-loop primitives (v_cmp_lt_u32 per
@@ -7395,13 +7359,13 @@ fn main() {
                 uint64 pl_rc = emit_amdgpu_per_lane_loop_blob(pl_path)
                 if pl_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-per-lane-loop failed\n", 41)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 ppl = str_len(pl_path)
                 write(1, pl_path, ppl)
                 write(1, " (amdgpu per-lane-loop code object)\n", 37)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-loop-demo=", 24) != 0 {
                 // Stage-1 M1m smoke: hand-crafted kernel using the
                 // scalar while-loop primitives (s_cmp_lt_u32,
@@ -7413,13 +7377,13 @@ fn main() {
                 uint64 ld_rc = emit_amdgpu_loop_demo_blob(ld_path)
                 if ld_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-loop-demo failed\n", 37)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 lpl = str_len(ld_path)
                 write(1, ld_path, lpl)
                 write(1, " (amdgpu loop-demo code object)\n", 33)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-sentinel=", 23) != 0 {
                 // Stage-1 M1b: emit a single-kernel blob named
                 // `write_sentinel` that writes 0xDEADBEEF to *out,
@@ -7432,13 +7396,13 @@ fn main() {
                 uint64 sent_rc = emit_amdgpu_sentinel_blob(sent_path)
                 if sent_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-sentinel failed\n", 36)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 spl = str_len(sent_path)
                 write(1, sent_path, spl)
                 write(1, " (amdgpu sentinel kernel code object)\n", 38)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--emit-amdgpu-nop=", 18) != 0 {
                 // Stage-1 M1a smoke: write a hand-crafted gfx1100 code
                 // object with a single no-op kernel ("nop_kernel")
@@ -7451,13 +7415,13 @@ fn main() {
                 uint64 nop_rc = emit_amdgpu_nop_blob(nop_path)
                 if nop_rc != 0 {
                     write(2, "mlrc: --emit-amdgpu-nop failed\n", 31)
-                    exit(1)
+                    cg_exit(1)
                 }
                 write(1, "mlrc: wrote ", 12)
                 uint64 npl = str_len(nop_path)
                 write(1, nop_path, npl)
                 write(1, " (amdgpu nop kernel code object)\n", 33)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--nvptx-kernel=", 15) != 0 {
                 ptx_only_kernel = arg + 15
             } else if str_eq_full(arg, "--nvptx-dump-literals") != 0 {
@@ -7539,7 +7503,7 @@ fn main() {
                     // rule of loud failure over silently emitting the wrong thing.
                     uint64 tgt_err = "mlrc: unknown --target= value (expected: linux, macos/darwin, windows/win, android, esp32, hip-amd, amdgpu-native, nvptx)\n"
                     write(2, tgt_err, str_len(tgt_err))
-                    exit(1)
+                    cg_exit(1)
                 }
             } else if str_eq_full(arg, "--model") != 0 {
                 // `--model <file>` — two-token form. EXACT match so it cannot
@@ -7547,7 +7511,7 @@ fn main() {
                 i = i + 1
                 if i >= cli_argc {
                     write(2, "mlrc: --model requires a file path\n", 35)
-                    exit(1)
+                    cg_exit(1)
                 }
                 uint64 mdl_ptr = cli_argv + i * 8
                 // Via a LOCAL, then assign. `unsafe { *p -> <static> }`
@@ -7575,7 +7539,7 @@ fn main() {
                     amdgpu_target_arch_set(5)
                 } else {
                     write(2, "mlrc: unknown --target-arch (expected gfx1030|gfx1031|gfx1033|gfx1100|gfx1101|gfx1200)\n", 87)
-                    exit(1)
+                    cg_exit(1)
                 }
             } else if str_starts_with(arg, "--help", 6) != 0 || str_eq_full(arg, "-h") != 0 {
                 write(1, "usage: mlrc [options] <file.mlr> [-o output]\n", 45)
@@ -7653,7 +7617,7 @@ fn main() {
                 write(1, "info:\n", 6)
                 write(1, "  --version                 show version\n", 41)
                 write(1, "  --help, -h                show this help\n", 43)
-                exit(0)
+                cg_exit(0)
             } else if str_eq_full(arg, "--selftest-syscall-nr") != 0 {
                 // Internal, undocumented in --help, test-only (KernRift #620):
                 // map every caller number through every syscall-number table.
@@ -7675,13 +7639,13 @@ fn main() {
                 if dtv == 0 || str_eq_full(dtv, "1") == 0 {
                     uint64 dtm = "mlrc: --test-darwin-ticks-to-ns is a test flag and needs MLRC_TEST__DARWIN_TICKS=1\n"
                     write(2, dtm, str_len(dtm))
-                    exit(1)
+                    cg_exit(1)
                 }
                 cg_test_darwin_ticks = 1
             } else if str_starts_with(arg, "--version", 9) != 0 {
                 uint64 msg = "mlrc 1.1.0 (MLRift — built on KernRift v2.8.33)\n"
                 write(1, msg, 50)
-                exit(0)
+                cg_exit(0)
             } else if str_starts_with(arg, "--freestanding", 14) != 0 {
                 freestanding = 1
             } else if str_starts_with(arg, "--no-auto-teardown", 18) != 0 {
@@ -7724,7 +7688,7 @@ fn main() {
                 } else {
                     uint64 fs_msg = "mlrc: unknown --fix= value (expected types|ptrops)\n"
                     write(2, fs_msg, str_len(fs_msg))
-                    exit(1)
+                    cg_exit(1)
                 }
             } else if str_starts_with(arg, "--fix", 5) != 0 {
                 lc_fix_mode = 1
@@ -7802,7 +7766,7 @@ fn main() {
     if hip_source_only != 0 && target_gpu == 0 {
         uint64 hso_err = "mlrc: error: --hip-source-only requires --target=hip-amd\n"
         write(2, hso_err, str_len(hso_err))
-        exit(1)
+        cg_exit(1)
     }
 
     // Auto-set target_os from emit_mode if not explicitly set
@@ -7820,7 +7784,7 @@ fn main() {
         if arch != 3 || freestanding == 0 || emit_mode != 0 {
             uint64 esp_tgt_msg = "error: --target=esp32 requires --arch=xtensa --freestanding\n"
             write(2, esp_tgt_msg, str_len(esp_tgt_msg))
-            exit(1)
+            cg_exit(1)
         }
         // ESP32 initial SP: top of the DRAM window, 16-byte aligned,
         // instead of the qemu-lx60 stack top. Assigned BEFORE codegen so the
@@ -7839,7 +7803,7 @@ fn main() {
     if machine_model_path != 0 && machine_target != 1 {
         uint64 mdl_msg = "error: --model requires --target=esp32 (it appends a RAM segment to the esp-image)\n"
         write(2, mdl_msg, str_len(mdl_msg))
-        exit(1)
+        cg_exit(1)
     }
 
     // Derive output name from input if not specified with -o
@@ -7918,12 +7882,16 @@ fn main() {
         }
     }
 
+    // The output path is final now (derived from the input when there was no
+    // -o), and the input is known: register both for the failure cleanup.
+    if cli_writes_out != 0 && mode == 0 { cg_out_register(input_path, output_path) }
+
     // --list-proposals doesn't need an input file
     if lc_list_proposals != 0 && input_path == 0 {
         init_proposals()
         load_proposal_overrides()
         list_proposals()
-        exit(0)
+        cg_exit(0)
     }
 
     // --promote / --deprecate / --reject: governance commands, no input file
@@ -7931,19 +7899,19 @@ fn main() {
         init_proposals()
         load_proposal_overrides()
         promote_proposal(lc_promote_name)
-        exit(0)
+        cg_exit(0)
     }
     if lc_deprecate_name != 0 && input_path == 0 {
         init_proposals()
         load_proposal_overrides()
         deprecate_proposal(lc_deprecate_name)
-        exit(0)
+        cg_exit(0)
     }
     if lc_reject_name != 0 && input_path == 0 {
         init_proposals()
         load_proposal_overrides()
         reject_proposal(lc_reject_name)
-        exit(0)
+        cg_exit(0)
     }
 
     if input_path == 0 {
@@ -7966,7 +7934,7 @@ fn main() {
             write(2, "  check <file.mlr>  safety analysis\n", 36)
             write(2, "  lc <file.mlr>     living compiler\n", 36)
             write(2, "  fmt <file.mlr>    auto-format source\n", 39)
-            exit(0)
+            cg_exit(0)
         }
         input_path = "test_input.kr"
     }
@@ -8008,12 +7976,12 @@ fn main() {
             write(2, " error(s) found in ", 19)
             write(2, input_path, str_len(input_path))
             write(2, "\n", 1)
-            exit(1)
+            cg_exit(1)
         }
         write(1, "mlrc check: ", 12)
         write(1, input_path, str_len(input_path))
         write(1, " - OK\n", 6)
-        exit(0)
+        cg_exit(0)
     }
 
     if mode == 2 {
@@ -8022,17 +7990,17 @@ fn main() {
             init_proposals()
             load_proposal_overrides()
             list_proposals()
-            exit(0)
+            cg_exit(0)
         }
         // --fix mode: run the migration engine on the input file
         if lc_fix_mode != 0 {
             run_migration(input_path, lc_dry_run, lc_fix_scope)
-            exit(0)
+            cg_exit(0)
         }
         // --scan-sites mode: token-driven site scan, prints `sites: <n>`
         if lc_scan_sites_mode != 0 {
             run_scan_sites(input_path)
-            exit(0)
+            cg_exit(0)
         }
         import_init()
     import_check_file(input_path)
@@ -8066,28 +8034,29 @@ fn main() {
             uint64 gate_threshold = lc_min_fitness
             if gate_threshold == 0 { gate_threshold = 50 }
             if lc_check_ci_gate(gate_threshold) != 0 {
-                exit(1)
+                cg_exit(1)
             }
         }
-        exit(0)
+        cg_exit(0)
     }
 
     if mode == 3 {
         fmt_file(input_path)
-        exit(0)
+        cg_exit(0)
     }
 
     // Defensive: refuse to write the compiled output over the source file.
     // Guards against bugs in the output-derivation logic above ever producing
     // output_path == input_path (which would silently truncate user source),
-    // and against -o naming the input by another spelling (`-o ./x.mlr`) or
-    // through a link: output_is_input also answers 1 when the existing file
-    // at -o is byte-identical to the input.
-    if output_is_input(input_path, output_path) != 0 {
+    // and against -o naming the input by another spelling (`-o ./x.mlr`,
+    // `../dir/x.mlr`) or through a link or hardlink: cg_same_file compares
+    // the files' identity (device + inode; volume serial + file index on
+    // Windows), never their names or contents.
+    if input_path != 0 && (str_eq_full(output_path, input_path) != 0 || cg_same_file(input_path, output_path) != 0) {
         write(2, "mlrc: refusing to overwrite input file with output: ", 52)
         write(2, input_path, str_len(input_path))
         write(2, "\n", 1)
-        exit(2)
+        cg_exit(2)
     }
 
     // Default: produce fat binary unless --arch or --emit specified.
@@ -8101,7 +8070,7 @@ fn main() {
     if arch == 3 && target_mask != 0 {
         uint64 xtmsg = "error: fat binaries (--targets) have no xtensa slice; use --arch=xtensa without --targets\n"
         write(2, xtmsg, str_len(xtmsg))
-        exit(1)
+        cg_exit(1)
     }
     uint64 want_fat = 0
     if target_mask != 0 || (arch_set == 0 && emit_set == 0 && cli_argc > 0) {
@@ -8130,7 +8099,7 @@ fn main() {
     if target_amdgpu_native != 0 && want_fat != 0 {
         uint64 anfat = "error: --target=amdgpu-native cannot produce a fat binary; it emits one <output>.co for one host, so pass --arch=x86_64 (or drop --targets=)\n"
         write(2, anfat, str_len(anfat))
-        exit(1)
+        cg_exit(1)
     }
 
     // THE THREE DEVICE TARGETS ARE MUTUALLY EXCLUSIVE, and until now that was
@@ -8149,7 +8118,7 @@ fn main() {
     if tgt_n > 1 {
         uint64 tgtx = "error: --target=hip-amd, --target=amdgpu-native and --target=nvptx are mutually exclusive; pass exactly one device target per invocation\n"
         write(2, tgtx, str_len(tgtx))
-        exit(1)
+        cg_exit(1)
     }
 
     // --nvptx-kernel selects inside the nvptx emitter only; without that
@@ -8157,7 +8126,7 @@ fn main() {
     if ptx_only_kernel != 0 && target_nvptx == 0 {
         uint64 nvkt = "error: --nvptx-kernel requires --target=nvptx\n"
         write(2, nvkt, str_len(nvkt))
-        exit(1)
+        cg_exit(1)
     }
 
     // --nvptx-dump-literals is handled inside compile(); the fat path never
@@ -8165,7 +8134,7 @@ fn main() {
     if nvptx_dump_lits != 0 && want_fat != 0 {
         uint64 nvdfat = "error: --nvptx-dump-literals requires --arch=x86_64 or --arch=arm64 (a fat build never parses the file in this process)\n"
         write(2, nvdfat, str_len(nvdfat))
-        exit(1)
+        cg_exit(1)
     }
 
     if target_nvptx != 0 {
@@ -8176,7 +8145,7 @@ fn main() {
             // module with anyway.
             uint64 nvfat = "error: --target=nvptx cannot produce a fat binary; pass --arch=x86_64 or --arch=arm64 (optionally with --emit=) to select one host, or drop --targets=\n"
             write(2, nvfat, str_len(nvfat))
-            exit(1)
+            cg_exit(1)
         }
         if arch != 0 && arch != 1 {
             // riscv32 (arch 2) and xtensa (arch 3) images exit(0) from inside
@@ -8184,7 +8153,7 @@ fn main() {
             // sidecar. There is also no NVIDIA driver on either host.
             uint64 nvarch = "error: --target=nvptx requires --arch=x86_64 or --arch=arm64 (no NVIDIA host on riscv32/xtensa)\n"
             write(2, nvarch, str_len(nvarch))
-            exit(1)
+            cg_exit(1)
         }
         if emit_mode == 3 || emit_mode == 5 || emit_mode == 6 {
             // THREE DIFFERENT reasons, not one:
@@ -8216,7 +8185,7 @@ fn main() {
             // as its accuracy.
             uint64 nvemit = "error: --target=nvptx needs a runnable host binary at -o to load the module: --emit=ir writes no file there, --emit=asm writes an assembly listing, and --emit=obj writes a relocatable object -- none of them is something a .ptx sidecar could be loaded by\n"
             write(2, nvemit, str_len(nvemit))
-            exit(1)
+            cg_exit(1)
         }
         // Length check up front as well as inside emit_nvptx_sidecar(): the
         // helper's copy is the buffer invariant, this one is the user-facing
@@ -8225,16 +8194,9 @@ fn main() {
         if str_len(output_path) + 5 > 1024 {
             uint64 nvlen = "error: --target=nvptx: -o path too long for the .ptx sidecar (max 1019 bytes)\n"
             write(2, nvlen, str_len(nvlen))
-            exit(1)
+            cg_exit(1)
         }
     }
-
-    // Only for a run that will write output_path. --emit=ir (6) dumps to
-    // stdout, and --nvptx-dump-literals prints the literal table and exits 0
-    // before any output is written: in both, a file at -o (or at the default
-    // output path) is not this run's to touch -- truncating it there once
-    // emptied a committed example binary that a test merely scanned.
-    if emit_mode != 6 && nvptx_dump_lits == 0 { truncate_stale_output(input_path, output_path) }
 
     if want_fat != 0 {
         compile_fat(input_path, output_path)
@@ -8264,5 +8226,5 @@ fn main() {
             emit_amdgpu_sidecar(output_path)
         }
     }
-    exit(0)
+    cg_exit(0)
 }

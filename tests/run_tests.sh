@@ -4089,7 +4089,11 @@ else
         echo "  mlrbo_roundtrip: FAIL (out='$out' code=$code)"
     fi
 fi
-rm -f $SUITE_TMP/mlrc_rt_$$.mlr $SUITE_TMP/mlrc_rt_kr_$$.mlr $SUITE_TMP/mlrc_rt_$$.mlrbo $SUITE_TMP/mlrc_rt_kr_$$
+# Keep the runner this row built: custom_fat_single below uses it (no other
+# row builds one, and dist/mlr only exists after `make dist`).
+RT_RUNNER=""
+if [ "$RT_RUN_OK" = "1" ]; then RT_RUNNER="$SUITE_TMP/mlrc_rt_kr_$$"; fi
+rm -f $SUITE_TMP/mlrc_rt_$$.mlr $SUITE_TMP/mlrc_rt_kr_$$.mlr $SUITE_TMP/mlrc_rt_$$.mlrbo
 
 # --- Two runner runs at once: per-run exec paths (#377, KernRift 058f37f7) ---
 # The runner used to write every extracted program to ONE fixed path
@@ -5777,6 +5781,7 @@ fi
 if timeout 30 "$MLRC" --targets="$HOST_TGT" "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_fat_$$ > /dev/null 2>&1; then
     MLR_BIN="$REPO_ROOT/dist/mlr"
     [ -x "$MLR_BIN" ] || MLR_BIN="$REPO_ROOT/dist/mlr-android-$HOST_ARCH"
+    [ -x "$MLR_BIN" ] || MLR_BIN="$RT_RUNNER"
     if [ -x "$MLR_BIN" ]; then
         timeout 5 "$MLR_BIN" $SUITE_TMP/mlrc_fat_$$ > /dev/null 2>&1
         actual=$?
@@ -5789,11 +5794,12 @@ if timeout 30 "$MLRC" --targets="$HOST_TGT" "$REPO_ROOT/test_tmp_$$.mlr" -o $SUI
     else
         PASS=$((PASS + 1))
         SKIP=$((SKIP + 1))
-        echo "  custom_fat_single: SKIP (no runner)"
+        echo "  custom_fat_single: SKIP (no runner (mlrbo_roundtrip could not build one))"
     fi
 else
     echo "FAIL: custom_fat_single (compilation failed)"; FAIL=$((FAIL + 1))
 fi
+[ -n "$RT_RUNNER" ] && rm -f "$RT_RUNNER"
 rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_fat_$$
 
 # Custom 2-slice is smaller than custom 8-slice (same single-slice code path).
@@ -5863,6 +5869,10 @@ ESP_GOLD="$DIR/golden/esp32_ref_image.bin"
 cat > "$ESP_SRC" <<ESP_EOF
 import "std/sha256.mlr"
 import "src/format_espimage.mlr"
+
+// format_espimage.mlr stops through cg_exit(), which the compiler defines;
+// imported on its own it needs the plain version.
+fn cg_exit(u64 code) { exit(code) }
 
 fn esp_put8(u64 p, u64 v) {
     u8 b = v
@@ -17313,14 +17323,15 @@ else
 fi
 rm -rf "$SHV_DIR"
 
-# --- A failed compile leaves no stale output at -o ---------------------------
-# main() truncates an existing output file just before compiling, so a
-# compile that fails in any way leaves an empty file, not the previous
-# build's binary (which could be mistaken for fresh output). It must never
-# touch the input: -o naming the input -- literally, as ./x.mlr, or through a
-# symlink -- is refused (exit 2) with the input unchanged. Checked in the
-# single-arch and the default fat mode (build/mlrc called directly, since
-# the make-test wrapper always adds --arch).
+# --- Output files: temp + rename on success, gcc-style delete on failure -----
+# A regular-file -o is written as `<out>.mlrc-tmp-<pid>` and renamed over
+# <out> once complete; any failure exit deletes the temp file and a regular
+# file at -o (the gcc convention), so a stale earlier binary never looks like
+# this run's output. Pipes and character devices are written directly and
+# never read. A run that writes no -o never touches it on success. The input
+# (and any other file named on the command line) is never deleted; -o naming
+# the input -- by path, ./path, a symlink or a hardlink -- is refused (exit 2).
+# build/mlrc is called directly so the default fat mode is covered too.
 TOTAL=$((TOTAL + 1))
 SO_DIR=$(mktemp -d)
 SO_OK=1
@@ -17328,50 +17339,76 @@ SO_WHY=""
 SO_BIN="$DIR/../build/mlrc"
 printf 'fn main() { exit(3) }\n' > "$SO_DIR/ok.mlr"
 printf 'fn main() { exit(undefined_thing) }\n' > "$SO_DIR/bad.mlr"
+so_run() { (cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" "$@" >/dev/null 2>&1); }
+# 1. success replaces the file (a new inode), the result is executable;
+#    a failure afterwards deletes it -- single-arch and fat.
 for so_mode in "--arch=x86_64" ""; do
-    (cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" $so_mode ok.mlr -o out >/dev/null 2>&1)
-    if [ ! -s "$SO_DIR/out" ]; then
-        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: good compile wrote nothing]"
+    so_run $so_mode ok.mlr -o out
+    SO_I1=$(stat -c %i "$SO_DIR/out" 2>/dev/null)
+    so_run $so_mode ok.mlr -o out
+    SO_I2=$(stat -c %i "$SO_DIR/out" 2>/dev/null)
+    if [ -z "$SO_I1" ] || [ "$SO_I1" = "$SO_I2" ]; then
+        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: output not replaced by rename]"
     fi
-    (cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" $so_mode bad.mlr -o out >/dev/null 2>&1)
-    SO_RC=$?
-    if [ "$SO_RC" = "0" ]; then
-        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: bad compile exited 0]"
-    elif [ -s "$SO_DIR/out" ]; then
-        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: failed compile left the previous output at -o]"
+    if [ -n "$so_mode" ] && ! [ -x "$SO_DIR/out" ]; then
+        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: output not executable]"
+    fi
+    so_run $so_mode bad.mlr -o out
+    if [ $? -eq 0 ] || [ -e "$SO_DIR/out" ]; then
+        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: failed compile left -o in place]"
     fi
 done
-# Only a file this compiler could have written is emptied: a text file at -o
-# survives a failed compile untouched.
-printf 'not a build product\n' > "$SO_DIR/notes.txt"
-(cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" --arch=x86_64 bad.mlr -o notes.txt >/dev/null 2>&1)
-if [ "$(cat "$SO_DIR/notes.txt")" != "not a build product" ]; then
-    SO_OK=0; SO_WHY="$SO_WHY [a non-build-product file at -o was modified]"
-fi
-# A run that writes no output (--nvptx-dump-literals exits 0 after printing)
-# must leave the default output path alone even when a build product is there.
-(cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" --arch=x86_64 ok.mlr -o ok >/dev/null 2>&1)
-SO_SZ=$(wc -c < "$SO_DIR/ok")
-(cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" --arch=x86_64 --nvptx-dump-literals ok.mlr >/dev/null 2>&1)
-if [ "$SO_SZ" = "0" ] || [ "$(wc -c < "$SO_DIR/ok")" != "$SO_SZ" ]; then
-    SO_OK=0; SO_WHY="$SO_WHY [--nvptx-dump-literals touched the default output path]"
-fi
+# 2. errors before compiling (argument errors) also delete a regular -o.
+so_run --arch=x86_64 ok.mlr -o out
+so_run --arch=bogus ok.mlr -o out
+if [ -e "$SO_DIR/out" ]; then SO_OK=0; SO_WHY="$SO_WHY [--arch=bogus left -o in place]"; fi
+# 3. a run that writes no -o leaves it alone, even when it fails.
+so_run --arch=x86_64 ok.mlr -o out
+cp "$SO_DIR/out" "$SO_DIR/out.orig"
+so_run --arch=x86_64 --emit=ir bad.mlr -o out
+so_run --arch=x86_64 --nvptx-dump-literals ok.mlr -o out
+so_run check bad.mlr -o out
+if ! cmp -s "$SO_DIR/out" "$SO_DIR/out.orig"; then SO_OK=0; SO_WHY="$SO_WHY [--emit=ir / dump / check touched -o]"; fi
+# 4. never the input: path, ./path, symlink, hardlink -- refused, unchanged.
 cp "$SO_DIR/ok.mlr" "$SO_DIR/keep.mlr"
 SO_MD5=$(md5sum < "$SO_DIR/keep.mlr")
-ln -s keep.mlr "$SO_DIR/keep_link"
-for so_out in keep.mlr ./keep.mlr keep_link; do
-    (cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" --arch=x86_64 keep.mlr -o "$so_out" >/dev/null 2>&1)
+ln -s keep.mlr "$SO_DIR/keep_sym"
+ln "$SO_DIR/keep.mlr" "$SO_DIR/keep_hard"
+for so_out in keep.mlr ./keep.mlr keep_sym keep_hard; do
+    so_run --arch=x86_64 keep.mlr -o "$so_out"
     SO_RC=$?
     if [ "$SO_RC" != "2" ] || [ "$(md5sum < "$SO_DIR/keep.mlr")" != "$SO_MD5" ]; then
         SO_OK=0; SO_WHY="$SO_WHY [-o $so_out: rc=$SO_RC, input changed or not refused]"
     fi
 done
+# ...and an argument error with -o naming the input deletes nothing.
+so_run --arch=bogus keep.mlr -o keep.mlr
+if [ "$(md5sum < "$SO_DIR/keep.mlr")" != "$SO_MD5" ]; then SO_OK=0; SO_WHY="$SO_WHY [--arch=bogus with -o input changed the input]"; fi
+# ...but a byte-identical COPY is a different file and is a legal -o.
+cp "$SO_DIR/keep.mlr" "$SO_DIR/copy.mlr"
+so_run --arch=x86_64 keep.mlr -o copy.mlr
+if [ $? -ne 0 ]; then SO_OK=0; SO_WHY="$SO_WHY [-o an identical copy of the input was refused]"; fi
+# 5. character devices are written directly and survive a failure.
+so_run --arch=x86_64 bad.mlr -o /dev/null
+if [ ! -c /dev/null ]; then SO_OK=0; SO_WHY="$SO_WHY [/dev/null is no longer a character device]"; fi
+# 6. nothing left behind.
+if ls "$SO_DIR" | grep -q "mlrc-tmp"; then SO_OK=0; SO_WHY="$SO_WHY [a .mlrc-tmp file was left]"; fi
 if [ "$SO_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  failed_compile_leaves_no_stale_output: PASS (single-arch + fat: stale output emptied; non-build files and output-less runs untouched; input refused as -o by path, ./path and symlink)"
+    PASS=$((PASS + 1)); echo "  output_temp_rename_and_failure_cleanup: PASS (rename on success, gcc-style delete on failure, output-less runs untouched, input never touched, devices direct)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: failed_compile_leaves_no_stale_output$SO_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: output_temp_rename_and_failure_cleanup$SO_WHY"
 fi
 rm -rf "$SO_DIR"
+
+# -o /dev/stdout into a pipe used to hang forever (the old code read -o).
+# Nothing reads -o now: the pipe is written directly.
+TOTAL=$((TOTAL + 1))
+SOP_N=$( (cd "$RR" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" --arch=x86_64 tests/golden/nvptx_add_f32.mlr -o /dev/stdout 2>/dev/null) | wc -c)
+if [ "${SOP_N:-0}" -gt 0 ]; then
+    PASS=$((PASS + 1)); echo "  output_to_stdout_pipe: PASS ($SOP_N bytes through the pipe, no hang)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: output_to_stdout_pipe (0 bytes or timeout)"
+fi
 
 # --hip-source-only only means something with --target=hip-amd; alone it is
 # refused rather than silently ignored.
