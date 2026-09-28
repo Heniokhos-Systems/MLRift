@@ -50,9 +50,14 @@ concrete:
                   (proven the same way `elided`'s exemption is proven: by
                   actually trying, in an empty directory with no companion
                   file present) -- it names a real file (e.g. `help.mlr`)
-                  that only exists once a same-labelled sh-executed row
-                  stages it alongside its companion; that row is where the
-                  fence is actually compiled and run for real (budget 1)
+                  staged by the one `sh-executed` row registered for it in
+                  IMPORT_COMPANION_STAGING, which must exist, be
+                  `sh-executed`, have a fence, and (checked at the command
+                  level, after comment-stripping and shell tokenization,
+                  not by a raw substring search over its text) contain a
+                  real `mlrc <filename> ...` compile of it -- that row is
+                  where the fence is actually compiled and run for real
+                  (budget 1)
 
 A class's budget (BUDGETS below) can only be exceeded via an explicit,
 on-disk override in tests/golden/language_md_fence_budget_overrides.tsv
@@ -60,7 +65,7 @@ that states why -- never silently, and never by just editing the number
 here.
 
 Execution modes (manifest columns: label, mode, arch, preamble_ref,
-expect_stdout, transform, note):
+expect_stdout, transform, sh_required_lines, note):
 
   whole-program     -- the fence has its own `fn main`; compiled and run as-is.
   fragment-wrapped  -- a statement-level snippet; wrapped in `fn main() {
@@ -103,6 +108,17 @@ expect_stdout, transform, note):
                        `<file.mlr>` substituted for a real fixture),
                        except lines an explicit, hard-coded SH_SKIP_RULES
                        entry names as destructive/unrunnable with a reason.
+                       Only exit code 0 is required of a *present* line, so
+                       a row whose behavioural claim lives in specific
+                       lines (an assertion, not just "this ran clean") must
+                       additionally name those exact lines in its
+                       `sh_required_lines` manifest cell (own column, `\n`-
+                       joined like `expect_stdout`, cross-checked against
+                       `declared_sh_required` in the manifest header the
+                       same way `declared_pins` covers `expect_stdout`) --
+                       otherwise deleting the assertion line(s) entirely
+                       leaves every remaining line still exiting 0 and
+                       nothing else notices.
   legacy-fragment-wrapped -- exactly like fragment-wrapped, except every
                        arch is compiled with `--legacy` added to the
                        compiler invocation. Exists so a doc claim about
@@ -257,6 +273,32 @@ IMPORT_COMPANION_STAGING = {
 }
 
 
+def _consumer_compiles_staged_file(consumer_fence, filename):
+    """True iff at least one of the consumer's own shown `sh` lines -- after the same comment
+    stripping `check_sh` applies (`sh_lines`) and the same tokenization it runs commands with
+    (`shlex.split`) -- is a real compiler invocation (`argv[0] == "mlrc"`) that takes `filename` as
+    a standalone argument. A raw substring match over the fence's whole text is not enough: it
+    passes for a comment that merely mentions the filename, an `echo`/`cat` of the filename, or a
+    longer filename that happens to contain this one as a substring (e.g. `x_main.mlr.bin` contains
+    `main.mlr`) -- none of which actually compile anything. Checking `argv[0]` and exact-token
+    membership in the parsed argument list rules out all four."""
+    for line in sh_lines(consumer_fence["content"]):
+        subst_line = line
+        for placeholder, real in SH_FILE_SUBST.items():
+            subst_line = subst_line.replace(placeholder, real)
+        try:
+            argv = shlex.split(subst_line)
+        except ValueError:
+            continue
+        if not argv:
+            continue
+        if argv[0] != "mlrc":
+            continue
+        if filename in argv[1:]:
+            return True
+    return False
+
+
 def _find_staging_entry(companion_label):
     """Search IMPORT_COMPANION_STAGING for the one (consumer_label, filename) pair whose staged
     file is `companion_label`'s own fence content. Returns (None, None) if no entry names it."""
@@ -276,7 +318,7 @@ def _find_staging_entry(companion_label):
 # (parse_budget_overrides) and the same "budget failure" reporting.
 MODE_BUDGETS = {"compile-only": 3, "freestanding": 1}
 
-MANIFEST_COLUMNS = ["label", "mode", "arch", "preamble_ref", "expect_stdout", "transform", "note"]
+MANIFEST_COLUMNS = ["label", "mode", "arch", "preamble_ref", "expect_stdout", "transform", "sh_required_lines", "note"]
 
 RC_PREFIX_RE = re.compile(r"^rc=(\d+)(?:;(.*))?$", re.DOTALL)
 
@@ -293,6 +335,19 @@ def parse_expect_stdout(expect_stdout):
             stdout = stdout.replace("\\n", "\n").replace("\\t", "\t")
         return rc, stdout
     return 0, expect_stdout.replace("\\n", "\n").replace("\\t", "\t")
+
+
+def parse_sh_required_lines(cell):
+    """`sh_required_lines` holds one or more literal command lines a `sh-executed` row's fence
+    must actually run (not just contain as text somewhere, and not just be present in a comment or
+    an unrelated command's arguments) -- joined by literal `\\n`, the same escape convention
+    `expect_stdout` already uses for multi-line values. Returns a list of exact-match strings,
+    each checked against `sh_lines(fence["content"])` -- the same comment-stripped, blank-stripped
+    line list `check_sh` itself runs from, so a required line can only be satisfied by a line that
+    is genuinely about to execute, not by prose elsewhere in the fence."""
+    if not cell:
+        return []
+    return [s.replace("\\t", "\t") for s in cell.split("\\n") if s]
 
 # ---------------------------------------------------------------------------
 # sh-executed mode: fixed substitution/skip tables. These are testing
@@ -408,6 +463,7 @@ DECLARED_CENSUS_MODE_RE = re.compile(r"^#\s*declared_census:\s*mode\s+(.+)$")
 DECLARED_CENSUS_EXEMPT_RE = re.compile(r"^#\s*declared_census:\s*exempt\s+(.+)$")
 DECLARED_PINS_RE = re.compile(r"^#\s*declared_pins:\s*(.*)$")
 DECLARED_UNPINNABLE_RE = re.compile(r"^#\s*declared_unpinnable:\s*(.*)$")
+DECLARED_SH_REQUIRED_RE = re.compile(r"^#\s*declared_sh_required:\s*(.*)$")
 
 
 def _parse_kv_counts(s):
@@ -429,7 +485,7 @@ def parse_manifest(path: Path):
     fail loudly instead of the gate staying green through it."""
     rows = {}
     order = []
-    declared = {"mode": None, "exempt": None, "pins": None, "unpinnable": None}
+    declared = {"mode": None, "exempt": None, "pins": None, "unpinnable": None, "sh_required": None}
     with open(path) as f:
         lines = f.read().split("\n")
     idx = 0
@@ -449,14 +505,18 @@ def parse_manifest(path: Path):
             # Semicolon-separated entries (not comma: a reason may legitimately
             # contain a comma, e.g. "..., nondeterministic by construction").
             declared["unpinnable"] = [s.split("=", 1)[0].strip() for s in m.group(1).split(";") if s.strip()]
+        m = DECLARED_SH_REQUIRED_RE.match(line)
+        if m:
+            declared["sh_required"] = [s.strip() for s in m.group(1).split(",") if s.strip()]
         idx += 1
-    required_lines = {
+    required_header_lines = {
         "mode": "# declared_census: mode ...",
         "exempt": "# declared_census: exempt ...",
         "pins": "# declared_pins: ...",
         "unpinnable": "# declared_unpinnable: ...",
+        "sh_required": "# declared_sh_required: ...",
     }
-    for key, example in required_lines.items():
+    for key, example in required_header_lines.items():
         if declared[key] is None:
             raise SystemExit(f"{path}: missing a {example!r}-style header line")
 
@@ -648,6 +708,39 @@ def sh_lines(content):
 
 def check_sh(label, fence, row, args, tmpdir, fences_by_label):
     lines = sh_lines(fence["content"])
+
+    # A behavioural claim (a line that checks a specific value, not just "this command exits 0")
+    # can be silently dropped from a fence without any other check noticing -- every *other* line
+    # still exits 0 on its own, so `sh-executed`'s ordinary per-line exit-code check has nothing to
+    # catch. `sh_required_lines` names the exact lines (after the same comment/blank stripping
+    # `sh_lines` already applies, matching literal text -- not merely present as a substring
+    # somewhere in the fence, e.g. in a comment) that MUST still be present and about to run; a
+    # required line matched only by a line this row's own SH_SKIP_RULES will skip does not count,
+    # since a skipped line never actually executes the assertion.
+    required = parse_sh_required_lines(row.get("sh_required_lines", ""))
+    if required:
+        # Mirrors the skip predicate the real run loop below applies, on the post-substitution
+        # line (a required line could in principle contain one of the substituted placeholders).
+        lines_that_will_run = []
+        for ln in lines:
+            subst_ln = ln
+            for placeholder, real in SH_FILE_SUBST.items():
+                subst_ln = subst_ln.replace(placeholder, real)
+            skipped_here = any(
+                rlabel == label and (substr is None or substr in subst_ln)
+                for (rlabel, substr, reason) in SH_SKIP_RULES
+            )
+            if not skipped_here:
+                lines_that_will_run.append(ln)
+        missing = [r for r in required if r not in lines_that_will_run]
+        if missing:
+            raise Fail(
+                label, "sh-executed",
+                f"sh_required_lines names {len(missing)} line(s) not present among the lines this "
+                f"fence actually runs (missing: {missing!r}) -- a required behavioural-claim line "
+                f"was dropped from the fence",
+            )
+
     fixtures = args.sh_fixtures
     shutil.copy(fixtures / "stub.mlr", tmpdir / "f.mlr")
     if label == "extern-libc-link-recipes":
@@ -1188,15 +1281,17 @@ def check_exempt_row(row, fence, args, workdir, manifest_rows, fences_by_label):
                 f"staging consumer {consumer_label!r} has a manifest row but no fence in the doc "
                 f"-- nothing actually compiles this companion for real any more",
             )
-        consumer_text = "\n".join(consumer_fence["content"])
-        if filename not in consumer_text:
+        if not _consumer_compiles_staged_file(consumer_fence, filename):
             raise Fail(
                 label, cls,
                 f"staging consumer {consumer_label!r} is registered (in IMPORT_COMPANION_STAGING) "
-                f"to stage this companion as {filename!r}, but the consumer's own shown commands "
-                f"never reference {filename!r} -- the table entry does not match what the "
-                f"consumer fence actually does, which is exactly what a retargeted entry looks "
-                f"like",
+                f"to stage this companion as {filename!r}, but none of the consumer's own shown "
+                f"lines is a real `mlrc {filename} ...`-shaped compile of it (checked after "
+                f"comment-stripping and shell tokenization, requiring {filename!r} as a standalone "
+                f"argument -- a comment, an echo/cat, or a longer filename that merely contains "
+                f"{filename!r} as a substring does not count) -- the table entry does not match "
+                f"what the consumer fence actually does, which is exactly what a retargeted (or "
+                f"gutted) entry looks like",
             )
 
     return {"detail": f"exempt: {cls}"}
@@ -1310,6 +1405,25 @@ def main():
     overlap = set(declared_census["pins"]) & set(declared_census["unpinnable"])
     if overlap:
         hard_errors.append(f"FAIL declared_pins and declared_unpinnable overlap: {sorted(overlap)}")
+
+    # declared_sh_required is the sh-executed counterpart of declared_pins: every label in it
+    # must be a real sh-executed row with a non-empty sh_required_lines cell, and every row that
+    # actually carries required lines must be named here -- so blanking a row's required lines (or
+    # quietly dropping the whole column's content) is visible in this declared list instead of the
+    # gate just staying green through it, the same defense declared_pins gives expect_stdout.
+    declared_sh_required_set = set(declared_census["sh_required"])
+    for lbl in declared_census["sh_required"]:
+        if lbl not in manifest_label_set:
+            hard_errors.append(f"FAIL declared_sh_required names {lbl!r}, which is not in the manifest")
+            continue
+        row = manifest_rows[lbl]
+        if row["mode"] != "sh-executed":
+            hard_errors.append(f"FAIL declared_sh_required names {lbl!r}, whose mode is {row['mode']!r}, not sh-executed")
+        elif not row.get("sh_required_lines", "").strip():
+            hard_errors.append(f"FAIL declared_sh_required names {lbl!r}, but its sh_required_lines cell is empty")
+    for lbl, row in manifest_rows.items():
+        if row["mode"] == "sh-executed" and row.get("sh_required_lines", "").strip() and lbl not in declared_sh_required_set:
+            hard_errors.append(f"FAIL {lbl!r} has a non-empty sh_required_lines cell but is not named in declared_sh_required")
 
     if hard_errors:
         for e in hard_errors:
