@@ -1155,7 +1155,9 @@ comparison operator — which is the common case**, since nothing about
 When token 35 genuinely is a comparison operator, both backends agree
 on the value of `1 <op> 1` for whatever operator that token actually
 is — not on `1 == 1`, since the token still isn't necessarily the `==`
-the source wrote. Whether that agreement makes the loop *behave*
+the desugaring intended (there is no literal `==` in a `loop { ... }`
+for it to have come from; the parser synthesizes it). Whether that
+agreement makes the loop *behave*
 correctly is pure coincidence, and it splits along which operator
 happened to land there: `==`, `<=`, and `>=` all make `1 <op> 1` true,
 so the loop happens to run exactly as `while 1 == 1` intends

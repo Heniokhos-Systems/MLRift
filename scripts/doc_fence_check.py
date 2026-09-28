@@ -233,15 +233,38 @@ KNOWN_TRANSFORMS = {"uniquify-redeclarations"}
 
 BUDGETS = {"elided": 5, "extern-link": 2, "not-mlrift": 5, "placeholder": 3, "amd-only": 0, "import-companion": 1}
 
-# Every `import-companion` label must name the one `sh-executed` row that actually stages and
-# compiles it (see `check_sh`'s own per-label staging, which uses the same labels this table
-# names). Read by `check_exempt_row` to make the pairing itself load-bearing: deleting the
-# consumer row, deleting its fence, or retargeting it to a different mode all fail the companion's
-# own exempt check loudly, instead of leaving the companion "exempt" with nothing left compiling
-# it for real.
-IMPORT_COMPANION_CONSUMERS = {
-    "loop-import-split-main": "loop-import-split",
+# Single source of truth for every `sh-executed` row that stages a companion fence's own current
+# content into a real file before running its own shown commands, keyed by the CONSUMER's label,
+# each entry mapping the staged filename to the fence label whose content is written there.
+# `check_sh` stages directly from this table (never a hardcoded per-label file list), and
+# `check_exempt_row`'s `import-companion` class searches it, by companion label, for the one
+# consumer that claims to stage that companion -- then requires that consumer to actually exist,
+# be `sh-executed`, have a real fence, AND that the consumer's own shown commands reference the
+# staged filename as text.
+#
+# That last check is the one that matters: an entry can be retargeted at any other real,
+# already-passing `sh-executed` row (one that has nothing to do with this companion at all) and
+# every check up to that point still finds a row that exists, is the right mode, and has a fence --
+# the table would be internally "consistent" by construction. What such a row's own commands don't
+# do is mention the staged filename, because they were never written to use it, so requiring that
+# reference is what catches a retargeted entry instead of trusting the table's own say-so.
+IMPORT_COMPANION_STAGING = {
+    "loop-import-split": {
+        "help.mlr": "loop-import-split-help",
+        "help2.mlr": "loop-import-split-help2",
+        "main.mlr": "loop-import-split-main",
+    },
 }
+
+
+def _find_staging_entry(companion_label):
+    """Search IMPORT_COMPANION_STAGING for the one (consumer_label, filename) pair whose staged
+    file is `companion_label`'s own fence content. Returns (None, None) if no entry names it."""
+    for consumer_label, files in IMPORT_COMPANION_STAGING.items():
+        for filename, label in files.items():
+            if label == companion_label:
+                return consumer_label, filename
+    return None, None
 
 # Budgeted like the exempt classes above, and for the same reason: a mode
 # that compiles-but-never-runs is the same kind of hole on the execution
@@ -636,43 +659,32 @@ def check_sh(label, fence, row, args, tmpdir, fences_by_label):
             raise Fail(label, "sh-executed", "extern-libc-exit-puts fence not found to source extern_libc.mlr from")
         (tmpdir / "extern_libc.mlr").write_text("\n".join(src_fence["content"]) + "\n")
 
-    if label == "loop-import-split":
-        # Same staging-from-a-named-fence pattern as extern-libc-link-recipes above: help.mlr,
-        # help2.mlr and main.mlr are generated live from their own companion fences
-        # (loop-import-split-help, loop-import-split-help2, an import-companion-exempt
-        # loop-import-split-main), never from a separately-maintained fixture file, so the files a
-        # reader sees in the doc are byte-identical to what this row actually compiles and runs.
-        # Two helpers, not one: swapping help.mlr for almost anything (including a helper with
-        # nothing to do with this shape) still gives 3/0, so that alone would be exactly as
-        # vacuous as the un-pinned prose claim this row replaces. help2.mlr is calibrated (one
-        # fewer padding token than help.mlr) to move the `<` itself onto token 35, and is swapped
-        # in for help.mlr with main.mlr held fixed -- the only way the default backend's own
-        # result can flip from 3 to 0 there is if importing really does prepend the helper's
-        # tokens ahead of main.mlr's own.
+    if label in IMPORT_COMPANION_STAGING:
+        # Same staging-from-a-named-fence pattern as extern-libc-link-recipes above, generalized:
+        # every (filename, companion label) pair this row owns in IMPORT_COMPANION_STAGING is
+        # written live from that companion fence's own current content, never from a
+        # separately-maintained fixture file, so the files a reader sees in the doc are
+        # byte-identical to what this row actually compiles and runs. This is the ONLY place that
+        # does the staging -- `check_exempt_row`'s `import-companion` class reads the identical
+        # table (via `_find_staging_entry`) rather than a second, independently-maintained mapping,
+        # so the two can't drift apart the way a duplicated table could.
         #
-        # This row is also the registered consumer, in IMPORT_COMPANION_CONSUMERS, for the
-        # loop-import-split-main companion's own `import-companion` exemption check -- cross-check
-        # the binding here too, not just there, so a label typo on either side is caught at
-        # whichever function runs first, not silently mismatched.
-        if IMPORT_COMPANION_CONSUMERS.get("loop-import-split-main") != label:
-            raise Fail(
-                label, "sh-executed",
-                f"IMPORT_COMPANION_CONSUMERS['loop-import-split-main'] is "
-                f"{IMPORT_COMPANION_CONSUMERS.get('loop-import-split-main')!r}, not {label!r} -- "
-                f"the two staging mechanisms have drifted apart",
-            )
-        help_fence = fences_by_label.get("loop-import-split-help")
-        help2_fence = fences_by_label.get("loop-import-split-help2")
-        main_fence = fences_by_label.get("loop-import-split-main")
-        if help_fence is None:
-            raise Fail(label, "sh-executed", "loop-import-split-help fence not found to source help.mlr from")
-        if help2_fence is None:
-            raise Fail(label, "sh-executed", "loop-import-split-help2 fence not found to source help2.mlr from")
-        if main_fence is None:
-            raise Fail(label, "sh-executed", "loop-import-split-main fence not found to source main.mlr from")
-        (tmpdir / "help.mlr").write_text("\n".join(help_fence["content"]) + "\n")
-        (tmpdir / "help2.mlr").write_text("\n".join(help2_fence["content"]) + "\n")
-        (tmpdir / "main.mlr").write_text("\n".join(main_fence["content"]) + "\n")
+        # For loop-import-split specifically: two helpers, not one, are staged. Swapping help.mlr
+        # for almost anything (including a helper with nothing to do with this shape) still gives
+        # 3/0, so that alone would be exactly as vacuous as the un-pinned prose claim this row
+        # replaces. help2.mlr is calibrated (one fewer padding token than help.mlr) to move the `<`
+        # itself onto token 35, and is swapped in for help.mlr with main.mlr held fixed -- the only
+        # way the default backend's own result can flip from 3 to 0 there is if importing really
+        # does prepend the helper's tokens ahead of main.mlr's own.
+        for filename, companion_label in IMPORT_COMPANION_STAGING[label].items():
+            companion_fence = fences_by_label.get(companion_label)
+            if companion_fence is None:
+                raise Fail(
+                    label, "sh-executed",
+                    f"{companion_label!r} fence not found to source {filename!r} from "
+                    f"(IMPORT_COMPANION_STAGING[{label!r}])",
+                )
+            (tmpdir / filename).write_text("\n".join(companion_fence["content"]) + "\n")
 
     if label == "cli-mlr-runner":
         rc, out, err = run_cmd([args.mlrc, "f.mlr", "-o", "program.mlrbo"], cwd=tmpdir)
@@ -1138,35 +1150,53 @@ def check_exempt_row(row, fence, args, workdir, manifest_rows, fences_by_label):
                 f"import as expected -- stderr:\n{err}",
             )
         # Compiling alone (just proven above) is not the same as being compiled for real: nothing
-        # so far stops the one row that actually stages and runs this fence from being deleted
-        # while this fence stays "exempt" -- so require the registered consumer to genuinely
-        # exist, be sh-executed, and still have a fence in the doc.
-        consumer_label = IMPORT_COMPANION_CONSUMERS.get(label)
+        # so far stops the one row that actually stages and runs this fence from being deleted, or
+        # IMPORT_COMPANION_STAGING from being retargeted at some other, unrelated but genuinely
+        # real sh-executed row, while this fence stays "exempt". Require the registered consumer
+        # to exist, be sh-executed, and have a fence -- AND require that consumer's own shown
+        # commands to actually reference the filename this companion is supposed to be staged as.
+        # That last check is what a retargeted entry fails: an unrelated row that happens to exist
+        # and happens to be sh-executed was never written to mention this filename, so pointing the
+        # table at it (without also rewriting that row's own commands) is caught here, instead of
+        # every check up to this point finding a row that "looks" fine.
+        consumer_label, filename = _find_staging_entry(label)
         if consumer_label is None:
             raise Fail(
                 label, cls,
-                "marked import-companion but has no entry in IMPORT_COMPANION_CONSUMERS -- add "
-                "one naming the sh-executed row that stages and compiles it for real",
+                "marked import-companion but is not staged by any entry in "
+                "IMPORT_COMPANION_STAGING -- add one naming the sh-executed row and filename that "
+                "stages and compiles it for real",
             )
         consumer_row = manifest_rows.get(consumer_label)
         if consumer_row is None:
             raise Fail(
                 label, cls,
-                f"registered consumer {consumer_label!r} has no manifest row -- nothing actually "
+                f"staging consumer {consumer_label!r} has no manifest row -- nothing actually "
                 f"compiles this companion for real any more",
             )
         if consumer_row["mode"] != "sh-executed":
             raise Fail(
                 label, cls,
-                f"registered consumer {consumer_label!r} exists but its mode is "
+                f"staging consumer {consumer_label!r} exists but its mode is "
                 f"{consumer_row['mode']!r}, not sh-executed -- it can no longer be the row that "
                 f"stages and compiles this companion for real",
             )
-        if consumer_label not in fences_by_label:
+        consumer_fence = fences_by_label.get(consumer_label)
+        if consumer_fence is None:
             raise Fail(
                 label, cls,
-                f"registered consumer {consumer_label!r} has a manifest row but no fence in the "
-                f"doc -- nothing actually compiles this companion for real any more",
+                f"staging consumer {consumer_label!r} has a manifest row but no fence in the doc "
+                f"-- nothing actually compiles this companion for real any more",
+            )
+        consumer_text = "\n".join(consumer_fence["content"])
+        if filename not in consumer_text:
+            raise Fail(
+                label, cls,
+                f"staging consumer {consumer_label!r} is registered (in IMPORT_COMPANION_STAGING) "
+                f"to stage this companion as {filename!r}, but the consumer's own shown commands "
+                f"never reference {filename!r} -- the table entry does not match what the "
+                f"consumer fence actually does, which is exactly what a retargeted entry looks "
+                f"like",
             )
 
     return {"detail": f"exempt: {cls}"}
