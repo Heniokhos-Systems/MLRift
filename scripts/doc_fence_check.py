@@ -94,6 +94,18 @@ expect_stdout, transform, note):
                        `<file.mlr>` substituted for a real fixture),
                        except lines an explicit, hard-coded SH_SKIP_RULES
                        entry names as destructive/unrunnable with a reason.
+  legacy-fragment-wrapped -- exactly like fragment-wrapped, except every
+                       arch is compiled with `--legacy` added to the
+                       compiler invocation. Exists so a doc claim about
+                       `--legacy`-specific behaviour (defect 41: `loop {}`
+                       runs zero iterations only under `--legacy`) is a
+                       real, gated fence with its own pinned
+                       `expect_stdout` -- not prose the checker never
+                       touches -- so this row fails loudly the day that
+                       defect is fixed and the pinned (currently broken)
+                       output stops matching. No source transform support
+                       (no row has needed one yet); add it the same way
+                       fragment-wrapped's is wired if one ever does.
 
 `arch` may be a comma-separated list (e.g. `x86_64,arm64`); every named
 arch is tried independently for the modes that take one, and all must pass.
@@ -174,9 +186,10 @@ EXEC_MODES = {
     "freestanding",
     "gpu-static",
     "sh-executed",
+    "legacy-fragment-wrapped",
 }
 # Modes that run a produced binary and can therefore honour `expect_stdout`.
-STDOUT_CAPABLE_MODES = {"whole-program", "fragment-wrapped", "arch-asm"}
+STDOUT_CAPABLE_MODES = {"whole-program", "fragment-wrapped", "arch-asm", "legacy-fragment-wrapped"}
 KNOWN_TRANSFORMS = {"uniquify-redeclarations"}
 
 BUDGETS = {"elided": 5, "extern-link": 2, "not-mlrift": 5, "placeholder": 3, "amd-only": 0}
@@ -739,6 +752,34 @@ def check_exec_row(row, fence, args, workdir, preambles, fences_by_label):
         if used_transform:
             detail += f" (transform={used_transform})"
         return {"detail": detail, "transform": used_transform}
+
+    if mode == "legacy-fragment-wrapped":
+        expect_rc, want_stdout = parse_expect_stdout(row.get("expect_stdout", ""))
+        preamble_ref = row.get("preamble_ref") or None
+        pblock = preambles.get(preamble_ref) if preamble_ref else None
+        if preamble_ref and pblock is None:
+            raise Fail(label, mode, f"preamble_ref {preamble_ref!r} not found in preambles file")
+        for arch in archs:
+            tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-legacy-", dir=workdir))
+            src_path = tmpdir / f"{label}.mlr"
+            out_path = tmpdir / "out"
+            src = build_fragment_source(fence["content"], pblock)
+            src_path.write_text(src)
+            res = compile_and_run(
+                args.mlrc, src_path, arch, out_path, extra_flags=["--legacy"], expect_rc=expect_rc
+            )
+            if not res["ok"]:
+                raise Fail(
+                    label, mode,
+                    f"[{arch} --legacy] {res['stage']} failed rc={res.get('rc')} (wanted {expect_rc})\n"
+                    f"stderr:\n{res.get('stderr','')}\n--- generated source ---\n{src}",
+                )
+            if want_stdout is not None and res["stdout"] != want_stdout:
+                raise Fail(
+                    label, mode,
+                    f"[{arch} --legacy] stdout mismatch: got {res['stdout']!r} want {want_stdout!r}",
+                )
+        return {"detail": f"wrapped+compiled+ran under --legacy --arch={'+'.join(archs)}"}
 
     if mode == "top-level-decl":
         _require_no_expect_stdout(row, mode)

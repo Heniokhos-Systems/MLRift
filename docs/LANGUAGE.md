@@ -522,19 +522,28 @@ some_typo = 42     // no error -- 'some_typo' was never declared
 println(some_typo)
 ```
 
-On the **default (IR) backend**, this compiles and runs, printing `42`.
-There is no check that the left-hand side of a bare assignment refers to
-an already-declared local — filed as defect 3. A misspelled variable
+On the **default (IR) backend**, this compiles and runs, printing `42`
+— defect 3: there is no check that the left-hand side of a bare
+assignment refers to an already-declared local. A misspelled variable
 name is silently treated as valid code instead of being rejected; watch
 for this especially after renaming a variable, since only one of the two
 spellings needs a live declaration for the mistake to go unnoticed.
 
-`--legacy` does **not** share this gap: the identical source is rejected
-at compile time, `error: use of undeclared identifier 'some_typo'`. The
-two backends disagree here in the opposite direction from the scoping
-case above — `--legacy` is the stricter one this time. Don't rely on
-either backend to catch a typo'd assignment for you; the safe assumption
-is "the default backend will let this through."
+**Defect 3's "silently accepted" is only true on the default backend —
+defect 42 refines it.** `--legacy` does *not* share the gap, but the
+rejection is narrower than "the assignment is refused": `some_typo = 42`
+on its own, with nothing ever reading `some_typo` afterward, compiles
+clean under `--legacy` too. The error only fires **at the read** —
+`println(some_typo)` is what triggers
+`error: use of undeclared identifier 'some_typo'` under `--legacy`; the
+assignment line itself is accepted silently on both backends, and it is
+only trying to *use* the never-declared name afterward that `--legacy`
+catches. The two backends disagree here in the opposite direction from
+the scoping case above — `--legacy` is the stricter one this time, but
+only once you try to read the value back. Don't rely on either backend
+to catch a typo'd assignment for you; the safe assumption is "the
+default backend will let this through, and so will `--legacy` if you
+never read the misspelled name again."
 
 ---
 
@@ -914,15 +923,34 @@ loop {
 println(i)
 ```
 
-This prints `3` on the default backend, on both architectures. **Under
-`--legacy` the loop body never runs at all** — the identical source
-compiles clean and exits 0, but prints nothing and leaves `i` at `0`;
-the parser's hand-built `1 == 1` desugar (`src/parser.mlr:1144-1180`)
-evaluates as false only on that backend, even though writing the
-condition out literally as `while 1 == 1 { ... }` or `while true { ... }`
-works correctly on every backend and architecture. This is a live
-discrepancy, not yet filed under a defect number as of this writing —
-treat `loop` as default-backend-only until it is.
+This prints `3` on the default backend, on both architectures.
+
+**`loop` is broken under `--legacy`: the body never runs, at all, on
+either architecture.** This is not a milder "behaves differently" —
+it is a silent miscompile of a control-flow keyword, filed as
+**defect 41**. The identical source above, compiled with `--legacy`
+instead of the default backend:
+
+<!-- fence: loop-legacy-broken -->
+```mlr
+u64 i = 0
+loop {
+    i = i + 1
+    if i >= 3 { break }
+}
+println(i)
+```
+
+compiles clean, exits 0, and prints `0`, not `3` — the loop body's
+`i = i + 1` never executes even once, so `println(i)` (which sits
+*outside* the loop and does still run) reports `i` unchanged from its
+initial value. Root cause: the parser's hand-built `Compare(==,
+IntLit(1), IntLit(1))` desugar node for `loop`'s implicit `1 == 1`
+condition (`src/parser.mlr:1144-1180`) evaluates as false only under
+`--legacy`, even though writing the same condition out literally as
+`while 1 == 1 { ... }` or `while true { ... }` works correctly on every
+backend and architecture. If you build with `--legacy`, do not use
+`loop` — write `while true { ... }` instead, which is unaffected.
 
 ### defer
 
