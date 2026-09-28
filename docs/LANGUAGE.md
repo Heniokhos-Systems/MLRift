@@ -1736,8 +1736,41 @@ u64 r = add(2, 3)
 greet("world")
 ```
 
-Up to 8 arguments can be passed in registers (6 on Windows x64). Functions
-with more arguments pass the overflow on the stack.
+6 arguments can be passed in integer registers on x86_64 — the same six
+registers even when targeting Windows: this compiler does not implement
+the real Windows x64 ABI's 4-register convention for MLRift-to-MLRift
+calls, it always uses the SysV set. arm64 has 8 integer argument
+registers (AAPCS64). Either way, a function with more arguments than
+that passes the overflow on the stack, up to a total of 64 arguments:
+
+<!-- fence: ten-arg-overflow -->
+```mlr
+fn f(u64 a, u64 b, u64 c, u64 d, u64 e, u64 g, u64 h, u64 i, u64 j, u64 k) -> u64 {
+    return a + b*2 + c*3 + d*4 + e*5 + g*6 + h*7 + i*8 + j*9 + k*10
+}
+
+fn main() {
+    println(f(1, 1, 1, 1, 1, 1, 1, 1, 1, 1))   // 55
+    exit(0)
+}
+```
+
+10 arguments cross both thresholds (6 on x86_64, 8 on arm64) in one
+program, and the stack-overflow path computes the right answer on
+every architecture and backend — pinned separately under `--legacy`
+since it's the identical source, not a different program:
+
+<!-- fence: ten-arg-overflow-legacy -->
+```mlr
+fn f(u64 a, u64 b, u64 c, u64 d, u64 e, u64 g, u64 h, u64 i, u64 j, u64 k) -> u64 {
+    return a + b*2 + c*3 + d*4 + e*5 + g*6 + h*7 + i*8 + j*9 + k*10
+}
+
+fn main() {
+    println(f(1, 1, 1, 1, 1, 1, 1, 1, 1, 1))   // 55
+    exit(0)
+}
+```
 
 ### Type parameters (generics)
 
@@ -1799,15 +1832,16 @@ fn main() {
 }
 ```
 
-Runtime convention:
-- **x86_64** — first value in `rax`, second in `rdx`, third (if
-  present) in `r8`. All three registers are caller-saved on the
-  SysV ABI, so later values flow through the epilogue untouched.
-- **arm64** — first in `x0`, second in `x1`, third (if present) in
-  `x2`. Same AAPCS64 reasoning — confirmed by actually running the
-  3-tuple example above under `qemu-aarch64-static` (not merely
-  attributed from `src/ir_aarch64.mlr:2107-2121`, which lowers
-  `IR_EXTRACT_RDX`/`IR_EXTRACT_R8` to `x1`/`x2` on this backend).
+Runtime convention: on x86_64, first value in `rax`, second in `rdx`,
+third (if present) in `r8` — all caller-saved on the SysV ABI, so later
+values flow through the epilogue untouched. On arm64 (AAPCS64), first
+in `x0`, second in `x1`, third (if present) in `x2`.
+
+The 3-tuple example above was compiled and run under both
+architectures to confirm the values themselves come back right; it
+does not by itself prove which physical register carries which value
+in the machine code (that part is a description of the calling
+convention, not something a program's stdout can show).
 
 The function's declared return type stays scalar (`-> u64` above) —
 the tuple shape lives entirely in the `return (a, b)` / `return (a,
@@ -1816,33 +1850,157 @@ c) = call(…)` destructure. If you `return (a, b)` or `return (a, b,
 c)` from a function but only call it as a scalar expression, you get
 the first value and the rest are silently discarded. Calling a
 scalar-returning function as a destructure picks up whatever the
-callee happened to leave in `rdx`/`r8` (`x1`/`x2` on arm64) — likely
-garbage. There is no arity check at all: a 3-element destructure
-against a 2-tuple-returning function compiles clean and the first two
-elements come back correct (`(u64 a, u64 b, u64 c) = pair(7, 8)`
-prints `7`/`8` for a `pair` that only returns two) — match the sides
-yourself.
+callee happened to leave in the second/third return register —
+likely garbage. There is no arity check at all: a 3-element
+destructure against a 2-tuple-returning function compiles clean and
+the first two elements come back correct, the third silently
+whatever was already in that register:
 
-Destructuring is only recognised at statement position, and every
-element type must be a type keyword (`u8`..`u64`, `i8`..`i64`). You
-can't destructure a struct field or an element of a literal tuple;
-the RHS must be an expression whose tail evaluates into the matching
-return registers — in practice, a call to a tuple-returning function.
-A fourth element is refused on both sides: `return (a, b, c, d)` and
-`(T1 a, T2 b, T3 c, T4 d) = call(…)` are both parse errors, not a
-silent truncation.
+<!-- fence: tuple-arity-mismatch -->
+```mlr
+fn pair(u64 a, u64 b) -> u64 {
+    return (a, b)
+}
+
+fn main() {
+    (u64 a, u64 b, u64 c) = pair(7, 8)
+    println(a)
+    println(b)
+    exit(0)
+}
+```
+
+(`c` is deliberately never printed — its value is whatever the second
+return register held, not a defined one; the point pinned here is
+that `a` and `b` still come back correct, on every config, not what
+`c` happens to be — pinned again under `--legacy`, identical source:)
+
+<!-- fence: tuple-arity-mismatch-legacy -->
+```mlr
+fn pair(u64 a, u64 b) -> u64 {
+    return (a, b)
+}
+
+fn main() {
+    (u64 a, u64 b, u64 c) = pair(7, 8)
+    println(a)
+    println(b)
+    exit(0)
+}
+```
+
+Destructuring is only recognised at statement position. Every element
+type keyword is *accepted* syntactically, including `f64`/`f32` — but
+a float-typed destructure target is not actually treated as a float:
+it copies the raw 64-bit pattern with no float tagging, so it prints
+like an integer, not like a float:
+
+<!-- fence: destructure-f64-not-really-float -->
+```mlr
+fn t(u64 a) -> u64 {
+    return (a, a + 1, a + 2)
+}
+
+fn main() {
+    f64 normal = 1.0
+    println(normal)             // 1.000000 -- a real float
+    (f64 x, u64 y, u64 z) = t(1)
+    println(x)                  // 1 -- NOT 1.000000: no float tagging happened
+    exit(0)
+}
+```
+
+This is IR-backend-only by necessity — `--legacy` refuses to print any
+float at all (a pre-existing, unrelated restriction; see §15), so the
+same comparison can't be shown under `--legacy`. What *is* true on
+every config: the raw bit pattern really is untouched, not converted
+or reinterpreted —
+
+<!-- fence: destructure-f64-bits-untouched -->
+```mlr
+fn t(u64 a) -> u64 {
+    return (a, a + 1, a + 2)
+}
+
+fn main() {
+    (f64 x, u64 y, u64 z) = t(1)
+    u64 xbits = x
+    if xbits == 1 { println(1) } else { println(0) }
+    println(z)
+    exit(0)
+}
+```
+
+— `x`'s bits are exactly the integer `1`, not `f64_to_int`-converted
+and not IEEE-754-reinterpreted; declaring `f64` here changes nothing
+about what actually moves. Identical on every config, pinned again
+under `--legacy`:
+
+<!-- fence: destructure-f64-bits-untouched-legacy -->
+```mlr
+fn t(u64 a) -> u64 {
+    return (a, a + 1, a + 2)
+}
+
+fn main() {
+    (f64 x, u64 y, u64 z) = t(1)
+    u64 xbits = x
+    if xbits == 1 { println(1) } else { println(0) }
+    println(z)
+    exit(0)
+}
+```
+
+You can't destructure a struct field or an element of a literal
+tuple; the RHS must be an expression whose tail evaluates into the
+matching return registers — in practice, a call to a tuple-returning
+function. A fourth element is refused on both sides:
+
+<!-- fence: quad-return-refused -->
+```mlr
+fn q(u64 a) -> u64 {
+    return (a, a, a, a)
+}
+
+fn main() {
+    println(q(1))
+    exit(0)
+}
+```
+
+<!-- fence: quad-destructure-refused -->
+```mlr
+fn t(u64 a) -> u64 {
+    return (a, a + 1, a + 2)
+}
+
+fn main() {
+    (u64 w, u64 x, u64 y, u64 z) = t(1)
+    println(w)
+    exit(0)
+}
+```
+
+Both are parse errors, on every config, not a silent truncation — the
+second one fails even though its RHS is a legal 3-tuple return;
+having a fourth name on the left is enough by itself.
 
 ### Struct parameters, returns, and the pointers they carry
 
-Three footguns that fall out of struct passing being pointer-based
-with no address-of operator to reason about it explicitly.
+Several footguns fall out of struct passing being pointer-based, with
+no address-of operator to reason about it explicitly, and with the
+default (IR) and `--legacy` backends disagreeing about what a struct
+variable's storage even is (next section). This section is IR-backend
+behaviour except where a `--legacy` difference is called out by name
+and pinned separately — several of the `--legacy` differences are
+outright crashes, not just different numbers.
 
-**Struct parameters pass by copy.** The caller allocates a fresh
-copy and passes a pointer to *that*, never to the original
-(`src/ir.mlr`'s call-lowering: "Struct arguments are BY VALUE: the
-caller passes a pointer to a fresh COPY, never to the original
-storage"). A field write inside the callee never reaches the
-caller's struct:
+**A struct-typed argument is copied because of the argument's own
+type, not the parameter's declared type.** The caller allocates a
+fresh copy and passes a pointer to *that* whenever the expression
+being passed is itself a struct variable — regardless of whether the
+callee's parameter is declared as that struct type or as a plain
+`u64`:
 
 <!-- fence: struct-param-by-copy -->
 ```mlr
@@ -1864,12 +2022,124 @@ fn main() {
 }
 ```
 
-Always `0` — the parameter is a distinct heap allocation from `a`,
-on every architecture and both backends. **The one exception is a
-method receiver**: `self` is passed by reference (the same call
-lowering skips the copy when the callee is a method and the argument
-is the receiver), so a method genuinely can mutate the caller's
-struct through `self`:
+Always `0` under the default backend — the parameter is a distinct
+allocation from `a`. The parameter here is declared `Point p`, but
+the same copy fires even when the parameter is declared a plain
+`u64`:
+
+<!-- fence: struct-arg-u64-param-copy-ir -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn poke(u64 p) {
+    store64(p, 77)
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    poke(a)
+    println(a.x)   // 1 -- poke wrote into a copy, a itself is untouched
+    exit(0)
+}
+```
+
+**Under `--legacy`, the identical source segfaults instead**, on both
+architectures. `--legacy` does not copy-and-pass-a-pointer for a
+struct argument landing in a `u64` parameter at all — it evaluates the
+struct expression as a plain value (the raw content of its first
+field) and passes *that*, so `poke`'s `store64(p, 77)` writes to
+whatever address `a.x` happens to hold as a number (here, `1`) and
+faults:
+
+<!-- fence: struct-arg-u64-param-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn poke(u64 p) {
+    store64(p, 77)
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    poke(a)
+    println(a.x)
+    exit(0)
+}
+```
+
+Reproducible crash, both architectures under `--legacy`: the process
+dies to `SIGSEGV` before printing anything. The safe, backend-portable
+way to pass a struct's address into a `u64` parameter is to convert it
+yourself first, as a separate statement, so both backends see a plain
+`u64` argument instead of a struct-typed one:
+
+<!-- fence: struct-arg-u64-param-workaround -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn poke(u64 p) {
+    store64(p, 77)
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 raw = a          // convert first, as its own statement
+    poke(raw)             // now a plain u64 argument, safe on both backends
+    println(a.x)          // 77
+    exit(0)
+}
+```
+
+Pinned again under `--legacy`, identical source, confirming the
+workaround really does fix the crash there too, not just avoid it on
+the default backend:
+
+<!-- fence: struct-arg-u64-param-workaround-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn poke(u64 p) {
+    store64(p, 77)
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 raw = a
+    poke(raw)
+    println(a.x)          // 77
+    exit(0)
+}
+```
+
+A struct sourced from `alloc()` rather than a bare declaration is
+copied on a call the same way — the source of the pointer doesn't
+matter, only that the argument expression denotes a struct:
+
+<!-- fence: struct-alloc-arg-also-copied -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn poke_struct(Point p) {
+    p.x = 77
+}
+
+fn main() {
+    Point h = alloc(16)
+    h.x = 1
+    poke_struct(h)
+    println(h.x)   // 1 -- still a copy, alloc() vs a bare local makes no difference
+    exit(0)
+}
+```
+
+**The one exception is a method receiver**: `self` is passed by
+reference (the same call lowering skips the copy when the callee is a
+method and the argument is the receiver), so a method genuinely can
+mutate the caller's struct through `self`, on every config:
 
 <!-- fence: method-self-by-reference -->
 ```mlr
@@ -1888,52 +2158,257 @@ fn main() {
 }
 ```
 
-**Returning a struct parameter straight through, versus smuggling its
-address out through a `u64`, land at different addresses once the
-caller captures the result** — not because `return` itself ever
-copies (it doesn't, for any type), but because of what the *caller's*
-own `VarDecl` does with the result. Capturing a struct-returning call
-into a struct-typed local (`Point r = f(x)`) takes the same
-struct-copy path as any other struct initializer — a fresh
-`IR_ALLOC`+`IR_MEMCPY`, i.e. a third allocation, distinct from both
-the original and the copy `f` itself received as its parameter.
-Capturing the identical pointer value through a `u64` (`u64 p =
-g(x)`, where `g` does `u64 addr = x; return addr`) takes the plain
-scalar path instead — no extra allocation, so the caller gets exactly
-the address `g`'s own copy-in gave it:
+Pinned again under `--legacy`, identical source:
 
-<!-- fence: struct-return-capture-copy -->
+<!-- fence: method-self-by-reference-legacy -->
 ```mlr
 struct Point { u64 x  u64 y }
 
-fn return_struct(Point p) -> Point {
+fn Point.bump(Point self) {
+    self.x = self.x + 1
+}
+
+fn main() {
+    Point a
+    a.x = 10
+    a.bump()
+    println(a.x)   // 11 — self aliased the caller's struct
+    exit(0)
+}
+```
+
+**A struct-by-value call used as a binary operand segfaults under
+`--legacy`** — a separate crash from the one above, on the default
+backend's own well-behaved struct-typed parameter:
+
+<!-- fence: struct-call-plain-assign-ok -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = get(a)
+    println(s)     // 1 -- plain assignment, fine on every config
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-plain-assign-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = get(a)
+    println(s)     // 1 -- plain assignment, fine on every config
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-binary-operand-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = s + get(a)
+    println(s)
+    exit(0)
+}
+```
+
+The plain assignment (`u64 s = get(a)`) is fine everywhere. The
+*identical call* used as a binary operand (`s = s + get(a)`) segfaults
+under `--legacy`, on both architectures, even though the default
+backend runs both forms without incident. Struct-by-value calls are
+not safe to embed inside a larger expression under `--legacy` — assign
+the call to its own variable first.
+
+**Whether `return p` hands back the caller's own pointer or a copy
+depends on inlining, not on how the caller captures the result** — the
+earlier claim that "`return` itself never copies, so the difference is
+all in the caller's `VarDecl`" does not hold up: the same
+`return p` statement, unchanged, returns two different things
+depending on whether the compiler inlines the function it's in:
+
+<!-- fence: struct-return-inlining-dependent -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn ret_direct(Point p) -> u64 {
     return p
 }
 
-fn return_u64(Point p) -> u64 {
-    u64 addr = p
-    return addr
+fn ret_local(Point p) -> u64 {
+    u64 q = p
+    return q
+}
+
+fn ret_direct_ni(Point p, u64 n) -> u64 {
+    if n > 0 { return ret_direct_ni(p, n - 1) }
+    return p
+}
+
+fn main() {
+    Point a
+    u64 ra = a
+    u64 r1 = ret_direct(a)
+    u64 r2 = ret_local(a)
+    u64 r3 = ret_direct_ni(a, 1)
+    if r1 == ra { println(1) } else { println(0) }
+    if r2 == ra { println(1) } else { println(0) }
+    if r3 == ra { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+Prints `1`/`0`/`0`, on every config — pinned again under `--legacy`,
+identical source:
+
+<!-- fence: struct-return-inlining-dependent-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn ret_direct(Point p) -> u64 {
+    return p
+}
+
+fn ret_local(Point p) -> u64 {
+    u64 q = p
+    return q
+}
+
+fn ret_direct_ni(Point p, u64 n) -> u64 {
+    if n > 0 { return ret_direct_ni(p, n - 1) }
+    return p
+}
+
+fn main() {
+    Point a
+    u64 ra = a
+    u64 r1 = ret_direct(a)
+    u64 r2 = ret_local(a)
+    u64 r3 = ret_direct_ni(a, 1)
+    if r1 == ra { println(1) } else { println(0) }
+    if r2 == ra { println(1) } else { println(0) }
+    if r3 == ra { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+`ret_direct` is a trivial
+one-statement wrapper and gets inlined into `main` — once inlined,
+there is no real call left to copy an argument for, so `p` *is* `a`,
+and `r1` comes back equal to `ra`, the caller's own pointer.
+`ret_local` (an extra local in between) and `ret_direct_ni` (blocked
+from inlining by its own recursion) both go through a real call, and
+both come back at a different address than `ra` — the ordinary
+struct-parameter copy from the previous section. **The `u64 q = p`
+step in `ret_local` makes no difference by itself** — `ret_direct_ni`
+proves that: it does the bare `return p`, no intermediate local at
+all, and still returns a copy, because it isn't inlined. Whether a
+given call gets inlined is not something this document can promise
+either way for an arbitrary function; treat "is this a copy or the
+original?" as **undecidable from the source alone** once a trivial
+wrapper is involved, and don't rely on either outcome.
+
+**`--legacy` adds a third possibility on top of that.** When the
+*callee's own declared return type* is a struct (`-> Point`), a value
+returned that way comes back at a third address under `--legacy` —
+different from both the original and the internal parameter copy —
+regardless of how the caller captures it (`u64` or struct-typed
+alike). A function whose own return type is already `u64` all the way
+through does not show this:
+
+<!-- fence: struct-return-legacy-third-address-ir -->
+```mlr
+struct Point { u64 x  u64 y }
+
+static u64 seen = 0
+
+fn rs(Point p) -> Point {
+    u64 q = p
+    seen = q
+    return p
+}
+
+fn ru(Point p) -> u64 {
+    u64 q = p
+    seen = q
+    return q
 }
 
 fn main() {
     Point a
     a.x = 111
-    a.y = 222
-
-    Point r1 = return_struct(a)   // struct-typed capture: another copy
-    u64 addr_r1 = r1
-
-    u64 addr_r2 = return_u64(a)   // u64-typed capture: no extra copy
-
-    if addr_r1 == addr_r2 { println(1) } else { println(0) }
+    u64 r2 = rs(a)
+    u64 s2 = seen
+    u64 r3 = ru(a)
+    u64 s3 = seen
+    if r2 == s2 { println(1) } else { println(0) }
+    if r3 == s3 { println(1) } else { println(0) }
     exit(0)
 }
 ```
 
-Always `0` on every config — the two calls never end up at the same
-address, because the struct-typed capture goes through one more copy
-than the u64-typed one does, even though both functions do nothing
-but hand the parameter straight back.
+Under the default backend this prints `1`/`1`: capturing either
+function's result into `u64 r2`/`u64 r3` lines up exactly with the
+address `seen` recorded from inside the callee. Under `--legacy` the
+identical source prints `0`/`1`:
+
+<!-- fence: struct-return-legacy-third-address-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+static u64 seen = 0
+
+fn rs(Point p) -> Point {
+    u64 q = p
+    seen = q
+    return p
+}
+
+fn ru(Point p) -> u64 {
+    u64 q = p
+    seen = q
+    return q
+}
+
+fn main() {
+    Point a
+    a.x = 111
+    u64 r2 = rs(a)
+    u64 s2 = seen
+    u64 r3 = ru(a)
+    u64 s3 = seen
+    if r2 == s2 { println(1) } else { println(0) }
+    if r3 == s3 { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+`ru` (declared `-> u64`, returns `q` directly) still
+lines up, but `rs` (declared `-> Point`, returns `p`) does not — `r2`
+lands at a third address that is neither `seen`'s nor the original
+`a`'s. The function's own declared return type, not the caller's
+capture type, is what `--legacy` keys off here — the opposite factor
+from the default backend's inlining dependency above.
 
 **There is no address-of operator.** `&x` is not unary "address of"
 here — `&` is only the binary bitwise-AND operator (§4), so `u64 p =
@@ -1950,12 +2425,101 @@ fn main() {
 ```
 
 The only way to read a struct's underlying pointer is the trick used
-above: assign the struct-typed value into a plain `u64` variable.
+throughout this section: assign the struct-typed value into a plain
+`u64` variable — keeping in mind that doing so as a bare call argument
+(rather than as its own statement first) is exactly the `--legacy`
+crash shown above.
+
+### Struct locals leak on the default backend
+
+Every struct-typed local without an initializer, every struct literal,
+and every struct-argument copy is a fresh allocation that the default
+backend never frees — there is no exception for a value that goes out
+of scope. A tight loop shows this directly: three iterations produce
+three distinct addresses, never the same one twice:
+
+<!-- fence: struct-locals-no-reuse-ir -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn main() {
+    u64 a0 = 0
+    u64 a1 = 0
+    u64 a2 = 0
+    u64 i = 0
+    while i < 3 {
+        Point p
+        u64 addr = p
+        if i == 0 { a0 = addr }
+        if i == 1 { a1 = addr }
+        if i == 2 { a2 = addr }
+        i = i + 1
+    }
+    u64 all_distinct = 1
+    if a0 == a1 { all_distinct = 0 }
+    if a1 == a2 { all_distinct = 0 }
+    if a0 == a2 { all_distinct = 0 }
+    println(all_distinct)
+    exit(0)
+}
+```
+
+`1` under the default backend on both architectures: three iterations,
+three addresses, none reused. `--legacy` reuses the same real stack
+slot every iteration (next section), so the identical source prints
+`0` there — pinned as its own row rather than claimed in prose:
+
+<!-- fence: struct-locals-reused-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn main() {
+    u64 a0 = 0
+    u64 a1 = 0
+    u64 a2 = 0
+    u64 i = 0
+    while i < 3 {
+        Point p
+        u64 addr = p
+        if i == 0 { a0 = addr }
+        if i == 1 { a1 = addr }
+        if i == 2 { a2 = addr }
+        i = i + 1
+    }
+    u64 all_distinct = 1
+    if a0 == a1 { all_distinct = 0 }
+    if a1 == a2 { all_distinct = 0 }
+    if a0 == a2 { all_distinct = 0 }
+    println(all_distinct)
+    exit(0)
+}
+```
+
+This is not a bounded, cosmetic effect. Measured directly on this
+build (not part of the gated fence set — this checker only compiles
+and diffs stdout, it has no memory-measurement mode; the numbers below
+are a report transcript, not a doc claim with its own pin): a 100,000-
+iteration loop declaring one `Point` local per iteration reaches
+roughly 800 MB of resident memory on the default backend before
+exiting cleanly; a 1,000,000-iteration version run under a 2 GB
+address-space cap crashes with `SIGSEGV` partway through, having
+reached just under the cap. The same shape of loop passing a struct
+argument into a real call, and a recursive version declaring a struct
+local at each of 100,000 total stack frames, both leak at essentially
+the same rate — the source doesn't matter, only that a struct's
+storage was ever created. `--legacy`'s equivalent loop (a genuine
+stack slot, reused every iteration per the previous fence) stays flat.
+**A function that declares struct locals, takes struct arguments, or
+builds struct literals inside a loop or a deep recursion will
+eventually exhaust memory and crash on the default backend** — this is
+not "no correctness effect for ordinary use," it is a real ceiling a
+long-running program can hit.
 
 ### Array parameters don't exist — pass a base pointer or a slice
 
 `fn f(u64[3] arr)` does not parse; there is no array-parameter
-syntax at all, on any element type or size:
+syntax at all, on any element type or size. The parser rejects it
+immediately at the `[`, not at some later point in the signature:
 
 <!-- fence: array-param-refused -->
 ```mlr
@@ -1972,12 +2536,33 @@ fn main() {
 ```
 
 Two real workarounds exist. The first: declare the parameter as a
-plain `u64` and pass the array variable itself — like a struct
-variable, an array variable's value *is* its base pointer, so it
-decays to one automatically — then index with `load8`/`load16`/
-`load32`/`load64` and manual offset arithmetic:
+plain `u64` and pass the array variable itself. **Unlike a struct
+variable** (previous section — passing a struct into a `u64`
+parameter copies it on the default backend and segfaults under
+`--legacy`), an array variable's value really is just its base
+pointer with no special handling on either side, so it decays safely
+on every config; index with `load8`/`load16`/`load32`/`load64` and
+manual offset arithmetic:
 
 <!-- fence: array-param-base-pointer-workaround -->
+```mlr
+fn sum3(u64 arr_ptr) -> u64 {
+    return load64(arr_ptr) + load64(arr_ptr + 8) + load64(arr_ptr + 16)
+}
+
+fn main() {
+    u64[3] a
+    a[0] = 5
+    a[1] = 7
+    a[2] = 9
+    println(sum3(a))
+    exit(0)
+}
+```
+
+Pinned again under `--legacy`, identical source:
+
+<!-- fence: array-param-base-pointer-workaround-legacy -->
 ```mlr
 fn sum3(u64 arr_ptr) -> u64 {
     return load64(arr_ptr) + load64(arr_ptr + 8) + load64(arr_ptr + 16)
@@ -2012,32 +2597,175 @@ struct Point {
 }
 ```
 
-Field layout is packed — no alignment padding. Fields are stored in
-declaration order at increasing offsets. Field sizes are determined by
+Field layout is packed — no alignment padding — for every field type
+**except** a narrow float (`f16`/`f32`), which costs a full 8 bytes
+instead of its own width whenever the struct also has any other
+field; see §2's `sizeof` discussion (defect 37) for the measured
+sizes and the exact shapes affected. Fields are stored in declaration
+order at increasing offsets otherwise. Field sizes are determined by
 their type (`u8` = 1 byte, `u32` = 4 bytes, `u64` = 8 bytes, etc.).
 
 <!-- fence: struct-point-usage -->
 ```mlr
-Point p            // heap-allocated struct value, zero-initialized
+Point p            // storage model is backend-dependent -- see below
 p.x = 10
 p.y = 20
 println(p.x)
 ```
 
-A struct-typed local without an initializer is **not** actually
-stack-allocated, despite the mental model "no init expression means
-it lives on the stack" that a reader might bring from C: it lowers to
-the same `IR_ALLOC` (mmap-backed heap allocation) as `Point p =
-alloc(16)` below, just with the size taken from the struct
-declaration instead of a literal, and zero-initialized first
-(`IR_MEMSET`). Confirmed by printing two consecutive struct locals'
-addresses: they land exactly one page (4096 bytes) apart
-(`0x783523ef7008` / `0x783523ef8008` in one run) and well outside the
-stack region — a real stack frame would put them a few bytes apart,
-not a full page. This has no correctness effect for ordinary use —
-field reads/writes work identically either way — but it means struct
-locals are not cheap in the way a stack slot is, and a function that
-declares many of them in a loop is doing that many `mmap`s.
+**A struct-typed local's storage is one of two entirely different
+things depending on backend, and the two disagree on both address
+*and* zeroing.** Under the default (IR) backend, a struct-typed local
+without an initializer is a fresh heap allocation, zero-initialized,
+and never reused — the previous section's leak fences pin this
+directly (three loop iterations, three distinct, always-zeroed
+addresses). Under `--legacy`, the identical declaration is a genuine
+stack slot: reused across loop iterations instead of getting a fresh
+one, and **not zeroed** — a redeclared local in a loop body reads back
+whatever the *previous* iteration left there, and a fresh declaration
+in a function that hasn't touched that stack region before can read
+back leftover garbage from an entirely different function's frame:
+
+<!-- fence: struct-local-loop-reads-back-ir -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn main() {
+    u64 i = 0
+    while i < 2 {
+        Point q
+        println(q.x)
+        q.x = 55
+        i = i + 1
+    }
+    exit(0)
+}
+```
+
+<!-- fence: struct-local-loop-reads-back-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn main() {
+    u64 i = 0
+    while i < 2 {
+        Point q
+        println(q.x)
+        q.x = 55
+        i = i + 1
+    }
+    exit(0)
+}
+```
+
+The default backend prints `0` both iterations (fresh, zeroed,
+allocation every time). `--legacy` prints `0` then `55` (same stack
+slot, the first iteration's write survives into the second
+iteration's read, since nothing re-zeroes it) — pinned separately
+since it's the identical source, not a different program. A fresh
+struct local in a function that has never touched that stack region
+picks up real leftover bytes under `--legacy`, not just a
+previous-iteration value:
+
+<!-- fence: struct-local-fresh-frame-garbage-ir -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn dirty() -> u64 {
+    u64 a = 7141620141
+    u64 b = 7141620141
+    u64 c = 7141620141
+    u64 d = 7141620141
+    u64 e = 7141620141
+    u64 f = 7141620141
+    return a + b + c + d + e + f
+}
+
+fn rd(u64 n) -> u64 {
+    if n > 5 { return 0 }
+    Point p
+    return p.x + p.y
+}
+
+fn main() {
+    dirty()
+    println(rd(1))
+    exit(0)
+}
+```
+
+The default backend prints `0`, on both architectures: a fresh
+allocation is always zeroed, regardless of what any other function's
+stack frame contained. Under `--legacy` the identical source prints a
+real, nonzero, leftover value instead — pinned per architecture, since
+the exact number is an artifact of that architecture's own stack
+layout on this build, not a general rule (both are still `dirty()`'s
+own marker value, `7141620141`, scaled by however many of its six
+locals happen to land under `p.x`/`p.y`, never `0`):
+
+<!-- fence: struct-local-fresh-frame-garbage-legacy-x86_64 -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn dirty() -> u64 {
+    u64 a = 7141620141
+    u64 b = 7141620141
+    u64 c = 7141620141
+    u64 d = 7141620141
+    u64 e = 7141620141
+    u64 f = 7141620141
+    return a + b + c + d + e + f
+}
+
+fn rd(u64 n) -> u64 {
+    if n > 5 { return 0 }
+    Point p
+    return p.x + p.y
+}
+
+fn main() {
+    dirty()
+    println(rd(1))
+    exit(0)
+}
+```
+
+`14283240282` on x86_64 under `--legacy` (`7141620141` twice over —
+`p.x` and `p.y` both land on stack words `dirty()` left behind):
+
+<!-- fence: struct-local-fresh-frame-garbage-legacy-arm64 -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn dirty() -> u64 {
+    u64 a = 7141620141
+    u64 b = 7141620141
+    u64 c = 7141620141
+    u64 d = 7141620141
+    u64 e = 7141620141
+    u64 f = 7141620141
+    return a + b + c + d + e + f
+}
+
+fn rd(u64 n) -> u64 {
+    if n > 5 { return 0 }
+    Point p
+    return p.x + p.y
+}
+
+fn main() {
+    dirty()
+    println(rd(1))
+    exit(0)
+}
+```
+
+`21424860423` on arm64 under `--legacy` (three times over — this
+build's arm64 stack layout puts one more of `dirty()`'s locals under
+`p.x`/`p.y` than x86_64's does). This has real correctness
+consequences under `--legacy`, not just a performance one: **code that
+relies on a struct local defaulting to zero is silently wrong under
+`--legacy`.**
 
 ### Heap-allocated structs
 
@@ -2069,12 +2797,52 @@ fn main() {
 }
 ```
 
+Pinned again under `--legacy`, identical source — `alloc()` is a real
+heap allocator on both backends, unaffected by the struct-local
+storage-model split (previous section):
+
+<!-- fence: struct-node-linked-list-legacy -->
+```mlr
+struct Node {
+    u64 value
+    u64 next
+}
+
+fn main() {
+    Node a = alloc(16)
+    Node b = alloc(16)
+    a.value = 10
+    a.next  = b
+    b.value = 20
+    b.next  = 0
+
+    Node cur = a
+    while cur != 0 {
+        println(cur.value)
+        cur = cur.next
+    }
+    exit(0)
+}
+```
+
 This is the idiomatic form for linked lists, BSTs, graph nodes, and
 any tree-shaped data. Field size is inferred from the struct
-declaration just like stack structs; the only difference is that the
-variable's slot holds a pointer to heap memory instead of stack
-memory. Reassigning the pointer variable is allowed, so traversal
-patterns like `cur = cur.next` work as expected.
+declaration the same way regardless of how the variable was
+initialized. An `alloc()`-backed struct is heap storage explicitly and
+by the reader's own choice; a bare `Point p` declaration is *also*
+heap storage on the default backend (previous section) even though
+nothing about the syntax suggests it, and a genuine stack slot only
+under `--legacy`. Reassigning the pointer variable is allowed, so
+traversal patterns like `cur = cur.next` work as expected, on every
+config.
+
+Having allocated it yourself does **not** make passing it around any
+cheaper: an `alloc()`-backed struct is copied on a call exactly like a
+bare-declared one — §6's struct-parameter section pins this
+(`struct-alloc-arg-also-copied`) directly, so a function that walks or
+mutates a large heap-backed struct through an ordinary struct
+parameter is still paying for a fresh copy on every call, whether or
+not you personally called `alloc()` for it.
 
 ### Struct literals
 
@@ -2100,12 +2868,164 @@ fn main() {
 }
 ```
 
-A struct literal lowers the same way a bare struct local does —
-`IR_ALLOC` (heap, mmap-backed) followed by `IR_MEMSET` to
-zero-initialize the whole struct, then one `IR_STORE` per field
-expression actually written. Every use of a literal is a fresh
-allocation: two separate `Point { 1, 2 }` expressions in the same
-function do not alias.
+A struct literal follows the same backend split as a bare struct
+local (previous section): on the default backend it is a fresh, always
+zero-initialized allocation; under `--legacy` it is a stack slot that
+can be reused and is not zeroed. Two separate literal expressions
+never alias *each other*, on either backend — they're just two
+different local variables:
+
+<!-- fence: struct-literals-dont-alias -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn main() {
+    Point a = Point { 1, 2 }
+    Point b = Point { 1, 2 }
+    u64 pa = a
+    u64 pb = b
+    if pa == pb { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+`0` on every config — pinned again under `--legacy`, identical source:
+
+<!-- fence: struct-literals-dont-alias-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn main() {
+    Point a = Point { 1, 2 }
+    Point b = Point { 1, 2 }
+    u64 pa = a
+    u64 pb = b
+    if pa == pb { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+`a` and `b` are always two distinct storage
+locations. That is not the same claim as "a literal declared inside a
+loop gets a fresh location on every iteration" — under `--legacy` it
+does not, exactly like a bare struct local:
+
+<!-- fence: struct-literal-loop-reuse-ir -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn main() {
+    u64 first = 0
+    u64 i = 0
+    while i < 2 {
+        Point q = Point { i, 9 }
+        u64 pq = q
+        if i == 0 { first = pq }
+        i = i + 1
+    }
+    println(load64(first))
+    exit(0)
+}
+```
+
+Under the default backend this prints `0`: iteration 0's allocation is
+never reused, so `first` still points at a `Point` whose `x` field
+genuinely is `0`. Under `--legacy` the identical source prints `1`:
+
+<!-- fence: struct-literal-loop-reuse-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn main() {
+    u64 first = 0
+    u64 i = 0
+    while i < 2 {
+        Point q = Point { i, 9 }
+        u64 pq = q
+        if i == 0 { first = pq }
+        i = i + 1
+    }
+    println(load64(first))
+    exit(0)
+}
+```
+
+— the loop's two iterations reuse the same stack slot for `q`, so
+reading back through `first` (captured during iteration 0, when `q.x`
+was `0`) after the loop sees iteration 1's overwrite (`q.x = 1`)
+instead.
+
+A named literal's omitted field behaves the same way as a bare
+declaration's fields: zeroed on the default backend (pinned above,
+`struct-local-fresh-frame-garbage-ir`), real leftover stack bytes
+under `--legacy`, per architecture:
+
+<!-- fence: struct-literal-omitted-field-garbage-legacy-x86_64 -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn dirty() -> u64 {
+    u64 a = 7141620141
+    u64 b = 7141620141
+    u64 c = 7141620141
+    u64 d = 7141620141
+    u64 e = 7141620141
+    u64 f = 7141620141
+    return a + b + c + d + e + f
+}
+
+fn rd() -> u64 {
+    Point c = Point { x: 7 }
+    return c.y
+}
+
+fn main() {
+    dirty()
+    println(rd())
+    exit(0)
+}
+```
+
+`7141620141` on x86_64 under `--legacy` — `dirty()`'s marker showing
+up once in the omitted `y` field:
+
+<!-- fence: struct-literal-omitted-field-garbage-legacy-arm64 -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn dirty() -> u64 {
+    u64 a = 7141620141
+    u64 b = 7141620141
+    u64 c = 7141620141
+    u64 d = 7141620141
+    u64 e = 7141620141
+    u64 f = 7141620141
+    return a + b + c + d + e + f
+}
+
+fn rd() -> u64 {
+    Point c = Point { x: 7 }
+    return c.y
+}
+
+fn main() {
+    dirty()
+    println(rd())
+    exit(0)
+}
+```
+
+`14283240282` on arm64 under `--legacy` — twice over on this
+architecture, same reasoning as the fresh-frame example above (not a
+general rule, only that it is `dirty()`'s marker and never `0`).
+
+Default backend: `0` on both architectures — the omitted `y` field is
+genuinely zeroed. `--legacy`: `7141620141` on x86_64 and
+`14283240282` on arm64 — `dirty()`'s leftover marker (the arm64
+multiple differs from the earlier fresh-frame example because the
+struct here has one field already written, changing the stack offset
+that lands on `dirty()`'s locals; not asserted as a general rule,
+only that it is `dirty()`'s marker and not `0`).
 
 ### Nested structs
 
@@ -2163,10 +3083,11 @@ fn main() {
 
 The method receives `self` as a reference to the caller's own
 struct storage, not a copy — `self.field` reads and writes reach the
-caller directly (§6's struct-parameter footguns cover why this
-differs from an ordinary struct parameter, and why "stack" is the
-wrong mental model for either one — struct locals are heap-allocated
-in current MLRift, never actually on the stack).
+caller directly, on every config, regardless of which of the two
+storage models (previous section) applies to that particular struct
+variable. §6's struct-parameter section covers why an *ordinary*
+struct parameter doesn't get this treatment, and the backend split in
+what "the caller's own struct storage" even means.
 
 ### Enums
 
@@ -2179,20 +3100,154 @@ enum Color {
 }
 ```
 
-`Color.Red`, `Color.Green`, `Color.Blue` are named integer constants usable
-in any integer context (assignments, comparisons, match arms, switch bases,
-etc.). Enums are a compile-time convenience; no runtime object is created.
+`Color.Red`, `Color.Green`, `Color.Blue` are named integer constants
+usable in any integer context — assignment, arithmetic, `match` arms,
+and comparison all work the same as a plain integer literal would:
+
+<!-- fence: enum-match-arith-compare -->
+```mlr
+enum Color {
+    Red = 0
+    Green = 1
+    Blue = 2
+}
+
+fn main() {
+    u64 c = Color.Blue
+    match c {
+        Color.Red => { println(10) }
+        Color.Blue => { println(12) }
+        _ => { println(99) }
+    }
+    if c == Color.Blue { println(1) }
+    println(Color.Green + 5)
+    exit(0)
+}
+```
+
+Members without an explicit `= N` number implicitly starting at 0 and
+counting up in declaration order:
+
+<!-- fence: enum-implicit-numbering -->
+```mlr
+enum Dir {
+    North
+    East
+    South
+}
+
+fn main() {
+    println(Dir.North)   // 0
+    println(Dir.East)    // 1
+    println(Dir.South)   // 2
+    exit(0)
+}
+```
+
+Enums are a compile-time convenience; no runtime object is created.
+
+**A misspelled or otherwise undeclared enum reference compiles clean
+and silently evaluates to `0`** — the enum type itself doesn't even
+need to exist:
+
+<!-- fence: enum-typo-silent-zero -->
+```mlr
+enum Color {
+    Red = 5
+    Green = 6
+}
+
+fn main() {
+    println(Color.Purple)     // no member named Purple -- still 0
+    u64 k = Color.Grean       // "Green" misspelled -- still 0, not 6
+    println(k)
+    println(Nope.Red)         // Nope isn't even a declared enum -- still 0
+    exit(0)
+}
+```
+
+`0`/`0`/`0` — pinned again under `--legacy`, identical source:
+
+<!-- fence: enum-typo-silent-zero-legacy -->
+```mlr
+enum Color {
+    Red = 5
+    Green = 6
+}
+
+fn main() {
+    println(Color.Purple)
+    u64 k = Color.Grean
+    println(k)
+    println(Nope.Red)
+    exit(0)
+}
+```
+
+No diagnostic at any point, on any config — a typo in an enum member
+name (or the enum name itself) is indistinguishable from a legitimate
+zero-valued member. There is no reliable way to catch this from the
+compiler; review enum references by eye.
 
 > **Reminder**: comparisons through `<`, `<=`, `>`, `>=` are
 > type-directed (§4), not unconditionally unsigned. Array elements
-> are unsigned on both backends regardless of declared type
-> (confirmed: `i64[2] arr; arr[0] = -5; arr[0] < 3` prints `0` under
-> the default backend and under `--legacy` alike). Struct fields
-> split by backend instead: the default (IR) backend keeps the
-> signed flag for an `i64` field and compares correctly (`b.v < 3`
-> prints `1` for `b.v = -5`), but `--legacy` does not (same
-> comparison prints `0`) — see defect 24's table in §4. Neither gap
-> is visible from the declaration alone. If you need signed
+> are unsigned on both backends regardless of declared type:
+
+<!-- fence: array-compare-unsigned-ir -->
+```mlr
+static i64[2] arr
+
+fn main() {
+    arr[0] = -5
+    println(arr[0] < 3)
+    exit(0)
+}
+```
+
+<!-- fence: array-compare-unsigned-legacy -->
+```mlr
+static i64[2] arr
+
+fn main() {
+    arr[0] = -5
+    println(arr[0] < 3)
+    exit(0)
+}
+```
+
+> Struct fields split by backend instead — the default (IR) backend
+> keeps the signed flag for an `i64` field and compares correctly,
+> but `--legacy` does not:
+
+<!-- fence: struct-field-compare-ir -->
+```mlr
+struct B { i64 v }
+
+fn main() {
+    B b
+    b.v = -5
+    println(b.v < 3)
+    exit(0)
+}
+```
+
+<!-- fence: struct-field-compare-legacy -->
+```mlr
+struct B { i64 v }
+
+fn main() {
+    B b
+    b.v = -5
+    println(b.v < 3)
+    exit(0)
+}
+```
+
+> `0` for the array on both backends; `1` under the default backend
+> for the struct field, `0` under `--legacy` for the identical
+> source — see defect 24's table in §4 for the fuller picture
+> (statics, negation, and call results included). Neither gap is
+> visible from the declaration alone. If you need signed
 > comparisons
 > — for example when computing an AVL balance factor or a graph
 > distance that can go negative — use the `signed_lt`/`signed_le`/

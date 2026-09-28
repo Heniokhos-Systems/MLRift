@@ -195,7 +195,13 @@ compile-only, freestanding, gpu-static). Syntax: either
 literal expected stdout (implies exit code 0), or `rc=<N>` /
 `rc=<N>;<literal stdout>` when the block's documented behaviour is a
 specific non-zero exit code (e.g. `exit(max_t(3,42))` legitimately exits
-42 -- that is the block's point, not a failure).
+42 -- that is the block's point, not a failure). `N` may be negative:
+Python's `subprocess` reports a process killed by signal `S` as
+returncode `-S` (confirmed identical for a native x86_64 crash and an
+arm64 one under the binfmt_misc-registered `qemu-aarch64-static`, e.g.
+`rc=-11` for a real, reproducible SIGSEGV this checker's own
+`compile_and_run` observes directly -- not the shell's `128+S`
+convention a human running the binary by hand would see).
 
 Besides the fence-by-fence checks, this script also runs one standing,
 content-independent self-test on every invocation:
@@ -333,7 +339,7 @@ MODE_BUDGETS = {"compile-only": 3, "freestanding": 1}
 
 MANIFEST_COLUMNS = ["label", "mode", "arch", "preamble_ref", "expect_stdout", "transform", "sh_required_lines", "note"]
 
-RC_PREFIX_RE = re.compile(r"^rc=(\d+)(?:;(.*))?$", re.DOTALL)
+RC_PREFIX_RE = re.compile(r"^rc=(-?\d+)(?:;(.*))?$", re.DOTALL)
 
 
 def parse_expect_stdout(expect_stdout):
