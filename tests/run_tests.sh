@@ -16636,20 +16636,75 @@ D35_OUT4=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS --emit=
 if [ $? -eq 0 ] || ! echo "$D35_OUT4" | grep -q "too large to compile"; then
     D35_OK=0; D35_WHY="$D35_WHY [local uint64[0xFFFF...FFFF] --emit=obj not refused]"
 fi
-# Positive control: the array size KernRift's build/krc2 (read-only
-# reference) is confirmed to compile cleanly under the same capped
-# environment must still build here too.
+# Positive control, part 1 -- the ceiling itself must not block the array
+# size KernRift's build/krc2 (read-only reference) is confirmed to
+# compile cleanly: run with memory genuinely sufficient (3 GB, empirically
+# well above what this array's compile needs) and require success.
 printf 'static uint64[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$D35_DIR/ok.mlr"
-D35_OK_RC=$( (cd "$RR" && ulimit -v 4000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/ok.mlr" -o "$D35_DIR/ok.bin" >/dev/null 2>&1); echo $? )
+D35_OK_RC=$( (cd "$RR" && ulimit -v 3000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/ok.mlr" -o "$D35_DIR/ok.bin" >/dev/null 2>&1); echo $? )
 if [ "$D35_OK_RC" != "0" ]; then
-    D35_OK=0; D35_WHY="$D35_WHY [static uint64[100000000], the KernRift-validated legitimate case, wrongly refused]"
+    D35_OK=0; D35_WHY="$D35_WHY [static uint64[100000000], the KernRift-validated legitimate case, wrongly refused with headroom]"
+fi
+# Positive control, part 2 -- review finding R3-1: this row used to ALSO
+# raise its own ulimit to 4 GB for this exact fixture and call that "still
+# builds", which is how the segfault stayed hidden -- a test that loosens
+# its own limit until the thing it is testing stops failing proves
+# nothing about the limit everything else in this row runs under. Under
+# the SAME 2 GB cap as the four pathological shapes above, this
+# legitimate 800,000,049-byte array genuinely cannot complete (not enough
+# real memory for src/codegen.mlr's emit_byte doubling growth to reach
+# it) -- the bar this row now holds is that it must fail CLEANLY, with
+# the diagnostic cg_growth_mmap's caller prints, and never segfault
+# (rc 139) or hang.
+D35_OOM_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/ok.mlr" -o "$D35_DIR/ok2.bin" 2>&1 >/dev/null) )
+D35_OOM_RC=$?
+if [ "$D35_OOM_RC" = "139" ]; then
+    D35_OK=0; D35_WHY="$D35_WHY [static uint64[100000000] under the standard 2GB cap: segfaulted (rc 139), R3-1 not actually fixed]"
+elif [ "$D35_OOM_RC" != "0" ] && ! echo "$D35_OOM_OUT" | grep -q "out of memory"; then
+    D35_OK=0; D35_WHY="$D35_WHY [static uint64[100000000] under the standard 2GB cap: rc=$D35_OOM_RC, neither succeeded nor failed with the OOM diagnostic]"
 fi
 if [ "$D35_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_35_array_size_ceiling: PASS (4 pathological shapes refused; legitimate 800MB case still builds)"
+    PASS=$((PASS + 1)); echo "  defect_35_array_size_ceiling: PASS (4 pathological shapes refused; legitimate case builds with headroom, fails clean under the standard cap)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: defect_35_array_size_ceiling$D35_WHY"
 fi
 rm -rf "$D35_DIR"
+
+# --- Defect 44: static/local array size 0 silently decays to a scalar ------
+# (KernRift port candidates register). `static uint64[0] a` never became an
+# array at all -- `a` read back as the plain value 0, not an address --
+# identically on base and pre-R3-2. KernRift's parse_const_array_size
+# (src/parser.kr) has always refused this (`v == 0` -> "array size must be
+# greater than zero"); require_array_byte_ceiling (src/codegen.mlr) ports
+# the missing half of that bound. Checked at all three literal forms and
+# both the static and local positions.
+TOTAL=$((TOTAL + 1))
+D44_DIR=$(mktemp -d)
+D44_OK=1
+D44_WHY=""
+for lit in "0" "0b0" "0x0"; do
+    printf "static uint64[$lit] a\nfn main() -> uint64 { return 0 }\n" > "$D44_DIR/s.mlr"
+    D44_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D44_DIR/s.mlr" -o "$D44_DIR/s.bin" 2>&1 >/dev/null) )
+    if [ $? -eq 0 ] || ! echo "$D44_OUT" | grep -q "greater than zero"; then
+        D44_OK=0; D44_WHY="$D44_WHY [static uint64[$lit] not refused]"
+    fi
+done
+printf 'fn main() -> uint64 {\n    uint64[0] arr\n    return 0\n}\n' > "$D44_DIR/l.mlr"
+D44_OUT2=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D44_DIR/l.mlr" -o "$D44_DIR/l.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$D44_OUT2" | grep -q "greater than zero"; then
+    D44_OK=0; D44_WHY="$D44_WHY [local uint64[0] not refused]"
+fi
+# Positive control: a genuine size-1 array must still work.
+printf 'static uint64[1] a\nfn main() -> uint64 { return 0 }\n' > "$D44_DIR/ok.mlr"
+if ! (cd "$RR" && $MLRC $MLRC_FLAGS "$D44_DIR/ok.mlr" -o "$D44_DIR/ok.bin" >/dev/null 2>&1); then
+    D44_OK=0; D44_WHY="$D44_WHY [static uint64[1], the smallest legitimate size, wrongly refused]"
+fi
+if [ "$D44_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  defect_44_zero_length_array: PASS (0, 0b0, 0x0 all refused at static and local positions; size 1 still builds)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: defect_44_zero_length_array$D44_WHY"
+fi
+rm -rf "$D44_DIR"
 
 # --- Port 3: two float-initializer refusals ---------------------------------
 # Ported from KernRift src/type_check.kr:795/799. Before this, `f64 y = 5`

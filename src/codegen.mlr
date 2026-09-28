@@ -438,6 +438,44 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
 // Emit helpers
 // ---------------------------------------------------------------------------
 
+// Review round 4, R3-1: `new_buf == 0` (the check this replaced) can never
+// fire. alloc()'s codegen (IR_ALLOC, src/ir.mlr op==70) issues the mmap
+// syscall and then UNCONDITIONALLY writes a size header via `mov [rax],
+// rcx` -- confirmed by strace under a capped ulimit: mmap genuinely
+// returns -12 (ENOMEM) on failure, and the very next instruction writes
+// to address 0xfffffffffffffff4 (-12 as a pointer) and segfaults INSIDE
+// alloc()'s own generated code, before it ever returns to a caller. No
+// check at the call site can intercept a crash that happens before the
+// call returns.
+//
+// Deliberately not fixed by changing IR_ALLOC's shared codegen: that
+// would change alloc()'s failure behavior for every program this
+// compiler ever produces, which is a separate, larger, riskier change
+// (raw machine-code emission across four backend variants) -- tracked
+// as defect 43, declined for the reasons in the defect-35 section of
+// this report. This helper is scoped to exactly what R3-1 asks for --
+// "the compiler's own buffer growth" -- by not calling the shared
+// alloc() builtin at all: it does the mmap itself via syscall_raw
+// (ordinary .mlr code, already a real builtin) and checks the raw
+// return value BEFORE using it as a pointer, matching alloc()'s own
+// on-success convention exactly (an 8-byte size header at the mmap
+// base, the returned pointer past it) so a buffer grown this way can
+// still be freed with the ordinary dealloc() builtin -- dealloc()
+// already treats a null pointer as a no-op (see IR_DEALLOC's
+// emit_x86_dealloc_null_jz guard), which is exactly what this returns
+// on failure.
+//
+// A raw x86_64 Linux mmap syscall returns a small negative errno
+// (Linux's -4095..-1 raw-syscall error convention) on failure, never 0
+// -- checked here as `r >= -4095 as u64` (0xFFFFFFFFFFFFF001).
+fn cg_growth_mmap(uint64 size) -> uint64 {
+    uint64 total = size + 8
+    uint64 r = syscall_raw(9, 0, total, 3, 0x22, 0xFFFFFFFFFFFFFFFF, 0)
+    if r >= 0xFFFFFFFFFFFFF001 { return 0 }
+    unsafe { *(r as uint64) = size }
+    return r + 8
+}
+
 fn emit_byte(uint8 b) {
     if out_len >= out_cap {
         // Grow the output buffer geometrically — doubling the cap and
@@ -447,15 +485,7 @@ fn emit_byte(uint8 b) {
         // hard swap with the old fixed cap.
         uint64 new_cap = out_cap * 2
         if new_cap < 4096 { new_cap = 4096 }
-        uint64 new_buf = alloc(new_cap)
-        // Defect 35: alloc()'s result was never checked here -- under
-        // memory pressure (a legitimately huge static array's zero-fill
-        // driving many doublings, or genuine system exhaustion) alloc()
-        // returning a failure sentinel meant the memcpy right after this
-        // used to dereference it and segfault. The array-size ceiling
-        // above (require_array_byte_ceiling) keeps this path from ever
-        // being reached by an absurd declared size, but this checks the
-        // allocation itself too, as the direct fix defect 35 names.
+        uint64 new_buf = cg_growth_mmap(new_cap)
         if new_buf == 0 {
             uint64 oom_m = "mlrc: out of memory growing the output buffer\n"
             write(2, oom_m, str_len(oom_m))
@@ -1783,7 +1813,6 @@ fn slice_len_lookup(uint64 ptr_off) -> uint64 {
     return 0xFFFFFFFF
 }
 
-@export
 // Port of defect 35 (KernRift port candidates register): the compiler
 // allocates a HOST-SIDE buffer proportional to a static or local array's
 // DECLARED size while compiling, and that allocation's result was never
@@ -1827,7 +1856,44 @@ fn slice_len_lookup(uint64 ptr_off) -> uint64 {
 // risk the same unchecked-alloc crash defect 35 names.
 static uint64 ARRAY_BYTE_CEILING = 1000000000
 
+// Review round 4, R3-2: corrects a wrong claim in this port's own report
+// ("nothing to port, the loop is identical in KernRift too"). KernRift's
+// slot-counting loop genuinely is textually identical -- but KernRift
+// never REACHES it with an absurd count, because the front end's
+// `parse_const_array_size` (src/parser.kr) bounds every array size to
+// `> 0 and <= 0xFFFFFFFF elements` before any codegen runs. The upper
+// bound there (0xFFFFFFFF elements, ~34 GB for an 8-byte element) is
+// actually WEAKER than this port's 1,000,000,000-BYTE ceiling above --
+// so nothing needed porting on that side. But KernRift's LOWER bound had
+// no MLRift equivalent at all: `static uint64[0] a` silently became a
+// SCALAR (`a` decays to a plain value, never to an address) instead of
+// being refused, identically on base and here -- confirmed, filed as
+// defect 44. `[0b0]` and `[0x0]` have the same bug via the same root
+// cause (this function's own `count == 0` case was simply never
+// considered). Ported the missing half of KernRift's bound.
+//
+// NOT ported: KernRift's parse_const_array_size uses a full constant-
+// expression evaluator (parse_const_expr), which FOLDS named constants
+// in an array size position. MLRift's equivalent readers (src/parser.mlr,
+// R2-2's parser_require_intlit) instead REFUSE anything that isn't a
+// literal IntLit token, including a named constant -- stricter than
+// KernRift, but safe: base (before any port in this sweep) silently
+// produced garbage for exactly this position (`static uint64[N] a` ->
+// 30 elements for an arbitrary N; `enum A = 'x'` -> 189; `enum A = N` ->
+// 23; `static uint8['A']` segfaults base outright). Refusing these is a
+// genuine improvement over base, not a regression against KernRift's
+// folding, and porting folding itself is a feature (parity with
+// KernRift's constant-expression support), not a fix -- out of scope for
+// this defect sweep. Noted for anyone picking this up later.
 fn require_array_byte_ceiling(uint64 count, uint64 elem_size, uint64 tok) {
+    if count == 0 {
+        diag_loc_head(tok, 0)
+        uint64 z1 = "array size must be greater than zero (a zero-length array silently decays to a scalar instead of an address)"
+        write(2, z1, str_len(z1))
+        write(2, "\n", 1)
+        diag_span_of(tok)
+        exit(1)
+    }
     if elem_size == 0 { return }
     if count <= ARRAY_BYTE_CEILING / elem_size { return }
     diag_loc_head(tok, 0)
@@ -1853,6 +1919,7 @@ fn require_array_byte_ceiling(uint64 count, uint64 elem_size, uint64 tok) {
     exit(1)
 }
 
+@export
 fn static_declare_array(uint64 name_tok, uint64 byte_size) -> uint64 {
     if static_count >= STATIC_TABLE_CAP {
         write(2, "error: static_table overflow (max 2048)\n", 40)
