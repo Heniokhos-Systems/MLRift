@@ -1282,7 +1282,7 @@ fn save_proposal_override(uint64 name, uint64 new_state) {
         write(2, "error: cannot write .kernrift/proposals\n", 40)
         return
     }
-    file_write(fd, out, off)
+    cg_out_write(fd, out, off)
     cg_out_close(fd)
 }
 
@@ -2339,6 +2339,89 @@ fn mig_write_checked(uint64 path, uint64 buf, uint64 len, uint64 in_place) -> ui
     return 0
 }
 
+// Rewrite the USER'S source file in place without ever leaving it damaged
+// and unrecoverable. `orig` / `orig_len` are the bytes the file held when lc
+// read it.
+//
+//  1. BEFORE touching the source, save `orig` to `<path>.lc-backup-<pid>`
+//     (created exclusively, never following a symlink; `-<n>` is appended if
+//     that name is taken) and confirm the backup's size. If the backup
+//     cannot be written in full -- a full disk, say -- the source is not
+//     touched at all.
+//  2. Write the new bytes in place and confirm the size.
+//  3. On success, remove the backup.
+//  4. On failure, write `orig` back in place and confirm it; if that works
+//     the source is exactly as it was and the backup is removed. If even
+//     that fails, the backup is KEPT and its path is printed.
+//
+// Returns 1 = rewritten; 2 = failed before the source was touched;
+// 3 = failed, original restored in place; 4 = failed, original only in the
+// backup (named on stderr).
+fn mig_write_source_safely(uint64 path, uint64 buf, uint64 len, uint64 orig, uint64 orig_len) -> uint64 {
+    uint64 pl = str_len(path)
+    uint8[24] pidb
+    uint64 pidl = fmt_uint(pidb, cg_getpid())
+    uint64 bk = cg_alloc(pl + 48 + pidl)
+    uint64 bfd = 0xFFFFFFFFFFFFFFFF
+    uint64 n = 0
+    while n < 64 && bfd == 0xFFFFFFFFFFFFFFFF {
+        memcpy(bk, path, pl)
+        memcpy(bk + pl, ".lc-backup-", 11)
+        memcpy(bk + pl + 11, pidb, pidl)
+        uint64 e = pl + 11 + pidl
+        if n != 0 {
+            store8(bk + e, 45)
+            uint8[24] nb0
+            uint64 nl0 = fmt_uint(nb0, n)
+            memcpy(bk + e + 1, nb0, nl0)
+            e = e + 1 + nl0
+        }
+        store8(bk + e, 0)
+        bfd = cg_create_excl(bk)
+        n = n + 1
+    }
+    if bfd > 0xFFFFFFFFFFFFF000 {
+        uint64 m0 = "migration: cannot create a backup beside "
+        write(2, m0, str_len(m0))
+        write(2, path, pl)
+        write(2, " -- refusing to rewrite it; the file is unchanged\n", 51)
+        return 2
+    }
+    uint64 bw = file_write(bfd, orig, orig_len)
+    file_close(bfd)
+    uint64 bsz = 0xFFFFFFFFFFFFFFFF
+    uint64 bv = file_open(bk, 0)
+    if bv <= 0xFFFFFFFFFFFFF000 { bsz = file_size(bv)  file_close(bv) }
+    if bw != orig_len || bsz != orig_len {
+        cg_unlink(bk)
+        uint64 m1 = "migration: could not write a complete backup of "
+        write(2, m1, str_len(m1))
+        write(2, path, pl)
+        write(2, " -- refusing to rewrite it; the file is unchanged\n", 51)
+        return 2
+    }
+    if mig_write_checked(path, buf, len, 1) != 0 {
+        cg_unlink(bk)
+        return 1
+    }
+    if mig_write_checked(path, orig, orig_len, 1) != 0 {
+        cg_unlink(bk)
+        uint64 m2 = "migration: the rewrite of "
+        write(2, m2, str_len(m2))
+        write(2, path, pl)
+        write(2, " failed; the ORIGINAL has been written back and verified -- the file is unchanged\n", 83)
+        return 3
+    }
+    uint64 m3 = "migration: the rewrite of "
+    write(2, m3, str_len(m3))
+    write(2, path, pl)
+    uint64 m4 = " failed and so did restoring it: the file may be DAMAGED. The original is saved, complete, at "
+    write(2, m4, str_len(m4))
+    write(2, bk, str_len(bk))
+    write(2, "\n", 1)
+    return 4
+}
+
 // Scratch units (lc's own files): the safe temp+rename path.
 fn mig_write_all(uint64 path, uint64 buf, uint64 len) -> uint64 {
     return mig_write_checked(path, buf, len, 0)
@@ -3068,6 +3151,11 @@ fn run_migration(uint64 input_path, uint64 dry_run, uint64 fix_scope) {
     uint64 type_matches = 0
     uint64 unsafe_matches = 0
     uint64 out_buf_m = 0
+    // The original bytes stay in memory until the write-back is confirmed:
+    // mig_write_source_safely needs them to back up and, if need be,
+    // restore the file.
+    uint64 orig_buf_m = src_buf
+    uint64 orig_size_m = fsize
     uint64 new_size = 0
 
     if fix_scope == 1 {
@@ -3082,7 +3170,7 @@ fn run_migration(uint64 input_path, uint64 dry_run, uint64 fix_scope) {
         unsafe { *(tm_addr as uint64) = 0 }
         uint64 size1 = mig_tok_rewrite(src_buf, fsize, buf1, tm_addr)
         unsafe { *(tm_addr as uint64) -> type_matches }
-        dealloc(src_buf)
+        // src_buf is kept (orig_buf_m) for the write-back's backup/restore.
         out_buf_m = buf1
         new_size = size1
     } else if fix_scope == 2 {
@@ -3103,7 +3191,7 @@ fn run_migration(uint64 input_path, uint64 dry_run, uint64 fix_scope) {
         unsafe { *(m_addr as uint64) = 0 }
         uint64 nsz = mig_ptrops_rewrite(src_buf, fsize, out_p, m_addr)
         unsafe { *(m_addr as uint64) -> unsafe_matches }
-        dealloc(src_buf)
+        // src_buf is kept (orig_buf_m) for the write-back's backup/restore.
         out_buf_m = out_p
         new_size = nsz
     } else {
@@ -3115,7 +3203,7 @@ fn run_migration(uint64 input_path, uint64 dry_run, uint64 fix_scope) {
         unsafe { *(tm_addr as uint64) = 0 }
         uint64 size1 = mig_tok_rewrite(src_buf, fsize, buf1, tm_addr)
         unsafe { *(tm_addr as uint64) -> type_matches }
-        dealloc(src_buf)
+        // src_buf is kept (orig_buf_m) for the write-back's backup/restore.
 
         uint64 out_p2 = cg_alloc(size1 * 4 + 1024)
         uint8[8] mbuf2
@@ -3196,12 +3284,10 @@ fn run_migration(uint64 input_path, uint64 dry_run, uint64 fix_scope) {
     // left damaged silently -- a damaged file must at least say so.
     // The user's own file: rewritten in place (follows a symlink, keeps a
     // hardlink's inode), not replaced by rename.
-    if mig_write_checked(input_path, out_buf_m, new_size, 1) == 0 {
-        uint64 we = "migration: the write-back did not complete -- "
-        write(2, we, str_len(we))
-        write(2, input_path, str_len(input_path))
-        uint64 we2 = " may now be TRUNCATED on disk; it was verified in memory, so re-running the write is safe once the cause is fixed\n"
-        write(2, we2, str_len(we2))
+    // mig_write_source_safely backs the original up first and restores it
+    // (or keeps the backup and names it) if the write-back fails; each
+    // failure outcome has already been explained on stderr.
+    if mig_write_source_safely(input_path, out_buf_m, new_size, orig_buf_m, orig_size_m) != 1 {
         cg_exit(1)
     }
 

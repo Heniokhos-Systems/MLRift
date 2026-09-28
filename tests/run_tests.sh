@@ -17353,11 +17353,9 @@ done
 rm -f "$SO_DIR/out"
 so_run --arch=x86_64 ok.mlr -o out
 [ "$(stat -c %a "$SO_DIR/out")" = "755" ] || { SO_OK=0; SO_WHY="$SO_WHY [new executable is not 0755]"; }
-# ...an existing file keeps its mode (made executable if it was not).
+# ...and so is an existing executable, whatever its old mode (see output_modes).
 chmod 700 "$SO_DIR/out"; so_run --arch=x86_64 ok.mlr -o out
-[ "$(stat -c %a "$SO_DIR/out")" = "700" ] || { SO_OK=0; SO_WHY="$SO_WHY [old mode 700 not kept]"; }
-chmod 640 "$SO_DIR/out"; so_run --arch=x86_64 ok.mlr -o out
-[ "$(stat -c %a "$SO_DIR/out")" = "750" ] || { SO_OK=0; SO_WHY="$SO_WHY [old mode 640 not made executable as 750]"; }
+[ "$(stat -c %a "$SO_DIR/out")" = "755" ] || { SO_OK=0; SO_WHY="$SO_WHY [existing executable not reset to 755]"; }
 # 2. every kind of failure leaves -o exactly as it was.
 printf 'notes\n' > "$SO_DIR/notes.txt"
 for so_args in "--arch=x86_64 bad.mlr" "--arch=x86_64 syn.mlr" "--arch=x86_64 nonexist.mlr" "bad.mlr" "--arch=bogus ok.mlr" "--emit=bogus ok.mlr"; do
@@ -17406,11 +17404,10 @@ fi
 rm -rf "$SO_DIR"
 
 # --- Output modes: matches the pre-temp-file compiler for new files ----------
-# New file: an executable is 0755 (set_executable's chmod, not filtered by the
-# umask), anything else 0644 & ~umask (file_open's creation mode) -- exactly
-# what the direct write gave. Existing file: its permission bits & 0777 are
-# kept (setuid/setgid/sticky are never carried over); an executable output
-# with no execute bit gets x where r, and u+rx if the owner still lacks x.
+# An executable output is ALWAYS 0755 -- new or existing, whatever the old
+# mode (never world-writable, never setuid/setgid/sticky), exactly as the
+# direct write's chmod 0755 gave. Any other output: new 0644 & ~umask;
+# existing keeps its permission bits & 0777.
 TOTAL=$((TOTAL + 1))
 OM_DIR=$(mktemp -d)
 OM_OK=1
@@ -17421,7 +17418,7 @@ om_run() { (cd "$OM_DIR" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" "
    && timeout 20 "$DIR/../build/mlrc" --arch=x86_64 --emit=asm ok.mlr -o a77.s >/dev/null 2>&1)
 [ "$(stat -c %a "$OM_DIR/e77")" = "755" ] || { OM_OK=0; OM_WHY="$OM_WHY [umask 077 new exe $(stat -c %a "$OM_DIR/e77"), want 755]"; }
 [ "$(stat -c %a "$OM_DIR/a77.s")" = "600" ] || { OM_OK=0; OM_WHY="$OM_WHY [umask 077 new asm $(stat -c %a "$OM_DIR/a77.s"), want 600]"; }
-for om in "4755 755 755" "2750 750 750" "1777 777 777" "000 500 0" "640 750 640"; do
+for om in "4755 755 755" "2750 755 750" "1777 755 777" "000 755 0" "640 755 640" "700 755 700"; do
     set -- $om
     printf 'x' > "$OM_DIR/x$1"; printf 'x' > "$OM_DIR/y$1"
     chmod "$1" "$OM_DIR/x$1" "$OM_DIR/y$1"
@@ -17431,7 +17428,7 @@ for om in "4755 755 755" "2750 750 750" "1777 777 777" "000 500 0" "640 750 640"
     [ "$(stat -c %a "$OM_DIR/y$1")" = "$3" ] || { OM_OK=0; OM_WHY="$OM_WHY [old $1 asm -> $(stat -c %a "$OM_DIR/y$1"), want $3]"; }
 done
 if [ "$OM_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  output_modes: PASS (umask 077: exe 755 / asm 600; 4755 2750 1777 000 640 carried as specified)"
+    PASS=$((PASS + 1)); echo "  output_modes: PASS (exe always 755; asm: umask 077 -> 600, existing bits & 0777)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: output_modes$OM_WHY"
 fi
@@ -17480,6 +17477,78 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: lc_fix_edits_source_in_place$LS_WHY"
 fi
 rm -rf "$LS_DIR"
+
+# lc --fix's write-back must never leave the user's source damaged without a
+# way back. A real short write cannot be staged here: lc's scratch write and
+# its verification compiles (larger files) always hit a disk/size limit
+# before the in-place write does. So the three failure paths are exercised by
+# FAULT-INJECTED builds of this tree's own compiler source (build/mlrc.mlr,
+# patched in a temp dir; nothing tracked is changed):
+#   A. the first in-place write comes up one byte short -> the original is
+#      written back and verified; file unchanged, no backup left, exit 1;
+#   B. every in-place write comes up short -> the backup made BEFORE the
+#      write is kept, complete, and named on stderr; exit 1;
+#   C. the backup itself comes up short -> the source is never touched;
+#      no backup left; exit 1.
+TOTAL=$((TOTAL + 1))
+LB_DIR=$(mktemp -d)
+LB_OK=1
+LB_WHY=""
+LB_SRC="$DIR/../build/mlrc.mlr"
+LB_W='    uint64 wr = file_write(fd, buf, len)'
+LB_B='    uint64 bw = file_write(bfd, orig, orig_len)'
+if [ "$(grep -cxF "$LB_W" "$LB_SRC")" != "1" ] || [ "$(grep -cxF "$LB_B" "$LB_SRC")" != "1" ]; then
+    LB_OK=0; LB_WHY="$LB_WHY [fault-injection anchors not found exactly once in build/mlrc.mlr]"
+else
+    sed -e 's/^fn mig_write_checked(/static uint64 lbfi_n = 0\nfn mig_write_checked(/' \
+        -e "s/^$LB_W\$/    uint64 lbw = len\n    if in_place != 0 \&\& lbfi_n == 0 \&\& len > 1 { lbw = len - 1 }\n    if in_place != 0 { lbfi_n = lbfi_n + 1 }\n    uint64 wr = file_write(fd, buf, lbw)/" "$LB_SRC" > "$LB_DIR/a.mlr"
+    sed -e "s/^$LB_W\$/    uint64 lbw = len\n    if in_place != 0 \&\& len > 1 { lbw = len - 1 }\n    uint64 wr = file_write(fd, buf, lbw)/" "$LB_SRC" > "$LB_DIR/b.mlr"
+    sed -e "s/^$LB_B\$/    uint64 bw = file_write(bfd, orig, orig_len - 1)/" "$LB_SRC" > "$LB_DIR/c.mlr"
+    for v in a b c; do
+        if ! (cd "$RR" && ulimit -v 4000000; timeout 120 $MLRC --arch=x86_64 "$LB_DIR/$v.mlr" -o "$LB_DIR/mlrc_$v" >/dev/null 2>&1); then
+            LB_OK=0; LB_WHY="$LB_WHY [$v: fault-injected compiler did not build]"; continue
+        fi
+        mkdir -p "$LB_DIR/w$v"
+        printf 'fn main() {\n    uint64 a = 1\n    exit(a)\n}\n' > "$LB_DIR/w$v/t.mlr"
+        cp "$LB_DIR/w$v/t.mlr" "$LB_DIR/w$v/t.orig"
+        LB_OUT=$( (cd "$LB_DIR/w$v" && ulimit -v 2000000; timeout 60 "$LB_DIR/mlrc_$v" lc --fix=types t.mlr 2>&1) )
+        LB_RC=$?
+        LB_NB=$(ls "$LB_DIR/w$v" | grep -c "lc-backup")
+        [ "$LB_RC" = "1" ] || { LB_OK=0; LB_WHY="$LB_WHY [$v: exit $LB_RC, want 1]"; }
+        case $v in
+            a) cmp -s "$LB_DIR/w$v/t.mlr" "$LB_DIR/w$v/t.orig" && [ "$LB_NB" = "0" ] && echo "$LB_OUT" | grep -q "ORIGINAL has been written back" \
+                   || { LB_OK=0; LB_WHY="$LB_WHY [A: not restored, or a backup was left]"; } ;;
+            b) LB_BK=$(ls "$LB_DIR/w$v" | grep "lc-backup" | head -1)
+               [ "$LB_NB" = "1" ] && cmp -s "$LB_DIR/w$v/$LB_BK" "$LB_DIR/w$v/t.orig" && echo "$LB_OUT" | grep -q "saved, complete, at t.mlr.lc-backup-" \
+                   || { LB_OK=0; LB_WHY="$LB_WHY [B: backup missing, incomplete or not named]"; } ;;
+            c) cmp -s "$LB_DIR/w$v/t.mlr" "$LB_DIR/w$v/t.orig" && [ "$LB_NB" = "0" ] && echo "$LB_OUT" | grep -q "could not write a complete backup" \
+                   || { LB_OK=0; LB_WHY="$LB_WHY [C: source touched, or a backup was left]"; } ;;
+        esac
+    done
+fi
+if [ "$LB_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  lc_fix_write_back_recovers: PASS (fault-injected: restore-in-place, backup kept and named, backup failure leaves source untouched)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: lc_fix_write_back_recovers$LB_WHY"
+fi
+rm -rf "$LB_DIR"
+
+# .kernrift/proposals is written through the checked, exclusive temp+rename
+# path: a promote writes it, and a symlink planted at it is replaced, not
+# followed.
+TOTAL=$((TOTAL + 1))
+KP_DIR=$(mktemp -d)
+mkdir -p "$KP_DIR/.kernrift"
+printf 'victim\n' > "$KP_DIR/victim.txt"
+ln -s ../victim.txt "$KP_DIR/.kernrift/proposals"
+(cd "$KP_DIR" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" lc --promote tail_call_intrinsic >/dev/null 2>&1)
+if [ "$(cat "$KP_DIR/victim.txt")" = "victim" ] && [ -f "$KP_DIR/.kernrift/proposals" ] && [ ! -L "$KP_DIR/.kernrift/proposals" ] \
+   && grep -q "tail_call_intrinsic stable" "$KP_DIR/.kernrift/proposals"; then
+    PASS=$((PASS + 1)); echo "  lc_proposals_write_is_safe: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: lc_proposals_write_is_safe (victim='$(cat "$KP_DIR/victim.txt")', proposals: $(ls -l "$KP_DIR/.kernrift/proposals" 2>&1 | cut -c1-40))"
+fi
+rm -rf "$KP_DIR"
 
 # A file or symlink planted at the compiler's temp name must never be opened
 # or followed. The run below plants symlinks to victim.txt at every temp name

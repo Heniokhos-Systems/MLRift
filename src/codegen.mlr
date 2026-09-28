@@ -15727,28 +15727,37 @@ fn cg_create_excl(uint64 path) -> uint64 {
     if os == 1 {
         // Darwin signals failure with CF, which syscall_raw cannot see: a
         // failed open returns a small positive errno that looks like an fd.
-        // So test for the name first with lstat (which does not follow a
-        // link); O_EXCL|O_NOFOLLOW then still refuses anything planted in
-        // between, and a refused open is treated as a failure below.
+        //
+        // How the result is told apart: open() returns the LOWEST free fd,
+        // and the compiler is single-threaded. So first learn that number --
+        // open /dev/null and close it again -- and a successful open of the
+        // temp name must then return exactly it. Anything else is an errno
+        // (never an fd of ours, never closed). If it IS that number, it is
+        // our fd iff fstat on it succeeds; an errno that merely equals the
+        // number fails fstat, because that fd is free. Our fd must also name
+        // the file now at `path` (same dev+ino, via lstat, which does not
+        // follow a link); if it does not -- the name was swapped after the
+        // open -- the fd is still ours, so it is closed, and the next <n>
+        // is tried. An lstat BEFORE the open skips names already taken.
         if cg_stat2(path, lb, 1) != 0 { return 0xFFFFFFFFFFFFFFFF }
-        uint64 mnr = 0x2000005
-        if cg_host_arm64() != 0 { mnr = 5 }
+        uint64 onr = 0x2000005
+        uint64 cnr = 0x2000006
+        uint64 fnr = 0x2000153
+        if cg_host_arm64() != 0 { onr = 5  cnr = 6  fnr = 339 }
+        uint64 lowest = syscall_raw(onr, "/dev/null", 0, 0, 0, 0, 0)
+        syscall_raw(cnr, lowest, 0, 0, 0, 0, 0)
         // O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW = 0x1 | 0x200 | 0x800 | 0x100
-        uint64 mfd = syscall_raw(mnr, path, 0xB01, 384, 0, 0, 0)
-        if cg_stat2(path, lb, 1) == 0 { return 0xFFFFFFFFFFFFFFFE }
-        if (cg_stat_mode(lb) & 0xF000) != 0x8000 { return 0xFFFFFFFFFFFFFFFE }
-        // The value returned is either our new fd or -- if the open failed,
-        // e.g. EEXIST in a race -- a positive errno that merely LOOKS like
-        // an fd. Accept it only if fstat on it succeeds and names the very
-        // file lstat just found at `path` (same dev and ino). An errno that
-        // happens to equal an fd this process already has open names some
-        // other file, so it is rejected. (Darwin fstat64 is 339.)
+        uint64 mfd = syscall_raw(onr, path, 0xB01, 384, 0, 0, 0)
+        if mfd != lowest { return 0xFFFFFFFFFFFFFFFF }
         uint8[160] fb
         memset(fb, 0, 160)
-        uint64 fnr = 0x2000153
-        if cg_host_arm64() != 0 { fnr = 339 }
-        if syscall_raw(fnr, mfd, fb, 0, 0, 0, 0) != 0 { return 0xFFFFFFFFFFFFFFFE }
-        if cg_stat_dev(fb) != cg_stat_dev(lb) || cg_stat_ino(fb) != cg_stat_ino(lb) { return 0xFFFFFFFFFFFFFFFE }
+        if syscall_raw(fnr, mfd, fb, 0, 0, 0, 0) != 0 { return 0xFFFFFFFFFFFFFFFF }
+        // From here mfd is our open fd: close it on every rejection.
+        if cg_stat2(path, lb, 1) == 0 { syscall_raw(cnr, mfd, 0, 0, 0, 0, 0)  return 0xFFFFFFFFFFFFFFFF }
+        if (cg_stat_mode(lb) & 0xF000) != 0x8000 || cg_stat_dev(fb) != cg_stat_dev(lb) || cg_stat_ino(fb) != cg_stat_ino(lb) {
+            syscall_raw(cnr, mfd, 0, 0, 0, 0, 0)
+            return 0xFFFFFFFFFFFFFFFF
+        }
         return mfd
     }
     uint64 r = 0
@@ -15799,29 +15808,20 @@ fn cg_out_open(uint64 path) -> uint64 {
     cg_out_exec_next = 0
     if cg_out_is_special(path) != 0 { return file_open(path, 1) }
     // Final mode (POSIX; Windows has none):
-    //  * a NEW file gets exactly what the direct write used to give it
-    //    (measured on the pre-temp-file compiler): 0644 & ~umask for a
-    //    non-executable output (file_open's creation mode 0644, filtered by
-    //    the umask), and 0755 for an executable (set_executable's chmod
-    //    0755, which the umask does not filter);
-    //  * an EXISTING file keeps its permission bits (& 0777: setuid,
-    //    setgid and sticky are never carried over to a new binary). For an
-    //    executable output that had no execute bit at all, execute is added
-    //    where read is (640 -> 750); and if the owner still cannot execute
-    //    it, u+rx is added (000 -> 500), so the output always runs for
-    //    the user who built it.
+    //  * an EXECUTABLE output is always 0755 -- new or existing, whatever the
+    //    old file's mode. That is exactly what the direct write did
+    //    (set_executable's chmod 0755, not filtered by the umask), and it
+    //    means an executable is never world-writable and never carries
+    //    setuid/setgid/sticky over from whatever sat at -o before.
+    //  * any other output: a NEW file is 0644 & ~umask (file_open's creation
+    //    mode, filtered by the umask, as before); an EXISTING file keeps its
+    //    permission bits & 0777 (setuid, setgid and sticky are dropped).
     uint64 mode = 420
     if want_exec != 0 { mode = 493 }
-    if cg_host_os() != 2 {
-        if want_exec == 0 { mode = mode & (0xFFFFFFFF ^ cg_umask()) }
+    if cg_host_os() != 2 && want_exec == 0 {
+        mode = mode & (0xFFFFFFFF ^ cg_umask())
         uint8[160] ob
-        if cg_stat(path, ob) != 0 {
-            mode = cg_stat_mode(ob) & 511
-            if want_exec != 0 {
-                if (mode & 73) == 0 { mode = mode | ((mode & 292) >> 2) }
-                if (mode & 64) == 0 { mode = mode | 320 }
-            }
-        }
+        if cg_stat(path, ob) != 0 { mode = cg_stat_mode(ob) & 511 }
     }
     // The temp file lives in the target's directory (same filesystem, so the
     // rename is atomic): everything up to and including the last separator.

@@ -6912,15 +6912,17 @@ once it is complete. So:
 - Replacing by rename means: a symlink at `-o` becomes a regular file (the
   link's target is not written), and other hardlinks to the old file keep
   the old contents. On Windows a read-only `-o` cannot be replaced.
-- Permissions: a new executable is `0755`; any other new output is
-  `0644 & ~umask`. An existing `-o` keeps its permission bits (`& 0777`:
-  setuid, setgid and sticky are dropped); for an executable output with no
-  execute bit, execute is added where read is (`640` → `750`), and if the
-  owner still cannot execute it, `u+rx` is added (`000` → `500`).
+- Permissions: an executable output is always `0755`, whatever was at
+  `-o` before (never world-writable, never setuid/setgid/sticky; an
+  existing mode-`000` file, which earlier compilers could not open at all,
+  also becomes `0755`). Any other output: a new file is `0644 & ~umask`,
+  and an existing `-o` keeps its permission bits `& 0777`.
 - `mlrc lc --fix` is different: it edits your source file IN PLACE, on the
   path as given, so a symlinked source keeps its link (the file it points
-  to is updated) and a hardlinked source keeps its inode. Only lc's own
-  scratch files use the temporary-file path.
+  to is updated) and a hardlinked source keeps its inode. It first saves
+  the original to `<file>.lc-backup-<pid>`; if the rewrite fails it writes
+  the original back, and if even that fails it keeps the backup and says
+  where it is. Only lc's own scratch files use the temporary-file path.
 - A pipe, a terminal, `/dev/null` or another device (`CON`, `NUL` on
   Windows) is written directly, with no temporary file.
 - The output may not be one of the source files -- the input or any
