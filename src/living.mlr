@@ -1206,18 +1206,14 @@ fn load_proposal_overrides() {
 // Simplest approach: replace or append in a freshly-written file.
 // Creates .kernrift/ directory on demand (mkdir via syscall).
 fn save_proposal_override(uint64 name, uint64 new_state) {
-    // Ensure .kernrift directory exists. Ignore failure (likely exists).
-    // x86_64 Linux has `mkdir(path, mode)` at nr 83 (2 args).
-    // arm64 Linux has only `mkdirat(dirfd, path, mode)` at nr 34 (3 args),
-    // where dirfd=AT_FDCWD (-100) means "relative to cwd".
-    u64 aid = get_arch_id()
-    if aid == 2 || aid == 7 {
-        // arm64 Linux / Android — use mkdirat
-        u64 at_fdcwd = 0xFFFFFFFFFFFFFF9C
-        syscall_raw(34, at_fdcwd, ".kernrift", 0x1C0, 0, 0, 0)
-    } else {
-        // x86_64 Linux (and freebsd/macos share mkdir nr 83)
-        syscall_raw(83, ".kernrift", 0x1C0, 0, 0, 0, 0)
+    // Ensure the .kernrift directory exists (cg_mkdir: every host,
+    // Windows included; "already exists" is fine). Any other failure is an
+    // error, not a silent no-op: the override would otherwise be reported
+    // as saved while nothing was written.
+    if cg_mkdir(".kernrift") != 0 {
+        uint64 me = "error: cannot create the .kernrift directory; the proposal state was NOT saved\n"
+        write(2, me, str_len(me))
+        cg_exit(1)
     }
 
     // Apply the override in memory first
@@ -1279,14 +1275,17 @@ fn save_proposal_override(uint64 name, uint64 new_state) {
     // never followed.
     uint64 fd = cg_out_open(".kernrift/proposals")
     if fd > 0xFFFFFFFFFFFFF000 {
-        write(2, "error: cannot write .kernrift/proposals\n", 40)
-        return
+        uint64 we = "error: cannot write .kernrift/proposals; the proposal state was NOT saved\n"
+        write(2, we, str_len(we))
+        cg_exit(1)
     }
     cg_out_write(fd, out, off)
     cg_out_close(fd)
 }
 
 @export
+// Each of these prints its confirmation only AFTER save_proposal_override
+// has written the file: a failed save exits non-zero before reaching it.
 fn promote_proposal(uint64 name) {
     save_proposal_override(name, 1)  // stable
     write(1, "promoted: ", 10)

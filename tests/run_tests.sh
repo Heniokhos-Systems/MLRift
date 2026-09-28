@@ -17550,6 +17550,28 @@ else
 fi
 rm -rf "$KP_DIR"
 
+# lc --promote must not report success when the state cannot be saved: with
+# .kernrift existing as a regular FILE, the directory cannot be used, so the
+# run exits non-zero, says the state was NOT saved, and never prints
+# "promoted". (bea4e92 printed "promoted", then an error, and exited 0.)
+# With no .kernrift at all, the directory is created and the state saved.
+TOTAL=$((TOTAL + 1))
+KF_DIR=$(mktemp -d)
+printf 'not a directory\n' > "$KF_DIR/.kernrift"
+KF_OUT=$( (cd "$KF_DIR" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" lc --promote tail_call_intrinsic 2>&1) )
+KF_RC=$?
+mkdir -p "$KF_DIR/fresh"
+KF_OUT2=$( (cd "$KF_DIR/fresh" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" lc --promote tail_call_intrinsic 2>&1) )
+KF_RC2=$?
+if [ "$KF_RC" != "0" ] && echo "$KF_OUT" | grep -q "NOT saved" && ! echo "$KF_OUT" | grep -q "promoted" \
+   && [ "$(cat "$KF_DIR/.kernrift")" = "not a directory" ] \
+   && [ "$KF_RC2" = "0" ] && grep -q "tail_call_intrinsic stable" "$KF_DIR/fresh/.kernrift/proposals" 2>/dev/null; then
+    PASS=$((PASS + 1)); echo "  lc_promote_save_failure_is_an_error: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: lc_promote_save_failure_is_an_error (rc=$KF_RC '$(echo "$KF_OUT" | head -2 | tr '\n' ' ')' fresh rc=$KF_RC2)"
+fi
+rm -rf "$KF_DIR"
+
 # A file or symlink planted at the compiler's temp name must never be opened
 # or followed. The run below plants symlinks to victim.txt at every temp name
 # this process could use first (`.mlrc-<pid>-0..2`, and the older

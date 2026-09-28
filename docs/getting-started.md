@@ -335,7 +335,8 @@ won't sneak in behind your back, even as the language evolves. See the
 **How `mlrc` writes its output.** The output is written to a temporary file
 (`.mlrc-<pid>-<n>`, in the same directory) and renamed over `-o` only when
 it is complete. A failed compile leaves an existing `-o` untouched and exits
-non-zero; a crash can leave a stray `.mlrc-*` file. Because the output
+non-zero; a crash can leave a stray `.mlrc-*` file (or, during
+`lc --fix`, a `<file>.lc-backup-<pid>` copy of the original, mode `0600`). Because the output
 replaces `-o` by rename, a symlink at `-o` becomes a regular file and other
 hardlinks keep the old contents. An executable output is always `0755`
 (even over an existing file, whatever its mode); any other output is

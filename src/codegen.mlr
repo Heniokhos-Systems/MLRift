@@ -15726,33 +15726,47 @@ fn cg_create_excl(uint64 path) -> uint64 {
     uint8[160] lb
     if os == 1 {
         // Darwin signals failure with CF, which syscall_raw cannot see: a
-        // failed open returns a small positive errno that looks like an fd.
+        // failed open returns a small POSITIVE errno (1..106) that looks
+        // exactly like an fd.
         //
-        // How the result is told apart: open() returns the LOWEST free fd,
-        // and the compiler is single-threaded. So first learn that number --
-        // open /dev/null and close it again -- and a successful open of the
-        // temp name must then return exactly it. Anything else is an errno
-        // (never an fd of ours, never closed). If it IS that number, it is
-        // our fd iff fstat on it succeeds; an errno that merely equals the
-        // number fails fstat, because that fd is free. Our fd must also name
-        // the file now at `path` (same dev+ino, via lstat, which does not
-        // follow a link); if it does not -- the name was swapped after the
-        // open -- the fd is still ours, so it is closed, and the next <n>
-        // is tried. An lstat BEFORE the open skips names already taken.
+        // How the result is told apart, without closing anything that is
+        // not ours: before the open, record which of the fds 0..106 are
+        // already open (fstat each; the compiler is single-threaded, so the
+        // set cannot change underneath). A successful open never returns an
+        // fd that was already open, so:
+        //  * a result in 0..106 that WAS open before is an errno -- never
+        //    ours, never closed; try the next <n>;
+        //  * a result in 0..106 that was NOT open before is ours iff fstat
+        //    on it now succeeds (an errno with that number names a free fd,
+        //    so fstat fails);
+        //  * a result above 106 cannot be an errno, so it is ours.
+        // Our fd must also name the file now at `path` (same dev+ino, via
+        // lstat, which does not follow a link); if not -- the name was
+        // swapped after the open -- it is closed and the next <n> tried.
+        // An lstat BEFORE the open skips names already taken.
         if cg_stat2(path, lb, 1) != 0 { return 0xFFFFFFFFFFFFFFFF }
         uint64 onr = 0x2000005
         uint64 cnr = 0x2000006
         uint64 fnr = 0x2000153
         if cg_host_arm64() != 0 { onr = 5  cnr = 6  fnr = 339 }
-        uint64 lowest = syscall_raw(onr, "/dev/null", 0, 0, 0, 0, 0)
-        syscall_raw(cnr, lowest, 0, 0, 0, 0, 0)
+        uint8[160] fb
+        uint8[112] was_open
+        uint64 q = 0
+        while q < 107 {
+            uint8 wo = 0
+            if syscall_raw(fnr, q, fb, 0, 0, 0, 0) == 0 { wo = 1 }
+            store8(was_open + q, wo)
+            q = q + 1
+        }
         // O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW = 0x1 | 0x200 | 0x800 | 0x100
         uint64 mfd = syscall_raw(onr, path, 0xB01, 384, 0, 0, 0)
-        if mfd != lowest { return 0xFFFFFFFFFFFFFFFF }
-        uint8[160] fb
+        if mfd < 107 {
+            if load8(was_open + mfd) != 0 { return 0xFFFFFFFFFFFFFFFF }
+        }
         memset(fb, 0, 160)
         if syscall_raw(fnr, mfd, fb, 0, 0, 0, 0) != 0 { return 0xFFFFFFFFFFFFFFFF }
-        // From here mfd is our open fd: close it on every rejection.
+        // From here mfd is our own, newly opened fd: close it on every
+        // rejection.
         if cg_stat2(path, lb, 1) == 0 { syscall_raw(cnr, mfd, 0, 0, 0, 0, 0)  return 0xFFFFFFFFFFFFFFFF }
         if (cg_stat_mode(lb) & 0xF000) != 0x8000 || cg_stat_dev(fb) != cg_stat_dev(lb) || cg_stat_ino(fb) != cg_stat_ino(lb) {
             syscall_raw(cnr, mfd, 0, 0, 0, 0, 0)
@@ -15771,6 +15785,41 @@ fn cg_create_excl(uint64 path) -> uint64 {
     if r == 0xFFFFFFFFFFFFFFEF { return 0xFFFFFFFFFFFFFFFF }   // -EEXIST
     if r >= 0xFFFFFFFFFFFFF001 { return 0xFFFFFFFFFFFFFFFE }
     return r
+}
+
+// mkdir(path, 0700), treating "already exists" as success. Returns 0 on
+// success (created or already there), nonzero on any other failure.
+// Linux x86_64 mkdir 83; Linux/Android arm64 mkdirat 34 (AT_FDCWD); macOS
+// mkdir 136 (0x2000088 on x86_64), where success is exactly 0 and EEXIST
+// is a positive 17; Windows CreateDirectoryA, where ERROR_ALREADY_EXISTS
+// (183) counts as success. An existing NON-directory also reports "exists";
+// the caller's next open inside it then fails, loudly.
+@export
+fn cg_mkdir(uint64 path) -> uint64 {
+    uint64 os = cg_host_os()
+    if os == 2 {
+        uint64 cd = cg_k32("CreateDirectoryA")
+        uint64 gle = cg_k32("GetLastError")
+        if (call_ptr_win64(cd, path, 0) & 0xFFFFFFFF) != 0 { return 0 }
+        uint64 e = call_ptr_win64(gle) & 0xFFFFFFFF
+        if e == 183 { return 0 }
+        return 1
+    }
+    uint64 r = 0
+    if os == 1 {
+        uint64 nr = 0x2000088
+        if cg_host_arm64() != 0 { nr = 136 }
+        r = syscall_raw(nr, path, 448, 0, 0, 0, 0)
+        if r == 0 || r == 17 { return 0 }
+        return 1
+    }
+    if cg_host_arm64() != 0 {
+        r = syscall_raw(34, 0xFFFFFFFFFFFFFF9C, path, 448, 0, 0, 0)
+    } else {
+        r = syscall_raw(83, path, 448, 0, 0, 0, 0)
+    }
+    if r == 0 || r == 0xFFFFFFFFFFFFFFEF { return 0 }   // 0 or -EEXIST
+    return 1
 }
 
 // The output about to be opened is an executable (sets its final mode).

@@ -6908,7 +6908,9 @@ once it is complete. So:
 - A **failed** compile (or any error exit) leaves an existing `-o` exactly
   as it was and exits non-zero; only the unfinished temporary file is
   removed. A **crash** also leaves `-o` untouched, but may leave a
-  `.mlrc-<pid>-<n>` file behind.
+  `.mlrc-<pid>-<n>` file behind (and a crash during `lc --fix`'s write-back
+  may leave its `<file>.lc-backup-<pid>` backup, mode `0600`, which holds the
+  original source).
 - Replacing by rename means: a symlink at `-o` becomes a regular file (the
   link's target is not written), and other hardlinks to the old file keep
   the old contents. On Windows a read-only `-o` cannot be replaced.
