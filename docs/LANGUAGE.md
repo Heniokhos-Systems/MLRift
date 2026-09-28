@@ -4615,6 +4615,15 @@ Element indexing uses the struct's full size as stride. `pts[i].field` is
 a first-class syntax that reads and writes the `field` at the correct
 offset within element `i`.
 
+### Array sizes
+
+The size of every array -- local or static, scalar or struct element -- must
+be an integer literal (decimal, `0x`, or `0b`) greater than zero. A named
+constant is refused (`uint64[N] a` is an error: "expected a compile-time
+integer constant here"), and so is a zero size (`u8[0] b`, `u8[0x0] b`:
+"array size must be greater than zero"). A declaration whose total size is
+over 1,000,000,000 bytes is refused as too large to compile.
+
 ---
 
 ## 9. Slice parameters

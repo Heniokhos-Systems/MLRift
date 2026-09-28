@@ -197,6 +197,14 @@ trap 'suite_abort 130' INT
 # suite_no_nested_suite).
 if [ -n "${MLR_T0_CHILD:-}" ]; then echo "FATAL: MLR_T0_CHILD is set: a suite_tmp_headroom_refuses child got past the headroom check; a nested suite never runs rows" >&2; exit 3; fi
 
+# skip_row NAME WHY: a skipped row, counted as this suite counts every skip
+# (SKIP + 1 and PASS + 1, #652), with one uniform line. The row must already
+# be in TOTAL.
+skip_row() {
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1))
+    echo "  $1: SKIP ($2)"
+}
+
 # _run_test_check NAME INPUT EXPECTED compiles INPUT, runs it and compares the
 # exit code. It resolves nothing: RT_WHY is empty on a pass, else the failure
 # text, and RT_DIAG holds the compiler's first lines when compilation failed.
@@ -13657,7 +13665,7 @@ TOTAL=$((TOTAL + 1))
 PEA_SRC="$DIR/pe/win_io_freeze.mlr"
 PEA_IR=$SUITE_TMP/pe_freeze_a64_$$.exe
 PEA_LG=$SUITE_TMP/pe_freeze_a64lg_$$.exe
-PEA_IR_WANT=0c1ff6e80163bb1a3413017b142c60a9
+PEA_IR_WANT=aff387d4efefa99d893880dda6349cd0
 PEA_LG_WANT=fce7d1656a0b13659c59cb61228606d3
 rm -f "$PEA_IR" "$PEA_LG"
 # build/mlrc DIRECTLY, and this is the one place that is deliberate: $MLRC is a
@@ -16661,8 +16669,7 @@ if ( ulimit -v 3000000 ) 2>/dev/null; then
     fi
     rm -rf "$ASH_DIR"
 else
-    SKIP=$((SKIP + 1))
-    echo "  array_size_ceiling_admits_legit_size: SKIP (cannot raise ulimit -v to 3000000: the suite runs under a lower hard limit of $(ulimit -H -v) KiB)"
+    skip_row array_size_ceiling_admits_legit_size "cannot raise ulimit -v to 3000000: the suite runs under a lower hard limit of $(ulimit -H -v) KiB"
 fi
 
 # --- Zero-length arrays are refused -----------------------------------------
@@ -16784,7 +16791,8 @@ rm -rf "$LAL_DIR"
 # check as the CPU backends, so a zero size is refused -- before the .hip
 # side-file is written and before hipcc could be invoked. Only the refusal is
 # exercised here: a successful hip-amd compile forks /opt/rocm/bin/hipcc, and
-# the suite does not depend on ROCm.
+# the suite does not depend on ROCm. (--hip-source-only is passed anyway, so
+# even a regression that stopped refusing could not reach hipcc.)
 TOTAL=$((TOTAL + 1))
 HLA_DIR=$(mktemp -d)
 HLA_OK=1
@@ -16796,7 +16804,7 @@ for hf in p s; do
         HLA_OK=0; HLA_WHY="$HLA_WHY [fixture $hf: sed did not insert the declaration]"
         continue
     fi
-    HLA_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --target=hip-amd "$HLA_DIR/$hf.mlr" -o "$HLA_DIR/$hf.out" 2>&1 >/dev/null) )
+    HLA_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --target=hip-amd --hip-source-only "$HLA_DIR/$hf.mlr" -o "$HLA_DIR/$hf.out" 2>&1 >/dev/null) )
     HLA_RC=$?
     if [ "$HLA_RC" = "0" ] || ! echo "$HLA_OUT" | grep -q "array size must be greater than zero"; then
         HLA_OK=0; HLA_WHY="$HLA_WHY [$hf: rc=$HLA_RC, zero-length local array not refused]"
@@ -16811,6 +16819,73 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: hip_amd_zero_length_local_array_refused$HLA_WHY"
 fi
 rm -rf "$HLA_DIR"
+
+# --- --target=hip-amd: local arrays emit real storage and index it ---------
+# Pins the emitted HIP text for tests/golden/hip_local_arrays.mlr, compiled
+# with --hip-source-only so the .hip is written and hipcc is NEVER forked.
+# The text is checked by reading it: storage under `mlr_arr_<name>` (no
+# reserved `__`), the name bound to its address, zero-initialisation,
+# element reads and writes that index the storage array, compound `+=` kept
+# as C++'s own operator (index evaluated once), a struct array as aligned
+# raw bytes, the u8/u32 spellings typedef'd in the prelude, and no
+# MLRIFT_UNSUPPORTED marker anywhere.
+TOTAL=$((TOTAL + 1))
+HLT_DIR=$(mktemp -d)
+HLT_OK=1
+HLT_WHY=""
+HLT_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --target=hip-amd --hip-source-only tests/golden/hip_local_arrays.mlr -o "$HLT_DIR/k.out" 2>&1) )
+HLT_RC=$?
+if [ "$HLT_RC" != "0" ] || [ ! -f "$HLT_DIR/k.out.hip" ]; then
+    HLT_OK=0; HLT_WHY="$HLT_WHY [compile rc=$HLT_RC or no .hip written]"
+fi
+if [ -e "$HLT_DIR/k.out.co" ]; then
+    HLT_OK=0; HLT_WHY="$HLT_WHY [a .co exists: hipcc ran]"
+fi
+while IFS= read -r HLT_WANT; do
+    [ -z "$HLT_WANT" ] && continue
+    grep -qxF -- "$HLT_WANT" "$HLT_DIR/k.out.hip" 2>/dev/null || { HLT_OK=0; HLT_WHY="$HLT_WHY [missing line: $HLT_WANT]"; }
+done <<'HLT_EOF'
+typedef uint8_t  u8;
+typedef uint32_t u32;
+        u8 mlr_arr_b[3] = {};
+        uint64 b = (uint64)(uintptr_t)mlr_arr_b;
+        uint32 mlr_arr_tmp[4] = {};
+        uint64 tmp = (uint64)(uintptr_t)mlr_arr_tmp;
+        alignas(16) uint8 mlr_arr_ps[32] = {};
+        uint64 ps = (uint64)(uintptr_t)mlr_arr_ps;
+        mlr_arr_tmp[2] = 9;
+        mlr_arr_tmp[(gid & 3)] += 5;
+        uint32 x = mlr_arr_tmp[2];
+        mlr_arr_b[0] = 1;
+        u32 y = (x + mlr_arr_tmp[1]);
+            f32 mlr_arr_inner[2] = {};
+            mlr_arr_inner[1] = 1.5;
+HLT_EOF
+if grep -q "MLRIFT_UNSUPPORTED\|unsupported expr\|__mlr" "$HLT_DIR/k.out.hip" 2>/dev/null; then
+    HLT_OK=0; HLT_WHY="$HLT_WHY [unsupported marker or reserved __ name in the output]"
+fi
+if [ "$HLT_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  hip_amd_local_array_text: PASS (storage, address binding, indexing, compound op, typedefs pinned; hipcc not run)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: hip_amd_local_array_text$HLT_WHY"
+fi
+# The same text must also be valid C++. Checked with the host g++ in
+# -fsyntax-only mode against a three-line stand-in for hip_runtime.h
+# (__global__, __shared__, blockIdx/threadIdx): no ROCm tool is involved.
+TOTAL=$((TOTAL + 1))
+if command -v g++ >/dev/null 2>&1 && [ -f "$HLT_DIR/k.out.hip" ]; then
+    { printf '#define __global__\n#define __shared__ static\nstruct D3 { unsigned x, y, z; }; static D3 blockIdx, threadIdx, blockDim;\n'
+      grep -v "hip/hip_runtime.h" "$HLT_DIR/k.out.hip"; } > "$HLT_DIR/k.cpp"
+    HLT_GXX=$(g++ -std=c++17 -fsyntax-only "$HLT_DIR/k.cpp" 2>&1)
+    if [ $? -eq 0 ]; then
+        PASS=$((PASS + 1)); echo "  hip_amd_local_array_text_is_valid_cpp: PASS (g++ -fsyntax-only)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: hip_amd_local_array_text_is_valid_cpp ('$(echo "$HLT_GXX" | grep -m1 error)')"
+    fi
+else
+    skip_row hip_amd_local_array_text_is_valid_cpp "g++ not installed, or no .hip to check"
+fi
+rm -rf "$HLT_DIR"
 
 # --- alloc() returns 0 on failure; dealloc(0) is a no-op --------------------
 # Every alloc() lowering used to store its 8-byte size header through the RAW
@@ -16875,7 +16950,7 @@ if [ -n "$QEMU_A64" ] && [ "$RUN_ARCH" = "x86_64" ]; then
         FAIL=$((FAIL + 1)); echo "FAIL: alloc_failure_returns_zero_arm64$ALF_WHY"
     fi
 else
-    SKIP=$((SKIP + 1)); echo "  alloc_failure_returns_zero_arm64: SKIP (needs an x86_64 host with qemu-aarch64)"
+    skip_row alloc_failure_returns_zero_arm64 "needs an x86_64 host with qemu-aarch64"
 fi
 
 # riscv32 is 32-bit: the impossible size is 0xFFFF0000 and pointers are uint32.
@@ -16884,15 +16959,15 @@ if command -v qemu-riscv32-static >/dev/null 2>&1; then
     printf '%s\n' "$ALF_SRC" | sed 's/uint64/uint32/g; s/0xFFFFFFFFFFFF0000/0xFFFF0000/' > "$ALF_DIR/rv.mlr"
     if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=riscv32 "$ALF_DIR/rv.mlr" -o "$ALF_DIR/rv.bin" >/dev/null 2>&1); then
         chmod +x "$ALF_DIR/rv.bin"
-        ALF_QERR=$(timeout 20 qemu-riscv32-static "$ALF_DIR/rv.bin" 2>&1 >/dev/null)
+        # -R 0x20000000: by default qemu-riscv32 reserves the whole 4 GiB
+        # guest address space up front, which an outer `ulimit -v` below
+        # that refuses before the guest ever starts. 512 MiB of reserved
+        # guest space is plenty for this program -- and still far short of
+        # the 0xFFFF0000 bytes it asks for, so the allocation still fails.
+        timeout 20 qemu-riscv32-static -R 0x20000000 "$ALF_DIR/rv.bin"
         ALF_RC=$?
         if [ "$ALF_RC" = "7" ]; then
             PASS=$((PASS + 1)); echo "  alloc_failure_returns_zero_riscv32: PASS"
-        elif echo "$ALF_QERR" | grep -q "guest_base"; then
-            # qemu-riscv32 reserves the whole 4 GiB guest address space up
-            # front; under an outer `ulimit -v` below that it cannot start
-            # the guest at all, so the binary was never run.
-            SKIP=$((SKIP + 1)); echo "  alloc_failure_returns_zero_riscv32: SKIP (qemu-riscv32 cannot reserve the 4 GiB guest address space under the current ulimit -v)"
         else
             FAIL=$((FAIL + 1)); echo "FAIL: alloc_failure_returns_zero_riscv32 (exit $ALF_RC, not 7)"
         fi
@@ -16900,7 +16975,7 @@ if command -v qemu-riscv32-static >/dev/null 2>&1; then
         FAIL=$((FAIL + 1)); echo "FAIL: alloc_failure_returns_zero_riscv32 (compile failed)"
     fi
 else
-    SKIP=$((SKIP + 1)); echo "  alloc_failure_returns_zero_riscv32: SKIP (qemu-riscv32-static not installed)"
+    skip_row alloc_failure_returns_zero_riscv32 "qemu-riscv32-static not installed"
 fi
 
 # macOS and Windows cannot be executed here, so pin the emitted guard bytes
@@ -17000,7 +17075,7 @@ if [ -n "$QEMU_A64" ] && [ "$RUN_ARCH" = "x86_64" ] && [ -f "$RR/build/mlrc.mlr"
     fi
     rm -rf "$AHC_DIR"
 else
-    SKIP=$((SKIP + 1)); echo "  arm64_host_compiler_output_over_4mb: SKIP (needs an x86_64 host with qemu-aarch64 and build/mlrc.mlr)"
+    skip_row arm64_host_compiler_output_over_4mb "needs an x86_64 host with qemu-aarch64 and build/mlrc.mlr"
 fi
 
 # --- Two float-initializer refusals -----------------------------------------
@@ -17140,6 +17215,44 @@ else
 fi
 rm -rf "$DF_DIR"
 
+# --- The compiler's own allocations fail cleanly -----------------------------
+# Every alloc() in the compiler's sources goes through cg_alloc /
+# cg_alloc_or_die (or a local equivalent in files that are also imported on
+# their own), so running out of memory prints a message and exits 1 rather
+# than writing through a 0 pointer (exit 139). Two shapes:
+#  - the DEFAULT build mode (no --arch: an 8-slice fat binary), whose
+#    per-slice and compression copies are sized by the output. This calls
+#    the real build/mlrc directly: `make test`'s wrapper always adds
+#    --arch=x86_64, which would never reach fat mode.
+#  - a cap too small for the compiler's large fixed tables (the IR
+#    interference-graph buffer alone is 512 MiB), on a trivial program.
+TOTAL=$((TOTAL + 1))
+CAO_DIR=$(mktemp -d)
+CAO_OK=1
+CAO_WHY=""
+CAO_BIN="$DIR/../build/mlrc"
+printf 'static uint64[60000000] a\nfn main() -> uint64 { return 0 }\n' > "$CAO_DIR/fat.mlr"
+CAO_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 60 "$CAO_BIN" "$CAO_DIR/fat.mlr" -o "$CAO_DIR/fat.out" 2>&1 >/dev/null) )
+CAO_RC=$?
+# Both fixtures are sized to run out of memory under their caps (measured:
+# both exit 1). An exit 0 would mean the failure path was never reached, so
+# it counts as a failure of this row, not a pass.
+if [ "$CAO_RC" != "1" ] || ! echo "$CAO_OUT" | grep -q "out of memory"; then
+    CAO_OK=0; CAO_WHY="$CAO_WHY [fat mode, 480 MB static, 2GB cap: rc=$CAO_RC '$(echo "$CAO_OUT" | tail -1)']"
+fi
+printf 'fn main() { exit(0) }\n' > "$CAO_DIR/tiny.mlr"
+CAO_OUT2=$( (cd "$RR" && ulimit -v 500000; timeout 20 "$CAO_BIN" --arch=x86_64 "$CAO_DIR/tiny.mlr" -o "$CAO_DIR/tiny.out" 2>&1 >/dev/null) )
+CAO_RC2=$?
+if [ "$CAO_RC2" != "1" ] || ! echo "$CAO_OUT2" | grep -q "out of memory"; then
+    CAO_OK=0; CAO_WHY="$CAO_WHY [trivial program, 500MB cap: rc=$CAO_RC2 '$(echo "$CAO_OUT2" | tail -1)']"
+fi
+if [ "$CAO_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  compiler_oom_is_clean: PASS (fat mode under 2GB and a trivial program under 500MB both exit 1 with the OOM message)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: compiler_oom_is_clean$CAO_WHY"
+fi
+rm -rf "$CAO_DIR"
+
 # --- Summary ---
 echo ""
 if [ $((PASS + FAIL)) -ne "$TOTAL" ]; then
@@ -17150,4 +17263,6 @@ if [ $((PASS + FAIL)) -ne "$TOTAL" ]; then
     FAIL=$((FAIL + 1))
 fi
 echo "=== Results: $PASS/$TOTAL passed ($SKIP skipped), $FAIL failed ==="
-exit $FAIL
+# Any failure is exit 1: `exit $FAIL` would wrap to 0 at exactly 256.
+if [ "$FAIL" -ne 0 ]; then exit 1; fi
+exit 0

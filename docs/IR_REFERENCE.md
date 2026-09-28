@@ -692,8 +692,8 @@ The opcodes whose behaviour depends on `target_os`:
 | Op | What differs |
 |---|---|
 | 52 `IR_SYSCALL` | Windows → IAT thunks; macOS numbers get `0x2000000` OR'd; arm64 `open`→`openat` shift on Linux/Android but not macOS |
-| 70 `IR_ALLOC` | Windows → `VirtualAlloc(NULL, size+8, 0x3000, 4)` through the IAT; elsewhere inline `mmap` with flags `0x22` (Linux/Android) vs `0x1002` (macOS) |
-| 71 `IR_DEALLOC` | `VirtualFree(ptr-8, 0, MEM_RELEASE)` vs `munmap` |
+| 70 `IR_ALLOC` | Windows → `VirtualAlloc(NULL, size+8, 0x3000, 4)` through the IAT; elsewhere inline `mmap` with flags `0x22` (Linux/Android) vs `0x1002` (macOS). The raw result is tested before the size header is stored, and a failed allocation returns 0: Linux/Android `cmp rax,-4096; ja` (arm64 `cmp x0,x10(-4096); b.hi`, riscv32 `bgeu a0,-4095`), macOS `jc` / `b.hs` (carry set, positive errno), Windows `test rax,rax; jz` / `cbz x0` (NULL) |
+| 71 `IR_DEALLOC` | `VirtualFree(ptr-8, 0, MEM_RELEASE)` vs `munmap`. `dealloc(0)` is a no-op on every target: the pointer is tested (`test/jz`, `cbz`, `beq`) before the size header at `ptr-8` is read |
 | 85 `IR_SYSCALL_RAW` | arm64 syscall-number register is **x16 on macOS, x8 elsewhere** |
 | 113/114 `IR_EXEC*` | `CreateProcessA` + `WaitForSingleObject` + `ExitProcess` vs `execve` |
 | 115 `IR_SET_EXEC` | **emits nothing on Windows**; `fchmodat` on Linux/Android, `chmod` nr 15 on macOS |
