@@ -118,7 +118,17 @@ expect_stdout, transform, sh_required_lines, note):
                        same way `declared_pins` covers `expect_stdout`) --
                        otherwise deleting the assertion line(s) entirely
                        leaves every remaining line still exiting 0 and
-                       nothing else notices.
+                       nothing else notices. Checked as an ORDERED
+                       subsequence of the lines the fence actually runs,
+                       not mere membership: pinning only the assertion
+                       lines by exact text is not enough either, since a
+                       fence can keep every pinned line's text verbatim
+                       while rewiring what feeds it (dropping or
+                       reordering an unpinned line the assertion's value
+                       actually depends on) -- so a claim with more than
+                       one moving part should pin every line whose
+                       relative order matters, not just the ones that
+                       compare a value.
   legacy-fragment-wrapped -- exactly like fragment-wrapped, except every
                        arch is compiled with `--legacy` added to the
                        compiler invocation. Exists so a doc claim about
@@ -339,12 +349,15 @@ def parse_expect_stdout(expect_stdout):
 
 def parse_sh_required_lines(cell):
     """`sh_required_lines` holds one or more literal command lines a `sh-executed` row's fence
-    must actually run (not just contain as text somewhere, and not just be present in a comment or
-    an unrelated command's arguments) -- joined by literal `\\n`, the same escape convention
-    `expect_stdout` already uses for multi-line values. Returns a list of exact-match strings,
-    each checked against `sh_lines(fence["content"])` -- the same comment-stripped, blank-stripped
-    line list `check_sh` itself runs from, so a required line can only be satisfied by a line that
-    is genuinely about to execute, not by prose elsewhere in the fence."""
+    must actually run, in the given order (not just contain as text somewhere, not just be present
+    in a comment or an unrelated command's arguments, and not satisfiable out of sequence or by
+    reusing one real line to match two required lines) -- joined by literal `\\n`, the same escape
+    convention `expect_stdout` already uses for multi-line values. Returns an ordered list of
+    exact-match strings; `check_sh` matches them as an ordered subsequence against
+    `sh_lines(fence["content"])` -- the same comment-stripped, blank-stripped line list it itself
+    runs from, so a required line can only be satisfied by a line that is genuinely about to
+    execute, not by prose elsewhere in the fence, and the order between required lines mirrors the
+    order they must actually run in."""
     if not cell:
         return []
     return [s.replace("\\t", "\t") for s in cell.split("\\n") if s]
@@ -710,13 +723,21 @@ def check_sh(label, fence, row, args, tmpdir, fences_by_label):
     lines = sh_lines(fence["content"])
 
     # A behavioural claim (a line that checks a specific value, not just "this command exits 0")
-    # can be silently dropped from a fence without any other check noticing -- every *other* line
-    # still exits 0 on its own, so `sh-executed`'s ordinary per-line exit-code check has nothing to
-    # catch. `sh_required_lines` names the exact lines (after the same comment/blank stripping
-    # `sh_lines` already applies, matching literal text -- not merely present as a substring
-    # somewhere in the fence, e.g. in a comment) that MUST still be present and about to run; a
-    # required line matched only by a line this row's own SH_SKIP_RULES will skip does not count,
-    # since a skipped line never actually executes the assertion.
+    # can be silently dropped, replaced, or reordered without any other check noticing -- every
+    # *other* line still exits 0 on its own, so `sh-executed`'s ordinary per-line exit-code check
+    # has nothing to catch. `sh_required_lines` names the exact lines (after the same comment/blank
+    # stripping `sh_lines` already applies, matching literal text -- not merely present as a
+    # substring somewhere in the fence, e.g. in a comment) that MUST still be present, about to
+    # run, and in the SAME RELATIVE ORDER: an unordered membership check is not enough on its own
+    # -- a fence can keep every required line's exact text present while silently rewiring what
+    # produces the values those lines check (e.g. dropping the `cp` that performs the swap this
+    # row exists to prove, or compiling the "after" artifact with a different backend than the
+    # claim depends on) as long as no *pinned* line's own text changed. Requiring the pinned lines
+    # as an ordered subsequence of what actually runs closes that gap: the lines in between are
+    # exactly where such rewiring would have to happen, and this doesn't require pinning literally
+    # every line in the fence, only the ones whose sequence matters. A required line matched only
+    # by a line this row's own SH_SKIP_RULES will skip does not count, since a skipped line never
+    # actually executes.
     required = parse_sh_required_lines(row.get("sh_required_lines", ""))
     if required:
         # Mirrors the skip predicate the real run loop below applies, on the post-substitution
@@ -732,14 +753,23 @@ def check_sh(label, fence, row, args, tmpdir, fences_by_label):
             )
             if not skipped_here:
                 lines_that_will_run.append(ln)
-        missing = [r for r in required if r not in lines_that_will_run]
-        if missing:
-            raise Fail(
-                label, "sh-executed",
-                f"sh_required_lines names {len(missing)} line(s) not present among the lines this "
-                f"fence actually runs (missing: {missing!r}) -- a required behavioural-claim line "
-                f"was dropped from the fence",
-            )
+        cursor = 0
+        for want_idx, want in enumerate(required):
+            found_at = None
+            for j in range(cursor, len(lines_that_will_run)):
+                if lines_that_will_run[j] == want:
+                    found_at = j
+                    break
+            if found_at is None:
+                raise Fail(
+                    label, "sh-executed",
+                    f"sh_required_lines[{want_idx}] ({want!r}) does not appear, at or after "
+                    f"position {cursor}, among the lines this fence actually runs -- checked as "
+                    f"an ORDERED subsequence (a required line present but out of order, or only "
+                    f"satisfiable by reusing an earlier required line's own match, still fails), "
+                    f"not just membership. Lines actually run: {lines_that_will_run!r}",
+                )
+            cursor = found_at + 1
 
     fixtures = args.sh_fixtures
     shutil.copy(fixtures / "stub.mlr", tmpdir / "f.mlr")

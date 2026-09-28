@@ -27,17 +27,22 @@
 #
 # sh-executed required lines: an ordinary sh-executed row only requires that each line PRESENT
 # in its fence exits 0 -- so a line that checks a specific VALUE (an assertion, not just "this ran
-# clean") can be deleted outright and every remaining line still passes, with nothing else to
-# notice. sh_required_lines names, per row, the exact lines (in the sh_required_lines column,
-# `\n`-joined) that must still be present and about to run; declared_sh_required below is the
-# census of which rows carry that column non-empty, checked the same way declared_pins covers
-# expect_stdout. Of the 11 sh-executed rows, only loop-import-split makes a specific-value
-# behavioural claim (the `test "$(...)" = N` assertions proving the 3/0/0 pattern) -- every other
-# row (cli-flags-full-reference, cli-mlr-runner, lc-basic-report, lc-min-fitness-ci,
-# lc-fix-dry-run, lc-list-proposals, lc-promote-deprecate-reject, freestanding-build-command,
-# extern-libc-link-recipes, appendix-c-emit-obj-recipe) only claims "this flag/subcommand runs
-# without error", already fully covered by the ordinary per-line exit-0 check with nothing further
-# to pin.
+# clean") can be deleted, replaced, or reordered and every remaining line still passes, with
+# nothing else to notice. sh_required_lines names, per row, the exact lines (in the
+# sh_required_lines column, `\n`-joined) that must still be present, about to run, AND in the same
+# relative order -- checked as an ordered subsequence of what actually runs, not mere membership;
+# declared_sh_required below is the census of which rows carry that column non-empty, checked the
+# same way declared_pins covers expect_stdout.
+#
+# Of the 11 sh-executed rows, only loop-import-split's own fence contains a specific-value
+# assertion (the `test "$(...)" = N` lines proving the 3/0/0 pattern), and only that row is pinned
+# here. That is a narrower claim than "the other ten need nothing verified": each of those ten
+# gates only its own shown lines' exit code -- it does NOT verify the behavioural prose written
+# around it in the doc (§20/§21/§24/Appendix C), which asserts real things beyond "this ran clean"
+# (e.g. what `--emit=ir` actually dumps, what `--ci`/`--promote`/`--fix` actually do, what a linked
+# object's relocations actually contain) that this manifest and this task do not check. That gap,
+# plus seven concrete defects found while auditing it, is recorded for whoever next rebases those
+# sections (out of this task's own §3/§5 scope) rather than fixed here.
 # declared_sh_required: loop-import-split
 label	mode	arch	preamble_ref	expect_stdout	transform	sh_required_lines	note
 hello-world	whole-program	x86_64,arm64		Hello, MLRift!\n			
@@ -83,7 +88,7 @@ loop-non-comparison-token-legacy	legacy-fragment-wrapped	x86_64,arm64		0\n			Pin
 loop-import-split-help	top-level-decl	x86_64,arm64					Companion file for loop-import-split, staged live by check_sh as help.mlr; also independently compiled here (with an appended trivial main) to prove it is real, valid MLRift on its own. On its own this helper is NOT diagnostic of the import claim -- see loop-import-split-help2's note.
 loop-import-split-help2	top-level-decl	x86_64,arm64					Second companion file for loop-import-split, staged live by check_sh as help2.mlr; identical to loop-import-split-help except one fewer bare 0 statement, which moves `<` itself onto token 35. Swapped in for help.mlr with main.mlr held fixed; this is what actually proves imported tokens are counted -- help.mlr alone gives the same 3/0 result as almost any other helper, including one with no relation to this shape at all, so that pair by itself proves nothing about imports specifically.
 loop-import-split-main	import-companion						References import "help.mlr", which only exists once loop-import-split stages it alongside this content; genuinely fails to compile standalone (confirmed: 'error: cannot open import'), proving the exemption is real, not a trust call.
-loop-import-split	sh-executed					sh -c 'test "$(./m_ir)" = 3'\nsh -c 'test "$(./m_legacy)" = 0'\nsh -c 'test "$(./m_ir2)" = 0'	Stages loop-import-split-help/-help2/-main's own current content as help.mlr/help2.mlr/main.mlr (never a separate fixture, so the files can't drift out of sync with the doc). Compiles main.mlr for real under --arch=x86_64 with and without --legacy and asserts (via `test`, which fails loudly and fails the whole row on a mismatch) that the default backend prints 3 and --legacy prints 0 with help.mlr staged -- then overwrites help.mlr with help2.mlr's content, recompiles the SAME main.mlr under the default backend again, and asserts the result flips to 0. The flip is the actual proof that imported tokens are counted; the first 3/0 pair alone is not (see loop-import-split-help's note).
+loop-import-split	sh-executed					mlrc main.mlr --arch=x86_64 -o m_ir\nmlrc main.mlr --arch=x86_64 --legacy -o m_legacy\nsh -c 'test "$(./m_ir)" = 3'\nsh -c 'test "$(./m_legacy)" = 0'\ncp help2.mlr help.mlr\nmlrc main.mlr --arch=x86_64 -o m_ir2\nsh -c 'test "$(./m_ir2)" = 0'	Stages loop-import-split-help/-help2/-main's own current content as help.mlr/help2.mlr/main.mlr (never a separate fixture, so the files can't drift out of sync with the doc). Compiles main.mlr for real under --arch=x86_64 with and without --legacy and asserts (via `test`, which fails loudly and fails the whole row on a mismatch) that the default backend prints 3 and --legacy prints 0 with help.mlr staged -- then overwrites help.mlr with help2.mlr's content, recompiles the SAME main.mlr under the default backend again, and asserts the result flips to 0. The flip is the actual proof that imported tokens are counted; the first 3/0 pair alone is not (see loop-import-split-help's note). All seven lines are pinned in sh_required_lines, in order, as an ordered subsequence of the lines that actually run -- not just the three `test` lines: pinning only the assertions let a mutation keep all three test lines verbatim while dropping the `cp` (or swapping --legacy into the m_ir2 compile, or replacing that compile with a `cp` from m_legacy) and still pass, since none of the pinned assertion TEXT itself had to change for the swap they check to stop actually happening. Pinning the compile/cp lines too, in sequence, closes that: the rewiring has to happen in exactly the lines whose relative order is now enforced.
 defer-lifo	whole-program	x86_64,arm64		0\n2\n1\n			
 defer-fires-in-untaken-branch	whole-program	x86_64,arm64		111\n5\n			Pins defect 45 (part 1): defer inside an untaken if-branch still fires.
 defer-fires-once-in-for-loop	whole-program	x86_64,arm64		103\n999\n			Pins defect 45 (part 2): defer inside a for loop fires once, with the post-loop loop-variable value.
