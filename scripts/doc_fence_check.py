@@ -106,6 +106,16 @@ expect_stdout, transform, note):
                        output stops matching. No source transform support
                        (no row has needed one yet); add it the same way
                        fragment-wrapped's is wired if one ever does.
+  refused           -- for a doc claim that a form is *refused* (a compile-time
+                       error), not merely that it prints something. Wraps the
+                       fence like fragment-wrapped, requires the compile to
+                       FAIL (non-zero rc), and requires `expect_stdout`
+                       (repurposed -- there is no stdout when compilation
+                       fails) to be a substring the real stderr must contain.
+                       Each entry in `arch` may carry a `-legacy` suffix
+                       (`x86_64-legacy`) to compile that architecture with
+                       `--legacy` added; a bare arch name uses the default
+                       backend. No source transform support.
 
 `arch` may be a comma-separated list (e.g. `x86_64,arm64`); every named
 arch is tried independently for the modes that take one, and all must pass.
@@ -187,6 +197,7 @@ EXEC_MODES = {
     "gpu-static",
     "sh-executed",
     "legacy-fragment-wrapped",
+    "refused",
 }
 # Modes that run a produced binary and can therefore honour `expect_stdout`.
 STDOUT_CAPABLE_MODES = {"whole-program", "fragment-wrapped", "arch-asm", "legacy-fragment-wrapped"}
@@ -754,6 +765,13 @@ def check_exec_row(row, fence, args, workdir, preambles, fences_by_label):
         return {"detail": detail, "transform": used_transform}
 
     if mode == "legacy-fragment-wrapped":
+        if transform:
+            raise Fail(
+                label, mode,
+                f"'legacy-fragment-wrapped' has no transform support (transform={transform!r}) -- "
+                f"its docstring says so; a non-empty value here is a manifest error, not a silent "
+                f"no-op, the same way an unsupported column is refused elsewhere in this checker",
+            )
         expect_rc, want_stdout = parse_expect_stdout(row.get("expect_stdout", ""))
         preamble_ref = row.get("preamble_ref") or None
         pblock = preambles.get(preamble_ref) if preamble_ref else None
@@ -780,6 +798,77 @@ def check_exec_row(row, fence, args, workdir, preambles, fences_by_label):
                     f"[{arch} --legacy] stdout mismatch: got {res['stdout']!r} want {want_stdout!r}",
                 )
         return {"detail": f"wrapped+compiled+ran under --legacy --arch={'+'.join(archs)}"}
+
+    if mode == "refused":
+        # A compile-failure claim ("X is refused") was previously prose the checker never
+        # touched -- every other mode requires rc==0. This mode requires the OPPOSITE and pins
+        # the reason: compiles, asserts a non-zero exit, and asserts the pinned substring
+        # (expect_stdout, repurposed -- there is no real stdout to pin when compilation itself
+        # fails) appears in stderr. An `arch` entry may carry a `-legacy` suffix
+        # (e.g. `x86_64-legacy`) to compile that one architecture with `--legacy` added; an entry
+        # with no suffix compiles under the default backend. This mixes default- and
+        # `--legacy`-backend refusals in one row without a second mode, and is deliberately the
+        # smallest step toward the per-row-declares-the---legacy-outcome design the review
+        # recommended for Task 12 -- extending it to a real "outcome" column (same /
+        # different-pinned-stdout / refused:<substring>) for every mode is that task's job, not
+        # this one's.
+        #
+        # A row's fence may be either shape a doc snippet already comes in: a bare statement
+        # fragment (wrapped in fn main(), like fragment-wrapped) or a complete program with its
+        # own fn main (compiled verbatim, like whole-program) -- e.g. defer-refused-on-legacy's
+        # fence already has `fn work() { ... } fn main() { ... }`, and wrapping that AGAIN in a
+        # second fn main would fail for the wrong reason (a duplicate fn main), not the one being
+        # pinned. Detected the same way `elided`/`extern-link` already detect their own shape,
+        # from the fence's own content, not a manifest column: a line whose stripped text starts
+        # with `fn main(` means "already whole-program".
+        if transform:
+            raise Fail(label, mode, f"'refused' has no transform support (transform={transform!r})")
+        want_substr = row.get("expect_stdout", "")
+        if not want_substr:
+            raise Fail(
+                label, mode,
+                "'refused' requires expect_stdout to hold the required stderr substring -- there "
+                "is no successful run to pin, so an empty value here is a manifest error, not 'no "
+                "claim to check'",
+            )
+        preamble_ref = row.get("preamble_ref") or None
+        pblock = preambles.get(preamble_ref) if preamble_ref else None
+        if preamble_ref and pblock is None:
+            raise Fail(label, mode, f"preamble_ref {preamble_ref!r} not found in preambles file")
+        is_whole_program = any(l.strip().startswith("fn main(") for l in fence["content"])
+        if is_whole_program and (preamble_ref or transform):
+            raise Fail(
+                label, mode,
+                "fence already has its own fn main (whole-program shape) but a preamble_ref/"
+                "transform was also given -- those only apply to the wrapped-fragment shape",
+            )
+        for arch_tok in archs:
+            is_legacy = arch_tok.endswith("-legacy")
+            arch = arch_tok[: -len("-legacy")] if is_legacy else arch_tok
+            tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch_tok}-refused-", dir=workdir))
+            src_path = tmpdir / f"{label}.mlr"
+            out_path = tmpdir / "out"
+            if is_whole_program:
+                src = build_verbatim_source(fence["content"])
+            else:
+                src = build_fragment_source(fence["content"], pblock)
+            src_path.write_text(src)
+            extra_flags = ["--legacy"] if is_legacy else None
+            rc, out, err = run_cmd(
+                [args.mlrc, str(src_path), f"--arch={arch}"] + (extra_flags or []) + ["-o", str(out_path)]
+            )
+            if rc == 0:
+                raise Fail(
+                    label, mode,
+                    f"[{arch_tok}] expected a compile failure but rc=0 -- this block has no "
+                    f"business being marked 'refused' any more",
+                )
+            if want_substr not in err:
+                raise Fail(
+                    label, mode,
+                    f"[{arch_tok}] stderr did not contain {want_substr!r}: {err!r}\n--- generated source ---\n{src}",
+                )
+        return {"detail": f"confirmed refused (stderr contains {want_substr!r}) under {'+'.join(archs)}"}
 
     if mode == "top-level-decl":
         _require_no_expect_stdout(row, mode)
