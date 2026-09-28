@@ -7,12 +7,13 @@ and Android across x86_64 and ARM64 without any C toolchain, runtime, or libc.
 This document describes `build/mlrc`'s actual behaviour, including
 places where that behaviour is a footgun or is measurably wrong. Such
 places are marked in the text where a reader would hit them, and where
-the cause is a specific compiler-side bug it is cited by its defect
-number (for example, register item 5n — §2's `(truncated)` warning that
-fires and then does not truncate). A discrepancy between this document
-and `build/mlrc` is a bug in *one* of the two — worth reporting either
-way — since several of the compiler's current behaviours are documented
-here on purpose, not by omission.
+the cause is a specific compiler-side bug it is described by its
+symptom, on this compiler — never by a private register number a
+reader has no way to look up (for example: §2's `(truncated)` warning
+that fires and then does not truncate). A discrepancy between this
+document and `build/mlrc` is a bug in *one* of the two — worth
+reporting either way — since several of the compiler's current
+behaviours are documented here on purpose, not by omission.
 
 Version markers in this document (`v2.8.x`, "since v2.8.3") are inherited
 from MLRift's KernRift lineage numbering, not an MLRift-specific release
@@ -164,7 +165,7 @@ declared type (truncated)`, treat that as informational only: the value is
 **not** actually truncated at that point. `uint32 r = 0x100010000` prints
 this exact warning and then `println(r)` still prints the full,
 untruncated `4295032832` — the warning describes behaviour the compiler
-does not implement (register item 5n).
+does not implement.
 
 Shift amounts are not range-checked either, and the CPU masks the shift
 count to the **64-bit register width** every value actually lives in —
@@ -208,8 +209,8 @@ the same line.
 `println(b)` for `bool b = 1` is **backend-dependent**: the default IR
 backend prints `true` (any nonzero value reads as true, same as the
 `if`/`while` coercion above), but `--legacy` prints the raw integer `1`
-instead, on both `--arch=x86_64` and `--arch=arm64` — filed as defect
-36. The same split applies to `char`, below. Run a claim like this on
+instead, on both `--arch=x86_64` and `--arch=arm64`.
+The same split applies to `char`, below. Run a claim like this on
 all four configs (`--arch=x86_64`/`--arch=arm64`, each with and without
 `--legacy`) before trusting a single `println` result.
 
@@ -661,7 +662,7 @@ config, so there is nothing left to fail to resolve.
 
 **Redeclaring a name that already exists in an enclosing scope is a
 separate case, and behaves identically on both backends** — this is
-not part of the defect-40 split:
+not part of the block-scoping split above:
 
 - Redeclaring the same name **twice at the same level** (e.g. two
   `u64 x = ...` back to back in a function body) is a compile error:
@@ -1581,8 +1582,9 @@ values are unaffected by it.
 
 `defer` needs the default IR backend. `--legacy` refuses it outright,
 for every form above — there is no partial or silently-wrong behavior
-here, unlike `loop` and defects 45/46 above: it is a clean compile-time
-refusal, ``error: `defer` requires the IR backend (drop --legacy)``:
+here, unlike `loop` and `defer`'s own hoisting/32-limit footguns above:
+it is a clean compile-time refusal,
+``error: `defer` requires the IR backend (drop --legacy)``:
 
 <!-- fence: defer-refused-on-legacy -->
 ```mlr
@@ -1811,11 +1813,10 @@ fn main() {
 }
 ```
 
-This is a genuine, previously undocumented compiler inconsistency, not
-a doc gap: the same program either compiles or doesn't depending on
+The same program either compiles or doesn't depending on
 something as fragile as whether its one call site happens to get
 inlined, and there is no way for a reader to predict which side of
-that line a given function falls on. Filed as a new defect; no
+that line a given function falls on. No
 workaround beyond not relying on argument counts anywhere near the
 ceiling.
 
@@ -2074,7 +2075,29 @@ fn main() {
 }
 ```
 
-`1` on every config, including `--legacy` — inlining removes the call
+`1` on the default backend, both architectures — pinned again under
+`--legacy`, identical source:
+
+<!-- fence: struct-arg-inlined-bypasses-copy-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn show(u64 p) -> u64 {
+    return p
+}
+
+fn main() {
+    Point a
+    a.x = 1234
+    a.y = 5678
+    u64 ra = a
+    u64 r = show(a)
+    if r == ra { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+`1` there too — inlining removes the call
 boundary itself, so neither the default backend's copy-in nor
 `--legacy`'s crash-prone field-reinterpretation (below) ever runs.
 With that qualification stated, here is the ordinary, non-inlined
@@ -2256,10 +2279,11 @@ fn main() {
 ```
 
 **Assigning a struct-by-value call's result to an already-declared
-variable segfaults under `--legacy`** — a separate crash from the one
-above, on the default backend's own well-behaved struct-typed
-parameter. The trigger is the *assignment*, not the arithmetic: a
-plain `s = get(a)`, with no binary operator anywhere, already
+variable can segfault under `--legacy`** — a separate crash from the
+one above, on the default backend's own well-behaved struct-typed
+parameter. Exactly when it crashes is narrower than "every such
+assignment" — worked out in full below — but the simplest case, a
+plain `s = get(a)` with no binary operator anywhere, already
 segfaults —
 
 <!-- fence: struct-call-existing-var-assign-crash-legacy -->
@@ -2282,8 +2306,9 @@ fn main() {
 
 — reproducible crash, both architectures under `--legacy`, empty
 stdout (the process dies before printing anything). A **declaration**
-initializer is always safe, whether or not it involves arithmetic —
-neither of these crashes, on any config:
+initializer is always safe, whether or not it involves arithmetic, and
+regardless of operand order within that arithmetic — none of these
+four crash, on any config:
 
 <!-- fence: struct-call-decl-init-ok -->
 ```mlr
@@ -2334,7 +2359,7 @@ fn get(Point p) -> u64 {
 fn main() {
     Point a
     a.x = 1
-    u64 t = get(a) + 0
+    u64 t = 0 + get(a)
     println(t)     // 1
     exit(0)
 }
@@ -2351,27 +2376,236 @@ fn get(Point p) -> u64 {
 fn main() {
     Point a
     a.x = 1
-    u64 t = get(a) + 0
+    u64 t = 0 + get(a)
     println(t)     // 1
     exit(0)
 }
 ```
 
-So `u64 t = get(a)` (a fresh declaration) is always safe, with or
-without further arithmetic on `t`; `s = get(a)` (an assignment to a
-variable that already exists) always crashes under `--legacy`, with
-or without a binary operator involved. **The safe fix is to introduce
-a new variable with `TYPE name = ...`, never to assign a struct-by-value
-call's result into a variable that already has a value** — "assign the
-call to its own variable" is only safe advice if that variable is
-being declared for the first time right there, not merely distinct
-from any other variable in scope.
+So `u64 t = get(a)` (a fresh declaration) is always safe. **The safe
+fix is to introduce a new variable with `TYPE name = ...`, never to
+assign a struct-by-value call's result into a variable that already
+has a value** — "assign the call to its own variable" is only safe
+advice if that variable is being declared for the first time right
+there, not merely distinct from any other variable in scope.
 
-**Whether `return p` hands back the caller's own pointer or a copy
-depends on inlining, not on how the caller captures the result.**
-`return` itself never copies, for any type — the same
-`return p` statement, unchanged, returns two different things
-depending on whether the compiler inlines the function it's in:
+**Assigning into an existing variable does not always crash, though —
+it depends on where the struct-argument call falls in evaluation
+order.** `t = get(a) + 0` (an *assignment*, not a declaration, to an
+already-existing `t`) does **not** crash:
+
+<!-- fence: struct-call-assign-call-first-ok -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 t = 0
+    t = get(a) + 0
+    println(t)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-assign-call-first-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 t = 0
+    t = get(a) + 0
+    println(t)
+    exit(0)
+}
+```
+
+**`1` on every config.** Swap the operand order in that same
+assignment — `t = 0 + get(a)` instead of `t = get(a) + 0`, nothing
+else different — and it segfaults under `--legacy`:
+
+<!-- fence: struct-call-assign-call-last-ok-ir -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 t = 0
+    t = 0 + get(a)
+    println(t)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-assign-call-last-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 t = 0
+    t = 0 + get(a)
+    println(t)
+    exit(0)
+}
+```
+
+The default backend runs both operand orders fine (`1`); `--legacy`
+runs the first and crashes on the second, from the exact same
+assignment-to-an-existing-variable shape with only the operand order
+reversed.
+
+**The same split shows up in call-argument position, not just binary
+operand position** — an assignment to an existing variable whose RHS
+is a plain call is safe when the struct-typed argument is not the
+call's last argument, and crashes when it is:
+
+<!-- fence: struct-call-arg-position-first-ok -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn getk(Point p, u64 k) -> u64 {
+    return p.x + k
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = getk(a, 0)
+    println(s)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-arg-position-first-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn getk(Point p, u64 k) -> u64 {
+    return p.x + k
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = getk(a, 0)
+    println(s)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-arg-position-last-ok-ir -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn getm(u64 k, Point p) -> u64 {
+    return p.x + k
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = getm(0, a)
+    println(s)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-arg-position-last-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn getm(u64 k, Point p) -> u64 {
+    return p.x + k
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = getm(0, a)
+    println(s)
+    exit(0)
+}
+```
+
+`getk(Point p, u64 k)` — the struct-typed parameter declared *first*,
+so `a` is the first argument evaluated, not the last — assigns clean
+into an existing `s` on every config. `getm(u64 k, Point p)` — same
+two parameters, struct-typed one declared *last*, `a` evaluated last
+— crashes under `--legacy`, identical shape otherwise. A genuinely
+non-inlinable (recursive) function shows the same crash, ruling out
+"the compiler happened to inline this one" as an alternative
+explanation:
+
+<!-- fence: struct-call-recursive-assign-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn getr(Point p) -> u64 {
+    if p.y > 100 { return getr(p) }
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = s + getr(a)
+    println(s)
+    exit(0)
+}
+```
+
+**The boundary as actually measured, stated as narrowly as the
+evidence supports:** assigning into an already-declared variable
+crashes under `--legacy` specifically when the struct-argument-copying
+call is the *last* subexpression evaluated on the right-hand side —
+whether that's the whole RHS on its own (`s = get(a)`), the last
+operand of a binary expression regardless of which operator (`+` or
+`-`, both crash the same way), the last operand after other calls
+(struct-typed or not), or the struct-typed argument occupying the last
+parameter position in its own call. It does not matter whether the
+function is trivial or recursive. A declaration initializer is safe
+regardless of any of this. I looked at the `--legacy` assembly
+(`--emit=asm`) for a minimal safe/crash pair to try to name the actual
+mechanism (a specific clobbered register, most likely, given the
+shape of the boundary) and could not read it off confidently enough to
+state one — the above is the measured boundary, not a claimed cause.
+
+**On the default backend, whether `return p` hands back the caller's
+own pointer or a copy depends on inlining, not on how the caller
+captures the result.** `return` itself never copies on the default
+backend, for any type — the same `return p` statement, unchanged,
+returns two different things depending on whether the compiler
+inlines the function it's in. (`--legacy` is different again, and adds
+its own case where returning a struct-typed expression directly *does*
+end up at a different address than returning an already-scalar local
+— covered on its own further down, since it is a distinct mechanism
+from this one, not the same rule extended.)
 
 <!-- fence: struct-return-inlining-dependent -->
 ```mlr
