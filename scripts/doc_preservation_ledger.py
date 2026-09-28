@@ -40,8 +40,8 @@ of memory:
                       that text must ALSO be absent. A ledger row's
                       `replacement` cell is not required to be empty on
                       `declined` (a row moving modified -> declined keeps
-                      whatever text was there unless a task clears it),
-                      but if it is left populated, `--check` treats it
+                      whatever text was there unless a later edit clears
+                      it), but if it is left populated, `--check` treats it
                       exactly like `modified`'s presence requirement, only
                       inverted: the reworded substance must be gone too,
                       not just the original wording. This is what catches

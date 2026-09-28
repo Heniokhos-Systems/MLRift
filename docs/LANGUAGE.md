@@ -934,8 +934,9 @@ the four host configurations tested here: `--arch=x86_64`,
 `--arch=x86_64 --legacy`, `--arch=arm64` and `--arch=arm64 --legacy`
 (the arm64 binaries run under `qemu-aarch64-static`). This repo also
 builds `--target=nvptx`, `macos`, `windows`, `android`, `--arch=riscv32`,
-`--target=amdgpu-native` (real, `src/main.mlr:7228`, not runnable on
-this branch by policy), and `--arch=xtensa` — but only as
+`--target=amdgpu-native` (real, `src/main.mlr:7228`, but not run here —
+it needs real AMD GPU hardware dispatch, which this reference is never
+verified against directly), and `--arch=xtensa` — but only as
 `--freestanding`: plain `--arch=xtensa` and `--arch=xtensa --emit=obj`
 both fail ("not yet implemented") — and none of these are covered by
 this claim. `&&` and `||` still short-circuit (`src/ir.mlr:3549` and
@@ -1153,14 +1154,21 @@ comparison operator — which is the common case**, since nothing about
 
 When token 35 genuinely is a comparison operator, both backends agree
 on the value of `1 <op> 1` for whatever operator that token actually
-is — not on `1 == 1`, since the token still isn't the `==` the source
-wrote. That doesn't make the loop correct: the exit test is still
-testing the wrong comparison (`<` gives false, when the source's own
-`==` would have made it true); the backends just agree on that wrong
-result instead of splitting over it. That special case is shown first
-below — but most edits to a file do not happen to land a comparison
-operator on that exact position; an edit that lands ordinary code
-there instead is where the two backends disagree, shown second below.
+is — not on `1 == 1`, since the token still isn't necessarily the `==`
+the source wrote. Whether that agreement makes the loop *behave*
+correctly is pure coincidence, and it splits along which operator
+happened to land there: `==`, `<=`, and `>=` all make `1 <op> 1` true,
+so the loop happens to run exactly as `while 1 == 1` intends
+(`loop-token-dependence-true` below uses `>=` and prints `3`, the
+right value, for the wrong reason); `!=`, `<`, and `>` all make it
+false, so the loop happens to never run at all — wrong, even though
+both backends still agree on it (`loop-token-dependence-false` below
+uses `<` and prints `0`). That special case — a real comparison
+operator landing on token 35, right or wrong depending on which one —
+is shown first below; most edits to a file do not happen to land a
+comparison operator on that exact position, and an edit that lands
+ordinary code there instead is where the two backends disagree, shown
+second below.
 
 **Mechanism, in outline** (the parser's `loop`-desugaring function
 builds the `Compare` node for `1 == 1` by hand, instead of parsing it
@@ -1173,10 +1181,11 @@ nothing to do with `loop` at all). The index counts every token from
 the start of compilation, including tokens pulled in by `import` —
 editing only an imported helper file can move a different token into
 position 35 and flip the *importing* file's `loop`, with nothing in the
-importing file itself touched (pinned below, with a real two-file
-build). Any edit before token 35 (in this file or an import) can shift
-what lands there; an edit after token 35 never matters, because the
-position being read is already fixed by then.
+importing file itself touched (demonstrated below with two calibrated
+helper files, so the flip is measured, not just asserted). Any edit
+before token 35 (in this file or an import) can shift what lands
+there; an edit after token 35 never matters, because the position
+being read is already fixed by then.
 
 The comparison-operator case: two files, identical except for one
 comparison operator inside a function the loop never calls:
@@ -1303,9 +1312,18 @@ the actual backend split, reached by removing exactly one padding
 statement from the pair above — no comparison operator was touched to
 get here.
 
-**The cross-file claim above is pinned directly, not just asserted**:
-the same non-comparison-token shape, staged across two files instead of
-one, compiled and run for real.
+**The cross-file claim above is pinned directly, not just asserted** —
+and pinned with two helpers, not one, because one alone doesn't prove
+imported tokens are what matters. Almost any helper file lands token 35
+off the comparison operator by default (that's the common case
+demonstrated single-file above), so swapping `help.mlr` for nearly
+anything else, including one that has nothing to do with this shape at
+all, still gives the same `3`/`0` result — that alone would be exactly
+as vacuous as the un-pinned prose claim it replaces. What actually
+shows imported tokens counting is a *second* helper, calibrated the
+same way the single-file pair above is, that moves token 35 from
+"ordinary code" onto the comparison operator itself — with `main.mlr`
+completely unchanged.
 
 <!-- fence: loop-import-split-help -->
 ```mlr
@@ -1324,6 +1342,23 @@ fn unrelated(u64 a, u64 b) -> u64 {
 
 Saved as `help.mlr`.
 
+<!-- fence: loop-import-split-help2 -->
+```mlr
+fn unrelated(u64 a, u64 b) -> u64 {
+    u64 _p1 = 0
+    u64 _p2 = 0
+    u64 _p3 = 0
+    u64 _p4 = 0
+    u64 _p5 = 0
+    0
+    if a < b { return 1 }
+    return 0
+}
+```
+
+Saved as `help2.mlr` — identical to `help.mlr` except one fewer bare
+`0` statement, which moves `<` itself onto token 35.
+
 <!-- fence: loop-import-split-main -->
 ```mlr
 import "help.mlr"
@@ -1338,9 +1373,9 @@ fn main() {
 }
 ```
 
-Saved as `main.mlr`, alongside `help.mlr`, then compiled and run for
-real (`--arch=x86_64` passed explicitly — the default output is a fat
-binary and can't be executed directly):
+Saved as `main.mlr`, alongside `help.mlr` and `help2.mlr`, then
+compiled and run for real (`--arch=x86_64` passed explicitly — the
+default output is a fat binary and can't be executed directly):
 
 <!-- fence: loop-import-split -->
 ```sh
@@ -1348,13 +1383,21 @@ mlrc main.mlr --arch=x86_64 -o m_ir
 mlrc main.mlr --arch=x86_64 --legacy -o m_legacy
 sh -c 'test "$(./m_ir)" = 3'
 sh -c 'test "$(./m_legacy)" = 0'
+cp help2.mlr help.mlr
+mlrc main.mlr --arch=x86_64 -o m_ir2
+sh -c 'test "$(./m_ir2)" = 0'
 ```
 
-`m_ir` prints `3`; `m_legacy` prints `0`. `main.mlr` itself is
-byte-for-byte the same file that would appear alone — only `help.mlr`,
-which `main.mlr` never reads any value from, decides where token 35
-lands in the combined stream and which way `--legacy` and the default
-backend split.
+With `help.mlr` staged, `m_ir` prints `3` and `m_legacy` prints `0` —
+the same non-comparison fallback pattern as the single-file case, and
+on its own not proof of anything about imports specifically. Then
+`help.mlr` is overwritten with `help2.mlr`'s content — `main.mlr` is
+never touched — and `main.mlr` is recompiled under the default backend
+again: `m_ir2` prints `0`, not `3`. The default backend's own result
+flips with nothing but the imported file's content changed, which is
+only possible if importing really does prepend `help.mlr`'s (or, after
+the overwrite, `help2.mlr`'s) tokens ahead of `main.mlr`'s own and
+shift where index 35 lands.
 
 Do not use `loop` for anything you depend on. `while 1 == 1 { ... }`
 and `while true { ... }` are both parsed from real source text and are

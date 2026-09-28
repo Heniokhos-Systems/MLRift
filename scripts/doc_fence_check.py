@@ -42,7 +42,9 @@ concrete:
                   `amdgpu-native` or `hip-amd`); needs `--target=amdgpu-
                   native`, which this checker never invokes -- no real
                   hardware dispatch from a doc-verification script
-                  (budget 0 until a task adds the GPU section)
+                  (budget 0 -- no GPU/@kernel section exists in the doc
+                  yet for an amd-only fence to belong to; raise this
+                  once one is added)
   import-companion -- the fence must contain a real `import "..."`
                   statement, and must genuinely fail to compile on its own
                   (proven the same way `elided`'s exemption is proven: by
@@ -230,6 +232,16 @@ EXEC_MODES = {
 KNOWN_TRANSFORMS = {"uniquify-redeclarations"}
 
 BUDGETS = {"elided": 5, "extern-link": 2, "not-mlrift": 5, "placeholder": 3, "amd-only": 0, "import-companion": 1}
+
+# Every `import-companion` label must name the one `sh-executed` row that actually stages and
+# compiles it (see `check_sh`'s own per-label staging, which uses the same labels this table
+# names). Read by `check_exempt_row` to make the pairing itself load-bearing: deleting the
+# consumer row, deleting its fence, or retargeting it to a different mode all fail the companion's
+# own exempt check loudly, instead of leaving the companion "exempt" with nothing left compiling
+# it for real.
+IMPORT_COMPANION_CONSUMERS = {
+    "loop-import-split-main": "loop-import-split",
+}
 
 # Budgeted like the exempt classes above, and for the same reason: a mode
 # that compiles-but-never-runs is the same kind of hole on the execution
@@ -625,18 +637,41 @@ def check_sh(label, fence, row, args, tmpdir, fences_by_label):
         (tmpdir / "extern_libc.mlr").write_text("\n".join(src_fence["content"]) + "\n")
 
     if label == "loop-import-split":
-        # Same staging-from-a-named-fence pattern as extern-libc-link-recipes above: help.mlr
-        # and main.mlr are generated live from their own companion fences (loop-import-split-help,
-        # an import-companion-exempt loop-import-split-main), never from a separately-maintained
-        # fixture file, so the two files a reader sees in the doc are byte-identical to what this
-        # row actually compiles and runs.
+        # Same staging-from-a-named-fence pattern as extern-libc-link-recipes above: help.mlr,
+        # help2.mlr and main.mlr are generated live from their own companion fences
+        # (loop-import-split-help, loop-import-split-help2, an import-companion-exempt
+        # loop-import-split-main), never from a separately-maintained fixture file, so the files a
+        # reader sees in the doc are byte-identical to what this row actually compiles and runs.
+        # Two helpers, not one: swapping help.mlr for almost anything (including a helper with
+        # nothing to do with this shape) still gives 3/0, so that alone would be exactly as
+        # vacuous as the un-pinned prose claim this row replaces. help2.mlr is calibrated (one
+        # fewer padding token than help.mlr) to move the `<` itself onto token 35, and is swapped
+        # in for help.mlr with main.mlr held fixed -- the only way the default backend's own
+        # result can flip from 3 to 0 there is if importing really does prepend the helper's
+        # tokens ahead of main.mlr's own.
+        #
+        # This row is also the registered consumer, in IMPORT_COMPANION_CONSUMERS, for the
+        # loop-import-split-main companion's own `import-companion` exemption check -- cross-check
+        # the binding here too, not just there, so a label typo on either side is caught at
+        # whichever function runs first, not silently mismatched.
+        if IMPORT_COMPANION_CONSUMERS.get("loop-import-split-main") != label:
+            raise Fail(
+                label, "sh-executed",
+                f"IMPORT_COMPANION_CONSUMERS['loop-import-split-main'] is "
+                f"{IMPORT_COMPANION_CONSUMERS.get('loop-import-split-main')!r}, not {label!r} -- "
+                f"the two staging mechanisms have drifted apart",
+            )
         help_fence = fences_by_label.get("loop-import-split-help")
+        help2_fence = fences_by_label.get("loop-import-split-help2")
         main_fence = fences_by_label.get("loop-import-split-main")
         if help_fence is None:
             raise Fail(label, "sh-executed", "loop-import-split-help fence not found to source help.mlr from")
+        if help2_fence is None:
+            raise Fail(label, "sh-executed", "loop-import-split-help2 fence not found to source help2.mlr from")
         if main_fence is None:
             raise Fail(label, "sh-executed", "loop-import-split-main fence not found to source main.mlr from")
         (tmpdir / "help.mlr").write_text("\n".join(help_fence["content"]) + "\n")
+        (tmpdir / "help2.mlr").write_text("\n".join(help2_fence["content"]) + "\n")
         (tmpdir / "main.mlr").write_text("\n".join(main_fence["content"]) + "\n")
 
     if label == "cli-mlr-runner":
@@ -1026,7 +1061,7 @@ def parse_budget_overrides(path: Path):
     return overrides
 
 
-def check_exempt_row(row, fence, args, workdir):
+def check_exempt_row(row, fence, args, workdir, manifest_rows, fences_by_label):
     label = row["label"]
     cls = row["mode"]
     note = row.get("note", "")
@@ -1101,6 +1136,37 @@ def check_exempt_row(row, fence, args, workdir):
                 label, cls,
                 f"marked import-companion and fails to compile alone (rc={rc}), but not on the "
                 f"import as expected -- stderr:\n{err}",
+            )
+        # Compiling alone (just proven above) is not the same as being compiled for real: nothing
+        # so far stops the one row that actually stages and runs this fence from being deleted
+        # while this fence stays "exempt" -- so require the registered consumer to genuinely
+        # exist, be sh-executed, and still have a fence in the doc.
+        consumer_label = IMPORT_COMPANION_CONSUMERS.get(label)
+        if consumer_label is None:
+            raise Fail(
+                label, cls,
+                "marked import-companion but has no entry in IMPORT_COMPANION_CONSUMERS -- add "
+                "one naming the sh-executed row that stages and compiles it for real",
+            )
+        consumer_row = manifest_rows.get(consumer_label)
+        if consumer_row is None:
+            raise Fail(
+                label, cls,
+                f"registered consumer {consumer_label!r} has no manifest row -- nothing actually "
+                f"compiles this companion for real any more",
+            )
+        if consumer_row["mode"] != "sh-executed":
+            raise Fail(
+                label, cls,
+                f"registered consumer {consumer_label!r} exists but its mode is "
+                f"{consumer_row['mode']!r}, not sh-executed -- it can no longer be the row that "
+                f"stages and compiles this companion for real",
+            )
+        if consumer_label not in fences_by_label:
+            raise Fail(
+                label, cls,
+                f"registered consumer {consumer_label!r} has a manifest row but no fence in the "
+                f"doc -- nothing actually compiles this companion for real any more",
             )
 
     return {"detail": f"exempt: {cls}"}
@@ -1252,7 +1318,7 @@ def main():
         elif mode in EXEMPT_CLASSES:
             exempt_counts[mode] = exempt_counts.get(mode, 0) + 1
             try:
-                info = check_exempt_row(row, fence, args, workdir)
+                info = check_exempt_row(row, fence, args, workdir, manifest_rows, fences_by_label)
                 passes.append((label, mode, info.get("detail", "")))
                 if args.verbose:
                     print(f"EXEMPT {label:39s} [{mode}]")
