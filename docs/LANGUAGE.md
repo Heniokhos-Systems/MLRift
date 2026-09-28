@@ -414,9 +414,9 @@ An uninitialized local (`TYPE name` with no `= initializer`) is **not**
 guaranteed to read `0`. In isolation it usually does, on every config —
 and on the default (IR) backend, that really is because the declaration
 itself zeroes it: lowering a scalar declaration with no initializer
-compiles a constant-zero store at the point of that declaration, every
-time the declaration executes — not once, on entry to the function.
-`--legacy` has no equivalent lowering:
+binds the variable to a fresh `IR_CONST 0` value at the point of that
+declaration, every time the declaration executes — not once, on entry
+to the function. `--legacy` has no equivalent lowering:
 
 <!-- fence: uninit-local-default-backend -->
 ```mlr
@@ -441,9 +441,10 @@ fn main() {
 
 On the **default (IR) backend**, `reads_uninit()`'s two uninitialized
 locals consistently read `0`, printing `0` after `dirty()`'s own
-(unrelated) result — each of `x` and `y`'s declarations zeroes its own
-slot at the point it executes; the loop example below is the same
-mechanism firing again on every iteration, not a different one.
+(unrelated) result — each of `x` and `y`'s declarations produces a
+fresh constant-zero value at the point it executes; the loop example
+below is the same mechanism firing again on every iteration, not a
+different one.
 **`--legacy` does not** — nothing in its codegen path stores anything
 for an uninitialized declaration, so whatever the stack slot already
 held survives:
@@ -492,14 +493,20 @@ while iter < 2 {
     u64 v
     println(v)
     v = 55
+    println(v)
     iter = iter + 1
 }
 ```
 
-On the default backend this prints `0`, `0` — each loop iteration
-re-executes `u64 v`'s declaration, and the zeroing fires again each
-time, even though the previous iteration left `55` in the same stack
-slot. The identical source under `--legacy`:
+On the default backend this prints `0`, `55`, `0`, `55` — each loop
+iteration re-executes `u64 v`'s declaration, producing a fresh
+constant-zero value every time (the first `println(v)` reads `0` on
+both iterations), and the write `v = 55` takes effect immediately
+afterward (the second `println(v)` reads `55` on both iterations). But
+nothing carries either value *into* the next iteration: IR keeps no
+persistent stack slot for `v` here, so the second iteration's first
+read is `0` again, not the `55` the first iteration just wrote. The
+identical source under `--legacy`:
 
 <!-- fence: uninit-local-loop-reinit-legacy -->
 ```mlr
@@ -508,14 +515,18 @@ while iter < 2 {
     u64 v
     println(v)
     v = 55
+    println(v)
     iter = iter + 1
 }
 ```
 
-prints `0`, `55` — the first iteration's uninitialized read happens to
-be `0` (nothing dirtied that slot yet), but the second iteration's `v`
-reads back the `55` the first iteration wrote, because `--legacy`'s
-declaration lowering never stores anything there to begin with.
+prints `0`, `55`, `55`, `55` — the first iteration matches IR exactly
+(nothing dirtied that slot yet, then the write of `55` reads back
+correctly), but the *second* iteration's first `println(v)` also reads
+`55`, not `0`: `--legacy`'s declaration lowering never stores anything
+for an uninitialized local, so that read simply sees whatever the first
+iteration's `v = 55` actually left in the real stack slot underneath
+it.
 
 **Never rely on an uninitialized local's value, in any form.** Always
 write an explicit initializer.
@@ -1140,12 +1151,16 @@ comparison operator — which is the common case**, since nothing about
   comparison operators. When it isn't, the result stays `0` — **the
   body never runs**.
 
-When token 35 genuinely is a comparison operator, both backends
-separately recover the same, correct truth value from it — that
-special case is shown first below — but most edits to a file do not
-happen to land a comparison operator on that exact position; an edit
-that lands ordinary code there instead is where the two backends
-disagree, shown second below.
+When token 35 genuinely is a comparison operator, both backends agree
+on the value of `1 <op> 1` for whatever operator that token actually
+is — not on `1 == 1`, since the token still isn't the `==` the source
+wrote. That doesn't make the loop correct: the exit test is still
+testing the wrong comparison (`<` gives false, when the source's own
+`==` would have made it true); the backends just agree on that wrong
+result instead of splitting over it. That special case is shown first
+below — but most edits to a file do not happen to land a comparison
+operator on that exact position; an edit that lands ordinary code
+there instead is where the two backends disagree, shown second below.
 
 **Mechanism, in outline** (the parser's `loop`-desugaring function
 builds the `Compare` node for `1 == 1` by hand, instead of parsing it
@@ -1158,9 +1173,10 @@ nothing to do with `loop` at all). The index counts every token from
 the start of compilation, including tokens pulled in by `import` —
 editing only an imported helper file can move a different token into
 position 35 and flip the *importing* file's `loop`, with nothing in the
-importing file itself touched. Any edit before token 35 (in this file
-or an import) can shift what lands there; an edit after token 35 never
-matters, because the position being read is already fixed by then.
+importing file itself touched (pinned below, with a real two-file
+build). Any edit before token 35 (in this file or an import) can shift
+what lands there; an edit after token 35 never matters, because the
+position being read is already fixed by then.
 
 The comparison-operator case: two files, identical except for one
 comparison operator inside a function the loop never calls:
@@ -1228,7 +1244,8 @@ reads.
 **Dropping just one of those padding statements moves token 35 off the
 comparison operator and onto ordinary code — and that is where the two
 backends actually split**, on every architecture. Same file shape, same
-`<`, only one fewer `_pN` declaration:
+`<`, same five `_pN` declarations — only the bare `0` statement is
+removed:
 
 <!-- fence: loop-non-comparison-token-ir -->
 ```mlr
@@ -1285,6 +1302,59 @@ above. Same file, same token 35, opposite outcome per backend: this is
 the actual backend split, reached by removing exactly one padding
 statement from the pair above — no comparison operator was touched to
 get here.
+
+**The cross-file claim above is pinned directly, not just asserted**:
+the same non-comparison-token shape, staged across two files instead of
+one, compiled and run for real.
+
+<!-- fence: loop-import-split-help -->
+```mlr
+fn unrelated(u64 a, u64 b) -> u64 {
+    u64 _p1 = 0
+    u64 _p2 = 0
+    u64 _p3 = 0
+    u64 _p4 = 0
+    u64 _p5 = 0
+    0
+    0
+    if a < b { return 1 }
+    return 0
+}
+```
+
+Saved as `help.mlr`.
+
+<!-- fence: loop-import-split-main -->
+```mlr
+import "help.mlr"
+fn main() {
+    u64 i = 0
+    loop {
+        i = i + 1
+        if i >= 3 { break }
+    }
+    println(i)
+    exit(0)
+}
+```
+
+Saved as `main.mlr`, alongside `help.mlr`, then compiled and run for
+real (`--arch=x86_64` passed explicitly — the default output is a fat
+binary and can't be executed directly):
+
+<!-- fence: loop-import-split -->
+```sh
+mlrc main.mlr --arch=x86_64 -o m_ir
+mlrc main.mlr --arch=x86_64 --legacy -o m_legacy
+sh -c 'test "$(./m_ir)" = 3'
+sh -c 'test "$(./m_legacy)" = 0'
+```
+
+`m_ir` prints `3`; `m_legacy` prints `0`. `main.mlr` itself is
+byte-for-byte the same file that would appear alone — only `help.mlr`,
+which `main.mlr` never reads any value from, decides where token 35
+lands in the combined stream and which way `--legacy` and the default
+backend split.
 
 Do not use `loop` for anything you depend on. `while 1 == 1 { ... }`
 and `while true { ... }` are both parsed from real source text and are

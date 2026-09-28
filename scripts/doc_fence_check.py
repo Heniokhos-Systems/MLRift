@@ -18,8 +18,8 @@ fence documented below); anything else is a hard error, so a fence that
 gets retagged back to the old ```kr spelling -- or to anything bogus -- is
 caught instead of silently passing.
 
-Every fence either RUNS (one of eight execution modes below) or is recorded
-as one of five EXEMPT classes with a required, written reason that this
+Every fence either RUNS (one of ten execution modes below) or is recorded
+as one of six EXEMPT classes with a required, written reason that this
 script also mechanically checks against the fence's own content -- an
 exempt row is not just "has a non-empty note", each class asserts something
 concrete:
@@ -43,6 +43,14 @@ concrete:
                   native`, which this checker never invokes -- no real
                   hardware dispatch from a doc-verification script
                   (budget 0 until a task adds the GPU section)
+  import-companion -- the fence must contain a real `import "..."`
+                  statement, and must genuinely fail to compile on its own
+                  (proven the same way `elided`'s exemption is proven: by
+                  actually trying, in an empty directory with no companion
+                  file present) -- it names a real file (e.g. `help.mlr`)
+                  that only exists once a same-labelled sh-executed row
+                  stages it alongside its companion; that row is where the
+                  fence is actually compiled and run for real (budget 1)
 
 A class's budget (BUDGETS below) can only be exceeded via an explicit,
 on-disk override in tests/golden/language_md_fence_budget_overrides.tsv
@@ -96,13 +104,22 @@ expect_stdout, transform, note):
   legacy-fragment-wrapped -- exactly like fragment-wrapped, except every
                        arch is compiled with `--legacy` added to the
                        compiler invocation. Exists so a doc claim about
-                       `--legacy`-specific behaviour (defect 41: `loop {}`
-                       runs zero iterations only under `--legacy`) is a
-                       real, gated fence with its own pinned
-                       `expect_stdout` -- not prose the checker never
-                       touches -- so this row fails loudly the day that
-                       defect is fixed and the pinned (currently broken)
-                       output stops matching. No source transform support
+                       what `--legacy` does with a given source -- whether
+                       that differs from the default backend's own result
+                       on the identical source (defect 47: an
+                       uninitialized local leaks real stack garbage under
+                       `--legacy` but reads 0 on the default backend) or
+                       the two backends happen to agree (defect 41's
+                       comparison-operator case: both backends read the
+                       same real operator at token 35 and agree on its
+                       value; only the *non*-comparison case, pinned by
+                       the `whole-program`-shaped
+                       loop-non-comparison-token-ir/-legacy pair, is where
+                       they split) -- is a real, gated fence with its own
+                       pinned `expect_stdout`, not prose the checker never
+                       touches, so a row fails loudly the day its pinned
+                       (possibly defect-driven) output stops matching. No
+                       source transform support
                        (no row has needed one yet); add it the same way
                        fragment-wrapped's is wired if one ever does. A
                        fence whose own content already starts a line with
@@ -138,9 +155,12 @@ Transform usage is always printed in the default census output, never only
 in a report.
 
 `expect_stdout` is honoured by every mode that actually runs a produced
-binary (whole-program, fragment-wrapped, arch-asm) and refused (hard
-failure, not silent skip) by every mode that cannot compare it
-(top-level-decl, compile-only, freestanding, gpu-static). Syntax: either
+binary, or asserts a specific outcome from one (whole-program,
+fragment-wrapped, arch-asm, legacy-fragment-wrapped, and refused -- the
+last as a required stderr substring, not stdout, since there is no
+successful run to compare there) and refused (hard failure, not silent
+skip) by every mode that cannot compare it (top-level-decl,
+compile-only, freestanding, gpu-static). Syntax: either
 literal expected stdout (implies exit code 0), or `rc=<N>` /
 `rc=<N>;<literal stdout>` when the block's documented behaviour is a
 specific non-zero exit code (e.g. `exit(max_t(3,42))` legitimately exits
@@ -194,7 +214,7 @@ LABEL_COMMENT_RE = re.compile(r"^<!--\s*fence:\s*([A-Za-z0-9_-]+)\s*-->\s*$")
 ALLOWED_TAGS = {"mlr", "sh", "text"}
 PYTHON_TAG_ALLOWED_LABELS = {"mlrbo-python-parser"}
 
-EXEMPT_CLASSES = {"elided", "extern-link", "not-mlrift", "placeholder", "amd-only"}
+EXEMPT_CLASSES = {"elided", "extern-link", "not-mlrift", "placeholder", "amd-only", "import-companion"}
 EXEC_MODES = {
     "whole-program",
     "fragment-wrapped",
@@ -209,13 +229,14 @@ EXEC_MODES = {
 }
 KNOWN_TRANSFORMS = {"uniquify-redeclarations"}
 
-BUDGETS = {"elided": 5, "extern-link": 2, "not-mlrift": 5, "placeholder": 3, "amd-only": 0}
+BUDGETS = {"elided": 5, "extern-link": 2, "not-mlrift": 5, "placeholder": 3, "amd-only": 0, "import-companion": 1}
 
 # Budgeted like the exempt classes above, and for the same reason: a mode
-# that compiles-but-never-runs is the exempt-side hole (F5) relocated to
-# the execution side (N1) -- a printing block quietly rerouted through
-# compile-only or freestanding drops both its execution AND its stdout pin
-# with nothing else to catch it. Checked against mode_counts, not
+# that compiles-but-never-runs is the same kind of hole on the execution
+# side that an unbudgeted exempt class is on the exempt side -- a printing
+# block quietly rerouted through compile-only or freestanding drops both
+# its execution AND its stdout pin with nothing else to catch it. Checked
+# against mode_counts, not
 # exempt_counts, but through the same override file/mechanism
 # (parse_budget_overrides) and the same "budget failure" reporting.
 MODE_BUDGETS = {"compile-only": 3, "freestanding": 1}
@@ -363,7 +384,7 @@ def _parse_kv_counts(s):
 
 
 def parse_manifest(path: Path):
-    """Parses the manifest's declared census (N2: `# declared_census: mode
+    """Parses the manifest's declared census (`# declared_census: mode
     ...` / `exempt ...`, `# declared_pins: ...`, `# declared_unpinnable:
     ...`) plus the ordinary tab-separated rows. The declared census is this
     file's counterpart to the preservation ledger's `declared_total`: an
@@ -597,11 +618,26 @@ def check_sh(label, fence, row, args, tmpdir, fences_by_label):
     if label == "extern-libc-link-recipes":
         # Generated live from the extern-libc-exit-puts fence's own current
         # content -- never a separately-maintained fixture file that could
-        # drift out of sync with the doc (see F16 in the review history).
+        # drift out of sync with the doc.
         src_fence = fences_by_label.get("extern-libc-exit-puts")
         if src_fence is None:
             raise Fail(label, "sh-executed", "extern-libc-exit-puts fence not found to source extern_libc.mlr from")
         (tmpdir / "extern_libc.mlr").write_text("\n".join(src_fence["content"]) + "\n")
+
+    if label == "loop-import-split":
+        # Same staging-from-a-named-fence pattern as extern-libc-link-recipes above: help.mlr
+        # and main.mlr are generated live from their own companion fences (loop-import-split-help,
+        # an import-companion-exempt loop-import-split-main), never from a separately-maintained
+        # fixture file, so the two files a reader sees in the doc are byte-identical to what this
+        # row actually compiles and runs.
+        help_fence = fences_by_label.get("loop-import-split-help")
+        main_fence = fences_by_label.get("loop-import-split-main")
+        if help_fence is None:
+            raise Fail(label, "sh-executed", "loop-import-split-help fence not found to source help.mlr from")
+        if main_fence is None:
+            raise Fail(label, "sh-executed", "loop-import-split-main fence not found to source main.mlr from")
+        (tmpdir / "help.mlr").write_text("\n".join(help_fence["content"]) + "\n")
+        (tmpdir / "main.mlr").write_text("\n".join(main_fence["content"]) + "\n")
 
     if label == "cli-mlr-runner":
         rc, out, err = run_cmd([args.mlrc, "f.mlr", "-o", "program.mlrbo"], cwd=tmpdir)
@@ -1043,6 +1079,29 @@ def check_exempt_row(row, fence, args, workdir):
     elif cls == "amd-only":
         if "amdgpu-native" not in text and "hip-amd" not in text:
             raise Fail(label, cls, "marked amd-only but the fence does not reference amdgpu-native or hip-amd")
+    elif cls == "import-companion":
+        if 'import "' not in text:
+            raise Fail(label, cls, "marked import-companion but the fence has no import \"...\" statement")
+        # Prove the exemption is genuine, the same way `elided` proves its own: compiling this
+        # fence completely alone, with no companion file present, must fail on the import --
+        # a fence that happens to compile clean standalone has no business being exempt.
+        tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-importcheck-", dir=workdir))
+        src_path = tmpdir / f"{label}.mlr"
+        out_path = tmpdir / "out"
+        src_path.write_text(build_verbatim_source(fence["content"]))
+        rc, _out, err = run_cmd([args.mlrc, str(src_path), "--arch=x86_64", "-o", str(out_path)])
+        if rc == 0:
+            raise Fail(
+                label, cls,
+                "marked import-companion but compiles clean (rc=0) with no companion file "
+                "present -- it has no reason to be exempt from direct execution",
+            )
+        if "cannot open import" not in err:
+            raise Fail(
+                label, cls,
+                f"marked import-companion and fails to compile alone (rc={rc}), but not on the "
+                f"import as expected -- stderr:\n{err}",
+            )
 
     return {"detail": f"exempt: {cls}"}
 
