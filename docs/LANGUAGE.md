@@ -1762,11 +1762,13 @@ instantiations — `max_t(3, 42)` and `max_t(struct_ptr_a, struct_ptr_b)`
 compile to the same machine code. Use the syntax when it makes the
 caller clearer; don't rely on it for type safety.
 
-### 2-tuple return and destructure
+### 2-tuple and 3-tuple return and destructure
 
-A function can return a pair of values and the caller can destructure
-them in one statement. First iteration is exactly two elements — three
-or more requires a struct (or an out-pointer parameter).
+A function can return a pair or a triple of values, and the caller
+can destructure them in one statement. Two elements or three both
+work; four is a parse error at the `return (...)` expression itself
+(`expected ')', got ','`) — use a struct (or an out-pointer parameter)
+past that.
 
 <!-- fence: divmod-tuple -->
 ```mlr
@@ -1782,26 +1784,219 @@ fn main() {
 }
 ```
 
+<!-- fence: triple-return-destructure -->
+```mlr
+fn div3(u64 x, u64 y, u64 z) -> u64 {
+    return (x, y, z)
+}
+
+fn main() {
+    (u64 a, u64 b, u64 c) = div3(7, 8, 9)
+    println(a)
+    println(b)
+    println(c)
+    exit(0)
+}
+```
+
 Runtime convention:
-- **x86_64** — first value in `rax`, second in `rdx`. Both registers
-  are caller-saved on the SysV ABI, so the second value flows through
-  the epilogue untouched.
-- **arm64** — first in `x0`, second in `x1`. Same AAPCS64 reasoning.
+- **x86_64** — first value in `rax`, second in `rdx`, third (if
+  present) in `r8`. All three registers are caller-saved on the
+  SysV ABI, so later values flow through the epilogue untouched.
+- **arm64** — first in `x0`, second in `x1`, third (if present) in
+  `x2`. Same AAPCS64 reasoning — confirmed by actually running the
+  3-tuple example above under `qemu-aarch64-static` (not merely
+  attributed from `src/ir_aarch64.mlr:2107-2121`, which lowers
+  `IR_EXTRACT_RDX`/`IR_EXTRACT_R8` to `x1`/`x2` on this backend).
 
 The function's declared return type stays scalar (`-> u64` above) —
-the tuple shape lives entirely in the `return (a, b)` expression and
-the `(T1 a, T2 b) = call(…)` destructure. If you `return (a, b)` from
-a function but only call it as a scalar expression, you get the first
-value and the second is silently discarded. Calling a scalar-returning
-function as a destructure picks up whatever the callee happened to
-leave in `rdx` / `x1` (likely garbage). There is no arity check yet —
-match the two sides yourself.
+the tuple shape lives entirely in the `return (a, b)` / `return (a,
+b, c)` expression and the `(T1 a, T2 b) = call(…)` / `(T1 a, T2 b, T3
+c) = call(…)` destructure. If you `return (a, b)` or `return (a, b,
+c)` from a function but only call it as a scalar expression, you get
+the first value and the rest are silently discarded. Calling a
+scalar-returning function as a destructure picks up whatever the
+callee happened to leave in `rdx`/`r8` (`x1`/`x2` on arm64) — likely
+garbage. There is no arity check at all: a 3-element destructure
+against a 2-tuple-returning function compiles clean and the first two
+elements come back correct (`(u64 a, u64 b, u64 c) = pair(7, 8)`
+prints `7`/`8` for a `pair` that only returns two) — match the sides
+yourself.
 
-Destructuring is only recognised at statement position, and both
-element types must be type keywords (`u8`..`u64`, `i8`..`i64`). You
+Destructuring is only recognised at statement position, and every
+element type must be a type keyword (`u8`..`u64`, `i8`..`i64`). You
 can't destructure a struct field or an element of a literal tuple;
-the RHS must be an expression whose tail evaluates into the two
+the RHS must be an expression whose tail evaluates into the matching
 return registers — in practice, a call to a tuple-returning function.
+A fourth element is refused on both sides: `return (a, b, c, d)` and
+`(T1 a, T2 b, T3 c, T4 d) = call(…)` are both parse errors, not a
+silent truncation.
+
+### Struct parameters, returns, and the pointers they carry
+
+Three footguns that fall out of struct passing being pointer-based
+with no address-of operator to reason about it explicitly.
+
+**Struct parameters pass by copy.** The caller allocates a fresh
+copy and passes a pointer to *that*, never to the original
+(`src/ir.mlr`'s call-lowering: "Struct arguments are BY VALUE: the
+caller passes a pointer to a fresh COPY, never to the original
+storage"). A field write inside the callee never reaches the
+caller's struct:
+
+<!-- fence: struct-param-by-copy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn inner_addr(Point p) -> u64 {
+    u64 addr = p
+    return addr
+}
+
+fn main() {
+    Point a
+    a.x = 111
+    a.y = 222
+    u64 addr_a = a
+    u64 addr_inside = inner_addr(a)
+    if addr_a == addr_inside { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+Always `0` — the parameter is a distinct heap allocation from `a`,
+on every architecture and both backends. **The one exception is a
+method receiver**: `self` is passed by reference (the same call
+lowering skips the copy when the callee is a method and the argument
+is the receiver), so a method genuinely can mutate the caller's
+struct through `self`:
+
+<!-- fence: method-self-by-reference -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn Point.bump(Point self) {
+    self.x = self.x + 1
+}
+
+fn main() {
+    Point a
+    a.x = 10
+    a.bump()
+    println(a.x)   // 11 — self aliased the caller's struct
+    exit(0)
+}
+```
+
+**Returning a struct parameter straight through, versus smuggling its
+address out through a `u64`, land at different addresses once the
+caller captures the result** — not because `return` itself ever
+copies (it doesn't, for any type), but because of what the *caller's*
+own `VarDecl` does with the result. Capturing a struct-returning call
+into a struct-typed local (`Point r = f(x)`) takes the same
+struct-copy path as any other struct initializer — a fresh
+`IR_ALLOC`+`IR_MEMCPY`, i.e. a third allocation, distinct from both
+the original and the copy `f` itself received as its parameter.
+Capturing the identical pointer value through a `u64` (`u64 p =
+g(x)`, where `g` does `u64 addr = x; return addr`) takes the plain
+scalar path instead — no extra allocation, so the caller gets exactly
+the address `g`'s own copy-in gave it:
+
+<!-- fence: struct-return-capture-copy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn return_struct(Point p) -> Point {
+    return p
+}
+
+fn return_u64(Point p) -> u64 {
+    u64 addr = p
+    return addr
+}
+
+fn main() {
+    Point a
+    a.x = 111
+    a.y = 222
+
+    Point r1 = return_struct(a)   // struct-typed capture: another copy
+    u64 addr_r1 = r1
+
+    u64 addr_r2 = return_u64(a)   // u64-typed capture: no extra copy
+
+    if addr_r1 == addr_r2 { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+Always `0` on every config — the two calls never end up at the same
+address, because the struct-typed capture goes through one more copy
+than the u64-typed one does, even though both functions do nothing
+but hand the parameter straight back.
+
+**There is no address-of operator.** `&x` is not unary "address of"
+here — `&` is only the binary bitwise-AND operator (§4), so `u64 p =
+&x` is a parse error, not a way to take a local's address:
+
+<!-- fence: addrof-operator-refused -->
+```mlr
+fn main() {
+    u64 x = 5
+    u64 p = &x
+    println(p)
+    exit(0)
+}
+```
+
+The only way to read a struct's underlying pointer is the trick used
+above: assign the struct-typed value into a plain `u64` variable.
+
+### Array parameters don't exist — pass a base pointer or a slice
+
+`fn f(u64[3] arr)` does not parse; there is no array-parameter
+syntax at all, on any element type or size:
+
+<!-- fence: array-param-refused -->
+```mlr
+fn f(u64[3] arr) -> u64 {
+    return arr[0]
+}
+
+fn main() {
+    u64[3] a
+    a[0] = 5
+    println(f(a))
+    exit(0)
+}
+```
+
+Two real workarounds exist. The first: declare the parameter as a
+plain `u64` and pass the array variable itself — like a struct
+variable, an array variable's value *is* its base pointer, so it
+decays to one automatically — then index with `load8`/`load16`/
+`load32`/`load64` and manual offset arithmetic:
+
+<!-- fence: array-param-base-pointer-workaround -->
+```mlr
+fn sum3(u64 arr_ptr) -> u64 {
+    return load64(arr_ptr) + load64(arr_ptr + 8) + load64(arr_ptr + 16)
+}
+
+fn main() {
+    u64[3] a
+    a[0] = 5
+    a[1] = 7
+    a[2] = 9
+    println(sum3(a))
+    exit(0)
+}
+```
+
+The second, nicer when the length is dynamic: §9's slice-parameter
+sugar (`[TYPE] name`), which packages the same base pointer together
+with a length the callee can read as `name.len` instead of tracking
+it separately.
 
 ---
 
@@ -1823,11 +2018,26 @@ their type (`u8` = 1 byte, `u32` = 4 bytes, `u64` = 8 bytes, etc.).
 
 <!-- fence: struct-point-usage -->
 ```mlr
-Point p            // stack-allocated struct value
+Point p            // heap-allocated struct value, zero-initialized
 p.x = 10
 p.y = 20
 println(p.x)
 ```
+
+A struct-typed local without an initializer is **not** actually
+stack-allocated, despite the mental model "no init expression means
+it lives on the stack" that a reader might bring from C: it lowers to
+the same `IR_ALLOC` (mmap-backed heap allocation) as `Point p =
+alloc(16)` below, just with the size taken from the struct
+declaration instead of a literal, and zero-initialized first
+(`IR_MEMSET`). Confirmed by printing two consecutive struct locals'
+addresses: they land exactly one page (4096 bytes) apart
+(`0x783523ef7008` / `0x783523ef8008` in one run) and well outside the
+stack region — a real stack frame would put them a few bytes apart,
+not a full page. This has no correctness effect for ordinary use —
+field reads/writes work identically either way — but it means struct
+locals are not cheap in the way a stack slot is, and a function that
+declares many of them in a loop is doing that many `mmap`s.
 
 ### Heap-allocated structs
 
@@ -1866,6 +2076,66 @@ variable's slot holds a pointer to heap memory instead of stack
 memory. Reassigning the pointer variable is allowed, so traversal
 patterns like `cur = cur.next` work as expected.
 
+### Struct literals
+
+`StructName { ... }` allocates and initializes a struct in one
+expression — positionally, in field declaration order, or by field
+name. A named literal may omit fields; omitted fields stay
+zero-initialized, same as a bare `Point p` declaration:
+
+<!-- fence: struct-literal-named-positional -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn main() {
+    Point a = Point { 10, 20 }        // positional
+    Point b = Point { x: 30, y: 40 }  // named
+    Point c = Point { x: 7 }          // named, y omitted -> zero-initialized
+    println(a.x)
+    println(a.y)
+    println(b.x)
+    println(b.y)
+    println(c.y)
+    exit(0)
+}
+```
+
+A struct literal lowers the same way a bare struct local does —
+`IR_ALLOC` (heap, mmap-backed) followed by `IR_MEMSET` to
+zero-initialize the whole struct, then one `IR_STORE` per field
+expression actually written. Every use of a literal is a fresh
+allocation: two separate `Point { 1, 2 }` expressions in the same
+function do not alias.
+
+### Nested structs
+
+A struct field whose type is itself a struct is stored inline —
+packed into the parent's own storage at the field's byte offset, not
+as a separate pointer — so `sizeof(Outer)` includes the full size of
+every nested field, and chained field assignment reaches straight
+through:
+
+<!-- fence: nested-struct-chained-assign -->
+```mlr
+struct Point { u64 x  u64 y }
+struct Line  { Point start  Point end }
+
+fn main() {
+    println(sizeof(Point))    // 16
+    println(sizeof(Line))     // 32 -- two Points, packed, no padding
+    Line l
+    l.start.x = 1
+    l.start.y = 2
+    l.end.x = 3
+    l.end.y = 4
+    println(l.start.x)
+    println(l.start.y)
+    println(l.end.x)
+    println(l.end.y)
+    exit(0)
+}
+```
+
 ### Methods
 
 Attach a function to a struct with `fn StructName.method_name(StructName self, ...)`:
@@ -1891,8 +2161,12 @@ fn main() {
 }
 ```
 
-The method receives `self` as a reference to the struct on the caller's
-stack — `self.field` reads and writes work normally.
+The method receives `self` as a reference to the caller's own
+struct storage, not a copy — `self.field` reads and writes reach the
+caller directly (§6's struct-parameter footguns cover why this
+differs from an ordinary struct parameter, and why "stack" is the
+wrong mental model for either one — struct locals are heap-allocated
+in current MLRift, never actually on the stack).
 
 ### Enums
 
@@ -1909,8 +2183,17 @@ enum Color {
 in any integer context (assignments, comparisons, match arms, switch bases,
 etc.). Enums are a compile-time convenience; no runtime object is created.
 
-> **Reminder**: all struct and array comparisons done with `<`, `<=`,
-> `>`, `>=` are **unsigned** (see §4). If you need signed comparisons
+> **Reminder**: comparisons through `<`, `<=`, `>`, `>=` are
+> type-directed (§4), not unconditionally unsigned. Array elements
+> are unsigned on both backends regardless of declared type
+> (confirmed: `i64[2] arr; arr[0] = -5; arr[0] < 3` prints `0` under
+> the default backend and under `--legacy` alike). Struct fields
+> split by backend instead: the default (IR) backend keeps the
+> signed flag for an `i64` field and compares correctly (`b.v < 3`
+> prints `1` for `b.v = -5`), but `--legacy` does not (same
+> comparison prints `0`) — see defect 24's table in §4. Neither gap
+> is visible from the declaration alone. If you need signed
+> comparisons
 > — for example when computing an AVL balance factor or a graph
 > distance that can go negative — use the `signed_lt`/`signed_le`/
 > `signed_gt`/`signed_ge` builtins. This trips people up in tree and
