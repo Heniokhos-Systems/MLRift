@@ -15451,7 +15451,7 @@ fn open_output_or_die(uint64 output_path) -> uint64 {
 @export
 fn codegen_write_output(uint64 output_path) {
     uint64 fd = open_output_or_die(output_path)
-    file_write(fd, out_buf, out_len)
+    cg_out_write(fd, out_buf, out_len)
     cg_out_close(fd)
 }
 
@@ -15674,6 +15674,23 @@ fn cg_rename(uint64 from, uint64 to) -> uint64 {
     return 0
 }
 
+// The process umask, read without changing it: umask(0) returns the old
+// value, which is put straight back (Linux x86_64 95, arm64 166, macOS 60).
+// Single-threaded, so nothing can create a file between the two calls.
+fn cg_umask() -> uint64 {
+    uint64 os = cg_host_os()
+    uint64 nr = 95
+    if os == 1 {
+        nr = 0x200003C
+        if cg_host_arm64() != 0 { nr = 60 }
+    } else if cg_host_arm64() != 0 {
+        nr = 166
+    }
+    uint64 old = syscall_raw(nr, 0, 0, 0, 0, 0, 0)
+    syscall_raw(nr, old, 0, 0, 0, 0, 0)
+    return old & 511
+}
+
 // fchmod(fd, mode) on POSIX (Linux x86_64 91, arm64 52, macOS 124).
 fn cg_fchmod(uint64 fd, uint64 mode) {
     uint64 os = cg_host_os()
@@ -15720,6 +15737,18 @@ fn cg_create_excl(uint64 path) -> uint64 {
         uint64 mfd = syscall_raw(mnr, path, 0xB01, 384, 0, 0, 0)
         if cg_stat2(path, lb, 1) == 0 { return 0xFFFFFFFFFFFFFFFE }
         if (cg_stat_mode(lb) & 0xF000) != 0x8000 { return 0xFFFFFFFFFFFFFFFE }
+        // The value returned is either our new fd or -- if the open failed,
+        // e.g. EEXIST in a race -- a positive errno that merely LOOKS like
+        // an fd. Accept it only if fstat on it succeeds and names the very
+        // file lstat just found at `path` (same dev and ino). An errno that
+        // happens to equal an fd this process already has open names some
+        // other file, so it is rejected. (Darwin fstat64 is 339.)
+        uint8[160] fb
+        memset(fb, 0, 160)
+        uint64 fnr = 0x2000153
+        if cg_host_arm64() != 0 { fnr = 339 }
+        if syscall_raw(fnr, mfd, fb, 0, 0, 0, 0) != 0 { return 0xFFFFFFFFFFFFFFFE }
+        if cg_stat_dev(fb) != cg_stat_dev(lb) || cg_stat_ino(fb) != cg_stat_ino(lb) { return 0xFFFFFFFFFFFFFFFE }
         return mfd
     }
     uint64 r = 0
@@ -15769,14 +15798,29 @@ fn cg_out_open(uint64 path) -> uint64 {
     uint64 want_exec = cg_out_exec_next
     cg_out_exec_next = 0
     if cg_out_is_special(path) != 0 { return file_open(path, 1) }
-    // Final mode: the existing file's, or 0755 / 0644 for a new one.
+    // Final mode (POSIX; Windows has none):
+    //  * a NEW file gets exactly what the direct write used to give it
+    //    (measured on the pre-temp-file compiler): 0644 & ~umask for a
+    //    non-executable output (file_open's creation mode 0644, filtered by
+    //    the umask), and 0755 for an executable (set_executable's chmod
+    //    0755, which the umask does not filter);
+    //  * an EXISTING file keeps its permission bits (& 0777: setuid,
+    //    setgid and sticky are never carried over to a new binary). For an
+    //    executable output that had no execute bit at all, execute is added
+    //    where read is (640 -> 750); and if the owner still cannot execute
+    //    it, u+rx is added (000 -> 500), so the output always runs for
+    //    the user who built it.
     uint64 mode = 420
     if want_exec != 0 { mode = 493 }
     if cg_host_os() != 2 {
+        if want_exec == 0 { mode = mode & (0xFFFFFFFF ^ cg_umask()) }
         uint8[160] ob
         if cg_stat(path, ob) != 0 {
-            mode = cg_stat_mode(ob) & 4095
-            if want_exec != 0 && (mode & 73) == 0 { mode = mode | ((mode & 292) >> 2) }
+            mode = cg_stat_mode(ob) & 511
+            if want_exec != 0 {
+                if (mode & 73) == 0 { mode = mode | ((mode & 292) >> 2) }
+                if (mode & 64) == 0 { mode = mode | 320 }
+            }
         }
     }
     // The temp file lives in the target's directory (same filesystem, so the
@@ -15815,6 +15859,39 @@ fn cg_out_open(uint64 path) -> uint64 {
         n = n + 1
     }
     return 0xFFFFFFFFFFFFFFFE
+}
+
+// Write to an fd from cg_out_open, requiring every byte to land. A short or
+// failed write (full disk, quota, a file-size limit with SIGXFSZ ignored)
+// is a failed compile: cg_exit removes the temp file, so the target is left
+// as it was instead of being replaced by a truncated file.
+@export
+fn cg_out_write(uint64 fd, uint64 buf, uint64 len) {
+    if len == 0 { return }
+    uint64 w = file_write(fd, buf, len)
+    if w != len {
+        uint64 m = "error: short write to output file"
+        write(2, m, str_len(m))
+        if cg_out_tmp != 0 && fd == cg_out_tmp_fd {
+            write(2, ": ", 2)
+            write(2, cg_out_tmp_final, str_len(cg_out_tmp_final))
+        }
+        write(2, "\n", 1)
+        cg_exit(1)
+    }
+}
+
+// Abandon an fd from cg_out_open without replacing the target: close it
+// and remove the temp file (for callers that report failure by return
+// value rather than by exiting).
+@export
+fn cg_out_abort(uint64 fd) {
+    file_close(fd)
+    if cg_out_tmp != 0 && fd == cg_out_tmp_fd {
+        uint64 t = cg_out_tmp
+        cg_out_tmp = 0
+        cg_unlink(t)
+    }
 }
 
 // Close an fd from cg_out_open. For a temp file this is the point of

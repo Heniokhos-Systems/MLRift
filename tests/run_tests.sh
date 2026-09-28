@@ -17405,6 +17405,82 @@ else
 fi
 rm -rf "$SO_DIR"
 
+# --- Output modes: matches the pre-temp-file compiler for new files ----------
+# New file: an executable is 0755 (set_executable's chmod, not filtered by the
+# umask), anything else 0644 & ~umask (file_open's creation mode) -- exactly
+# what the direct write gave. Existing file: its permission bits & 0777 are
+# kept (setuid/setgid/sticky are never carried over); an executable output
+# with no execute bit gets x where r, and u+rx if the owner still lacks x.
+TOTAL=$((TOTAL + 1))
+OM_DIR=$(mktemp -d)
+OM_OK=1
+OM_WHY=""
+printf 'fn main() { exit(3) }\n' > "$OM_DIR/ok.mlr"
+om_run() { (cd "$OM_DIR" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" "$@" >/dev/null 2>&1); }
+(cd "$OM_DIR" && umask 077 && ulimit -v 2000000 && timeout 20 "$DIR/../build/mlrc" --arch=x86_64 ok.mlr -o e77 >/dev/null 2>&1 \
+   && timeout 20 "$DIR/../build/mlrc" --arch=x86_64 --emit=asm ok.mlr -o a77.s >/dev/null 2>&1)
+[ "$(stat -c %a "$OM_DIR/e77")" = "755" ] || { OM_OK=0; OM_WHY="$OM_WHY [umask 077 new exe $(stat -c %a "$OM_DIR/e77"), want 755]"; }
+[ "$(stat -c %a "$OM_DIR/a77.s")" = "600" ] || { OM_OK=0; OM_WHY="$OM_WHY [umask 077 new asm $(stat -c %a "$OM_DIR/a77.s"), want 600]"; }
+for om in "4755 755 755" "2750 750 750" "1777 777 777" "000 500 0" "640 750 640"; do
+    set -- $om
+    printf 'x' > "$OM_DIR/x$1"; printf 'x' > "$OM_DIR/y$1"
+    chmod "$1" "$OM_DIR/x$1" "$OM_DIR/y$1"
+    om_run --arch=x86_64 ok.mlr -o "x$1"
+    om_run --arch=x86_64 --emit=asm ok.mlr -o "y$1"
+    [ "$(stat -c %a "$OM_DIR/x$1")" = "$2" ] || { OM_OK=0; OM_WHY="$OM_WHY [old $1 exe -> $(stat -c %a "$OM_DIR/x$1"), want $2]"; }
+    [ "$(stat -c %a "$OM_DIR/y$1")" = "$3" ] || { OM_OK=0; OM_WHY="$OM_WHY [old $1 asm -> $(stat -c %a "$OM_DIR/y$1"), want $3]"; }
+done
+if [ "$OM_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  output_modes: PASS (umask 077: exe 755 / asm 600; 4755 2750 1777 000 640 carried as specified)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: output_modes$OM_WHY"
+fi
+rm -rf "$OM_DIR"
+
+# A short write (here: a file-size limit with SIGXFSZ ignored, so write()
+# returns short instead of killing the process) must fail the compile and
+# leave -o as it was -- never rename a truncated file into place with rc 0.
+TOTAL=$((TOTAL + 1))
+SW_DIR=$(mktemp -d)
+printf 'static uint64[1000000] big\nfn main() {\n    big[5] = 7\n    exit(0)\n}\n' > "$SW_DIR/big.mlr"
+printf 'previous build\n' > "$SW_DIR/out"
+(cd "$SW_DIR" && trap '' XFSZ && ulimit -f 100 && ulimit -v 2000000 && timeout 20 "$DIR/../build/mlrc" big.mlr -o out >/dev/null 2>"$SW_DIR/err")
+SW_RC=$?
+if [ "$SW_RC" != "0" ] && [ "$(cat "$SW_DIR/out")" = "previous build" ] && grep -q "short write" "$SW_DIR/err" \
+   && ! ls -a "$SW_DIR" | grep -q "^\.mlrc-"; then
+    PASS=$((PASS + 1)); echo "  output_short_write_fails: PASS (rc=$SW_RC, -o intact, no temp left)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: output_short_write_fails (rc=$SW_RC, out='$(head -c 20 "$SW_DIR/out" | tr -d '\0')', err='$(head -c 80 "$SW_DIR/err")')"
+fi
+rm -rf "$SW_DIR"
+
+# lc --fix edits the USER'S source IN PLACE, as the pre-temp-file compiler
+# did: a symlinked source keeps its link and the file it points to is
+# migrated; a hardlinked source keeps its inode, so every link sees the
+# migration. (lc's own scratch files go through the safe temp+rename path.)
+TOTAL=$((TOTAL + 1))
+LS_DIR=$(mktemp -d)
+LS_OK=1
+LS_WHY=""
+printf 'fn main() {\n    uint64 a = 1\n    exit(a)\n}\n' > "$LS_DIR/real.mlr"
+ln -s real.mlr "$LS_DIR/link.mlr"
+(cd "$LS_DIR" && ulimit -v 2000000; timeout 60 "$DIR/../build/mlrc" lc --fix=types link.mlr >/dev/null 2>&1)
+[ -L "$LS_DIR/link.mlr" ] || { LS_OK=0; LS_WHY="$LS_WHY [symlink replaced by a regular file]"; }
+grep -q "u64 a" "$LS_DIR/real.mlr" || { LS_OK=0; LS_WHY="$LS_WHY [symlink target not migrated]"; }
+printf 'fn main() {\n    uint64 a = 1\n    exit(a)\n}\n' > "$LS_DIR/h1.mlr"
+ln "$LS_DIR/h1.mlr" "$LS_DIR/h2.mlr"
+LS_INO=$(stat -c %i "$LS_DIR/h1.mlr")
+(cd "$LS_DIR" && ulimit -v 2000000; timeout 60 "$DIR/../build/mlrc" lc --fix=types h2.mlr >/dev/null 2>&1)
+[ "$(stat -c %i "$LS_DIR/h2.mlr")" = "$LS_INO" ] || { LS_OK=0; LS_WHY="$LS_WHY [hardlink split: new inode]"; }
+grep -q "u64 a" "$LS_DIR/h1.mlr" || { LS_OK=0; LS_WHY="$LS_WHY [other hardlink not migrated]"; }
+if ls -a "$LS_DIR" | grep -q "^\.mlrc-\|lcverify"; then LS_OK=0; LS_WHY="$LS_WHY [scratch or temp file left]"; fi
+if [ "$LS_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  lc_fix_edits_source_in_place: PASS (symlink kept + target migrated; hardlink inode kept + both migrated)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: lc_fix_edits_source_in_place$LS_WHY"
+fi
+rm -rf "$LS_DIR"
+
 # A file or symlink planted at the compiler's temp name must never be opened
 # or followed. The run below plants symlinks to victim.txt at every temp name
 # this process could use first (`.mlrc-<pid>-0..2`, and the older

@@ -336,12 +336,15 @@ won't sneak in behind your back, even as the language evolves. See the
 (`.mlrc-<pid>-<n>`, in the same directory) and renamed over `-o` only when
 it is complete. A failed compile leaves an existing `-o` untouched and exits
 non-zero; a crash can leave a stray `.mlrc-*` file. Because the output
-replaces `-o` by rename, a symlink at `-o` becomes a regular file, other
-hardlinks keep the old contents, and the old file's permissions are kept
-(made executable where readable, for an executable output); a new
-executable is `0755`. Pipes and devices (`/dev/null`, `CON`, `NUL`) are
-written directly. `-o` may not name a source file (the input or an import,
-by any spelling or link); that is refused with exit status 2.
+replaces `-o` by rename, a symlink at `-o` becomes a regular file and other
+hardlinks keep the old contents. A new executable is `0755`, any other new
+output `0644 & ~umask`; an existing `-o` keeps its permission bits (without
+setuid/setgid/sticky), gaining execute where readable -- and `u+rx` if the
+owner still lacks it -- when the output is an executable. Pipes and devices
+(`/dev/null`, `CON`, `NUL`) are written directly. `-o` may not name a
+source file (the input or an import, by any spelling or link); that is
+refused with exit status 2. `mlrc lc --fix` edits your source in place (a
+symlinked or hardlinked source stays linked).
 
 ## Platforms
 

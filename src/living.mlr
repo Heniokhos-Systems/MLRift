@@ -2267,23 +2267,29 @@ fn mig_read_all(uint64 path, uint64 len_out) -> uint64 {
 // Returns 1 on success; on failure it names the path and what it got, and
 // returns 0.
 //
-// The obvious check -- comparing file_write's return against `len` -- is not
-// portable here: on Unix the builtin lowers to write(2) and returns the byte
-// count, but on Windows it lowers to WriteFile, which returns a BOOL, so
-// `!= len` would fire on every successful write. Re-opening the file and
-// asking its size puts the same question to the ARTIFACT instead of the call,
-// which is portable and strictly stronger -- it also catches a close() that
-// failed to flush.
+// file_write returns the byte count on every target (the Windows lowering
+// reads WriteFile's count out-param, and a failed WriteFile gives -EIO), so
+// a scratch write compares it against `len` before renaming the temp file
+// into place. Re-opening the file and asking its size then puts the same
+// question to the ARTIFACT instead of the call -- stronger still, since it
+// also catches a close() that failed to flush -- for both kinds of write.
 //
 // What this still cannot notice: a write that lands the right NUMBER of bytes
 // with the wrong CONTENT (silent media corruption), and a file that changes
 // between the check and any later read.
-fn mig_write_checked(uint64 path, uint64 buf, uint64 len) -> uint64 {
-    // Through cg_out_open/cg_out_close: written to a temp file and renamed
-    // into place, so a symlink planted at a (predictable) scratch path is
-    // replaced, never followed, and the source file being migrated is never
-    // left half-written.
-    uint64 fd = cg_out_open(path)
+//
+// TWO WAYS TO WRITE, chosen by `in_place`:
+//  * lc's OWN scratch files (in_place = 0) go through cg_out_open /
+//    cg_out_close: an exclusively created temp file renamed into place, so
+//    a symlink planted at a predictable scratch name is replaced, never
+//    followed. A short write abandons the temp file.
+//  * the USER'S source file (in_place = 1) is rewritten IN PLACE: opened on
+//    the path exactly as given and truncated, so a symlinked source updates
+//    the file the link points to, and a hardlinked source keeps its inode
+//    (every link sees the migration) -- the same as a text editor's save.
+fn mig_write_checked(uint64 path, uint64 buf, uint64 len, uint64 in_place) -> uint64 {
+    uint64 fd = 0
+    if in_place != 0 { fd = file_open(path, 1) } else { fd = cg_out_open(path) }
     if fd > 0xFFFFFFFFFFFFF000 {
         uint64 e0 = "migration: cannot open for writing: "
         write(2, e0, str_len(e0))
@@ -2291,8 +2297,20 @@ fn mig_write_checked(uint64 path, uint64 buf, uint64 len) -> uint64 {
         write(2, "\n", 1)
         return 0
     }
-    file_write(fd, buf, len)
-    cg_out_close(fd)
+    uint64 wr = file_write(fd, buf, len)
+    if in_place != 0 {
+        file_close(fd)
+    } else {
+        if wr != len {
+            cg_out_abort(fd)
+            uint64 es = "migration: short write to scratch file: "
+            write(2, es, str_len(es))
+            write(2, path, str_len(path))
+            write(2, "\n", 1)
+            return 0
+        }
+        cg_out_close(fd)
+    }
     uint64 vfd = file_open(path, 0)
     if vfd > 0xFFFFFFFFFFFFF000 {
         uint64 e1 = "migration: wrote but cannot re-open to confirm the size: "
@@ -2321,8 +2339,9 @@ fn mig_write_checked(uint64 path, uint64 buf, uint64 len) -> uint64 {
     return 0
 }
 
+// Scratch units (lc's own files): the safe temp+rename path.
 fn mig_write_all(uint64 path, uint64 buf, uint64 len) -> uint64 {
-    return mig_write_checked(path, buf, len)
+    return mig_write_checked(path, buf, len, 0)
 }
 
 // Fresh NUL-terminated copy of buf[off .. off+len).
@@ -3151,7 +3170,7 @@ fn run_migration(uint64 input_path, uint64 dry_run, uint64 fix_scope) {
     // into verification, and a truncated source that still compiles is
     // exactly how a "byte-identical" verdict could be reached about bytes
     // nobody meant to compile.
-    if mig_write_checked(mig_scratch_src_path(), out_buf_m, new_size) == 0 {
+    if mig_write_checked(mig_scratch_src_path(), out_buf_m, new_size, 0) == 0 {
         uint64 se = "migration: could not stage the rewrite for verification -- refusing, file unchanged\n"
         write(2, se, str_len(se))
         cg_exit(1)
@@ -3175,7 +3194,9 @@ fn run_migration(uint64 input_path, uint64 dry_run, uint64 fix_scope) {
     // truncated while the tool exited 0 reporting "N migration site(s)
     // rewritten". The whole premise of this harness is that the file is never
     // left damaged silently -- a damaged file must at least say so.
-    if mig_write_checked(input_path, out_buf_m, new_size) == 0 {
+    // The user's own file: rewritten in place (follows a symlink, keeps a
+    // hardlink's inode), not replaced by rename.
+    if mig_write_checked(input_path, out_buf_m, new_size, 1) == 0 {
         uint64 we = "migration: the write-back did not complete -- "
         write(2, we, str_len(we))
         write(2, input_path, str_len(input_path))
