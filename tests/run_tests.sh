@@ -8646,13 +8646,10 @@ echo ""
 echo "--- lc verification harness ---"
 TOTAL=$((TOTAL + 1))
 LCV="$SUITE_TMP/mlrc_lcv_$$.mlr"
-# Review finding F9: this fixture used to be a bare `uint64 a = 1`, and the
-# injected fault used to rewrite that site to `f64` -- which changed
-# emitted code (a genuine fault) until this same defect sweep's port 3
-# added a type-check refusal for `f64 a = 1` (an integer literal
-# initializing a float), so the fault started getting caught at type-check,
-# inside compile(), before mig_verify_leg's byte comparison ever ran. The
-# fault is now `i64` instead (see src/living.mlr's mig_short_form), which
+# The injected fault rewrites the first declaration's type. It cannot be
+# `f64`: the type checker refuses `f64 a = 1` (an integer literal
+# initializing a float) inside compile(), before mig_verify_leg's byte
+# comparison ever runs, so the fault would never reach it. The fault is `i64` (see src/living.mlr's mig_short_form), which
 # the type checker has no opinion on but which changes emitted code once
 # the value is used somewhere sign matters -- hence the comparison added to
 # this fixture (`a < 2`), which lowers to a signed vs. unsigned opcode
@@ -8663,14 +8660,14 @@ $MLRC lc --fix --fix-inject-fault "$LCV" > $SUITE_TMP/lcv_out_$$ 2>&1
 LCV_ST=$?
 # The fault must reach mig_verify_leg's byte comparison and be reported as
 # a genuine MISMATCH -- not merely "refused for some reason". A widened
-# assertion that also accepted a type-check refusal is what let the fault
-# go stale unnoticed in round 1; this row is back to checking the ONE path
-# it exists to prove is live.
+# assertion that also accepted a type-check refusal would let the fault go
+# stale unnoticed, so this row checks the ONE path it exists to prove is
+# live.
 LCV_MISMATCH_OK=0
 if [ "$LCV_ST" != "0" ] && grep -qi "mismatch" $SUITE_TMP/lcv_out_$$ && cmp -s "$LCV" "${LCV}.orig"; then
     LCV_MISMATCH_OK=1
 fi
-# Review finding R2-7: "MISMATCH" alone doesn't prove mig_bytes_equal's
+# "MISMATCH" alone doesn't prove mig_bytes_equal's
 # EQUAL-LENGTH comparison branch (src/living.mlr: `if len_b == len_a {
 # same = mig_bytes_equal(...) }`) is what found it -- a leg whose before/
 # after byte counts simply DIFFER reports the same "VERIFY MISMATCH"
@@ -9937,7 +9934,7 @@ nvptx_refuse_row() {
 # Needed for the two rows (nvptx_refuses_u64_assign_f64/_f32) whose fixture
 # also matches the general int/float-assignment C11 check added to
 # src/analysis.mlr's tc_check_stmt (ported from KernRift, extended to the
-# Assign position -- review finding F12): that check now runs earlier than
+# Assign position): that check runs earlier than
 # the nvptx-specific emitter pass and refuses the same code first, with its
 # own (also correct) wording, so the nvptx-specific wording these rows were
 # written to pin is no longer reachable through THESE two particular
@@ -13551,8 +13548,8 @@ TOTAL=$((TOTAL + 1))
 PEF_SRC="$DIR/pe/win_io_freeze.mlr"
 PEF_IR=$SUITE_TMP/pe_freeze_ir_$$.exe
 PEF_LG=$SUITE_TMP/pe_freeze_lg_$$.exe
-PEF_IR_WANT=a65926a5168f360e2e3084ca3d121c00
-PEF_LG_WANT=24d3200bfe6e1c4ea15bca1d53a94ba3
+PEF_IR_WANT=2c98269d97bead707654904474cddb37
+PEF_LG_WANT=7780f13ac19bec5d3c452673173d2bb7
 rm -f "$PEF_IR" "$PEF_LG"
 # --arch=x86_64: the frozen bytes are the x86-64 PE. Without it the build
 # follows the host (the suite's --arch=$ARCH), so an ARM64 host built an ARM64
@@ -13660,8 +13657,8 @@ TOTAL=$((TOTAL + 1))
 PEA_SRC="$DIR/pe/win_io_freeze.mlr"
 PEA_IR=$SUITE_TMP/pe_freeze_a64_$$.exe
 PEA_LG=$SUITE_TMP/pe_freeze_a64lg_$$.exe
-PEA_IR_WANT=eb348f910a287628f7e19d56f581c9d9
-PEA_LG_WANT=2ee2ecf2bf470c2c790be0b917771496
+PEA_IR_WANT=0c1ff6e80163bb1a3413017b142c60a9
+PEA_LG_WANT=fce7d1656a0b13659c59cb61228606d3
 rm -f "$PEA_IR" "$PEA_LG"
 # build/mlrc DIRECTLY, and this is the one place that is deliberate: $MLRC is a
 # wrapper that injects --arch=x86_64, which would fight the --arch=arm64 these
@@ -16398,9 +16395,9 @@ else
 fi
 
 echo ""
-echo "--- defect-ports: 5 upstream (KernRift) fixes ported to MLRift ---"
+echo "--- compiler fixes ported from KernRift ---"
 
-# --- Port 1: assignment to an undeclared local must be an error ------------
+# --- Assignment to an undeclared local must be an error --------------------
 # Ported from KernRift src/ir.kr:4700-4716. Before this, `some_typo = 42` with
 # no prior declaration silently created a local (both backends: the IR path
 # via a bare ir_var_set fallthrough, the legacy path by silently dropping the
@@ -16408,448 +16405,740 @@ echo "--- defect-ports: 5 upstream (KernRift) fixes ported to MLRift ---"
 # had two DIFFERENT bugs at this site (see src/codegen.mlr's Assign(11) else
 # branch).
 TOTAL=$((TOTAL + 1))
-DP1_DIR=$(mktemp -d)
-DP1_OK=1
-DP1_WHY=""
-printf 'fn main() -> uint64 {\n    some_typo = 42\n    return 0\n}\n' > "$DP1_DIR/bad.mlr"
-DP1_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DP1_DIR/bad.mlr" -o "$DP1_DIR/bad.bin" 2>&1 >/dev/null) )
-DP1_RC=$?
-if [ $DP1_RC -eq 0 ] || ! echo "$DP1_OUT" | grep -q "undeclared variable"; then
-    DP1_OK=0; DP1_WHY="$DP1_WHY [ir: rc=$DP1_RC '$(echo "$DP1_OUT" | head -1)']"
+UA_DIR=$(mktemp -d)
+UA_OK=1
+UA_WHY=""
+printf 'fn main() -> uint64 {\n    some_typo = 42\n    return 0\n}\n' > "$UA_DIR/bad.mlr"
+UA_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$UA_DIR/bad.mlr" -o "$UA_DIR/bad.bin" 2>&1 >/dev/null) )
+UA_RC=$?
+if [ $UA_RC -eq 0 ] || ! echo "$UA_OUT" | grep -q "undeclared variable"; then
+    UA_OK=0; UA_WHY="$UA_WHY [ir: rc=$UA_RC '$(echo "$UA_OUT" | head -1)']"
 fi
-DP1_OUT2=$( (cd "$RR" && $MLRC $MLRC_FLAGS --legacy "$DP1_DIR/bad.mlr" -o "$DP1_DIR/bad2.bin" 2>&1 >/dev/null) )
-DP1_RC2=$?
-if [ $DP1_RC2 -eq 0 ] || ! echo "$DP1_OUT2" | grep -q "undeclared variable"; then
-    DP1_OK=0; DP1_WHY="$DP1_WHY [legacy: rc=$DP1_RC2 '$(echo "$DP1_OUT2" | head -1)']"
+UA_OUT2=$( (cd "$RR" && $MLRC $MLRC_FLAGS --legacy "$UA_DIR/bad.mlr" -o "$UA_DIR/bad2.bin" 2>&1 >/dev/null) )
+UA_RC2=$?
+if [ $UA_RC2 -eq 0 ] || ! echo "$UA_OUT2" | grep -q "undeclared variable"; then
+    UA_OK=0; UA_WHY="$UA_WHY [legacy: rc=$UA_RC2 '$(echo "$UA_OUT2" | head -1)']"
 fi
-# Review finding F5: src/codegen_aarch64.mlr's Assign(11) handler had the
-# same silent-no-op bug as src/codegen.mlr's before this port, but was
-# missed in round 1 -- `--arch=arm64 --legacy` alone stayed silent while
-# the other three configs (x86_64 legacy, x86_64 IR, arm64 IR) all
-# refused. Compile-only (--emit=obj), since this host cannot run an arm64
+# src/codegen_aarch64.mlr's Assign(11) handler had the same silent-no-op
+# bug as src/codegen.mlr's, so `--arch=arm64 --legacy` needs its own check
+# (the other three configs are x86_64 legacy, x86_64 IR and arm64 IR). Compile-only (--emit=obj), since this host cannot run an arm64
 # binary; --arch=x86_64/arm64 --emit=ir/obj/lkm/android is exactly the
 # "inspected rather than run" carve-out this file's RUN_ARCH comment
 # documents at the top.
-DP1_OUT3=$( (cd "$RR" && $MLRC --arch=arm64 --legacy --emit=obj "$DP1_DIR/bad.mlr" -o "$DP1_DIR/bad3.o" 2>&1 >/dev/null) )
-DP1_RC3=$?
-if [ $DP1_RC3 -eq 0 ] || ! echo "$DP1_OUT3" | grep -q "undeclared variable"; then
-    DP1_OK=0; DP1_WHY="$DP1_WHY [arm64 legacy: rc=$DP1_RC3 '$(echo "$DP1_OUT3" | head -1)']"
+UA_OUT3=$( (cd "$RR" && $MLRC --arch=arm64 --legacy --emit=obj "$UA_DIR/bad.mlr" -o "$UA_DIR/bad3.o" 2>&1 >/dev/null) )
+UA_RC3=$?
+if [ $UA_RC3 -eq 0 ] || ! echo "$UA_OUT3" | grep -q "undeclared variable"; then
+    UA_OK=0; UA_WHY="$UA_WHY [arm64 legacy: rc=$UA_RC3 '$(echo "$UA_OUT3" | head -1)']"
 fi
 # Positive control: assigning an already-declared local must keep working,
 # on both backends, or the refusal is too wide.
-printf 'fn main() -> uint64 {\n    u64 x = 1\n    x = 2\n    return x\n}\n' > "$DP1_DIR/ok.mlr"
-if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP1_DIR/ok.mlr" -o "$DP1_DIR/ok.bin" >/dev/null 2>&1); then
-    chmod +x "$DP1_DIR/ok.bin"; "$DP1_DIR/ok.bin"; [ $? -eq 2 ] || { DP1_OK=0; DP1_WHY="$DP1_WHY [ir valid-assign wrong value]"; }
+printf 'fn main() -> uint64 {\n    u64 x = 1\n    x = 2\n    return x\n}\n' > "$UA_DIR/ok.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$UA_DIR/ok.mlr" -o "$UA_DIR/ok.bin" >/dev/null 2>&1); then
+    chmod +x "$UA_DIR/ok.bin"; "$UA_DIR/ok.bin"; [ $? -eq 2 ] || { UA_OK=0; UA_WHY="$UA_WHY [ir valid-assign wrong value]"; }
 else
-    DP1_OK=0; DP1_WHY="$DP1_WHY [ir valid-assign rejected]"
+    UA_OK=0; UA_WHY="$UA_WHY [ir valid-assign rejected]"
 fi
-if (cd "$RR" && $MLRC $MLRC_FLAGS --legacy "$DP1_DIR/ok.mlr" -o "$DP1_DIR/ok2.bin" >/dev/null 2>&1); then
-    chmod +x "$DP1_DIR/ok2.bin"; "$DP1_DIR/ok2.bin"; [ $? -eq 2 ] || { DP1_OK=0; DP1_WHY="$DP1_WHY [legacy valid-assign wrong value]"; }
+if (cd "$RR" && $MLRC $MLRC_FLAGS --legacy "$UA_DIR/ok.mlr" -o "$UA_DIR/ok2.bin" >/dev/null 2>&1); then
+    chmod +x "$UA_DIR/ok2.bin"; "$UA_DIR/ok2.bin"; [ $? -eq 2 ] || { UA_OK=0; UA_WHY="$UA_WHY [legacy valid-assign wrong value]"; }
 else
-    DP1_OK=0; DP1_WHY="$DP1_WHY [legacy valid-assign rejected]"
+    UA_OK=0; UA_WHY="$UA_WHY [legacy valid-assign rejected]"
 fi
-# arm64 legacy positive control (F5) -- compile-only, see the comment above.
-if ! (cd "$RR" && $MLRC --arch=arm64 --legacy --emit=obj "$DP1_DIR/ok.mlr" -o "$DP1_DIR/ok3.o" >/dev/null 2>&1); then
-    DP1_OK=0; DP1_WHY="$DP1_WHY [arm64 legacy valid-assign rejected]"
+# arm64 legacy positive control -- compile-only, see the comment above.
+if ! (cd "$RR" && $MLRC --arch=arm64 --legacy --emit=obj "$UA_DIR/ok.mlr" -o "$UA_DIR/ok3.o" >/dev/null 2>&1); then
+    UA_OK=0; UA_WHY="$UA_WHY [arm64 legacy valid-assign rejected]"
 fi
-if [ "$DP1_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_port1_undeclared_assign_is_error: PASS (x86_64 ir+legacy and arm64 legacy all refuse; valid assigns still build+run)"
+if [ "$UA_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  undeclared_assign_is_error: PASS (x86_64 ir+legacy and arm64 legacy all refuse; valid assigns still build+run)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: defect_port1_undeclared_assign_is_error$DP1_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: undeclared_assign_is_error$UA_WHY"
 fi
-rm -rf "$DP1_DIR"
+rm -rf "$UA_DIR"
 
-# --- Port 2: 0b binary literals ---------------------------------------------
+# --- 0b binary literals -----------------------------------------------------
 # Ported from KernRift src/lexer.kr:558-630. Before this, "0b1010" lexed as
 # IntLit("0") followed by a stray Ident("b1010") -- the value silently came
-# out 0. Pinned per the task spec: 0b1010 -> 10, 0b1012 -> refused (the
+# out 0. Pinned: 0b1010 -> 10, 0b1012 -> refused (the
 # decimal-digit-after-binary-digits guard), and a same-named local in scope
 # must not perturb the literal's value.
 TOTAL=$((TOTAL + 1))
-DP2_DIR=$(mktemp -d)
-DP2_OK=1
-DP2_WHY=""
-# Review finding F18: the exit-code form of this check ran `[ $? -eq 10 ]`
-# as its own command, which SET $? to the comparison's own 0/1 result --
-# so the failure message's `$?` reported `[`'s exit status (always 1 on a
-# mismatch), never the program's actual (wrong) value. Capture $? into a
-# named variable immediately after the run, before anything else can
-# overwrite it, and use that variable everywhere. Output capture (stdout,
-# via println) also replaces exit-code checks below where it lets one run
-# verify more than a single 0-255 value -- the shadow case now confirms
-# BOTH x=10 AND b1010=99 in one process, not just x via a return code.
-printf 'fn main() -> uint64 {\n    return 0b1010\n}\n' > "$DP2_DIR/a.mlr"
-if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP2_DIR/a.mlr" -o "$DP2_DIR/a.bin" >/dev/null 2>&1); then
-    chmod +x "$DP2_DIR/a.bin"
-    "$DP2_DIR/a.bin"
-    DP2_RC_A=$?
-    [ "$DP2_RC_A" -eq 10 ] || { DP2_OK=0; DP2_WHY="$DP2_WHY [0b1010 -> $DP2_RC_A not 10]"; }
+BL_DIR=$(mktemp -d)
+BL_OK=1
+BL_WHY=""
+# $? is captured into a named variable immediately after each run, before
+# anything else can overwrite it: a bare `[ $? -eq 10 ]` SETS $? to the
+# comparison's own 0/1 result, so a failure message quoting `$?` would
+# report `[`'s status, never the program's actual (wrong) value. Output
+# capture (stdout, via println) is used where it lets one run verify more
+# than a single 0-255 value -- the shadow case confirms BOTH x=10 AND
+# b1010=99 in one process.
+printf 'fn main() -> uint64 {\n    return 0b1010\n}\n' > "$BL_DIR/a.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$BL_DIR/a.mlr" -o "$BL_DIR/a.bin" >/dev/null 2>&1); then
+    chmod +x "$BL_DIR/a.bin"
+    "$BL_DIR/a.bin"
+    BL_RC_A=$?
+    [ "$BL_RC_A" -eq 10 ] || { BL_OK=0; BL_WHY="$BL_WHY [0b1010 -> $BL_RC_A not 10]"; }
 else
-    DP2_OK=0; DP2_WHY="$DP2_WHY [0b1010 rejected]"
+    BL_OK=0; BL_WHY="$BL_WHY [0b1010 rejected]"
 fi
-printf 'fn main() -> uint64 {\n    return 0b1012\n}\n' > "$DP2_DIR/b.mlr"
-if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP2_DIR/b.mlr" -o "$DP2_DIR/b.bin" >/dev/null 2>&1); then
-    DP2_OK=0; DP2_WHY="$DP2_WHY [0b1012 accepted, must be refused]"
+printf 'fn main() -> uint64 {\n    return 0b1012\n}\n' > "$BL_DIR/b.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$BL_DIR/b.mlr" -o "$BL_DIR/b.bin" >/dev/null 2>&1); then
+    BL_OK=0; BL_WHY="$BL_WHY [0b1012 accepted, must be refused]"
 fi
 # Prints both values rather than returning just one via exit code, so this
 # run proves the shadowing local is untouched (b1010=99) as well as the
-# literal's own value (x=10) -- previously only x was checked.
-printf 'fn main() -> uint64 {\n    u64 b1010 = 99\n    u64 x = 0b1010\n    println(x)\n    println(b1010)\n    return 0\n}\n' > "$DP2_DIR/c.mlr"
-if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP2_DIR/c.mlr" -o "$DP2_DIR/c.bin" >/dev/null 2>&1); then
-    chmod +x "$DP2_DIR/c.bin"
-    DP2_OUT_C=$("$DP2_DIR/c.bin")
-    DP2_WANT_C="$(printf '10\n99')"
-    [ "$DP2_OUT_C" = "$DP2_WANT_C" ] || { DP2_OK=0; DP2_WHY="$DP2_WHY [shadow case -> '$DP2_OUT_C' not '10\\n99']"; }
+# literal's own value (x=10).
+printf 'fn main() -> uint64 {\n    u64 b1010 = 99\n    u64 x = 0b1010\n    println(x)\n    println(b1010)\n    return 0\n}\n' > "$BL_DIR/c.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$BL_DIR/c.mlr" -o "$BL_DIR/c.bin" >/dev/null 2>&1); then
+    chmod +x "$BL_DIR/c.bin"
+    BL_OUT_C=$("$BL_DIR/c.bin")
+    BL_WANT_C="$(printf '10\n99')"
+    [ "$BL_OUT_C" = "$BL_WANT_C" ] || { BL_OK=0; BL_WHY="$BL_WHY [shadow case -> '$BL_OUT_C' not '10\\n99']"; }
 else
-    DP2_OK=0; DP2_WHY="$DP2_WHY [shadow case rejected]"
+    BL_OK=0; BL_WHY="$BL_WHY [shadow case rejected]"
 fi
-if [ "$DP2_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_port2_binary_literals: PASS (0b1010=10, 0b1012 refused, same-named local does not perturb)"
+if [ "$BL_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  binary_literals: PASS (0b1010=10, 0b1012 refused, same-named local does not perturb)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: defect_port2_binary_literals$DP2_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: binary_literals$BL_WHY"
 fi
-rm -rf "$DP2_DIR"
+rm -rf "$BL_DIR"
 
-# --- Review finding F2: three ad hoc parser.mlr literal readers ------------
-# don't go through parse_int_token (src/codegen.mlr), so port 2's lexer fix
-# alone reached them as a single valid IntLit token with un-decoded "0b"
+# --- 0b literals in three ad hoc parser.mlr literal readers ----------------
+# These readers don't go through parse_int_token (src/codegen.mlr), so the
+# lexer's 0b support alone reached them as a single valid IntLit token with un-decoded "0b"
 # text, which each reader's decimal fallback then silently misread --
 # static array size, device base address, device field offset. Each row
 # compiles the 0b form and the decimal-equivalent form and asserts the
 # emitted objects are BYTE-IDENTICAL (md5), not just "both build" -- a
 # byte-identical object is the only proof the 0b value was decoded
-# correctly rather than merely accepted. On /tmp/mlrc_base_bea4e92 all
-# three 0b forms are refused outright (verified manually, see the fix
-# round 2 report) -- there is no base-compiler behavior to compare against.
+# correctly rather than merely accepted.
 TOTAL=$((TOTAL + 1))
-F2_DIR=$(mktemp -d)
-F2_OK=1
-F2_WHY=""
-printf 'static uint64[0b100] a\nfn main() -> uint64 { return 0 }\n' > "$F2_DIR/bin.mlr"
-printf 'static uint64[4] a\nfn main() -> uint64 { return 0 }\n' > "$F2_DIR/dec.mlr"
-if (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$F2_DIR/bin.mlr" -o "$F2_DIR/bin.o" >/dev/null 2>&1) && \
-   (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$F2_DIR/dec.mlr" -o "$F2_DIR/dec.o" >/dev/null 2>&1); then
-    F2_M1=$(md5sum "$F2_DIR/bin.o" | awk '{print $1}')
-    F2_M2=$(md5sum "$F2_DIR/dec.o" | awk '{print $1}')
-    [ "$F2_M1" = "$F2_M2" ] || { F2_OK=0; F2_WHY="$F2_WHY [static array size: 0b100 != 4 ($F2_M1 vs $F2_M2)]"; }
+LIT0B_DIR=$(mktemp -d)
+LIT0B_OK=1
+LIT0B_WHY=""
+printf 'static uint64[0b100] a\nfn main() -> uint64 { return 0 }\n' > "$LIT0B_DIR/bin.mlr"
+printf 'static uint64[4] a\nfn main() -> uint64 { return 0 }\n' > "$LIT0B_DIR/dec.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$LIT0B_DIR/bin.mlr" -o "$LIT0B_DIR/bin.o" >/dev/null 2>&1) && \
+   (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$LIT0B_DIR/dec.mlr" -o "$LIT0B_DIR/dec.o" >/dev/null 2>&1); then
+    LIT0B_M1=$(md5sum "$LIT0B_DIR/bin.o" | awk '{print $1}')
+    LIT0B_M2=$(md5sum "$LIT0B_DIR/dec.o" | awk '{print $1}')
+    [ "$LIT0B_M1" = "$LIT0B_M2" ] || { LIT0B_OK=0; LIT0B_WHY="$LIT0B_WHY [static array size: 0b100 != 4 ($LIT0B_M1 vs $LIT0B_M2)]"; }
 else
-    F2_OK=0; F2_WHY="$F2_WHY [static array size: 0b form failed to build]"
+    LIT0B_OK=0; LIT0B_WHY="$LIT0B_WHY [static array size: 0b form failed to build]"
 fi
-if [ "$F2_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_f2_static_array_size_0b: PASS"
+if [ "$LIT0B_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  static_array_size_0b: PASS"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: defect_f2_static_array_size_0b$F2_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: static_array_size_0b$LIT0B_WHY"
 fi
-rm -rf "$F2_DIR"
+rm -rf "$LIT0B_DIR"
 
 TOTAL=$((TOTAL + 1))
-F2_DIR=$(mktemp -d)
-F2_OK=1
-F2_WHY=""
-# Round-3 finding R2-3: the original fixture never READ Dev0.reg0, so the
-# baked-in MMIO address (device_base(dev_idx) + dev_off, emitted as an
-# immediate by src/codegen.mlr's device-field-read codegen) was never
-# actually present in the object -- the row passed even on the round-1
-# compiler, which had the bug (verified: this exact fixture, with the read
-# added, produces DIFFERENT md5s for the 0b and decimal forms on the
-# round-1 binary, and IDENTICAL md5s on the current one -- see the round-3
-# report for the actual hashes). Reading the field is what makes the
-# address observable in the emitted bytes at all.
-printf 'device Dev0 at 0b1000 {\n    reg0 at 0b100 : u32\n}\nfn main() -> uint64 {\n    u32 v = Dev0.reg0\n    return 0\n}\n' > "$F2_DIR/bin.mlr"
-printf 'device Dev0 at 8 {\n    reg0 at 4 : u32\n}\nfn main() -> uint64 {\n    u32 v = Dev0.reg0\n    return 0\n}\n' > "$F2_DIR/dec.mlr"
-if (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$F2_DIR/bin.mlr" -o "$F2_DIR/bin.o" >/dev/null 2>&1) && \
-   (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$F2_DIR/dec.mlr" -o "$F2_DIR/dec.o" >/dev/null 2>&1); then
-    F2_M1=$(md5sum "$F2_DIR/bin.o" | awk '{print $1}')
-    F2_M2=$(md5sum "$F2_DIR/dec.o" | awk '{print $1}')
-    [ "$F2_M1" = "$F2_M2" ] || { F2_OK=0; F2_WHY="$F2_WHY [device base+offset: 0b1000/0b100 != 8/4 ($F2_M1 vs $F2_M2)]"; }
+LIT0B_DIR=$(mktemp -d)
+LIT0B_OK=1
+LIT0B_WHY=""
+# The fixture READS Dev0.reg0: the baked-in MMIO address
+# (device_base(dev_idx) + dev_off, emitted as an immediate by
+# src/codegen.mlr's device-field-read codegen) is only present in the object
+# when the field is read, so without the read a mis-decoded address would
+# pass unnoticed. With it, a compiler that mis-decodes the 0b form emits a
+# DIFFERENT md5 from the decimal form.
+printf 'device Dev0 at 0b1000 {\n    reg0 at 0b100 : u32\n}\nfn main() -> uint64 {\n    u32 v = Dev0.reg0\n    return 0\n}\n' > "$LIT0B_DIR/bin.mlr"
+printf 'device Dev0 at 8 {\n    reg0 at 4 : u32\n}\nfn main() -> uint64 {\n    u32 v = Dev0.reg0\n    return 0\n}\n' > "$LIT0B_DIR/dec.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$LIT0B_DIR/bin.mlr" -o "$LIT0B_DIR/bin.o" >/dev/null 2>&1) && \
+   (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$LIT0B_DIR/dec.mlr" -o "$LIT0B_DIR/dec.o" >/dev/null 2>&1); then
+    LIT0B_M1=$(md5sum "$LIT0B_DIR/bin.o" | awk '{print $1}')
+    LIT0B_M2=$(md5sum "$LIT0B_DIR/dec.o" | awk '{print $1}')
+    [ "$LIT0B_M1" = "$LIT0B_M2" ] || { LIT0B_OK=0; LIT0B_WHY="$LIT0B_WHY [device base+offset: 0b1000/0b100 != 8/4 ($LIT0B_M1 vs $LIT0B_M2)]"; }
 else
-    F2_OK=0; F2_WHY="$F2_WHY [device base+offset: 0b form failed to build]"
+    LIT0B_OK=0; LIT0B_WHY="$LIT0B_WHY [device base+offset: 0b form failed to build]"
 fi
-if [ "$F2_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_f2_device_base_and_field_offset_0b: PASS"
+if [ "$LIT0B_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  device_base_and_field_offset_0b: PASS"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: defect_f2_device_base_and_field_offset_0b$F2_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: device_base_and_field_offset_0b$LIT0B_WHY"
 fi
-rm -rf "$F2_DIR"
+rm -rf "$LIT0B_DIR"
 
-# --- Review round 3, R2-1: enum values, the fourth 0b-literal reader ------
+# --- 0b literals as enum values (another ad hoc literal reader) ------------
 TOTAL=$((TOTAL + 1))
-F2_DIR=$(mktemp -d)
-F2_OK=1
-F2_WHY=""
-printf 'enum E { A = 0b100 }\nfn main() -> uint64 { return E.A }\n' > "$F2_DIR/bin.mlr"
-if (cd "$RR" && $MLRC $MLRC_FLAGS "$F2_DIR/bin.mlr" -o "$F2_DIR/bin.bin" >/dev/null 2>&1); then
-    chmod +x "$F2_DIR/bin.bin"
-    "$F2_DIR/bin.bin"
-    F2_RC=$?
-    [ "$F2_RC" -eq 4 ] || { F2_OK=0; F2_WHY="$F2_WHY [enum A=0b100 -> $F2_RC not 4]"; }
+LIT0B_DIR=$(mktemp -d)
+LIT0B_OK=1
+LIT0B_WHY=""
+printf 'enum E { A = 0b100 }\nfn main() -> uint64 { return E.A }\n' > "$LIT0B_DIR/bin.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$LIT0B_DIR/bin.mlr" -o "$LIT0B_DIR/bin.bin" >/dev/null 2>&1); then
+    chmod +x "$LIT0B_DIR/bin.bin"
+    "$LIT0B_DIR/bin.bin"
+    LIT0B_RC=$?
+    [ "$LIT0B_RC" -eq 4 ] || { LIT0B_OK=0; LIT0B_WHY="$LIT0B_WHY [enum A=0b100 -> $LIT0B_RC not 4]"; }
 else
-    F2_OK=0; F2_WHY="$F2_WHY [enum 0b value rejected]"
+    LIT0B_OK=0; LIT0B_WHY="$LIT0B_WHY [enum 0b value rejected]"
 fi
 # Malformed forms (no digits / 65+ digits) must be refused, not silently
 # misread as a stray identifier's decimal-folded bytes.
-printf 'enum E { A = 0b }\nfn main() -> uint64 { return 0 }\n' > "$F2_DIR/bad1.mlr"
-if (cd "$RR" && $MLRC $MLRC_FLAGS "$F2_DIR/bad1.mlr" -o "$F2_DIR/bad1.bin" >/dev/null 2>&1); then
-    F2_OK=0; F2_WHY="$F2_WHY [enum A=0b (no digits) wrongly accepted]"
+printf 'enum E { A = 0b }\nfn main() -> uint64 { return 0 }\n' > "$LIT0B_DIR/bad1.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$LIT0B_DIR/bad1.mlr" -o "$LIT0B_DIR/bad1.bin" >/dev/null 2>&1); then
+    LIT0B_OK=0; LIT0B_WHY="$LIT0B_WHY [enum A=0b (no digits) wrongly accepted]"
 fi
-if [ "$F2_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_f2_enum_value_0b: PASS (0b100=4, malformed refused)"
+if [ "$LIT0B_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  enum_value_0b: PASS (0b100=4, malformed refused)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: defect_f2_enum_value_0b$F2_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: enum_value_0b$LIT0B_WHY"
 fi
-rm -rf "$F2_DIR"
+rm -rf "$LIT0B_DIR"
 
-# --- Defect 35: unbounded compile-time allocation proportional to an -------
-# absurd array's declared size (KernRift port candidates register). Fixed
-# by require_array_byte_ceiling (src/codegen.mlr), checked before any
-# allocation or slot-counting loop runs, at every one of the four sites
-# that declare an array from a source-level size: static scalar arrays and
-# static struct arrays (src/parser.mlr), and local scalar/struct arrays on
-# both the IR backend (src/ir.mlr) and the two legacy backends
-# (src/codegen.mlr x86_64, src/codegen_aarch64.mlr arm64). These fixtures
-# feed the compiler a declared array size in the billions-of-elements
-# range, which is exactly the shape that used to crash or hang -- wrapped
-# in `ulimit -v` per the mandatory safety rule from this defect sweep's
-# round 3 (an uncapped probe of one of these exact shapes OOM-killed the
-# review session), even though the fix means none of them should attempt
-# a large allocation at all anymore.
+# --- Compile-time array size ceiling ----------------------------------------
+# require_array_byte_ceiling (src/codegen.mlr) refuses an absurd declared
+# array size before any allocation or slot-counting loop runs, at every site
+# that declares an array from a source-level size: static scalar and struct
+# arrays (src/parser.mlr), and local scalar/struct arrays on the IR backend
+# (src/ir.mlr) and both legacy backends (src/codegen.mlr x86_64,
+# src/codegen_aarch64.mlr arm64). These fixtures declare sizes in the
+# billions of elements, the shape that used to crash or hang the compiler.
+# Every compile is capped with `ulimit -v`: an uncapped probe of one of these
+# shapes once exhausted the host's memory.
 TOTAL=$((TOTAL + 1))
-D35_DIR=$(mktemp -d)
-D35_OK=1
-D35_WHY=""
-printf 'static uint64[0xFFFFFFFF] a\nfn main() -> uint64 { return 0 }\n' > "$D35_DIR/a.mlr"
-D35_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/a.mlr" -o "$D35_DIR/a.bin" 2>&1 >/dev/null) )
-if [ $? -eq 0 ] || ! echo "$D35_OUT" | grep -q "too large to compile"; then
-    D35_OK=0; D35_WHY="$D35_WHY [static uint64[0xFFFFFFFF] not refused]"
+ASC_DIR=$(mktemp -d)
+ASC_OK=1
+ASC_WHY=""
+printf 'static uint64[0xFFFFFFFF] a\nfn main() -> uint64 { return 0 }\n' > "$ASC_DIR/a.mlr"
+ASC_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$ASC_DIR/a.mlr" -o "$ASC_DIR/a.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$ASC_OUT" | grep -q "too large to compile"; then
+    ASC_OK=0; ASC_WHY="$ASC_WHY [static uint64[0xFFFFFFFF] not refused]"
 fi
-printf 'struct P { u64 x u64 y }\nstatic P[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$D35_DIR/b.mlr"
-D35_OUT2=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/b.mlr" -o "$D35_DIR/b.bin" 2>&1 >/dev/null) )
-if [ $? -eq 0 ] || ! echo "$D35_OUT2" | grep -q "too large to compile"; then
-    D35_OK=0; D35_WHY="$D35_WHY [static struct P[100000000] not refused]"
+printf 'struct P { u64 x u64 y }\nstatic P[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$ASC_DIR/b.mlr"
+ASC_OUT2=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$ASC_DIR/b.mlr" -o "$ASC_DIR/b.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$ASC_OUT2" | grep -q "too large to compile"; then
+    ASC_OK=0; ASC_WHY="$ASC_WHY [static struct P[100000000] not refused]"
 fi
-printf 'fn main() -> uint64 {\n    uint64[0xFFFFFFFFFFFFFFFF] arr\n    return 0\n}\n' > "$D35_DIR/c.mlr"
-D35_OUT3=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/c.mlr" -o "$D35_DIR/c.bin" 2>&1 >/dev/null) )
-if [ $? -eq 0 ] || ! echo "$D35_OUT3" | grep -q "too large to compile"; then
-    D35_OK=0; D35_WHY="$D35_WHY [local uint64[0xFFFF...FFFF] IR not refused]"
+printf 'fn main() -> uint64 {\n    uint64[0xFFFFFFFFFFFFFFFF] arr\n    return 0\n}\n' > "$ASC_DIR/c.mlr"
+ASC_OUT3=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$ASC_DIR/c.mlr" -o "$ASC_DIR/c.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$ASC_OUT3" | grep -q "too large to compile"; then
+    ASC_OK=0; ASC_WHY="$ASC_WHY [local uint64[0xFFFF...FFFF] IR not refused]"
 fi
-D35_OUT4=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS --emit=obj "$D35_DIR/c.mlr" -o "$D35_DIR/c.o" 2>&1 >/dev/null) )
-if [ $? -eq 0 ] || ! echo "$D35_OUT4" | grep -q "too large to compile"; then
-    D35_OK=0; D35_WHY="$D35_WHY [local uint64[0xFFFF...FFFF] --emit=obj not refused]"
+ASC_OUT4=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS --emit=obj "$ASC_DIR/c.mlr" -o "$ASC_DIR/c.o" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$ASC_OUT4" | grep -q "too large to compile"; then
+    ASC_OK=0; ASC_WHY="$ASC_WHY [local uint64[0xFFFF...FFFF] --emit=obj not refused]"
 fi
-# Positive control, part 1 -- the ceiling itself must not block the array
-# size KernRift's build/krc2 (read-only reference) is confirmed to
-# compile cleanly: run with memory genuinely sufficient (3 GB, empirically
-# well above what this array's compile needs) and require success.
-printf 'static uint64[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$D35_DIR/ok.mlr"
-D35_OK_RC=$( (cd "$RR" && ulimit -v 3000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/ok.mlr" -o "$D35_DIR/ok.bin" >/dev/null 2>&1); echo $? )
-if [ "$D35_OK_RC" != "0" ]; then
-    D35_OK=0; D35_WHY="$D35_WHY [static uint64[100000000], the KernRift-validated legitimate case, wrongly refused with headroom]"
+# A legitimate 800,000,049-byte array under the SAME 2 GB cap: the ceiling
+# lets it through, and the compiler then genuinely runs out of memory
+# doubling its output buffer. It must fail CLEANLY -- the growth path's own
+# "out of memory" diagnostic, exit 1 -- and never segfault (139) or hang.
+# (Under a larger cap it compiles; see array_size_ceiling_admits_legit_size.)
+printf 'static uint64[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$ASC_DIR/ok.mlr"
+ASC_OOM_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$ASC_DIR/ok.mlr" -o "$ASC_DIR/ok2.bin" 2>&1 >/dev/null) )
+ASC_OOM_RC=$?
+if [ "$ASC_OOM_RC" = "139" ]; then
+    ASC_OK=0; ASC_WHY="$ASC_WHY [static uint64[100000000] under the 2GB cap: segfaulted (rc 139)]"
+elif [ "$ASC_OOM_RC" != "0" ] && ! echo "$ASC_OOM_OUT" | grep -q "out of memory"; then
+    ASC_OK=0; ASC_WHY="$ASC_WHY [static uint64[100000000] under the 2GB cap: rc=$ASC_OOM_RC, neither succeeded nor failed with the OOM diagnostic]"
 fi
-# Positive control, part 2 -- review finding R3-1: this row used to ALSO
-# raise its own ulimit to 4 GB for this exact fixture and call that "still
-# builds", which is how the segfault stayed hidden -- a test that loosens
-# its own limit until the thing it is testing stops failing proves
-# nothing about the limit everything else in this row runs under. Under
-# the SAME 2 GB cap as the four pathological shapes above, this
-# legitimate 800,000,049-byte array genuinely cannot complete (not enough
-# real memory for src/codegen.mlr's emit_byte doubling growth to reach
-# it) -- the bar this row now holds is that it must fail CLEANLY, with
-# the diagnostic cg_growth_mmap's caller prints, and never segfault
-# (rc 139) or hang.
-D35_OOM_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/ok.mlr" -o "$D35_DIR/ok2.bin" 2>&1 >/dev/null) )
-D35_OOM_RC=$?
-if [ "$D35_OOM_RC" = "139" ]; then
-    D35_OK=0; D35_WHY="$D35_WHY [static uint64[100000000] under the standard 2GB cap: segfaulted (rc 139), R3-1 not actually fixed]"
-elif [ "$D35_OOM_RC" != "0" ] && ! echo "$D35_OOM_OUT" | grep -q "out of memory"; then
-    D35_OK=0; D35_WHY="$D35_WHY [static uint64[100000000] under the standard 2GB cap: rc=$D35_OOM_RC, neither succeeded nor failed with the OOM diagnostic]"
-fi
-if [ "$D35_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_35_array_size_ceiling: PASS (4 pathological shapes refused; legitimate case builds with headroom, fails clean under the standard cap)"
+if [ "$ASC_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  array_size_ceiling: PASS (4 pathological shapes refused; legitimate size fails clean under the 2GB cap)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: defect_35_array_size_ceiling$D35_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: array_size_ceiling$ASC_WHY"
 fi
-rm -rf "$D35_DIR"
+rm -rf "$ASC_DIR"
 
-# --- Defect 44: static/local array size 0 silently decays to a scalar ------
-# (KernRift port candidates register). `static uint64[0] a` never became an
-# array at all -- `a` read back as the plain value 0, not an address --
-# identically on base and pre-R3-2. KernRift's parse_const_array_size
-# (src/parser.kr) has always refused this (`v == 0` -> "array size must be
-# greater than zero"); require_array_byte_ceiling (src/codegen.mlr) ports
-# the missing half of that bound. Checked at all three literal forms and
-# both the static and local positions.
+# The ceiling itself must not block a legitimate size: the same 800 MB array
+# must compile when memory is genuinely sufficient (3 GB, well above what
+# this compile needs). `ulimit -v` can only LOWER a limit the shell was
+# started under, never raise it past the hard limit, so a suite run under an
+# outer cap below 3 GB (e.g. `( ulimit -v 2000000; make test )`) cannot give
+# this check the memory it needs. That is reported as SKIP -- counted in
+# TOTAL and in the SKIP tally, not in PASS -- because neither a pass nor a
+# failure would be true.
 TOTAL=$((TOTAL + 1))
-D44_DIR=$(mktemp -d)
-D44_OK=1
-D44_WHY=""
+if ( ulimit -v 3000000 ) 2>/dev/null; then
+    ASH_DIR=$(mktemp -d)
+    printf 'static uint64[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$ASH_DIR/ok.mlr"
+    ASH_OUT=$( (cd "$RR" && ulimit -v 3000000 && timeout 30 $MLRC $MLRC_FLAGS "$ASH_DIR/ok.mlr" -o "$ASH_DIR/ok.bin" 2>&1 >/dev/null) )
+    ASH_RC=$?
+    if [ "$ASH_RC" = "0" ]; then
+        PASS=$((PASS + 1)); echo "  array_size_ceiling_admits_legit_size: PASS (static uint64[100000000] compiles with 3GB)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: array_size_ceiling_admits_legit_size (static uint64[100000000] with 3GB: rc=$ASH_RC '$(echo "$ASH_OUT" | head -1)')"
+    fi
+    rm -rf "$ASH_DIR"
+else
+    SKIP=$((SKIP + 1))
+    echo "  array_size_ceiling_admits_legit_size: SKIP (cannot raise ulimit -v to 3000000: the suite runs under a lower hard limit of $(ulimit -H -v) KiB)"
+fi
+
+# --- Zero-length arrays are refused -----------------------------------------
+# A zero-length array used to compile and silently become a SCALAR: `static
+# uint64[0] a` bound `a` to the plain value 0 instead of an address. KernRift's
+# parse_const_array_size (src/parser.kr) refuses it ("array size must be
+# greater than zero"); require_array_byte_ceiling (src/codegen.mlr) does the
+# same here. Checked for all three literal forms, static and local, scalar
+# and struct element types.
+TOTAL=$((TOTAL + 1))
+ZL_DIR=$(mktemp -d)
+ZL_OK=1
+ZL_WHY=""
 for lit in "0" "0b0" "0x0"; do
-    printf "static uint64[$lit] a\nfn main() -> uint64 { return 0 }\n" > "$D44_DIR/s.mlr"
-    D44_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D44_DIR/s.mlr" -o "$D44_DIR/s.bin" 2>&1 >/dev/null) )
-    if [ $? -eq 0 ] || ! echo "$D44_OUT" | grep -q "greater than zero"; then
-        D44_OK=0; D44_WHY="$D44_WHY [static uint64[$lit] not refused]"
+    printf "static uint64[$lit] a\nfn main() -> uint64 { return 0 }\n" > "$ZL_DIR/s.mlr"
+    ZL_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$ZL_DIR/s.mlr" -o "$ZL_DIR/s.bin" 2>&1 >/dev/null) )
+    if [ $? -eq 0 ] || ! echo "$ZL_OUT" | grep -q "array size must be greater than zero"; then
+        ZL_OK=0; ZL_WHY="$ZL_WHY [static uint64[$lit] not refused]"
     fi
 done
-printf 'fn main() -> uint64 {\n    uint64[0] arr\n    return 0\n}\n' > "$D44_DIR/l.mlr"
-D44_OUT2=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D44_DIR/l.mlr" -o "$D44_DIR/l.bin" 2>&1 >/dev/null) )
-if [ $? -eq 0 ] || ! echo "$D44_OUT2" | grep -q "greater than zero"; then
-    D44_OK=0; D44_WHY="$D44_WHY [local uint64[0] not refused]"
-fi
-# Positive control: a genuine size-1 array must still work.
-printf 'static uint64[1] a\nfn main() -> uint64 { return 0 }\n' > "$D44_DIR/ok.mlr"
-if ! (cd "$RR" && $MLRC $MLRC_FLAGS "$D44_DIR/ok.mlr" -o "$D44_DIR/ok.bin" >/dev/null 2>&1); then
-    D44_OK=0; D44_WHY="$D44_WHY [static uint64[1], the smallest legitimate size, wrongly refused]"
-fi
-if [ "$D44_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_44_zero_length_array: PASS (0, 0b0, 0x0 all refused at static and local positions; size 1 still builds)"
+printf 'fn main() -> uint64 {\n    uint64[0] arr\n    return 0\n}\n' > "$ZL_DIR/l.mlr"
+printf 'struct P { u64 x u64 y }\nstatic P[0] sp\nfn main() -> uint64 { return 0 }\n' > "$ZL_DIR/sp.mlr"
+printf 'struct P { u64 x u64 y }\nfn main() -> uint64 {\n    P[0] lp\n    return 0\n}\n' > "$ZL_DIR/lp.mlr"
+for zf in l sp lp; do
+    for zb in "" "--legacy"; do
+        ZL_OUT2=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS $zb "$ZL_DIR/$zf.mlr" -o "$ZL_DIR/$zf.bin" 2>&1 >/dev/null) )
+        if [ $? -eq 0 ] || ! echo "$ZL_OUT2" | grep -q "array size must be greater than zero"; then
+            ZL_OK=0; ZL_WHY="$ZL_WHY [$zf.mlr ${zb:-ir} not refused]"
+        fi
+    done
+done
+# Positive control: size-1 arrays in all four forms (static and local, scalar
+# and struct) must build and bind their name to a real, distinct, writable
+# ADDRESS -- the property a zero-length array silently lost. A name that had
+# decayed to a scalar would read back 0 (returns 11/13/15) or fault on the
+# write; exit 7 means every address was nonzero, distinct, and round-tripped
+# a store.
+cat > "$ZL_DIR/ok.mlr" <<'ZLEOF'
+struct P { u64 x u64 y }
+static uint64[1] a
+static uint64[1] b
+static P[1] sp
+fn main() -> uint64 {
+    uint64[1] la
+    P[1] lp
+    uint64 pa = a
+    uint64 pb = b
+    if pa == 0 || pb == 0 || pa == pb { return 11 }
+    unsafe { *(pa as uint64) = 77 }
+    unsafe { *(pb as uint64) = 88 }
+    uint64 ra = 0
+    unsafe { *(pa as uint64) -> ra }
+    if ra != 77 { return 12 }
+    uint64 psp = sp
+    if psp == 0 || psp == pa || psp == pb { return 13 }
+    unsafe { *(psp as uint64) = 55 }
+    uint64 rsp = 0
+    unsafe { *(psp as uint64) -> rsp }
+    if rsp != 55 { return 14 }
+    uint64 pla = la
+    uint64 plp = lp
+    if pla == 0 || plp == 0 || pla == plp { return 15 }
+    unsafe { *(pla as uint64) = 33 }
+    unsafe { *(plp as uint64) = 44 }
+    uint64 rla = 0
+    unsafe { *(pla as uint64) -> rla }
+    uint64 rlp = 0
+    unsafe { *(plp as uint64) -> rlp }
+    if rla != 33 || rlp != 44 { return 16 }
+    return 7
+}
+ZLEOF
+for zb in "" "--legacy"; do
+    if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=$RUN_ARCH $zb "$ZL_DIR/ok.mlr" -o "$ZL_DIR/ok.bin" >/dev/null 2>&1); then
+        chmod +x "$ZL_DIR/ok.bin"
+        timeout 10 "$ZL_DIR/ok.bin"
+        ZL_RC=$?
+        [ "$ZL_RC" = "7" ] || { ZL_OK=0; ZL_WHY="$ZL_WHY [size-1 address check ${zb:-ir}: exit $ZL_RC, not 7]"; }
+    else
+        ZL_OK=0; ZL_WHY="$ZL_WHY [size-1 arrays wrongly refused (${zb:-ir})]"
+    fi
+done
+if [ "$ZL_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  zero_length_array_refused: PASS (0/0b0/0x0 static, local and struct forms refused on IR+legacy; size-1 forms are real distinct writable addresses)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: defect_44_zero_length_array$D44_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: zero_length_array_refused$ZL_WHY"
 fi
-rm -rf "$D44_DIR"
+rm -rf "$ZL_DIR"
 
-# --- Port 3: two float-initializer refusals ---------------------------------
+# --- A local array's size must be an integer literal ------------------------
+# The size token is decoded later by parse_int_token, which reads bytes
+# blindly: `uint64[N] a` with N a named constant used to compile with an
+# arbitrary element count (the byte 'N' decoded as a digit). Static array
+# sizes were already refused this way; local arrays now match, for scalar and
+# struct element types.
+TOTAL=$((TOTAL + 1))
+LAL_DIR=$(mktemp -d)
+LAL_OK=1
+LAL_WHY=""
+printf 'static uint64 N = 4\nfn main() -> uint64 {\n    uint64[N] a\n    return 0\n}\n' > "$LAL_DIR/a.mlr"
+printf 'struct P { u64 x u64 y }\nstatic uint64 N = 4\nfn main() -> uint64 {\n    P[N] a\n    return 0\n}\n' > "$LAL_DIR/b.mlr"
+for lf in a b; do
+    LAL_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$LAL_DIR/$lf.mlr" -o "$LAL_DIR/$lf.bin" 2>&1 >/dev/null) )
+    if [ $? -eq 0 ] || ! echo "$LAL_OUT" | grep -q "expected a compile-time integer constant"; then
+        LAL_OK=0; LAL_WHY="$LAL_WHY [$lf.mlr: named-constant size not refused]"
+    fi
+done
+if [ "$LAL_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  local_array_size_must_be_literal: PASS (named-constant sizes refused for scalar and struct locals)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: local_array_size_must_be_literal$LAL_WHY"
+fi
+rm -rf "$LAL_DIR"
+
+# --- --target=hip-amd: zero-length local arrays in a @kernel are refused ---
+# src/format_hip.mlr used to emit any local array declaration as a SCALAR
+# (`uint32[4] tmp` -> `uint32 tmp;`) and exit 0. It now emits real storage
+# bound to an address; its size goes through the same require_array_byte_ceiling
+# check as the CPU backends, so a zero size is refused -- before the .hip
+# side-file is written and before hipcc could be invoked. Only the refusal is
+# exercised here: a successful hip-amd compile forks /opt/rocm/bin/hipcc, and
+# the suite does not depend on ROCm.
+TOTAL=$((TOTAL + 1))
+HLA_DIR=$(mktemp -d)
+HLA_OK=1
+HLA_WHY=""
+sed 's/        f32 r = a + b/        uint32[0] tmp\n        f32 r = a + b/' "$DIR/golden/nvptx_add_f32.mlr" > "$HLA_DIR/p.mlr"
+{ printf 'struct P { u64 x u64 y }\n'; sed 's/        f32 r = a + b/        P[0] tmp\n        f32 r = a + b/' "$DIR/golden/nvptx_add_f32.mlr"; } > "$HLA_DIR/s.mlr"
+for hf in p s; do
+    if ! grep -q '\[0\] tmp' "$HLA_DIR/$hf.mlr"; then
+        HLA_OK=0; HLA_WHY="$HLA_WHY [fixture $hf: sed did not insert the declaration]"
+        continue
+    fi
+    HLA_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --target=hip-amd "$HLA_DIR/$hf.mlr" -o "$HLA_DIR/$hf.out" 2>&1 >/dev/null) )
+    HLA_RC=$?
+    if [ "$HLA_RC" = "0" ] || ! echo "$HLA_OUT" | grep -q "array size must be greater than zero"; then
+        HLA_OK=0; HLA_WHY="$HLA_WHY [$hf: rc=$HLA_RC, zero-length local array not refused]"
+    fi
+    if [ -e "$HLA_DIR/$hf.out.hip" ] || [ -e "$HLA_DIR/$hf.out.co" ]; then
+        HLA_OK=0; HLA_WHY="$HLA_WHY [$hf: a side-file was written despite the refusal]"
+    fi
+done
+if [ "$HLA_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  hip_amd_zero_length_local_array_refused: PASS (scalar and struct forms refused, no .hip/.co written)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: hip_amd_zero_length_local_array_refused$HLA_WHY"
+fi
+rm -rf "$HLA_DIR"
+
+# --- alloc() returns 0 on failure; dealloc(0) is a no-op --------------------
+# Every alloc() lowering used to store its 8-byte size header through the RAW
+# mmap/VirtualAlloc result, unconditionally: a failed allocation wrote
+# through -ENOMEM and the process segfaulted INSIDE alloc(), so a caller's
+# `if p == 0` check was unreachable. dealloc(0) likewise loaded a header
+# from address -8. The fixture asks for an impossible allocation, requires 0
+# back, frees it and frees 0, then proves the success path still works.
+# Run natively on the IR and legacy backends; the arm64 and riscv32 rows
+# below run the same shape under user-mode QEMU.
+ALF_SRC='fn main() {
+    uint64 p = alloc(0xFFFFFFFFFFFF0000)
+    if p != 0 { exit(3) }
+    dealloc(p)
+    dealloc(0)
+    uint64 q = alloc(64)
+    if q == 0 { exit(4) }
+    unsafe { *(q as uint64) = 0x1234 }
+    uint64 v = 0
+    unsafe { *(q as uint64) -> v }
+    if v != 0x1234 { exit(5) }
+    dealloc(q)
+    exit(7)
+}'
+TOTAL=$((TOTAL + 1))
+ALF_DIR=$(mktemp -d)
+ALF_OK=1
+ALF_WHY=""
+printf '%s\n' "$ALF_SRC" > "$ALF_DIR/a.mlr"
+for ab in "" "--legacy"; do
+    if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=$RUN_ARCH $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/a.bin" >/dev/null 2>&1); then
+        chmod +x "$ALF_DIR/a.bin"
+        timeout 10 "$ALF_DIR/a.bin"
+        ALF_RC=$?
+        [ "$ALF_RC" = "7" ] || { ALF_OK=0; ALF_WHY="$ALF_WHY [$RUN_ARCH ${ab:-ir}: exit $ALF_RC, not 7]"; }
+    else
+        ALF_OK=0; ALF_WHY="$ALF_WHY [$RUN_ARCH ${ab:-ir}: compile failed]"
+    fi
+done
+if [ "$ALF_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  alloc_failure_returns_zero: PASS ($RUN_ARCH IR+legacy: failed alloc -> 0, dealloc(0) no-op, success path intact)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: alloc_failure_returns_zero$ALF_WHY"
+fi
+
+TOTAL=$((TOTAL + 1))
+if [ -n "$QEMU_A64" ] && [ "$RUN_ARCH" = "x86_64" ]; then
+    ALF_OK=1; ALF_WHY=""
+    for ab in "" "--legacy"; do
+        if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=arm64 $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/a64.bin" >/dev/null 2>&1); then
+            chmod +x "$ALF_DIR/a64.bin"
+            timeout 20 $QEMU_A64 "$ALF_DIR/a64.bin"
+            ALF_RC=$?
+            [ "$ALF_RC" = "7" ] || { ALF_OK=0; ALF_WHY="$ALF_WHY [arm64 ${ab:-ir}: exit $ALF_RC, not 7]"; }
+        else
+            ALF_OK=0; ALF_WHY="$ALF_WHY [arm64 ${ab:-ir}: compile failed]"
+        fi
+    done
+    if [ "$ALF_OK" = "1" ]; then
+        PASS=$((PASS + 1)); echo "  alloc_failure_returns_zero_arm64: PASS (IR+legacy under $QEMU_A64)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: alloc_failure_returns_zero_arm64$ALF_WHY"
+    fi
+else
+    SKIP=$((SKIP + 1)); echo "  alloc_failure_returns_zero_arm64: SKIP (needs an x86_64 host with qemu-aarch64)"
+fi
+
+# riscv32 is 32-bit: the impossible size is 0xFFFF0000 and pointers are uint32.
+TOTAL=$((TOTAL + 1))
+if command -v qemu-riscv32-static >/dev/null 2>&1; then
+    printf '%s\n' "$ALF_SRC" | sed 's/uint64/uint32/g; s/0xFFFFFFFFFFFF0000/0xFFFF0000/' > "$ALF_DIR/rv.mlr"
+    if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=riscv32 "$ALF_DIR/rv.mlr" -o "$ALF_DIR/rv.bin" >/dev/null 2>&1); then
+        chmod +x "$ALF_DIR/rv.bin"
+        ALF_QERR=$(timeout 20 qemu-riscv32-static "$ALF_DIR/rv.bin" 2>&1 >/dev/null)
+        ALF_RC=$?
+        if [ "$ALF_RC" = "7" ]; then
+            PASS=$((PASS + 1)); echo "  alloc_failure_returns_zero_riscv32: PASS"
+        elif echo "$ALF_QERR" | grep -q "guest_base"; then
+            # qemu-riscv32 reserves the whole 4 GiB guest address space up
+            # front; under an outer `ulimit -v` below that it cannot start
+            # the guest at all, so the binary was never run.
+            SKIP=$((SKIP + 1)); echo "  alloc_failure_returns_zero_riscv32: SKIP (qemu-riscv32 cannot reserve the 4 GiB guest address space under the current ulimit -v)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: alloc_failure_returns_zero_riscv32 (exit $ALF_RC, not 7)"
+        fi
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: alloc_failure_returns_zero_riscv32 (compile failed)"
+    fi
+else
+    SKIP=$((SKIP + 1)); echo "  alloc_failure_returns_zero_riscv32: SKIP (qemu-riscv32-static not installed)"
+fi
+
+# macOS and Windows cannot be executed here, so pin the emitted guard bytes
+# instead. Each OS signals a failed allocation differently, and the guard
+# must use the right test: macOS reports failure with the carry flag and a
+# POSITIVE errno (an errno-range compare would read failure as success),
+# Windows' VirtualAlloc returns NULL, Linux returns -errno. Checked right
+# after the call/syscall on both x86_64 backends, and on arm64 (IR and
+# legacy) after `svc #0x80`.
+TOTAL=$((TOTAL + 1))
+ALG_OK=1
+ALG_WHY=""
+alg_has() {  # alg_has <file> <hex byte string> -- true if the bytes occur in the file
+    od -An -v -tx1 "$1" | tr -d ' \n' | grep -q "$2"
+}
+for ab in "" "--legacy"; do
+    (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --emit=macho $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/m.bin" >/dev/null 2>&1) \
+        || { ALG_OK=0; ALG_WHY="$ALG_WHY [macho x86 ${ab:-ir}: compile failed]"; }
+    # mov eax, 0x20000C5 (mmap) ; syscall ; [pop rcx on IR] ; jc rel32
+    if [ -z "$ab" ]; then ALG_PAT="b8c50000020f05590f82"; else ALG_PAT="b8c50000020f050f82"; fi
+    alg_has "$ALF_DIR/m.bin" "$ALG_PAT" || { ALG_OK=0; ALG_WHY="$ALG_WHY [macho x86 ${ab:-ir}: no jc right after the mmap syscall]"; }
+    (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=arm64 --emit=macho $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/ma.bin" >/dev/null 2>&1) \
+        || { ALG_OK=0; ALG_WHY="$ALG_WHY [macho arm64 ${ab:-ir}: compile failed]"; }
+    # svc #0x80 (d4001001) followed directly by a b.cs (0x54xxxxx2)
+    od -An -v -tx4 "$ALF_DIR/ma.bin" | tr -s ' \n' '\n\n' | grep -A1 '^d4001001$' | grep -q '^54.....2$' \
+        || { ALG_OK=0; ALG_WHY="$ALG_WHY [macho arm64 ${ab:-ir}: no b.cs right after svc #0x80]"; }
+done
+(cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --emit=pe "$ALF_DIR/a.mlr" -o "$ALF_DIR/w.exe" >/dev/null 2>&1) \
+    || { ALG_OK=0; ALG_WHY="$ALG_WHY [pe x86 ir: compile failed]"; }
+# IR: pop rcx ; test rax,rax ; jz rel32 after VirtualAlloc
+alg_has "$ALF_DIR/w.exe" "594885c00f84" || { ALG_OK=0; ALG_WHY="$ALG_WHY [pe x86 ir: no test rax,rax/jz after VirtualAlloc]"; }
+# Linux x86: cmp rax,-4096 ; ja rel32
+(cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 "$ALF_DIR/a.mlr" -o "$ALF_DIR/l.bin" >/dev/null 2>&1)
+alg_has "$ALF_DIR/l.bin" "483d00f0ffff0f87" || { ALG_OK=0; ALG_WHY="$ALG_WHY [linux x86 ir: no cmp rax,-4096/ja]"; }
+if [ "$ALG_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  alloc_failure_guard_per_os_convention: PASS (macOS jc / b.cs, Windows jz, Linux ja)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: alloc_failure_guard_per_os_convention$ALG_WHY"
+fi
+
+# --emit=asm must decode the guard's `cmp rax, imm32` (48 3D imm32) as one
+# instruction. Without a case for it the byte-walker hit the 0xF0 inside
+# 0xFFFFF000 and printed a bogus "lock" line at every alloc site.
+TOTAL=$((TOTAL + 1))
+(cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --emit=asm "$ALF_DIR/a.mlr" -o "$ALF_DIR/a.s" >/dev/null 2>&1)
+if grep -q "cmp rax, 0xfffff000" "$ALF_DIR/a.s" 2>/dev/null && ! grep -q "lock" "$ALF_DIR/a.s"; then
+    PASS=$((PASS + 1)); echo "  asm_listing_decodes_alloc_guard: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_decodes_alloc_guard (no 'cmp rax, 0xfffff000' line, or a bogus 'lock' line)"
+fi
+
+# The riscv32 alloc/dealloc guards each take one no-compress region, and the
+# per-function budget used to be 256 -- about 28 f-string prints in one
+# function. 60 prints must still compile.
+TOTAL=$((TOTAL + 1))
+{ printf 'fn main() {\n    uint32 v = 5\n'; for i in $(seq 1 60); do printf '    println(f"v={v}")\n'; done; printf '    exit(0)\n}\n'; } > "$ALF_DIR/rvp.mlr"
+ALN_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=riscv32 "$ALF_DIR/rvp.mlr" -o "$ALF_DIR/rvp.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ]; then
+    PASS=$((PASS + 1)); echo "  riscv32_noc_budget_many_prints: PASS (60 f-string prints in one function)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: riscv32_noc_budget_many_prints ('$(echo "$ALN_OUT" | grep -m1 error)')"
+fi
+rm -rf "$ALF_DIR"
+
+# --- A non-x86 host compiler can grow its output past 4 MB ------------------
+# The compiler's own output buffer starts at 4 MB and doubles. Growth goes
+# through alloc() and a zero check, which works on every host the compiler
+# is built for; a host-specific raw syscall there once made every output
+# over 4 MB fail on arm64 Linux (syscall 9 is lgetxattr there) and on
+# Windows. Build the arm64 compiler from this tree's source, run it under
+# QEMU on a program whose output is ~8 MB, and require the SAME bytes the
+# x86_64-hosted compiler produces for the same target.
+TOTAL=$((TOTAL + 1))
+if [ -n "$QEMU_A64" ] && [ "$RUN_ARCH" = "x86_64" ] && [ -f "$RR/build/mlrc.mlr" ]; then
+    AHC_DIR=$(mktemp -d)
+    printf 'static uint64[1000000] big\nfn main() {\n    big[5] = 7\n    println("big ok")\n    exit(0)\n}\n' > "$AHC_DIR/big.mlr"
+    AHC_WHY=""
+    if (cd "$RR" && ulimit -v 2000000; timeout 60 $MLRC --arch=arm64 build/mlrc.mlr -o "$AHC_DIR/mlrc.arm64" >/dev/null 2>&1); then
+        chmod +x "$AHC_DIR/mlrc.arm64"
+        AHC_OUT=$( (ulimit -v 2000000; timeout 60 $QEMU_A64 "$AHC_DIR/mlrc.arm64" --arch=arm64 "$AHC_DIR/big.mlr" -o "$AHC_DIR/big.armhost" 2>&1) )
+        AHC_RC=$?
+        (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=arm64 "$AHC_DIR/big.mlr" -o "$AHC_DIR/big.x86host" >/dev/null 2>&1)
+        if [ "$AHC_RC" != "0" ]; then
+            AHC_WHY=" (arm64-hosted compile rc=$AHC_RC '$(echo "$AHC_OUT" | grep -m1 -v warning)')"
+        elif ! echo "$AHC_OUT" | grep -q "8000[0-9]* bytes"; then
+            AHC_WHY=" (output was not the ~8 MB this row needs to exercise buffer growth: '$(echo "$AHC_OUT" | tail -1)')"
+        elif ! cmp -s "$AHC_DIR/big.armhost" "$AHC_DIR/big.x86host"; then
+            AHC_WHY=" (arm64-hosted and x86_64-hosted outputs differ)"
+        fi
+    else
+        AHC_WHY=" (could not build the arm64 compiler)"
+    fi
+    if [ -z "$AHC_WHY" ]; then
+        PASS=$((PASS + 1)); echo "  arm64_host_compiler_output_over_4mb: PASS (8 MB output under QEMU, byte-identical to the x86_64-hosted compile)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: arm64_host_compiler_output_over_4mb$AHC_WHY"
+    fi
+    rm -rf "$AHC_DIR"
+else
+    SKIP=$((SKIP + 1)); echo "  arm64_host_compiler_output_over_4mb: SKIP (needs an x86_64 host with qemu-aarch64 and build/mlrc.mlr)"
+fi
+
+# --- Two float-initializer refusals -----------------------------------------
 # Ported from KernRift src/type_check.kr:795/799. Before this, `f64 y = 5`
 # read the integer's bits as a float (prints ~0.0) and `f64 x = 3.9; u64 n =
 # x` discarded the declared u64 and kept x's float kind (prints 3.899999).
 TOTAL=$((TOTAL + 1))
-DP3_DIR=$(mktemp -d)
-DP3_OK=1
-DP3_WHY=""
-printf 'fn main() -> uint64 {\n    f64 y = 5\n    return 0\n}\n' > "$DP3_DIR/a.mlr"
-DP3_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DP3_DIR/a.mlr" -o "$DP3_DIR/a.bin" 2>&1 >/dev/null) )
-if [ $? -eq 0 ] || ! echo "$DP3_OUT" | grep -q "does not convert to a float"; then
-    DP3_OK=0; DP3_WHY="$DP3_WHY [f64 y = 5 not refused]"
+FI_DIR=$(mktemp -d)
+FI_OK=1
+FI_WHY=""
+printf 'fn main() -> uint64 {\n    f64 y = 5\n    return 0\n}\n' > "$FI_DIR/a.mlr"
+FI_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$FI_DIR/a.mlr" -o "$FI_DIR/a.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$FI_OUT" | grep -q "does not convert to a float"; then
+    FI_OK=0; FI_WHY="$FI_WHY [f64 y = 5 not refused]"
 fi
-printf 'fn main() -> uint64 {\n    f64 x = 3.9\n    u64 n = x\n    return 0\n}\n' > "$DP3_DIR/b.mlr"
-DP3_OUT2=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DP3_DIR/b.mlr" -o "$DP3_DIR/b.bin" 2>&1 >/dev/null) )
-if [ $? -eq 0 ] || ! echo "$DP3_OUT2" | grep -q "is not converted"; then
-    DP3_OK=0; DP3_WHY="$DP3_WHY [f64 x=3.9; u64 n=x not refused]"
+printf 'fn main() -> uint64 {\n    f64 x = 3.9\n    u64 n = x\n    return 0\n}\n' > "$FI_DIR/b.mlr"
+FI_OUT2=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$FI_DIR/b.mlr" -o "$FI_DIR/b.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$FI_OUT2" | grep -q "is not converted"; then
+    FI_OK=0; FI_WHY="$FI_WHY [f64 x=3.9; u64 n=x not refused]"
 fi
 # Positive control: the one general direction the rule allows -- a builtin
 # conversion call initializing a float local -- must still build.
-printf 'fn main() -> uint64 {\n    f64 a = int_to_f64(6)\n    return 0\n}\n' > "$DP3_DIR/ok.mlr"
-if ! (cd "$RR" && $MLRC $MLRC_FLAGS "$DP3_DIR/ok.mlr" -o "$DP3_DIR/ok.bin" >/dev/null 2>&1); then
-    DP3_OK=0; DP3_WHY="$DP3_WHY [f64 a = int_to_f64(6) wrongly rejected]"
+printf 'fn main() -> uint64 {\n    f64 a = int_to_f64(6)\n    return 0\n}\n' > "$FI_DIR/ok.mlr"
+if ! (cd "$RR" && $MLRC $MLRC_FLAGS "$FI_DIR/ok.mlr" -o "$FI_DIR/ok.bin" >/dev/null 2>&1); then
+    FI_OK=0; FI_WHY="$FI_WHY [f64 a = int_to_f64(6) wrongly rejected]"
 fi
-if [ "$DP3_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_port3_float_initializer_refusals: PASS (both directions refused; int_to_f64() still builds)"
+if [ "$FI_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  float_initializer_refusals: PASS (both directions refused; int_to_f64() still builds)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: defect_port3_float_initializer_refusals$DP3_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: float_initializer_refusals$FI_WHY"
 fi
-rm -rf "$DP3_DIR"
+rm -rf "$FI_DIR"
 
-# --- Port 4: a function shadowing a builtin must be an error unless --------
+# --- A function shadowing a builtin must be an error unless ----------------
 # annotated with @builtin_fallback (ported from KernRift src/analysis.kr
-# :1277; renamed from an earlier @builtin_override per review finding F1 --
-# the builtin always wins at call sites regardless of this annotation, so
-# the name and both messages now say "fallback", not "override"). Also
-# exercises that @builtin_fallback itself now registers as an annotation at
-# all -- before this port, EVERY unknown annotation was silently accepted
-# and did nothing -- and, per review finding F7, that the annotation is
-# matched EXACTLY (a typo must not silently re-open the hole this port
-# closed).
+# :1277). The builtin always wins at call sites regardless of this
+# annotation, so the name and both messages say "fallback", not "override".
+# Also exercises that @builtin_fallback itself registers as an annotation
+# at all (an unknown annotation is silently accepted and does nothing), and
+# that the annotation is matched EXACTLY (a typo must not silently re-open
+# the refusal).
 TOTAL=$((TOTAL + 1))
-DP4_DIR=$(mktemp -d)
-DP4_OK=1
-DP4_WHY=""
-printf 'fn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$DP4_DIR/a.mlr"
-DP4_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DP4_DIR/a.mlr" -o "$DP4_DIR/a.bin" 2>&1 >/dev/null) )
-if [ $? -eq 0 ] || ! echo "$DP4_OUT" | grep -q "shadows a built-in"; then
-    DP4_OK=0; DP4_WHY="$DP4_WHY [unannotated shadow not refused]"
+BSH_DIR=$(mktemp -d)
+BSH_OK=1
+BSH_WHY=""
+printf 'fn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$BSH_DIR/a.mlr"
+BSH_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$BSH_DIR/a.mlr" -o "$BSH_DIR/a.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$BSH_OUT" | grep -q "shadows a built-in"; then
+    BSH_OK=0; BSH_WHY="$BSH_WHY [unannotated shadow not refused]"
 fi
 # The message must tell the truth: the BUILTIN wins, not the user body.
-if ! echo "$DP4_OUT" | grep -q "BUILTIN wins at every call site"; then
-    DP4_OK=0; DP4_WHY="$DP4_WHY [message still claims the user body wins]"
+if ! echo "$BSH_OUT" | grep -q "BUILTIN wins at every call site"; then
+    BSH_OK=0; BSH_WHY="$BSH_WHY [message still claims the user body wins]"
 fi
 # The suppression marker: annotated, it must build (the builtin still wins
-# at call sites -- a separate, pre-existing codegen limitation recorded in
-# the port report -- this only proves the annotation registers and the
-# semantic refusal is escapable).
-printf '@builtin_fallback\nfn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$DP4_DIR/b.mlr"
-if ! (cd "$RR" && $MLRC $MLRC_FLAGS "$DP4_DIR/b.mlr" -o "$DP4_DIR/b.bin" >/dev/null 2>&1); then
-    DP4_OK=0; DP4_WHY="$DP4_WHY [@builtin_fallback marker did not build]"
+# at call sites, because dispatch matches builtins by name -- this only
+# proves the annotation registers and the semantic refusal is escapable).
+printf '@builtin_fallback\nfn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$BSH_DIR/b.mlr"
+if ! (cd "$RR" && $MLRC $MLRC_FLAGS "$BSH_DIR/b.mlr" -o "$BSH_DIR/b.bin" >/dev/null 2>&1); then
+    BSH_OK=0; BSH_WHY="$BSH_WHY [@builtin_fallback marker did not build]"
 fi
-# F7: a plausible typo of the annotation name -- same length (16 bytes),
+# A plausible typo of the annotation name -- same length (16 bytes),
 # same first byte, two letters transposed -- which is exactly what the old
 # length+first-byte fuzzy matcher would have accepted, must NOT silently
 # suppress the refusal.
-printf '@biultin_fallback\nfn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$DP4_DIR/c.mlr"
-if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP4_DIR/c.mlr" -o "$DP4_DIR/c.bin" >/dev/null 2>&1); then
-    DP4_OK=0; DP4_WHY="$DP4_WHY [misspelled annotation wrongly accepted]"
+printf '@biultin_fallback\nfn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$BSH_DIR/c.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$BSH_DIR/c.mlr" -o "$BSH_DIR/c.bin" >/dev/null 2>&1); then
+    BSH_OK=0; BSH_WHY="$BSH_WHY [misspelled annotation wrongly accepted]"
 fi
-printf '@bbbbbbbbbbbbbbbb\nfn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$DP4_DIR/d.mlr"
-if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP4_DIR/d.mlr" -o "$DP4_DIR/d.bin" >/dev/null 2>&1); then
-    DP4_OK=0; DP4_WHY="$DP4_WHY [16 b's wrongly accepted as the annotation]"
+printf '@bbbbbbbbbbbbbbbb\nfn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$BSH_DIR/d.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$BSH_DIR/d.mlr" -o "$BSH_DIR/d.bin" >/dev/null 2>&1); then
+    BSH_OK=0; BSH_WHY="$BSH_WHY [16 b's wrongly accepted as the annotation]"
 fi
-# R2-5: is_builtin()/legacy-backend disagreement over fmt_uint (F8) is
-# gated on codegen_will_use_legacy, not emit_ir_mode directly -- fmt_uint
-# has no legacy Call dispatch at all, so it must be exempt whenever THIS
-# compile will actually run legacy codegen, which is true for --legacy
-# AND for --emit=obj alone (emit_mode==3 forces legacy regardless of
-# emit_ir_mode; the original R2-5 bug only checked emit_ir_mode==0, which
-# --emit=obj alone never sets).
-printf 'fn fmt_uint(uint64 buf, uint64 val) -> uint64 { return 0 }\nfn main() -> uint64 { return 0 }\n' > "$DP4_DIR/e.mlr"
-if ! (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$DP4_DIR/e.mlr" -o "$DP4_DIR/e.o" >/dev/null 2>&1); then
-    DP4_OK=0; DP4_WHY="$DP4_WHY [R2-5: unannotated fmt_uint under --emit=obj alone wrongly refused]"
+# The is_builtin()/legacy-backend disagreement over fmt_uint is gated on
+# codegen_will_use_legacy, not emit_ir_mode directly -- fmt_uint has no
+# legacy Call dispatch at all, so it must be exempt whenever THIS compile
+# will actually run legacy codegen, which is true for --legacy AND for
+# --emit=obj alone (emit_mode==3 forces legacy regardless of emit_ir_mode;
+# a check of emit_ir_mode==0 alone would miss --emit=obj).
+printf 'fn fmt_uint(uint64 buf, uint64 val) -> uint64 { return 0 }\nfn main() -> uint64 { return 0 }\n' > "$BSH_DIR/e.mlr"
+if ! (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$BSH_DIR/e.mlr" -o "$BSH_DIR/e.o" >/dev/null 2>&1); then
+    BSH_OK=0; BSH_WHY="$BSH_WHY [unannotated fmt_uint under --emit=obj alone wrongly refused]"
 fi
-if ! (cd "$RR" && $MLRC $MLRC_FLAGS --legacy "$DP4_DIR/e.mlr" -o "$DP4_DIR/e2.bin" >/dev/null 2>&1); then
-    DP4_OK=0; DP4_WHY="$DP4_WHY [R2-5: unannotated fmt_uint under --legacy wrongly refused]"
+if ! (cd "$RR" && $MLRC $MLRC_FLAGS --legacy "$BSH_DIR/e.mlr" -o "$BSH_DIR/e2.bin" >/dev/null 2>&1); then
+    BSH_OK=0; BSH_WHY="$BSH_WHY [unannotated fmt_uint under --legacy wrongly refused]"
 fi
-if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP4_DIR/e.mlr" -o "$DP4_DIR/e3.bin" >/dev/null 2>&1); then
-    DP4_OK=0; DP4_WHY="$DP4_WHY [R2-5: unannotated fmt_uint under default IR wrongly accepted]"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$BSH_DIR/e.mlr" -o "$BSH_DIR/e3.bin" >/dev/null 2>&1); then
+    BSH_OK=0; BSH_WHY="$BSH_WHY [unannotated fmt_uint under default IR wrongly accepted]"
 fi
-if [ "$DP4_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_port4_builtin_shadow_is_error: PASS (unannotated refused with a truthful message; @builtin_fallback escapes it; near-miss spellings do not)"
+if [ "$BSH_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  builtin_shadow_is_error: PASS (unannotated refused with a truthful message; @builtin_fallback escapes it; near-miss spellings do not)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: defect_port4_builtin_shadow_is_error$DP4_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: builtin_shadow_is_error$BSH_WHY"
 fi
-rm -rf "$DP4_DIR"
+rm -rf "$BSH_DIR"
 
-# --- Port 5: diagnostic frame gains a column + source-line/caret span ------
+# --- Diagnostic frame has a column + source-line/caret span -----------------
 # Ported from KernRift src/main.kr:258-277 / src/analysis.kr:753-845
 # (diag_loc_head / diag_col_of / diag_print_source_line).  Before this,
 # report_error_at printed "file:line: error: msg" with no column and no
 # source span.
 #
-# Review finding F18: this row used to (a) never check the compile actually
-# FAILED, just grep the (possibly empty, on an unexpected success) output;
-# (b) trigger off port 3's exact fixture (`f64 y = 5`), which couples this
-# row to port 3 instead of proving the frame upgrade is general; (c) accept
-# a bare `\^` ANYWHERE in the output as proof of a caret line, which a
-# message that merely contains a literal caret character in its own text
-# would also satisfy. Now: triggers off port 1's undeclared-assignment
-# refusal instead (an independent port), asserts a nonzero exit status
-# explicitly, and the caret check requires a LINE that starts with the
-# gutter's "| " followed by spaces then "^" -- diag_print_source_line's
-# actual caret-line shape, not just the character appearing somewhere.
+# The row asserts a nonzero exit status explicitly (grepping the output
+# alone would pass on an unexpected success with empty output), triggers
+# off the undeclared-assignment refusal (a diagnostic independent of the
+# float-initializer checks, so it proves the frame is general), and the
+# caret check requires a LINE that starts with the gutter's "| " followed
+# by spaces then "^" -- diag_print_source_line's actual caret-line shape,
+# not just a caret character appearing somewhere in the message.
 TOTAL=$((TOTAL + 1))
-DP5_DIR=$(mktemp -d)
-printf 'fn main() -> uint64 {\n    unbound_name = 1\n    return 0\n}\n' > "$DP5_DIR/a.mlr"
-DP5_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DP5_DIR/a.mlr" -o "$DP5_DIR/a.bin" 2>&1 >/dev/null) )
-DP5_RC=$?
-DP5_OK=1
-DP5_WHY=""
-if [ "$DP5_RC" -eq 0 ]; then
-    DP5_OK=0; DP5_WHY="$DP5_WHY [compile unexpectedly succeeded]"
+DF_DIR=$(mktemp -d)
+printf 'fn main() -> uint64 {\n    unbound_name = 1\n    return 0\n}\n' > "$DF_DIR/a.mlr"
+DF_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DF_DIR/a.mlr" -o "$DF_DIR/a.bin" 2>&1 >/dev/null) )
+DF_RC=$?
+DF_OK=1
+DF_WHY=""
+if [ "$DF_RC" -eq 0 ]; then
+    DF_OK=0; DF_WHY="$DF_WHY [compile unexpectedly succeeded]"
 fi
 # "<path>:2:5: error:" -- file:line:col, not just file:line.
-if ! echo "$DP5_OUT" | grep -qE ':2:[0-9]+: error:'; then
-    DP5_OK=0; DP5_WHY="$DP5_WHY [no file:line:col head]"
+if ! echo "$DF_OUT" | grep -qE ':2:[0-9]+: error:'; then
+    DF_OK=0; DF_WHY="$DF_WHY [no file:line:col head]"
 fi
 # The source line, prefixed by a right-aligned line number and " | ".
-if ! echo "$DP5_OUT" | grep -q '| *unbound_name = 1'; then
-    DP5_OK=0; DP5_WHY="$DP5_WHY [no source-line span]"
+if ! echo "$DF_OUT" | grep -q '| *unbound_name = 1'; then
+    DF_OK=0; DF_WHY="$DF_WHY [no source-line span]"
 fi
 # The caret underline: a LINE shaped like "<gutter>| <spaces>^", not just a
 # '^' byte anywhere in the message text.
-if ! echo "$DP5_OUT" | grep -qE '^ *\| *\^'; then
-    DP5_OK=0; DP5_WHY="$DP5_WHY [no caret-line shape]"
+if ! echo "$DF_OUT" | grep -qE '^ *\| *\^'; then
+    DF_OK=0; DF_WHY="$DF_WHY [no caret-line shape]"
 fi
-if [ "$DP5_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  defect_port5_diagnostic_frame_has_col_and_span: PASS (nonzero exit + file:line:col + source line + caret-line shape)"
+if [ "$DF_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  diagnostic_frame_has_col_and_span: PASS (nonzero exit + file:line:col + source line + caret-line shape)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: defect_port5_diagnostic_frame_has_col_and_span$DP5_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: diagnostic_frame_has_col_and_span$DF_WHY"
 fi
-rm -rf "$DP5_DIR"
+rm -rf "$DF_DIR"
 
 # --- Summary ---
 echo ""

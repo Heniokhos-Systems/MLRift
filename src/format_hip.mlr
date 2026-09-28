@@ -421,6 +421,64 @@ fn hip_emit_block(uint64 node, uint64 depth) {
     hip_emit_cstr("}\n")
 }
 
+// Local array declaration inside a @kernel: `T[N] name` or `S[N] name` for a
+// struct S. In MLRift the array's name is its ADDRESS -- a uint64 that the
+// kernel offsets in bytes and dereferences with `unsafe { *(p as T) }` --
+// so the name cannot simply become a C array (C would scale `name + 4` by
+// the element size, and would not convert it to uint64 at all). Emit the
+// storage under a derived name and bind `name` to its address:
+//
+//     uint32 tmp__mlr_arr[4] = {};
+//     uint64 tmp = (uint64)(uintptr_t)tmp__mlr_arr;
+//
+// A struct array has no struct definition on the HIP side, so its storage
+// is emitted as 16-byte-aligned raw bytes of the same total size. Both are
+// zero-initialised, as the CPU backends' allocations are.
+//
+// The element count goes through require_array_byte_ceiling, the same check
+// the CPU backends apply, so a zero-length array is refused with a located
+// diagnostic (and an absurd one hits the same size ceiling) instead of
+// being emitted.
+fn hip_emit_local_array(uint64 node, uint64 depth) {
+    uint32 arr_tok = ast_data3(node)
+    uint64 warr = arr_tok
+    uint32 type_tok = ast_data1(node)
+    uint64 wtt = type_tok
+    uint32 name_tok = ast_data2(node)
+    uint64 nns = tok_text_start(name_tok)
+    uint64 nnl = tok_text_len(name_tok)
+    uint32 smark = ast_data4(node)
+    uint64 wsm = smark
+    uint64 count = parse_int_token(warr)
+    hip_emit_indent(depth)
+    if wsm != 0 {
+        uint64 ssize = struct_total_size(wsm - 1)
+        require_array_byte_ceiling(count, ssize, warr)
+        hip_emit_cstr("alignas(16) uint8 ")
+        hip_emit_str(hip_src + nns, nnl)
+        hip_emit_cstr("__mlr_arr[")
+        hip_emit_u64(count * ssize)
+        hip_emit_cstr("] = {};\n")
+    } else {
+        uint64 esize = type_tok_elem_size(wtt)
+        require_array_byte_ceiling(count, esize, warr)
+        uint64 tts = tok_text_start(type_tok)
+        uint64 ttl = tok_text_len(type_tok)
+        hip_emit_str(hip_src + tts, ttl)
+        hip_emit_byte(32)
+        hip_emit_str(hip_src + nns, nnl)
+        hip_emit_cstr("__mlr_arr[")
+        hip_emit_u64(count)
+        hip_emit_cstr("] = {};\n")
+    }
+    hip_emit_indent(depth)
+    hip_emit_cstr("uint64 ")
+    hip_emit_str(hip_src + nns, nnl)
+    hip_emit_cstr(" = (uint64)(uintptr_t)")
+    hip_emit_str(hip_src + nns, nnl)
+    hip_emit_cstr("__mlr_arr;\n")
+}
+
 fn hip_emit_stmt(uint64 node, uint64 depth) {
     uint32 k = ast_kind(node)
     if k == 15 {
@@ -430,6 +488,14 @@ fn hip_emit_stmt(uint64 node, uint64 depth) {
     }
     if k == 10 {
         // VarDecl: data1=type_tok, data2=name_tok, child=init_expr (0 if none)
+        //         data3=array size token (0 = not an array)
+        //         data4=struct index + 1 (0 = not a struct)
+        uint32 arr_tok = ast_data3(node)
+        uint64 warr = arr_tok
+        if warr != 0 {
+            hip_emit_local_array(node, depth)
+            return
+        }
         hip_emit_indent(depth)
         uint32 type_tok = ast_data1(node)
         if type_tok == 0 {

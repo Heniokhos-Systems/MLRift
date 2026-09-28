@@ -610,9 +610,14 @@ fn rv_try_compress(uint64 w) -> uint64 {
 static uint64 rv_noc_ranges = 0
 static uint64 rv_noc_count = 0
 
+// Per-function budget of no-compress regions: 4096. IR_ALLOC and IR_DEALLOC
+// are emitted internally for every f-string and print buffer, and each of
+// their OOM / null guards burns one slot, so the old 256 capped a single
+// function at roughly 28 f-string prints. The count resets per function, so
+// 4096 is generous rather than expensive.
 fn rv_mark_noc(uint64 start, uint64 end) {
-    if rv_noc_ranges == 0 { rv_noc_ranges = alloc(256 * 8) }
-    if rv_noc_count >= 256 {
+    if rv_noc_ranges == 0 { rv_noc_ranges = alloc(4096 * 8) }
+    if rv_noc_count >= 4096 {
         rv_err("error: riscv32: too many non-compressible regions\n")
     }
     uint64 e = rv_noc_ranges + rv_noc_count * 8
@@ -2081,8 +2086,35 @@ fn ir_emit_riscv_insn(uint64 ii) {
         rv_li(15, 0)                           // a5 = offset = 0 (pages; moot)
         rv_li(17, 222)                         // a7 = mmap2
         emit_u32_le(0x00000073)                // ecall  (ptr in a0)
+        // mmap failure puts -errno in a0, in [-4095, -1]. a0 is THIRTY-TWO
+        // bits here, so the threshold is the 32-bit 0xFFFFF001, not the
+        // 64-bit constant the x86/arm64 backends use -- that would never
+        // compare true on rv32 and the guard would be dead code. BGEU (>=)
+        // against -4095 matches mmap's error range exactly, the same
+        // classification as x86's `ja -4096` and arm64's `b.hi -4096`.
+        // Without the guard the `sw` below stores the size header through
+        // -ENOMEM and the process segfaults inside alloc() instead of
+        // returning 0. t5 is dead: the size lives in t6, a0 holds the result.
+        //
+        // The two branch displacements are baked by construction: rv_li emits
+        // 0xFFFFF001 as a lui+addi pair, so bgeu skips sw + addi + jal to land
+        // on `li a0, 0` (+16), and the jal skips that li (+8). They only hold
+        // if every word keeps its emitted WIDTH, and by default it would not:
+        // rv_compress_function relayouts the function afterwards and would
+        // shrink the addi/li words (c.addi / c.li; the `sw t6` cannot
+        // compress, since c.sw reaches only x8-x15), leaving both branches
+        // pointing past their targets. Only recorded fixups and block offsets
+        // are remapped, and a hand-baked displacement is neither -- so the
+        // seven-word block is wrapped in rv_mark_noc, as the STR_EQ/MEMCMP
+        // inline loops are.
+        uint64 rv_alloc_guard = out_len
+        rv_li(RV_T5, 0xFFFFF001)               // lui+addi: t5 = -4095
+        rv_b(16, RV_T5, RV_A0, 7, 0x63)        // bgeu a0, t5, .fail
         rv_s(0, RV_T6, RV_A0, 2, 0x23)         // sw t6, 0(a0)   store size header
         rv_i(8, RV_A0, 0, RV_A0, 0x13)         // a0 = a0 + 8    (past header)
+        rv_j(8, 0, 0x6F)                       // jal x0, .done
+        rv_li(RV_A0, 0)                        // .fail: a0 = 0 (NO +8)
+        rv_mark_noc(rv_alloc_guard, out_len)
         if dst_r != 0xFFFFFFFF && dst_r != RV_A0 { rv_mv(dst_r, RV_A0) }
         if dst_r == 0xFFFFFFFF { rv_store_spill(RV_A0, dest_v) }
         return
@@ -2106,11 +2138,21 @@ fn ir_emit_riscv_insn(uint64 ii) {
             return
         }
         uint64 ptr_reg = rv_resolve_src(s1_v, RV_T5)
+        // dealloc(0) is a no-op. The `lw` below reads the size header at
+        // [ptr-8], so freeing 0 loads from address -8 and faults -- and since
+        // alloc returns 0 on failure, an unconditional cleanup path would hit
+        // it. Branch past the whole block BEFORE the header load. The block is
+        // rv_mark_noc'd for the same reason IR_ALLOC's guard is: the
+        // displacement is patched pre-compression and nothing would remap it.
+        uint64 rv_dz_site = out_len
+        rv_b(0, RV_ZERO, ptr_reg, 0, 0x63)     // beq ptr_reg, x0, .done
         rv_i(0 - 8, ptr_reg, 0, RV_A0, 0x13)   // addi a0, ptr_reg, -8  (real base)
         rv_i(0, RV_A0, 2, 11, 0x03)            // lw a1, 0(a0)          (stored size)
         rv_i(8, 11, 0, 11, 0x13)               // addi a1, a1, 8        (total length)
         rv_li(17, ir_rv32_syscall_nr(11))      // a7 = munmap syscall nr
         emit_u32_le(0x00000073)                // ecall
+        patch_u32(rv_dz_site, rv_b_checked(out_len - rv_dz_site, RV_ZERO, ptr_reg, 0, 0x63))
+        rv_mark_noc(rv_dz_site, out_len)
         return
     }
 

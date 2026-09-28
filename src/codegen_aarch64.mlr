@@ -64,6 +64,77 @@ fn emit_a64_dealloc_null_end(uint64 cbz_off, uint64 ptr_reg) {
     patch_u32(cbz_off, 0xB4000000 | (a64_check_b19(dz_d) << 5) | ptr_reg)
 }
 
+// ---------------------------------------------------------------------------
+// alloc() failure guard -- shared by BOTH arm64 backends (IR in
+// ir_aarch64.mlr, the legacy AST lowering in this file)
+// ---------------------------------------------------------------------------
+//
+// The arm64 twin of emit_x86_alloc_fail_jcc (src/codegen.mlr). Without it
+// both arm64 lowerings stored the size header through the raw
+// mmap/VirtualAlloc result unconditionally, so an allocation failure
+// segfaulted inside alloc() instead of returning 0.
+//
+// Call with the raw result in x0 and NOTHING flag-writing emitted since the
+// SVC. Emit the success block, then close with emit_a64_alloc_fail_tail(),
+// which appends `b .done` / `.fail: mov x0, #0` and patches both
+// displacements -- so the success block may be any length (the legacy path's
+// emit_a64_store_x0 is not fixed-size).
+//
+// Three failure conventions, deliberately not unified:
+//
+//   Linux/Android  x0 in [-4095, -1]          mov xS,#-4096 ; cmp x0,xS ; b.hi
+//   macOS          C flag set, POSITIVE errno b.cs
+//   Windows        VirtualAlloc returns NULL  cbz x0
+//
+// `scratch` must be dead here: x10 is outside the IR backend's colour file
+// and only a within-op temp in the legacy backend. x11 holds the saved size
+// on the IR path -- do not pass it.
+//
+// Returns the offset of the branch word, for _tail to patch.
+fn emit_a64_alloc_fail_bcond(uint64 scratch) -> uint64 {
+    if target_os == 2 {
+        // Windows: VirtualAlloc returns NULL. CBZ x0, .fail
+        uint64 af_w = out_len
+        emit_a64(0xB4000000)
+        return af_w
+    }
+    if target_os == 1 {
+        // macOS: `svc #0x80` reports failure with the C flag set and a
+        // POSITIVE errno in x0, so the Linux errno-range compare would read
+        // failure as success and store the header to address 12. B.CS .fail
+        uint64 af_m = out_len
+        emit_a64(0x54000002)
+        return af_m
+    }
+    // Linux/Android: x0 in [-4095, -1]. CMP x0, #-4096 ; B.HI .fail
+    // (x0 == -4096 exactly is NOT an error under the Linux convention.)
+    emit_a64_mov_imm(scratch, 0xFFFFFFFFFFFFF000)
+    emit_a64_cmp(0, scratch)
+    uint64 af_l = out_len
+    emit_a64(0x54000008)
+    return af_l
+}
+
+// Closes the block opened by emit_a64_alloc_fail_bcond. No `+8` on the
+// failure path: a non-null pointer to nothing would defeat the null check.
+fn emit_a64_alloc_fail_tail(uint64 bcond_off) {
+    uint64 af_b = out_len
+    emit_a64(0x14000000)                        // b .done (patched below)
+    // .fail:
+    uint64 af_fd = out_len - bcond_off
+    if target_os == 2 {
+        patch_u32(bcond_off, 0xB4000000 | (a64_check_b19(af_fd) << 5) | 0)
+    } else if target_os == 1 {
+        patch_u32(bcond_off, 0x54000000 | (a64_check_b19(af_fd) << 5) | 2)
+    } else {
+        patch_u32(bcond_off, 0x54000000 | (a64_check_b19(af_fd) << 5) | 8)
+    }
+    emit_a64_mov_imm(0, 0)                      // mov x0, #0
+    // .done:
+    uint64 af_dd = out_len - af_b
+    patch_u32(af_b, 0x14000000 | a64_check_b26(af_dd))
+}
+
 fn emit_a64_movz(uint64 rd, uint64 imm16) {
     uint64 insn = 0xD2800000 | (imm16 << 5) | rd
     emit_a64(insn)
@@ -1741,9 +1812,8 @@ fn gen_expr_a64(uint64 node) {
             } else {
                 uint64 id_len = tok_text_len(tok)
                 if id_len != 0 {
-                    // Upgraded to the diag_loc_head / diag_span_of frame,
-                    // mirroring the same fix in src/ir.mlr and
-                    // src/codegen.mlr (review finding F10).
+                    // Reported through the diag_loc_head / diag_span_of
+                    // frame, as src/ir.mlr and src/codegen.mlr report it.
                     diag_loc_head(tok, 0)
                     write(2, "use of undeclared identifier '", 30)
                     write(2, cg_source + tok_text_start(tok), id_len)
@@ -2414,7 +2484,8 @@ fn gen_expr_a64(uint64 node) {
                 emit_a64_mov_imm(2, 0x3000)
                 emit_a64_mov_imm(3, 4)
                 emit_a64_win_call_iat(6)
-                // x0 = raw pointer from VirtualAlloc
+                // x0 = raw pointer from VirtualAlloc -- NULL on failure.
+                uint64 cga_win_alloc_fail = emit_a64_alloc_fail_bcond(10)
                 // Store size header at [x0], return x0+8
                 emit_a64_store_x0(temp_slot_1)
                 emit_a64_load_x0(temp_slot_0)
@@ -2425,6 +2496,7 @@ fn gen_expr_a64(uint64 node) {
                 emit_a64_str(9, 0, 0)
                 // add x0, x0, #8 (return ptr+8 to caller)
                 emit_a64_add_imm(0, 0, 8)
+                emit_a64_alloc_fail_tail(cga_win_alloc_fail)
             } else {
                 emit_a64_mov(1, 0)
                 emit_a64_mov_imm(0, 0)
@@ -2438,7 +2510,9 @@ fn gen_expr_a64(uint64 node) {
                 emit_a64_mov_imm(5, 0)
                 if target_os == 1 { emit_a64_syscall_nr(197) } else { emit_a64_syscall_nr(222) }
                 emit_a64_svc()
-                // x0 = raw mmap pointer
+                // x0 = raw mmap pointer. Test it BEFORE anything else is
+                // emitted: on macOS the failure signal is the carry flag.
+                uint64 cga_alloc_fail = emit_a64_alloc_fail_bcond(10)
                 // Store size header at [x0], return x0+8
                 emit_a64_store_x0(temp_slot_1)
                 emit_a64_load_x0(temp_slot_0)
@@ -2449,6 +2523,7 @@ fn gen_expr_a64(uint64 node) {
                 emit_a64_str(9, 0, 0)
                 // add x0, x0, #8 (return ptr+8 to caller)
                 emit_a64_add_imm(0, 0, 8)
+                emit_a64_alloc_fail_tail(cga_alloc_fail)
             }
             return
         }
@@ -5215,12 +5290,10 @@ fn gen_stmt_a64(uint64 node) {
             uint64 arr_size = parse_int_token(was)
             uint32 type_tok_v = ast_data1(node)
             uint64 elem_size_v = type_tok_elem_size(type_tok_v)
-            // Defect 35 (local-array shape) mirror of src/codegen.mlr's
-            // identical fix: refuse an absurd declared count before the
-            // slot count is even computed, closing both the unbounded-
-            // compile-time-loop shape this file had (now O(1) below) and
-            // matching the same ceiling the IR backend and static arrays
-            // use.
+            // Refuse an absurd declared count before the slot count is
+            // computed (see require_array_byte_ceiling), with the same
+            // ceiling as the x86_64 legacy backend, the IR backend and
+            // static arrays.
             require_array_byte_ceiling(arr_size, elem_size_v, was)
             uint64 total_bytes = arr_size * elem_size_v
             uint64 n_slots = (total_bytes + 7) / 8
@@ -5386,15 +5459,12 @@ fn gen_stmt_a64(uint64 node) {
                 emit_a64_float_bits_to_x0(expr_is_float_a64)
                 emit_a64_static_store(soff)
             } else {
-                // NEITHER A LOCAL NOR A STATIC. Mirrors the same refusal
-                // src/codegen.mlr's (x86_64) legacy Assign(11) handler got
-                // in port 1 of this defect sweep -- review finding F5
-                // caught that this aarch64 copy was skipped, so `--arch=
-                // arm64 --legacy` silently dropped the assignment (gen_expr
-                // above still ran, so RHS side effects happened, but the
-                // store itself vanished with no local created and no
-                // error) while the other three configs (x86_64 legacy,
-                // x86_64 IR, arm64 IR) all refused it.
+                // NEITHER A LOCAL NOR A STATIC. The same refusal as
+                // src/codegen.mlr's (x86_64) legacy Assign(11) handler and
+                // both IR backends. Without it `--arch=arm64 --legacy`
+                // silently dropped the assignment (gen_expr above still
+                // ran, so RHS side effects happened, but the store itself
+                // vanished with no local created and no error).
                 uint64 wnt3 = name_tok
                 diag_loc_head(wnt3, 0)
                 write(2, "assignment to undeclared variable '", 35)

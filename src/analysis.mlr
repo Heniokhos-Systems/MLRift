@@ -534,7 +534,7 @@ fn diag_col_of(uint64 start) -> uint64 {
 // One caret line (spaces + '^' + '~'*(len-1)) aligned under the source line
 // that was already printed. `col` is 1-based, `len` is the token length.
 // `src`/`line_start` let the caret line echo a TAB byte-for-byte wherever
-// the source line has one (review finding F14): a plain space under a tab
+// the source line has one: a plain space under a tab
 // lands at the wrong visual column the moment a terminal or editor expands
 // tabs to more than one column, since printing N spaces for N source bytes
 // only lines up under monospace-with-tab-width-1. Echoing the actual
@@ -590,12 +590,10 @@ fn diag_print_source_line(uint64 start, uint64 len, uint64 line) {
     write(2, "  ", 2)
     uint8[24] lbuf
     uint64 llen = fmt_uint(lbuf, line)
-    // Review finding F11: the caret line's leading gutter used a hardcoded
-    // width of 4, while the number line above it padded UP TO 4 but never
-    // capped DOWN to it -- a 5-plus-digit line number (reachable: e.g.
-    // std/model_path.mlr, which is over 14,000 lines) made the number line
-    // wider than the caret line's fixed gutter, misaligning the caret by
-    // (digit count - 4) columns. Both lines now share one computed width.
+    // The number line and the caret line share one computed gutter width:
+    // at least 4, wider for a 5-plus-digit line number (std/model_path.mlr
+    // is over 14,000 lines). A fixed caret gutter of 4 would misalign the
+    // caret by (digit count - 4) columns on such a line.
     uint64 pad = 4
     if llen > pad { pad = llen }
     if llen < pad {
@@ -1100,7 +1098,7 @@ fn sema_collect_signatures(uint64 root) {
                 analysis_riscv32_reject_kind(sema_tok_kind(wrtype_tok_rv), wrtype_tok_rv)
             }
             // Builtin-shadowing check (ported from KernRift src/analysis.kr
-            // :1277, adapted per review finding F1). A user-defined
+            // :1277, adapted to MLRift's dispatch). A user-defined
             // function with the same name as a built-in used to compile
             // SILENTLY, with no indication of which body actually runs.
             //
@@ -1148,7 +1146,7 @@ fn sema_collect_signatures(uint64 root) {
                 // arity doesn't change with --legacy). But "is a builtin AT
                 // ALL" and "is a builtin the ACTIVE backend actually
                 // dispatches to" are different questions, and an audit
-                // (review finding F8) found exactly one place they
+                // found exactly one place they
                 // disagree: fmt_uint has a real IR_FMT_UINT case in
                 // src/ir.mlr's Call(35) dispatch, but src/codegen.mlr's
                 // legacy Call(35) dispatch has no matching tok_matches
@@ -1162,12 +1160,11 @@ fn sema_collect_signatures(uint64 root) {
                 // refusal is what actually needs to agree with the active
                 // backend's real dispatch.
                 //
-                // Review round 3, R2-5: this originally checked
-                // `emit_ir_mode == 0`, which is only true for an explicit
-                // `--legacy`. `--emit=obj` ALSO runs legacy codegen (see
-                // codegen_will_use_legacy's definition, src/codegen.mlr)
-                // regardless of emit_ir_mode, so an unannotated fmt_uint
-                // under `--emit=obj` alone was still wrongly refused.
+                // The exemption keys on codegen_will_use_legacy, not on
+                // `emit_ir_mode == 0`: the latter is only true for an
+                // explicit `--legacy`, but `--emit=obj` ALSO runs legacy
+                // codegen (see codegen_will_use_legacy's definition,
+                // src/codegen.mlr) regardless of emit_ir_mode.
                 uint64 shadow_is_builtin = is_builtin(wname)
                 if shadow_is_builtin != 0 && codegen_will_use_legacy != 0 {
                     if sema_tok_matches(wname, "fmt_uint", 8) != 0 { shadow_is_builtin = 0 }
@@ -2197,13 +2194,10 @@ static uint64 tc_local_gen = 0
 // Diagnostic mode + error tally. Default fatal: false-positive triage against
 // MLRift's own source AND the full test corpus came back clean (zero tc
 // diagnostics), so every tc_diag(..., 1) call site in this file ships fatal
-// (review finding F17: this comment previously said "13 rules", which was
-// already stale before this defect sweep's second round added the Assign-
-// position C11 mirror; re-`grep -c 'tc_diag(.*, 1)' src/analysis.mlr`
-// rather than trust a hardcoded number here -- 26 at the time of this
-// edit, across roughly 20 distinct rules once call sites that enforce the
-// same rule at two AST positions, like the VarDecl/Assign C11 pair, are
-// counted once). `--no-check-types` downgrades to advisory (warnings only)
+// (count them with `grep -c 'tc_diag(.*, 1)' src/analysis.mlr` rather than
+// trusting a number written here -- 26 call sites at the time of writing,
+// roughly 20 distinct rules once a rule enforced at two AST positions, like
+// the VarDecl/Assign C11 pair, is counted once). `--no-check-types` downgrades to advisory (warnings only)
 // at runtime via tc_set_fatal(0).
 static uint64 tc_fatal_enabled = 1
 static uint64 tc_error_count = 0
@@ -2425,13 +2419,12 @@ fn tc_is_float_kind(uint64 tk) -> uint64 {
 // compiling std/vec_f64_mt.mlr, 4 sites).
 fn tc_static_kind_of(uint64 name_tok) -> uint64 {
     uint64 asz = static_array_size_of(name_tok)
-    // Review finding F16: an array decays to a definite, known-non-float
-    // uint64 address (kind 83, IntLit's kind -- see tc_expr_kind's wkind==30
-    // arm), not "unknown" (kind 0). Returning 0 here used to also silently
-    // skip the pre-existing B1/B2 struct-mismatch check for ANY VarDecl
-    // whose initializer is a decayed array (tc_expr_kind's caller gates its
-    // whole comparison block behind `ik != 0`) -- a broader hole than just
-    // this port's two new checks. 83 keeps that gate open while still
+    // An array decays to a definite, known-non-float uint64 address (kind
+    // 83, IntLit's kind -- see tc_expr_kind's wkind==30 arm), not "unknown"
+    // (kind 0). Returning 0 here would silently skip the B1/B2
+    // struct-mismatch check for ANY VarDecl whose initializer is a decayed
+    // array (tc_expr_kind's caller gates its whole comparison block behind
+    // `ik != 0`). 83 keeps that gate open while still
     // being neither a float kind nor a struct kind, so it does not itself
     // trigger any existing rule (verified: no observable behavior change
     // for the checks that read this today, only for ones added later that
@@ -2565,7 +2558,7 @@ fn tc_expr_kind(uint64 node) -> uint64 {
 // True iff `node` is structurally an integer-literal expression: an IntLit
 // itself, or a UnaryOp/BinOp built only from IntLits (so `-1` and `5 + 0`
 // count, but nothing containing a Call or an Ident ever can). Used by the
-// C11 float-initializer check (review finding F12) in place of a bare
+// C11 float-initializer check in place of a bare
 // `ast_kind(node) == 30`, which only caught a literal written completely
 // bare -- `f64 x = -1` (UnaryOp wrapping the literal) and `f64 x = 5 + 0`
 // (BinOp of two literals) both silently bypassed it. Recursing only through
@@ -2812,12 +2805,11 @@ fn tc_check_stmt(uint64 node) {
         // as a static array (see ir.mlr's Ident lowering), so a local float
         // array must not be registered as float-kind either -- `f64[4] la;
         // uint64 p = la` is ordinary pointer arithmetic on a decayed local
-        // array, not a float value, and was wrongly refused by this port's
-        // C11 check until this fix. Scoped to float elements only (83, the
-        // same "definite non-float, non-struct" kind used for statics),
-        // matching this port's stated scope; local struct-element arrays
-        // (`Point[4] pts`) are unaffected -- a separate, pre-existing
-        // struct-array-decay question this port was not asked to touch.
+        // array, not a float value, and the C11 check would otherwise
+        // refuse it. Scoped to float elements only (83, the same "definite
+        // non-float, non-struct" kind used for statics); local
+        // struct-element arrays (`Point[4] pts`) keep their struct kind, a
+        // separate struct-array-decay question.
         uint32 wd3_tc = ast_data3(node)
         if wd3_tc != 0 && tc_is_float_kind(tk) != 0 { tk = 83 }
         tc_local_register(name_tok, tk)
@@ -2859,8 +2851,8 @@ fn tc_check_stmt(uint64 node) {
                 // literal expression (tc_is_int_literal_expr: IntLit itself,
                 // or UnaryOp/BinOp built only from IntLits), which no
                 // builtin call can ever be. Originally this only checked
-                // `ast_kind(winit) == 30` (a bare literal), which review
-                // finding F12 showed bypassed by `f64 x = -1` (UnaryOp) and
+                // `ast_kind(winit) == 30` (a bare literal), which was
+                // bypassed by `f64 x = -1` (UnaryOp) and
                 // `f64 x = 5 + 0` (BinOp) -- neither is a bare IntLit node,
                 // both are still definitely-integer at compile time.
                 uint64 lhs_f = tc_is_float_kind(tk)
@@ -2973,8 +2965,7 @@ fn tc_check_stmt(uint64 node) {
             // a bare-Ident RHS, never for a literal, so `f64 x = 0.0; x = 5`
             // stored the literal 5's integer bits straight into x's f64
             // slot with no conversion. This is the Assign mirror of the
-            // VarDecl C11 check (review finding F12 -- "the Assign mirror
-            // was not done"), using the same tc_is_int_literal_expr
+            // VarDecl C11 check, using the same tc_is_int_literal_expr
             // restriction on the float-declared-variable direction for the
             // same reason (tc_expr_kind can't see a builtin's return kind).
             uint64 lhs_f2 = tc_is_float_kind(lk)

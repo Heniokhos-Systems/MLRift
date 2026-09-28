@@ -526,7 +526,6 @@ fn ir_insn_base(uint64 idx) -> uint64 {
 
 // Read the opcode (offset 0, uint32) of instruction `idx`.
 @export
-@export
 fn ir_insn_src_tok_at(uint64 idx) -> uint64 {
     if ir_insn_src_tok == 0 { return 0 }
     uint64 slot = ir_insn_src_tok + idx * 4
@@ -1786,13 +1785,10 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             if sfk != 0 { ir_vreg_fkind_set(dest, sfk) }
             return dest
         }
-        // Unknown identifier — report error. Upgraded to the diag_loc_head
-        // / diag_span_of frame (review finding F10): this bare read-side
-        // refusal used to print with NO location at all (not even a line
-        // number), while the write-side refusal a few hundred lines away
-        // (this port's port 1) got the full file:line:col + source span --
-        // directly contradicting that check's own comment that a write is
-        // "reported the same way" as a read. Now it actually is.
+        // Unknown identifier — report error through the diag_loc_head /
+        // diag_span_of frame, so a read of an undeclared name carries the
+        // same file:line:col + source span as the write-side refusal
+        // (Assign to an undeclared variable) does.
         diag_loc_head(wt, 0)
         write(2, "use of undeclared identifier '", 30)
         uint64 ts = tok_text_start(wt)
@@ -4118,11 +4114,12 @@ fn ir_lower_stmt(uint64 node) {
             uint64 arr_size = parse_int_token(was)
             uint32 type_tok_v = ast_data1(node)
             uint64 elem_size_v = type_tok_elem_size(type_tok_v)
-            // Defect 35 (local-array shape): without this, a declared size
-            // that overflows/blows the stack-vs-heap threshold below fell
-            // to the IR_ALLOC branch with a RUNTIME allocation sized from
-            // the declared count -- this compiler exits 0, and the
-            // resulting BINARY segfaults when it actually runs.
+            // Refuse an absurd declared size (see
+            // require_array_byte_ceiling). Without this, a size past the
+            // stack-vs-heap threshold below falls to the IR_ALLOC branch
+            // with a RUNTIME allocation sized from the declared count (or
+            // from its wrapped byte size): the compile succeeds and the
+            // binary's allocation cannot.
             require_array_byte_ceiling(arr_size, elem_size_v, was)
             uint64 total_bytes = arr_size * elem_size_v
             uint64 buf_v = ir_new_vreg()
@@ -9671,12 +9668,17 @@ fn ir_emit_x86_insn(uint64 ii) {
             emit_win_alloc_stack(0x20)
             emit_win_call_iat(6)                  // VirtualAlloc (IAT slot 6)
             emit_win_free_stack(0x20)
-            // pop original size into rcx
+            // pop original size into rcx -- on BOTH paths, so the frame stays
+            // balanced when the allocation failed.
             emit_byte(0x59)  // pop rcx
+            // VirtualAlloc returns NULL on failure: skip the header store and
+            // return 0 (emit_x86_alloc_fail_jcc picks the Windows form).
+            uint64 win_alloc_fail = emit_x86_alloc_fail_jcc()
             // Store header: mov [rax], rcx
             emit_byte(0x48); emit_byte(0x89); emit_byte(0x08)
             // lea rax, [rax+8]
             emit_byte(0x48); emit_byte(0x8D); emit_byte(0x40); emit_byte(0x08)
+            emit_x86_alloc_fail_tail(win_alloc_fail)
             if dst_r != 0xFFFFFFFF && dst_r != 0 {
                 ir_emit_mov_r64_r64(dst_r, 0)
             }
@@ -9715,8 +9717,14 @@ fn ir_emit_x86_insn(uint64 ii) {
         // syscall
         emit_byte(0x0F)
         emit_byte(0x05)
-        // rax = raw ptr. Pop original size into rcx (caller-saved scratch)
+        // rax = raw ptr. Pop original size into rcx (caller-saved scratch).
+        // The pop happens on BOTH paths so the frame stays balanced when the
+        // mmap failed; POP does not write EFLAGS, so it may precede the
+        // macOS carry test emit_x86_alloc_fail_jcc uses.
         emit_byte(0x59)  // pop rcx
+        // If the mmap failed, skip the header store entirely and return 0 --
+        // storing through -ENOMEM is what used to segfault inside alloc.
+        uint64 alloc_fail_jcc = emit_x86_alloc_fail_jcc()
         // Store size at [rax]: mov [rax], rcx
         emit_byte(0x48)
         emit_byte(0x89)
@@ -9726,6 +9734,7 @@ fn ir_emit_x86_insn(uint64 ii) {
         emit_byte(0x8D)
         emit_byte(0x40)
         emit_byte(0x08)
+        emit_x86_alloc_fail_tail(alloc_fail_jcc)
         // Move result to dest
         if dst_r != 0xFFFFFFFF && dst_r != 0 {
             ir_emit_mov_r64_r64(dst_r, 0)
@@ -12636,7 +12645,6 @@ static uint64 ir_frame_size = 0
 // IR optimization passes
 // ---------------------------------------------------------------------------
 
-@export
 static uint64 ir_opt_level = 1
 
 static uint64 ir_const_values = 0    // vreg -> constant value
@@ -13755,11 +13763,11 @@ fn ir_opt_licm() {
     }
 }
 
-@export
 // Commits made by the last ir_opt_fuse_lea_mem run (gates the DCE after
 // it in ir_optimize). Declared here, before its first lexical use.
 static uint64 ir_lea_mem_fused = 0
 
+@export
 fn ir_optimize() {
     if ir_const_values == 0 { ir_const_values = alloc(65536 * 8) }
     if ir_const_known == 0 { ir_const_known = alloc(65536) }
@@ -14429,7 +14437,6 @@ fn ir_opt_recognize_rotate() {
 }
 
 @export
-
 fn ir_emit_x86_function(uint64 fn_node) {
     // Check for @naked attribute: bit 1 of annotation flags
     uint32 ann_flags = ast_data4(fn_node)

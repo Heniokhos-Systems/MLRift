@@ -284,15 +284,14 @@ static uint64 fn_ret_struct_count = 0
 
 // IR backend mode: when 1, use SSA IR + register allocator + x86_64 emitter
 static uint64 emit_ir_mode = 1
-// Review round 3, R2-5: whether THIS compile will actually run legacy
-// codegen is NOT simply `emit_ir_mode == 0` (--legacy). main()'s dispatch
-// (src/main.mlr, "if emit_ir_mode != 0 && arch == 0 && emit_mode != 3")
-// shows legacy also runs whenever emit_mode == 3 (--emit=obj), REGARDLESS
-// of emit_ir_mode -- --emit=obj alone, with no --legacy, still compiles
-// through the legacy backend. The F8 fix (src/analysis.mlr's builtin-
-// shadow check, fmt_uint exemption) originally checked emit_ir_mode == 0
-// directly, so an unannotated user `fmt_uint` under `--emit=obj` (no
-// --legacy) was still wrongly refused -- base allowed it. main() sets
+// Whether THIS compile will actually run legacy codegen. That is NOT
+// simply `emit_ir_mode == 0` (--legacy): main()'s dispatch (src/main.mlr,
+// "if emit_ir_mode != 0 && arch == 0 && emit_mode != 3") shows legacy also
+// runs whenever emit_mode == 3 (--emit=obj), REGARDLESS of emit_ir_mode --
+// --emit=obj alone, with no --legacy, still compiles through the legacy
+// backend. src/analysis.mlr's builtin-shadow check reads this for its
+// fmt_uint exemption, which must follow the backend that will really
+// run. main() sets
 // this right after argv parsing finishes (both emit_mode, a LOCAL
 // variable there, and emit_ir_mode are known by that point), before
 // semantic analysis runs.
@@ -348,7 +347,7 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     out_cap = capacity
     cg_source = source
     cg_tokens = tokens
-    // Review finding F19: diag_src() (src/analysis.mlr) prefers sema_source
+    // diag_src() (src/analysis.mlr) prefers sema_source
     // over cg_source when sema_source is nonzero, but sema_source is only
     // set once per unit by sema_init() -- which runs LATER in this unit's
     // pipeline than codegen_init (parsing and any diagnostics fired during
@@ -438,42 +437,22 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
 // Emit helpers
 // ---------------------------------------------------------------------------
 
-// Review round 4, R3-1: `new_buf == 0` (the check this replaced) can never
-// fire. alloc()'s codegen (IR_ALLOC, src/ir.mlr op==70) issues the mmap
-// syscall and then UNCONDITIONALLY writes a size header via `mov [rax],
-// rcx` -- confirmed by strace under a capped ulimit: mmap genuinely
-// returns -12 (ENOMEM) on failure, and the very next instruction writes
-// to address 0xfffffffffffffff4 (-12 as a pointer) and segfaults INSIDE
-// alloc()'s own generated code, before it ever returns to a caller. No
-// check at the call site can intercept a crash that happens before the
-// call returns.
-//
-// Deliberately not fixed by changing IR_ALLOC's shared codegen: that
-// would change alloc()'s failure behavior for every program this
-// compiler ever produces, which is a separate, larger, riskier change
-// (raw machine-code emission across four backend variants) -- tracked
-// as defect 43, declined for the reasons in the defect-35 section of
-// this report. This helper is scoped to exactly what R3-1 asks for --
-// "the compiler's own buffer growth" -- by not calling the shared
-// alloc() builtin at all: it does the mmap itself via syscall_raw
-// (ordinary .mlr code, already a real builtin) and checks the raw
-// return value BEFORE using it as a pointer, matching alloc()'s own
-// on-success convention exactly (an 8-byte size header at the mmap
-// base, the returned pointer past it) so a buffer grown this way can
-// still be freed with the ordinary dealloc() builtin -- dealloc()
-// already treats a null pointer as a no-op (see IR_DEALLOC's
-// emit_x86_dealloc_null_jz guard), which is exactly what this returns
-// on failure.
-//
-// A raw x86_64 Linux mmap syscall returns a small negative errno
-// (Linux's -4095..-1 raw-syscall error convention) on failure, never 0
-// -- checked here as `r >= -4095 as u64` (0xFFFFFFFFFFFFF001).
-fn cg_growth_mmap(uint64 size) -> uint64 {
-    uint64 total = size + 8
-    uint64 r = syscall_raw(9, 0, total, 3, 0x22, 0xFFFFFFFFFFFFFFFF, 0)
-    if r >= 0xFFFFFFFFFFFFF001 { return 0 }
-    unsafe { *(r as uint64) = size }
-    return r + 8
+// Allocate `n` bytes for one of the compiler's own growable buffers, or stop
+// with a clear message. alloc() returns 0 when the OS refuses the request
+// (the IR_ALLOC lowering checks the raw mmap/VirtualAlloc result before
+// writing its size header), so this is a plain zero check that works the
+// same on every host the compiler is built for -- Linux, macOS and Windows,
+// x86_64 and arm64. `what` names the buffer in the message.
+fn cg_alloc_or_die(uint64 n, uint64 what) -> uint64 {
+    uint64 p = alloc(n)
+    if p == 0 {
+        uint64 oom_m = "mlrc: out of memory growing "
+        write(2, oom_m, str_len(oom_m))
+        write(2, what, str_len(what))
+        write(2, "\n", 1)
+        exit(1)
+    }
+    return p
 }
 
 fn emit_byte(uint8 b) {
@@ -485,12 +464,7 @@ fn emit_byte(uint8 b) {
         // hard swap with the old fixed cap.
         uint64 new_cap = out_cap * 2
         if new_cap < 4096 { new_cap = 4096 }
-        uint64 new_buf = cg_growth_mmap(new_cap)
-        if new_buf == 0 {
-            uint64 oom_m = "mlrc: out of memory growing the output buffer\n"
-            write(2, oom_m, str_len(oom_m))
-            exit(1)
-        }
+        uint64 new_buf = cg_alloc_or_die(new_cap, "the output buffer")
         memcpy(new_buf, out_buf, out_len)
         dealloc(out_buf)
         out_buf = new_buf
@@ -532,7 +506,7 @@ fn emit_u16_le(uint64 val) {
 // growable"). Canonical home is codegen.mlr — early in SRCS, so every later
 // file in the concatenated build can call it.
 fn grow_buf(uint64 old_ptr, uint64 used_bytes, uint64 new_bytes) -> uint64 {
-    uint64 np = alloc(new_bytes)
+    uint64 np = cg_alloc_or_die(new_bytes, "a compiler table")
     memcpy(np, old_ptr, used_bytes)
     dealloc(old_ptr)
     return np
@@ -1813,82 +1787,43 @@ fn slice_len_lookup(uint64 ptr_off) -> uint64 {
     return 0xFFFFFFFF
 }
 
-// Port of defect 35 (KernRift port candidates register): the compiler
-// allocates a HOST-SIDE buffer proportional to a static or local array's
-// DECLARED size while compiling, and that allocation's result was never
-// checked. `static uint64[100000000] a` (800,000,000 bytes) is real,
-// legitimate code -- KernRift's build/krc2 (read-only reference) compiles
-// it cleanly under a capped environment -- but `static uint64[0xFFFFFFFF]`
-// (~34 GB) or a struct array at the same element count both crash this
-// compiler (rc 139) under the same cap, because src/codegen.mlr's
-// emit_byte grows the output buffer geometrically (double the cap, alloc,
-// memcpy, dealloc) and never checks whether that alloc succeeded -- once
-// the process is under enough memory pressure that alloc() returns a null/
-// failure sentinel, the immediately following memcpy dereferences it and
-// segfaults. The equivalent LOCAL-array declaration (src/ir.mlr,
-// src/codegen.mlr, src/codegen_aarch64.mlr) has two more failure shapes
-// entirely: the IR backend happily compiles a local array whose size
-// overflows/is absurd by emitting a RUNTIME alloc() call sized from the
-// declared count, so the COMPILER exits 0 and the resulting BINARY
-// segfaults when it actually runs; the legacy backends (x86_64 and
-// aarch64) instead compute the local array's stack-slot count with a
-// loop that increments one slot at a time (`while si < n_slots { var_count
-// = var_count + 1 ... }`), an O(count) compile-time loop that, for a
-// declared count near 2^64, does not so much crash as never finish (the
-// "hangs under --emit=obj" shape) -- confirmed present in KernRift too
-// (src/codegen.kr has the identical loop), so there was nothing to port
-// for that specific shape; it needed an original fix (below, plus the
-// O(n)->O(1) arithmetic replacement at each of its four call sites).
+// Compile-time bound on a declared array size.
 //
-// The fix applied throughout is the same shape everywhere: refuse with a
-// diagnostic, at the point the element count and element size are both
-// known and BEFORE any allocation or slot-counting loop runs, rather than
-// attempting the operation and letting it crash or hang. The ceiling is
-// checked as `count > CEILING / elem_size` specifically so the check
-// itself can never overflow regardless of how large `count` is (a naive
-// `count * elem_size > CEILING` comparison would wrap for a large enough
-// count and let a wrapped-small product sail through).
+// Declaring an array makes the compiler do work proportional to the array's
+// declared size: a static array's bytes go into the output buffer, the IR
+// backend lowers a large local array to a runtime alloc() sized from the
+// count, and the legacy backends size a local array's stack slots from it.
+// An absurd size (`static uint64[0xFFFFFFFF] a`, ~34 GB) therefore either
+// exhausts the compiler's memory, produces a binary whose allocation cannot
+// succeed, or -- with a count near 2^64 -- wraps the byte size around to
+// something small and miscompiles. Every array-declaration site calls this
+// function once the element count and element size are both known and
+// BEFORE any allocation or slot counting happens, and it refuses with a
+// located diagnostic instead.
 //
-// 1,000,000,000 bytes (~953 MiB) sits comfortably above the 800,000,000-
-// byte array this port confirmed KernRift compiles cleanly under a 2 GB
-// ulimit, and comfortably below the point where this compiler's own
-// doubling buffer growth would need a peak allocation large enough to
-// risk the same unchecked-alloc crash defect 35 names.
+// The check is `count > CEILING / elem_size`, so it cannot overflow however
+// large `count` is (a naive `count * elem_size > CEILING` would wrap and let
+// a wrapped-small product through).
+//
+// 1,000,000,000 bytes (~953 MiB) admits real programs -- an 800,000,000-byte
+// `static uint64[100000000] a` compiles -- while keeping the compiler's own
+// peak allocation (the output buffer grows by doubling) within reach of an
+// ordinary machine.
 static uint64 ARRAY_BYTE_CEILING = 1000000000
 
-// Review round 4, R3-2: corrects a wrong claim in this port's own report
-// ("nothing to port, the loop is identical in KernRift too"). KernRift's
-// slot-counting loop genuinely is textually identical -- but KernRift
-// never REACHES it with an absurd count, because the front end's
-// `parse_const_array_size` (src/parser.kr) bounds every array size to
-// `> 0 and <= 0xFFFFFFFF elements` before any codegen runs. The upper
-// bound there (0xFFFFFFFF elements, ~34 GB for an 8-byte element) is
-// actually WEAKER than this port's 1,000,000,000-BYTE ceiling above --
-// so nothing needed porting on that side. But KernRift's LOWER bound had
-// no MLRift equivalent at all: `static uint64[0] a` silently became a
-// SCALAR (`a` decays to a plain value, never to an address) instead of
-// being refused, identically on base and here -- confirmed, filed as
-// defect 44. `[0b0]` and `[0x0]` have the same bug via the same root
-// cause (this function's own `count == 0` case was simply never
-// considered). Ported the missing half of KernRift's bound.
+// A size of zero is refused too. Without this a zero-length array silently
+// became a scalar: `static uint64[0] a` bound `a` to a plain value instead of
+// an address, whether the zero was written 0, 0x0 or 0b0. KernRift bounds
+// array sizes to `> 0 and <= 0xFFFFFFFF` elements in its parser; the
+// byte ceiling above is the stricter upper bound, and this is the lower one.
 //
-// NOT ported: KernRift's parse_const_array_size uses a full constant-
-// expression evaluator (parse_const_expr), which FOLDS named constants
-// in an array size position. MLRift's equivalent readers (src/parser.mlr,
-// R2-2's parser_require_intlit) instead REFUSE anything that isn't a
-// literal IntLit token, including a named constant -- stricter than
-// KernRift, but safe: base (before any port in this sweep) silently
-// produced garbage for exactly this position (`static uint64[N] a` ->
-// 30 elements for an arbitrary N; `enum A = 'x'` -> 189; `enum A = N` ->
-// 23; `static uint8['A']` segfaults base outright). Refusing these is a
-// genuine improvement over base, not a regression against KernRift's
-// folding, and porting folding itself is a feature (parity with
-// KernRift's constant-expression support), not a fix -- out of scope for
-// this defect sweep. Noted for anyone picking this up later.
+// Array sizes must be integer literals. A named constant in the size
+// position is refused by the parser rather than folded (KernRift folds
+// constant expressions there; MLRift does not yet).
 fn require_array_byte_ceiling(uint64 count, uint64 elem_size, uint64 tok) {
     if count == 0 {
         diag_loc_head(tok, 0)
-        uint64 z1 = "array size must be greater than zero (a zero-length array silently decays to a scalar instead of an address)"
+        uint64 z1 = "array size must be greater than zero"
         write(2, z1, str_len(z1))
         write(2, "\n", 1)
         diag_span_of(tok)
@@ -3133,6 +3068,64 @@ fn emit_x86_dealloc_null_jz(uint64 ptr_reg) -> uint64 {
     uint64 jz_off = out_len
     emit_u32_le(0)
     return jz_off
+}
+
+// ---------------------------------------------------------------------------
+// alloc() failure guard -- shared by BOTH x86_64 backends (IR in ir.mlr, the
+// legacy AST lowering in this file)
+// ---------------------------------------------------------------------------
+//
+// alloc() returns 0 when the underlying allocation fails. Without this guard
+// both lowerings stored the 8-byte size header through the RAW
+// mmap/VirtualAlloc result and then added 8, unconditionally: on failure that
+// wrote through -ENOMEM, so the process segfaulted inside alloc() and a
+// caller's `if p == 0` check was unreachable.
+//
+// Usage: with the raw result still in rax, call emit_x86_alloc_fail_jcc(),
+// emit the success block unchanged, then emit_x86_alloc_fail_tail() with the
+// returned offset. The tail appends `jmp .done` / `.fail: xor rax,rax` and
+// patches both rel32s, so the success block may be any length.
+//
+// THREE failure conventions, deliberately not unified:
+//
+//   Linux/Android  rax in [-4095, -1]         cmp rax,-4096 ; ja
+//   macOS          CF set, POSITIVE errno     jc
+//   Windows        VirtualAlloc returns NULL  test rax,rax ; jz
+//
+// Darwin cannot share the Linux test: its BSD syscall ABI reports failure
+// with the carry flag and a POSITIVE errno, so a failed mmap leaves rax = 12
+// and the errno-range compare would read that as success and store the
+// header to address 12. Nothing that writes EFLAGS may be emitted between the
+// SYSCALL and this call; POP and MOV do not touch EFLAGS, so a stack
+// rebalance or register spill may legally precede it.
+fn emit_x86_alloc_fail_jcc() -> uint64 {
+    if target_os == 2 {
+        emit_byte(0x48); emit_byte(0x85); emit_byte(0xC0)   // test rax, rax
+        emit_byte(0x0F); emit_byte(0x84)                    // jz rel32
+    } else if target_os == 1 {
+        emit_byte(0x0F); emit_byte(0x82)                    // jc rel32
+    } else {
+        // cmp rax, imm32 -- the imm32 sign-extends, so 0xFFFFF000 is -4096.
+        emit_byte(0x48); emit_byte(0x3D)
+        emit_u32_le(0xFFFFF000)
+        emit_byte(0x0F); emit_byte(0x87)                    // ja rel32
+    }
+    uint64 jcc_off = out_len
+    emit_u32_le(0)
+    return jcc_off
+}
+
+// Closes the block opened by emit_x86_alloc_fail_jcc. No `+8` on the failure
+// path: a non-null pointer to nothing would defeat the caller's null check.
+fn emit_x86_alloc_fail_tail(uint64 jcc_off) {
+    emit_byte(0xE9)                                          // jmp .done
+    uint64 done_off = out_len
+    emit_u32_le(0)
+    // .fail:
+    patch_u32(jcc_off, out_len - (jcc_off + 4))
+    emit_byte(0x48); emit_byte(0x31); emit_byte(0xC0)        // xor rax, rax
+    // .done:
+    patch_u32(done_off, out_len - (done_off + 4))
 }
 
 // ModRM + SIB + displacement for an [rsp + off] operand, with `reg3` already
@@ -5419,10 +5412,10 @@ fn gen_expr(uint64 node) {
             } else {
                 uint64 id_len = tok_text_len(tok)
                 if id_len != 0 {
-                    // Upgraded to the diag_loc_head / diag_span_of frame,
-                    // mirroring the same fix in src/ir.mlr (review finding
-                    // F10 -- read and write must be "reported the same
-                    // way", which requires both to actually carry a frame).
+                    // Reported through the diag_loc_head / diag_span_of
+                    // frame, as src/ir.mlr's read and write refusals are, so
+                    // every backend reports an undeclared identifier with
+                    // the same file:line:col + source span.
                     diag_loc_head(tok, 0)
                     write(2, "use of undeclared identifier '", 30)
                     write(2, cg_source + tok_text_start(tok), id_len)
@@ -6560,7 +6553,8 @@ fn gen_expr(uint64 node) {
                 emit_win_alloc_stack(0x20)
                 emit_win_call_iat(6)
                 emit_win_free_stack(0x20)
-                // rax = raw pointer from VirtualAlloc
+                // rax = raw pointer from VirtualAlloc -- NULL on failure.
+                uint64 cg_win_alloc_fail = emit_x86_alloc_fail_jcc()
                 // Store size header at [rax], return rax+8
                 emit_store_rax_to_stack(temp_slot_1)
                 emit_load_rax_from_stack(temp_slot_0)
@@ -6571,6 +6565,7 @@ fn gen_expr(uint64 node) {
                 emit_byte(0x48); emit_byte(0x89); emit_byte(0x08)
                 // add rax, 8 (return ptr+8 to caller)
                 emit_byte(0x48); emit_byte(0x83); emit_byte(0xC0); emit_byte(8)
+                emit_x86_alloc_fail_tail(cg_win_alloc_fail)
             } else {
                 // rax = size+8 -> rsi (length)
                 emit_mov_rsi_rax()
@@ -6604,7 +6599,12 @@ fn gen_expr(uint64 node) {
                 if target_os == 1 { emit_mov_rax_imm(0x20000C5) } else { emit_mov_rax_imm(9) }
                 emit_byte(0x0F)
                 emit_byte(0x05)
-                // rax = raw mmap pointer
+                // rax = raw mmap pointer. Test it BEFORE anything else is
+                // emitted: on macOS the failure signal is the carry flag, and
+                // no flag-writing instruction may intervene. On failure this
+                // branches past the header store to `xor rax,rax`, so alloc
+                // returns 0 instead of writing through -ENOMEM.
+                uint64 cg_alloc_fail = emit_x86_alloc_fail_jcc()
                 // Store size header at [rax], return rax+8
                 emit_store_rax_to_stack(temp_slot_1)
                 emit_load_rax_from_stack(temp_slot_0)
@@ -6615,6 +6615,7 @@ fn gen_expr(uint64 node) {
                 emit_byte(0x48); emit_byte(0x89); emit_byte(0x08)
                 // add rax, 8 (return ptr+8 to caller)
                 emit_byte(0x48); emit_byte(0x83); emit_byte(0xC0); emit_byte(8)
+                emit_x86_alloc_fail_tail(cg_alloc_fail)
             }
             rax_cache = 0
             return
@@ -10504,12 +10505,11 @@ fn gen_stmt(uint64 node) {
             uint64 arr_size = parse_int_token(was)
             uint32 type_tok_v = ast_data1(node)
             uint64 elem_size_v = type_tok_elem_size(type_tok_v)
-            // Defect 35 (local-array shape): a declared count near 2^64
-            // makes the slot-counting loop below (previously one increment
-            // per slot) run for a practically infinite number of
-            // iterations -- the "hangs under --emit=obj" failure shape.
-            // Refuse before computing total_bytes at all, the same ceiling
-            // the static-array and IR-backend local-array paths use.
+            // Refuse an absurd declared count before computing total_bytes
+            // at all (see require_array_byte_ceiling): the byte size would
+            // otherwise wrap, and the slot count below would be derived
+            // from the wrapped value. Same ceiling as the static-array and
+            // IR-backend local-array paths.
             require_array_byte_ceiling(arr_size, elem_size_v, was)
             uint64 total_bytes = arr_size * elem_size_v
             // Round up to 8-byte slots
@@ -10978,9 +10978,8 @@ fn gen_stmt(uint64 node) {
                 // NEITHER A LOCAL NOR A STATIC. Mirrors the same refusal the
                 // IR backend gets (src/ir.mlr, ported from KernRift
                 // src/ir.kr:4700-4716) -- this is the legacy backend's copy
-                // of the same Assign(11) case, and the two are a known
-                // mirror pair (see memory/feedback_fix_all_backends_and_
-                // mirrors.md). Before this the legacy path was actually
+                // of the same Assign(11) case, and the two must be kept in
+                // step (as must src/codegen_aarch64.mlr's). Before this the legacy path was actually
                 // WORSE than the IR path's silent-local-creation bug: it
                 // silently dropped the store entirely (gen_expr(wvc) above
                 // still ran, so any side effects of the RHS happened, but
@@ -12964,7 +12963,6 @@ static uint64 dce_enabled = 0
 // at call sites; the original definition just isn't pruned.
 static uint64 dce_keep_all = 0
 
-@export
 // PROTOTYPE: hash set over the live table. 8192 slots, linear probing.
 // Slot stores (dce_table index + 1); 0 = empty.
 static uint64 dce_hash_buf = 0
@@ -12990,6 +12988,7 @@ fn dce_name_hash(uint64 name_tok) -> uint64 {
     return h
 }
 
+@export
 fn dce_init() {
     dce_table_cap = 2048
     dce_table = alloc(dce_table_cap * 4)
@@ -13019,7 +13018,7 @@ fn dce_capacity_ensure() {
     if (dce_count + 1) * 2 <= dce_hash_cap { return }
     uint64 ncap = dce_hash_cap * 2
     while (dce_count + 1) * 2 > ncap { ncap = ncap * 2 }
-    uint64 ntbl = alloc(ncap * 4)
+    uint64 ntbl = cg_alloc_or_die(ncap * 4, "the dead-code hash table")
     memset(ntbl, 0, ncap * 4)
     // Re-insert from dce_table, the authoritative list of live names. The
     // hash slot stores index+1, so 0 stays the empty marker.
