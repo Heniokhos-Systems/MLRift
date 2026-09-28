@@ -79,13 +79,12 @@ each filed as its own compiler defect:
   `fn f() { /* only */ }` → `error at line 1: unexpected token in
   expression`. This is specifically about the comment's content, not an
   empty body — `fn f() { }` (nothing at all between the braces) compiles
-  clean. Filed as defect 21.
+  clean.
 - A `/* ... */` block comment placed anywhere before a file's `import`
   statements silently defeats the import scanner: every import after it is
   never processed, and the only symptom is an unrelated `undefined
   function` error somewhere else in the file, with nothing pointing at the
-  comment. Filed as defect 31. §17 covers the full import-placement
-  picture.
+  comment. §17 covers the full import-placement picture.
 
 ---
 
@@ -157,7 +156,7 @@ println(load8(arr))      // 240 (0xF0) -- the store truncated correctly
 
 (The compiler emits a spurious `warning: unused variable 'big'` for the
 fence above, even though `big` is read on the very next line as the
-right-hand side of `arr[0] = big` — filed as defect 30. It's a false
+right-hand side of `arr[0] = big`. It's a false
 positive in the unused-variable check, not a sign the value is wrong.)
 
 If the compiler prints `warning: literal initializer does not fit the
@@ -239,8 +238,8 @@ Same asymmetry as `bool` above: a plain int literal (`char bad = 97`)
 compiles clean on every backend — it is only a **bool** literal that a
 `char` declaration rejects, and the check is declaration-only, not a
 struct-field check either (same as `bool`, above). `println(bad)` is
-backend-dependent too (defect 36, same as `bool`): the default backend
-prints `a`, `--legacy` prints the raw `97`. `char bad = true` produces
+backend-dependent too, the same split as `bool` above: the default
+backend prints `a`, `--legacy` prints the raw `97`. `char bad = true` produces
 `type mismatch: bool requires explicit cast` and `type mismatch: expected
 char` together, the mirror image of the `bool b = 'A'` case — and the
 same "there is no real cast operator" caveat applies (see above).
@@ -270,8 +269,9 @@ fn main() {
 struct name — and, shown above, of an ordinary variable too
 (`sizeof(v)` works, not just a type name; the compiler emits a spurious
 `warning: unused variable 'v'` on that declaration even though `v` is
-read as the `sizeof` argument on the very next line — a second trigger
-of defect 30, alongside the `narrow-int-store-truncates` fence above).
+read as the `sizeof` argument on the very next line — the same false
+positive in the unused-variable check as the `narrow-int-store-truncates`
+fence above).
 Struct sizes are the packed sum of field sizes (§7) — no alignment
 padding, **except a narrow float field (`f16` or `f32`)**: `sizeof(f16)`
 is `2` and `sizeof(f32)` is `4`, but a struct containing either still
@@ -280,17 +280,17 @@ costs a full `8` for that field — `struct { f16 a; u64 b }` and
 `struct { f32 a; f32 b }` sizes to `16` (not `8`). Every other narrow
 field type packs correctly at its own width: `struct { i16 a; u64 b }`
 is `10`, `struct { i32 a; u64 b }` is `12`, `struct { bool a; u64 b }`
-is `9` — the exception is specific to the two narrow float types.
-Filed as defect 37.
+is `9` — the exception is specific to the two narrow float types
+(this is the struct-padding exception §7 refers back to).
 
 It is **not**, however, a genuine compile-time constant, usable
 everywhere a literal is required. `static u64 s = sizeof(u64)` is refused
 (`error at line 1: a static initialiser must be an integer, character or
 float literal`), `u8[sizeof(u32)] arr` is a parse error
 (`expected ']', got '('`), and — worse — `const u64 K = sizeof(u64)`
-compiles clean and silently evaluates to **0**, not 8. Filed as defect
-29 (the same silent-zero family as an `0b`-prefixed binary literal
-evaluating to 0). Use a plain integer literal in any of those three
+compiles clean and silently evaluates to **0**, not 8 (the same
+silent-zero family as an `0b`-prefixed binary literal evaluating to 0,
+below). Use a plain integer literal in any of those three
 positions instead of `sizeof`.
 
 `type Alias = TargetType` declares a name-only alias, but it is **not
@@ -319,7 +319,7 @@ structs and reading it back gives the correctly-truncated `1` through a
 real `u32` field, but the full, untruncated `4294967297` through an
 `Age` field (`struct S1 { u32 a }` vs. `struct S2 { Age a }`,
 `s1.a = big; println(s1.a)` → `1`, `s2.a = big; println(s2.a)` →
-`4294967297`). Filed as defect 28.
+`4294967297`).
 
 The struct case is worse, not better: aliasing a whole **struct type**
 also collapses to one 8-byte scalar slot, and every field is lost —
@@ -331,8 +331,9 @@ u64 x; u64 y }; type PA = Pt` gives `sizeof(PA)` = `8`, not `16`, and
 `0`, on every one of the four configs. It isn't silent, but the one
 diagnostic you get is misleading: the compiler prints
 `warning: variable used before initialization 'q'` even though the
-warning fires *after* both field writes, not before them. Same defect
-28. Do not treat `type` as a zero-cost alias for **any** target, wide or
+warning fires *after* both field writes, not before them — the same
+scalar-collapse behind the `u32`-alias case above. Do not treat `type`
+as a zero-cost alias for **any** target, wide or
 narrow, scalar or struct — it always resolves to a single 64-bit scalar
 slot that a real struct-typed variable is not.
 
@@ -355,7 +356,7 @@ applies here: assign the literal to a real `bool`/`char` local first,
 then copy it — `bool tmp = true; T t = tmp` and `char tmp = 'Z';
 K k = tmp` both compile clean, `println` following the same IR-vs-
 `--legacy` split as everywhere else (`true`/`1` for `T`, `Z`/`90` for
-`K`). Filed as defect 28.
+`K`).
 
 ### Literals
 
@@ -374,13 +375,13 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
   (27, ESC — ANSI colour sequences), and `'\xHH'`, a two-hex-digit byte
   escape (`'\x41'` is `'A'`, 65).
 - `\xHH` has four silent failure modes, all unchecked: an invalid hex
-  digit pair reads as `0` (`'\xZZ'` → `0`, filed as defect 38), a
+  digit pair reads as `0` (`'\xZZ'` → `0`), a
   single-digit form reads the literal's closing quote as the second hex
-  digit instead of erroring (`'\x4'` → `64`, filed as defect 32), a
+  digit instead of erroring (`'\x4'` → `64`), a
   `\x00` embedded in a string quietly truncates everything after it when
-  printed (filed as defect 33), and an unrecognized escape letter
+  printed, and an unrecognized escape letter
   silently drops the backslash and keeps the letter instead of erroring
-  (`"a\qb"` prints `aqb`, filed as defect 34). Modes 1 and 3 combine
+  (`"a\qb"` prints `aqb`). Modes 1 and 3 combine
   inside a string literal: an invalid hex pair becomes an embedded NUL
   byte, so `println("\xZZ|")` prints an empty line — the `|` after it
   never appears. Always use exactly two valid hex digits and treat every
@@ -408,7 +409,7 @@ u64 base   = 0x3F000000
 u8  byte   = 0xFF
 ```
 
-### Uninitialized locals do not reliably read `0` — defect 47
+### Uninitialized locals do not reliably read `0`
 
 An uninitialized local (`TYPE name` with no `= initializer`) is **not**
 guaranteed to read `0`. In isolation it usually does, on every config —
@@ -582,8 +583,7 @@ there is no way to open a scope purely for shadowing, regardless of
 which model applies.
 
 **A genuinely new name — one that doesn't already exist in an enclosing
-scope — is where the two backends actually differ**, and that
-difference is defect 40:
+scope — is where the two backends actually differ:**
 
 <!-- fence: block-new-name-refused-on-ir -->
 ```mlr
@@ -616,7 +616,7 @@ whatever block introduced it.
 
 Don't rely on either behavior: treat a name declared inside a block as
 dead once the block ends (matching IR, and forward-compatible if
-defect 40 is ever fixed to make `--legacy` match it), and don't assume
+`--legacy`'s scoping is ever changed to match it), and don't assume
 the default backend will catch every such use — the "Assignment to an
 undeclared name is accepted" section below has a case (a name that was
 never declared anywhere at all, not even inside a block) where the
@@ -706,14 +706,15 @@ println(some_typo)
 ```
 
 On the **default (IR) backend**, this compiles and runs, printing `42`
-— defect 3: there is no check that the left-hand side of a bare
+— there is no check that the left-hand side of a bare
 assignment refers to an already-declared local. A misspelled variable
 name is silently treated as valid code instead of being rejected; watch
 for this especially after renaming a variable, since only one of the two
 spellings needs a live declaration for the mistake to go unnoticed.
 
-**Defect 3's "silently accepted" is only true on the default backend —
-defect 42 refines it.** `--legacy` does *not* share the gap, but the
+**This "silently accepted" is only true on the default backend, and
+even there the full picture is narrower than it first looks.**
+`--legacy` does *not* share the gap, but the
 rejection is narrower than "the assignment is refused": `some_typo = 42`
 on its own, with nothing ever reading `some_typo` afterward, compiles
 clean under `--legacy` too. The error only fires **at the read** —
@@ -841,7 +842,7 @@ fn main() {
 }
 ```
 
-Identical on `--arch=x86_64` and `--arch=arm64`. Filed as defect 24: a
+Identical on `--arch=x86_64` and `--arch=arm64`. A
 `static` or an array element keeps its declared type for every other
 purpose (storage size, arithmetic) but silently loses signed
 comparison, which a reader cannot see from the declaration alone.
@@ -866,7 +867,8 @@ single case: the IR backend's `UnaryOp` lowering never calls
 `ir_vreg_signed_set` on a negate's result (`src/ir.mlr`), so a negated
 value carries no signed flag by default; `--legacy` special-cases
 negation to always return signed (`legacy_node_is_signed` in
-`src/codegen.mlr`, the `UnaryOp` case). Same defect 24.
+`src/codegen.mlr`, the `UnaryOp` case) — the same declaration-site
+signedness gap as above, just reached a different way.
 
 Given the declaration-site gap above and the backend disagreement here,
 the only comparison form measured to be reliably signed — on both
@@ -969,7 +971,7 @@ truncation after the first unused parameter: verified separately that
 giving `f` the body `return x + z` instead (only `y` unused) drops only
 `q()`'s side effect
 — `p()` and `r()` both still run, and `q()` is the *middle* argument,
-not the last. Filed as defect 23: an argument expression's side effects
+not the last: an argument expression's side effects
 survive only if the compiler can see the corresponding parameter is
 read somewhere in the callee's body. Do not rely on a call argument's
 side effects running unless the callee actually uses every parameter.
@@ -1133,7 +1135,7 @@ while true {
 **its exit test does not actually test `1 == 1` — it reads whatever
 token happens to sit at token index 35 (the 36th token, counting from
 the start of the compiled token stream, including any imported files),
-on every backend and both architectures. Filed as defect 41.**
+on every backend and both architectures.**
 
 **Whether the loop runs at all depends on what's sitting at that index,
 and the two backends fail in opposite directions when it isn't a
@@ -1249,8 +1251,8 @@ all four configs (`--arch=x86_64`/`--arch=arm64`, default backend and
 files and both backends read it correctly, this particular pair does
 not show the two backends splitting. `unrelated()`'s five padding
 locals and the bare `0` statement carry no meaning of their own; they
-exist only to move the `<`/`>=` token to the exact position defect 41
-reads.
+exist only to move the `<`/`>=` token to the exact position `loop`'s
+exit test reads.
 
 **Dropping just one of those padding statements moves token 35 off the
 comparison operator and onto ordinary code — and that is where the two
@@ -1437,7 +1439,7 @@ reserves its spot on the function's exit stack when the compiler lowers
 that statement to IR — a fixed point during compilation, not the moment
 the parser first sees it, and not tied to whether the surrounding
 branch is ever taken or the surrounding loop iteration actually runs at
-run time. Filed as **defect 45**:
+run time:
 
 <!-- fence: defer-fires-in-untaken-branch -->
 ```mlr
@@ -1486,8 +1488,7 @@ how many times.
 
 There is also a hard capacity limit, unrelated to the hoisting bug
 above: only the first **32** defers registered in one function actually
-run. A 33rd or 34th is silently dropped — no error, no warning. Filed
-as **defect 46**:
+run. A 33rd or 34th is silently dropped — no error, no warning:
 
 <!-- fence: defer-limit-32 -->
 ```mlr
@@ -1772,6 +1773,52 @@ fn main() {
 }
 ```
 
+The stack-overflow path has its own ceiling: a real call refuses more
+than 64 total arguments. A recursive 65-argument function (recursion
+blocks inlining, so this is a genuine call, not a substitution) is
+refused, with the real error `too many call arguments (max 64)`,
+identically on every config:
+
+<!-- fence: call-args-65-refused -->
+```mlr
+fn f(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8, u64 a9, u64 a10, u64 a11, u64 a12, u64 a13, u64 a14, u64 a15, u64 a16, u64 a17, u64 a18, u64 a19, u64 a20, u64 a21, u64 a22, u64 a23, u64 a24, u64 a25, u64 a26, u64 a27, u64 a28, u64 a29, u64 a30, u64 a31, u64 a32, u64 a33, u64 a34, u64 a35, u64 a36, u64 a37, u64 a38, u64 a39, u64 a40, u64 a41, u64 a42, u64 a43, u64 a44, u64 a45, u64 a46, u64 a47, u64 a48, u64 a49, u64 a50, u64 a51, u64 a52, u64 a53, u64 a54, u64 a55, u64 a56, u64 a57, u64 a58, u64 a59, u64 a60, u64 a61, u64 a62, u64 a63, u64 a64) -> u64 {
+    if a0 > 0 { return f(a0 - 1, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64) }
+    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19 + a20 + a21 + a22 + a23 + a24 + a25 + a26 + a27 + a28 + a29 + a30 + a31 + a32 + a33 + a34 + a35 + a36 + a37 + a38 + a39 + a40 + a41 + a42 + a43 + a44 + a45 + a46 + a47 + a48 + a49 + a50 + a51 + a52 + a53 + a54 + a55 + a56 + a57 + a58 + a59 + a60 + a61 + a62 + a63 + a64
+}
+
+fn main() {
+    println(f(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1))
+    exit(0)
+}
+```
+
+**This ceiling is silently skipped when the call gets inlined.** A
+non-recursive 65-argument function, called exactly once with a body
+trivial enough to be inlined, compiles clean and prints `65` — over
+the documented ceiling, because the call is inlined away before the
+argument-count check would ever see it. Same inlining boundary the
+returns and struct-argument sections above keep running into:
+
+<!-- fence: call-args-65-inlined-bypasses-ceiling -->
+```mlr
+fn g(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8, u64 a9, u64 a10, u64 a11, u64 a12, u64 a13, u64 a14, u64 a15, u64 a16, u64 a17, u64 a18, u64 a19, u64 a20, u64 a21, u64 a22, u64 a23, u64 a24, u64 a25, u64 a26, u64 a27, u64 a28, u64 a29, u64 a30, u64 a31, u64 a32, u64 a33, u64 a34, u64 a35, u64 a36, u64 a37, u64 a38, u64 a39, u64 a40, u64 a41, u64 a42, u64 a43, u64 a44, u64 a45, u64 a46, u64 a47, u64 a48, u64 a49, u64 a50, u64 a51, u64 a52, u64 a53, u64 a54, u64 a55, u64 a56, u64 a57, u64 a58, u64 a59, u64 a60, u64 a61, u64 a62, u64 a63, u64 a64) -> u64 {
+    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19 + a20 + a21 + a22 + a23 + a24 + a25 + a26 + a27 + a28 + a29 + a30 + a31 + a32 + a33 + a34 + a35 + a36 + a37 + a38 + a39 + a40 + a41 + a42 + a43 + a44 + a45 + a46 + a47 + a48 + a49 + a50 + a51 + a52 + a53 + a54 + a55 + a56 + a57 + a58 + a59 + a60 + a61 + a62 + a63 + a64
+}
+
+fn main() {
+    println(g(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1))
+    exit(0)
+}
+```
+
+This is a genuine, previously undocumented compiler inconsistency, not
+a doc gap: the same program either compiles or doesn't depending on
+something as fragile as whether its one call site happens to get
+inlined, and there is no way for a reader to predict which side of
+that line a given function falls on. Filed as a new defect; no
+workaround beyond not relying on argument counts anywhere near the
+ceiling.
+
 ### Type parameters (generics)
 
 A function may declare type parameters with `<T>` or `<T, U>`:
@@ -1995,12 +2042,43 @@ behaviour except where a `--legacy` difference is called out by name
 and pinned separately — several of the `--legacy` differences are
 outright crashes, not just different numbers.
 
-**A struct-typed argument is copied because of the argument's own
-type, not the parameter's declared type.** The caller allocates a
-fresh copy and passes a pointer to *that* whenever the expression
-being passed is itself a struct variable — regardless of whether the
-callee's parameter is declared as that struct type or as a plain
-`u64`:
+**For a call that survives as a real call, a struct-typed argument is
+copied because of the argument's own type, not the parameter's
+declared type.** The caller allocates a fresh copy and passes a
+pointer to *that* whenever the expression being passed is itself a
+struct variable, regardless of whether the callee's parameter is
+declared as that struct type or as a plain `u64` — with one
+qualification, the same one the returns section further down covers
+in depth: a callee trivial enough to be inlined has no real call left
+for this to apply to, on either backend, so "copied" is not an
+unconditional promise. A one-line `u64` wrapper that just hands its
+parameter back shows the original pointer, not a copy, even where the
+struct-typed argument would otherwise be copied:
+
+<!-- fence: struct-arg-inlined-bypasses-copy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn show(u64 p) -> u64 {
+    return p
+}
+
+fn main() {
+    Point a
+    a.x = 1234
+    a.y = 5678
+    u64 ra = a
+    u64 r = show(a)
+    if r == ra { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+`1` on every config, including `--legacy` — inlining removes the call
+boundary itself, so neither the default backend's copy-in nor
+`--legacy`'s crash-prone field-reinterpretation (below) ever runs.
+With that qualification stated, here is the ordinary, non-inlined
+case:
 
 <!-- fence: struct-param-by-copy -->
 ```mlr
@@ -2177,45 +2255,14 @@ fn main() {
 }
 ```
 
-**A struct-by-value call used as a binary operand segfaults under
-`--legacy`** — a separate crash from the one above, on the default
-backend's own well-behaved struct-typed parameter:
+**Assigning a struct-by-value call's result to an already-declared
+variable segfaults under `--legacy`** — a separate crash from the one
+above, on the default backend's own well-behaved struct-typed
+parameter. The trigger is the *assignment*, not the arithmetic: a
+plain `s = get(a)`, with no binary operator anywhere, already
+segfaults —
 
-<!-- fence: struct-call-plain-assign-ok -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn get(Point p) -> u64 {
-    return p.x
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 s = get(a)
-    println(s)     // 1 -- plain assignment, fine on every config
-    exit(0)
-}
-```
-
-<!-- fence: struct-call-plain-assign-ok-legacy -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn get(Point p) -> u64 {
-    return p.x
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 s = get(a)
-    println(s)     // 1 -- plain assignment, fine on every config
-    exit(0)
-}
-```
-
-<!-- fence: struct-call-binary-operand-crash-legacy -->
+<!-- fence: struct-call-existing-var-assign-crash-legacy -->
 ```mlr
 struct Point { u64 x  u64 y }
 
@@ -2227,23 +2274,102 @@ fn main() {
     Point a
     a.x = 1
     u64 s = 0
-    s = s + get(a)
+    s = get(a)
     println(s)
     exit(0)
 }
 ```
 
-The plain assignment (`u64 s = get(a)`) is fine everywhere. The
-*identical call* used as a binary operand (`s = s + get(a)`) segfaults
-under `--legacy`, on both architectures, even though the default
-backend runs both forms without incident. Struct-by-value calls are
-not safe to embed inside a larger expression under `--legacy` — assign
-the call to its own variable first.
+— reproducible crash, both architectures under `--legacy`, empty
+stdout (the process dies before printing anything). A **declaration**
+initializer is always safe, whether or not it involves arithmetic —
+neither of these crashes, on any config:
+
+<!-- fence: struct-call-decl-init-ok -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    u64 t = get(a)
+    s = s + t
+    println(s)     // 1
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-decl-init-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    u64 t = get(a)
+    s = s + t
+    println(s)     // 1
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-decl-init-binary-ok -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 t = get(a) + 0
+    println(t)     // 1
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-decl-init-binary-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 t = get(a) + 0
+    println(t)     // 1
+    exit(0)
+}
+```
+
+So `u64 t = get(a)` (a fresh declaration) is always safe, with or
+without further arithmetic on `t`; `s = get(a)` (an assignment to a
+variable that already exists) always crashes under `--legacy`, with
+or without a binary operator involved. **The safe fix is to introduce
+a new variable with `TYPE name = ...`, never to assign a struct-by-value
+call's result into a variable that already has a value** — "assign the
+call to its own variable" is only safe advice if that variable is
+being declared for the first time right there, not merely distinct
+from any other variable in scope.
 
 **Whether `return p` hands back the caller's own pointer or a copy
-depends on inlining, not on how the caller captures the result** — the
-earlier claim that "`return` itself never copies, so the difference is
-all in the caller's `VarDecl`" does not hold up: the same
+depends on inlining, not on how the caller captures the result.**
+`return` itself never copies, for any type — the same
 `return p` statement, unchanged, returns two different things
 depending on whether the compiler inlines the function it's in:
 
@@ -2328,13 +2454,15 @@ either way for an arbitrary function; treat "is this a copy or the
 original?" as **undecidable from the source alone** once a trivial
 wrapper is involved, and don't rely on either outcome.
 
-**`--legacy` adds a third possibility on top of that.** When the
-*callee's own declared return type* is a struct (`-> Point`), a value
-returned that way comes back at a third address under `--legacy` —
-different from both the original and the internal parameter copy —
-regardless of how the caller captures it (`u64` or struct-typed
-alike). A function whose own return type is already `u64` all the way
-through does not show this:
+**`--legacy` adds a third possibility on top of that.** Returning a
+struct-typed *expression* directly (`return p`, where `p` is the
+struct-typed parameter itself) comes back at a third address under
+`--legacy` — different from both the original and the internal
+parameter copy. Returning an already-scalar local instead (`u64 q =
+p; return q`) does not show this. This split is **not** about the
+function's own declared return type — both functions below are
+declared `-> u64`, so the caller captures both results into a plain
+`u64` either way, and they still diverge:
 
 <!-- fence: struct-return-legacy-third-address-ir -->
 ```mlr
@@ -2342,7 +2470,7 @@ struct Point { u64 x  u64 y }
 
 static u64 seen = 0
 
-fn rs(Point p) -> Point {
+fn rs(Point p) -> u64 {
     u64 q = p
     seen = q
     return p
@@ -2368,9 +2496,9 @@ fn main() {
 ```
 
 Under the default backend this prints `1`/`1`: capturing either
-function's result into `u64 r2`/`u64 r3` lines up exactly with the
-address `seen` recorded from inside the callee. Under `--legacy` the
-identical source prints `0`/`1`:
+function's result lines up exactly with the address `seen` recorded
+from inside the callee. Under `--legacy` the identical source prints
+`0`/`1`:
 
 <!-- fence: struct-return-legacy-third-address-legacy -->
 ```mlr
@@ -2378,7 +2506,7 @@ struct Point { u64 x  u64 y }
 
 static u64 seen = 0
 
-fn rs(Point p) -> Point {
+fn rs(Point p) -> u64 {
     u64 q = p
     seen = q
     return p
@@ -2403,12 +2531,17 @@ fn main() {
 }
 ```
 
-`ru` (declared `-> u64`, returns `q` directly) still
-lines up, but `rs` (declared `-> Point`, returns `p`) does not — `r2`
-lands at a third address that is neither `seen`'s nor the original
-`a`'s. The function's own declared return type, not the caller's
-capture type, is what `--legacy` keys off here — the opposite factor
-from the default backend's inlining dependency above.
+`ru` (`return q`, an already-scalar local) still lines up under
+`--legacy`; `rs` (`return p`, the struct-typed parameter directly)
+does not, even though both are declared `-> u64` — proving the
+declared return type is not the factor. `r2` lands at a third address
+that is neither `seen`'s nor the original `a`'s. This is only measured
+for a `u64`-typed capture at the call site (`u64 r2 = rs(a)`); a
+struct-typed capture (`Point r2 = rs(a)`) would itself be a type
+mismatch against `rs`'s declared `-> u64` signature here, so a
+genuine like-for-like comparison would need a separate
+`-> Point`-declared function — not tested here, and whether it shows
+the same split is not claimed either way.
 
 **There is no address-of operator.** `&x` is not unary "address of"
 here — `&` is only the binary bitwise-AND operator (§4), so `u64 p =
@@ -2495,24 +2628,26 @@ fn main() {
 }
 ```
 
-This is not a bounded, cosmetic effect. Measured directly on this
-build (not part of the gated fence set — this checker only compiles
-and diffs stdout, it has no memory-measurement mode; the numbers below
-are a report transcript, not a doc claim with its own pin): a 100,000-
-iteration loop declaring one `Point` local per iteration reaches
-roughly 800 MB of resident memory on the default backend before
-exiting cleanly; a 1,000,000-iteration version run under a 2 GB
-address-space cap crashes with `SIGSEGV` partway through, having
-reached just under the cap. The same shape of loop passing a struct
-argument into a real call, and a recursive version declaring a struct
-local at each of 100,000 total stack frames, both leak at essentially
-the same rate — the source doesn't matter, only that a struct's
-storage was ever created. `--legacy`'s equivalent loop (a genuine
-stack slot, reused every iteration per the previous fence) stays flat.
-**A function that declares struct locals, takes struct arguments, or
-builds struct literals inside a loop or a deep recursion will
-eventually exhaust memory and crash on the default backend** — this is
-not "no correctness effect for ordinary use," it is a real ceiling a
+This is not a bounded, cosmetic effect. A 100,000-iteration loop
+declaring one `Point` local per iteration reaches about 400 MB of
+resident memory on the default backend before exiting cleanly. The
+same iteration count passing a struct argument into a real call, and
+a recursive version declaring a struct local at each of 100,000 total
+stack frames, both reach essentially the same ~400 MB — the source
+doesn't matter, only that a struct's storage was ever created. A
+100,000-iteration loop built from struct *literals* instead reaches
+roughly double that, ~800 MB, because each literal is one allocation
+on its own plus a second one when it's copied into its named variable
+(`Point q = Point { ... }` allocates once for the literal expression,
+then again for `q` itself). A 1,000,000-iteration version of the
+plain-declaration loop, run under a 2 GB address-space cap, crashes
+with `SIGSEGV` partway through, having reached just under the cap.
+`--legacy`'s equivalent loop (a genuine stack slot, reused every
+iteration per the previous fence) stays flat. **A function that
+declares struct locals, takes struct arguments, or builds struct
+literals inside a loop or a deep recursion will eventually exhaust
+memory and crash on the default backend** — this is not "no
+correctness effect for ordinary use," it is a real ceiling a
 long-running program can hit.
 
 ### Array parameters don't exist — pass a base pointer or a slice
@@ -2600,8 +2735,8 @@ struct Point {
 Field layout is packed — no alignment padding — for every field type
 **except** a narrow float (`f16`/`f32`), which costs a full 8 bytes
 instead of its own width whenever the struct also has any other
-field; see §2's `sizeof` discussion (defect 37) for the measured
-sizes and the exact shapes affected. Fields are stored in declaration
+field; see §2's `sizeof` discussion for the measured sizes and the
+exact shapes affected. Fields are stored in declaration
 order at increasing offsets otherwise. Field sizes are determined by
 their type (`u8` = 1 byte, `u32` = 4 bytes, `u64` = 8 bytes, etc.).
 
@@ -2616,12 +2751,14 @@ println(p.x)
 **A struct-typed local's storage is one of two entirely different
 things depending on backend, and the two disagree on both address
 *and* zeroing.** Under the default (IR) backend, a struct-typed local
-without an initializer is a fresh heap allocation, zero-initialized,
-and never reused — the previous section's leak fences pin this
-directly (three loop iterations, three distinct, always-zeroed
-addresses). Under `--legacy`, the identical declaration is a genuine
-stack slot: reused across loop iterations instead of getting a fresh
-one, and **not zeroed** — a redeclared local in a loop body reads back
+without an initializer is a fresh heap allocation that is never
+reused — the previous section's leak fences pin the address side of
+this directly (three loop iterations, three distinct addresses); the
+zero-initialization side is pinned separately just below
+(`struct-local-loop-reads-back-ir`, which reads the field back, not
+just the address). Under `--legacy`, the identical declaration is a
+genuine stack slot: reused across loop iterations instead of getting a
+fresh one, and **not zeroed** — a redeclared local in a loop body reads back
 whatever the *previous* iteration left there, and a fresh declaration
 in a function that hasn't touched that stack region before can read
 back leftover garbage from an entirely different function's frame:
@@ -2956,9 +3093,37 @@ was `0`) after the loop sees iteration 1's overwrite (`q.x = 1`)
 instead.
 
 A named literal's omitted field behaves the same way as a bare
-declaration's fields: zeroed on the default backend (pinned above,
-`struct-local-fresh-frame-garbage-ir`), real leftover stack bytes
-under `--legacy`, per architecture:
+declaration's fields: zeroed on the default backend, real leftover
+stack bytes under `--legacy`, per architecture. Pinned directly for
+the literal shape, not just inferred from the bare-declaration case:
+
+<!-- fence: struct-literal-omitted-field-garbage-ir -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn dirty() -> u64 {
+    u64 a = 7141620141
+    u64 b = 7141620141
+    u64 c = 7141620141
+    u64 d = 7141620141
+    u64 e = 7141620141
+    u64 f = 7141620141
+    return a + b + c + d + e + f
+}
+
+fn rd() -> u64 {
+    Point c = Point { x: 7 }
+    return c.y
+}
+
+fn main() {
+    dirty()
+    println(rd())
+    exit(0)
+}
+```
+
+`0` on the default backend, both architectures:
 
 <!-- fence: struct-literal-omitted-field-garbage-legacy-x86_64 -->
 ```mlr
@@ -3195,9 +3360,8 @@ compiler; review enum references by eye.
 
 <!-- fence: array-compare-unsigned-ir -->
 ```mlr
-static i64[2] arr
-
 fn main() {
+    i64[2] arr
     arr[0] = -5
     println(arr[0] < 3)
     exit(0)
@@ -3206,9 +3370,8 @@ fn main() {
 
 <!-- fence: array-compare-unsigned-legacy -->
 ```mlr
-static i64[2] arr
-
 fn main() {
+    i64[2] arr
     arr[0] = -5
     println(arr[0] < 3)
     exit(0)
@@ -3245,7 +3408,7 @@ fn main() {
 
 > `0` for the array on both backends; `1` under the default backend
 > for the struct field, `0` under `--legacy` for the identical
-> source — see defect 24's table in §4 for the fuller picture
+> source — see §4's signed-comparison table for the fuller picture
 > (statics, negation, and call results included). Neither gap is
 > visible from the declaration alone. If you need signed
 > comparisons

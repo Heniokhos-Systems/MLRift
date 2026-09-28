@@ -690,14 +690,27 @@ def build_verbatim_source(fragment_lines):
 # ---------------------------------------------------------------------------
 # Process helpers
 
+# run_cmd's own failure sentinels, returned instead of a real process returncode when the
+# process never produced one at all (it timed out, or the executable didn't exist). A real
+# subprocess returncode is always in [-64, 255] roughly (0..255 on a normal exit, -N for a
+# process killed by signal N, and no real signal number reaches 1000) -- these two sentinels
+# are chosen far outside that range, and distinct from EACH OTHER, so that a manifest row
+# pinning a real crash (e.g. `rc=-11` for a real SIGSEGV, or in principle `rc=-1` for a real
+# SIGHUP) can never be confused with "the checker itself couldn't even run this" or with each
+# other. Before this, both cases returned the same -1, indistinguishable from a genuine
+# SIGHUP-killed process's real returncode.
+RUN_CMD_TIMEOUT_SENTINEL = -9001
+RUN_CMD_NOT_FOUND_SENTINEL = -9002
+
+
 def run_cmd(argv, cwd=None, timeout=30):
     try:
         p = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout, text=True)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
-        return -1, "", f"TIMEOUT after {timeout}s: {' '.join(argv)}"
+        return RUN_CMD_TIMEOUT_SENTINEL, "", f"TIMEOUT after {timeout}s: {' '.join(argv)}"
     except FileNotFoundError as e:
-        return -1, "", f"executable not found: {e}"
+        return RUN_CMD_NOT_FOUND_SENTINEL, "", f"executable not found: {e}"
 
 
 def compile_and_run(mlrc, src_path, arch, out_path, extra_flags=None, run=True, timeout=30, expect_rc=0):
