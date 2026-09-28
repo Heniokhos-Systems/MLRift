@@ -1274,13 +1274,16 @@ fn save_proposal_override(uint64 name, uint64 new_state) {
     }
 
     // Write the buffer back to .kernrift/proposals
-    uint64 fd = file_open(".kernrift/proposals", 1)
+    // Through cg_out_open/cg_out_close (temp file + rename): the path is
+    // fixed and predictable, so a symlink planted there must be replaced,
+    // never followed.
+    uint64 fd = cg_out_open(".kernrift/proposals")
     if fd > 0xFFFFFFFFFFFFF000 {
         write(2, "error: cannot write .kernrift/proposals\n", 40)
         return
     }
     file_write(fd, out, off)
-    file_close(fd)
+    cg_out_close(fd)
 }
 
 @export
@@ -1964,15 +1967,13 @@ fn mig_scratch_src_path() -> uint64 {
     return mig_scratch_src
 }
 
-// Best-effort cleanup: truncate a scratch file to zero bytes. There is no
-// portable delete builtin (no unlink/remove; syscall_raw would be Linux-only),
-// so scratch files are left behind EMPTY and reused on the next run rather
-// than accumulating. mig_scratch_init keeps them out of tracked directories
-// wherever the import rules allow it.
+// Best-effort cleanup: remove a scratch file (cg_unlink, which covers every
+// host the compiler runs on). Removing it -- rather than truncating it, which
+// opened the path for writing and so followed a symlink planted there --
+// never writes through anything. mig_scratch_init keeps scratch files out of
+// tracked directories wherever the import rules allow it.
 fn mig_scratch_clear(uint64 path) {
-    uint64 fd = file_open(path, 1)
-    if fd > 0xFFFFFFFFFFFFF000 { return }
-    file_close(fd)
+    cg_unlink(path)
 }
 
 fn mig_arch_name(uint64 arch) -> uint64 {
@@ -2278,7 +2279,11 @@ fn mig_read_all(uint64 path, uint64 len_out) -> uint64 {
 // with the wrong CONTENT (silent media corruption), and a file that changes
 // between the check and any later read.
 fn mig_write_checked(uint64 path, uint64 buf, uint64 len) -> uint64 {
-    uint64 fd = file_open(path, 1)
+    // Through cg_out_open/cg_out_close: written to a temp file and renamed
+    // into place, so a symlink planted at a (predictable) scratch path is
+    // replaced, never followed, and the source file being migrated is never
+    // left half-written.
+    uint64 fd = cg_out_open(path)
     if fd > 0xFFFFFFFFFFFFF000 {
         uint64 e0 = "migration: cannot open for writing: "
         write(2, e0, str_len(e0))
@@ -2287,7 +2292,7 @@ fn mig_write_checked(uint64 path, uint64 buf, uint64 len) -> uint64 {
         return 0
     }
     file_write(fd, buf, len)
-    file_close(fd)
+    cg_out_close(fd)
     uint64 vfd = file_open(path, 0)
     if vfd > 0xFFFFFFFFFFFFF000 {
         uint64 e1 = "migration: wrote but cannot re-open to confirm the size: "

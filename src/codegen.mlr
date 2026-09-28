@@ -15459,40 +15459,41 @@ fn codegen_write_output(uint64 output_path) {
 // Output files: write to a temp file, rename over the target on success
 // ---------------------------------------------------------------------------
 //
-// Every write of the compiler's output (-o) goes through open_output_or_die
-// and cg_out_close. The rules:
+// Every file the compiler writes -- the -o output, the .ptx/.hip/.co
+// sidecars beside it, and the --emit-amdgpu-*=PATH blobs -- goes through
+// cg_out_open and cg_out_close. The rules:
 //
-//  * A REGULAR-FILE target -- or a path that does not exist yet -- is never
-//    opened. The output is written to `<out>.mlrc-tmp-<pid>` in the same
-//    directory and renamed over <out> when the write is complete (on Windows
-//    MoveFileExA with MOVEFILE_REPLACE_EXISTING). A compile that stops
-//    before that point never touched <out>.
+//  * A REGULAR-FILE target, or a path that does not exist yet, is never
+//    opened for writing. The output goes to a new file `.mlrc-<pid>-<n>` in
+//    the SAME directory (a short fixed-shape name, so a long target name
+//    cannot push it past NAME_MAX), created exclusively -- O_CREAT|O_EXCL|
+//    O_NOFOLLOW with mode 0600 on POSIX, CREATE_NEW on Windows -- so a file
+//    or symlink planted at that name is never opened or followed; the next
+//    <n> is tried instead (bounded). When the write is complete the temp
+//    file gets its final mode and is renamed over the target (POSIX rename;
+//    Windows MoveFileExA with MOVEFILE_REPLACE_EXISTING).
+//  * Consequences of replacing by rename, which are deliberate: a symlink at
+//    the target is replaced by a regular file (the link's target is not
+//    written); other hardlinks to the old file keep the old contents; the
+//    new file's mode is the old file's mode when there was one (made
+//    executable if the output is an executable and the old mode was not),
+//    else 0755 for an executable and 0644 otherwise.
 //  * Anything else that exists -- a pipe, a terminal, /dev/null or another
-//    character device, Windows CON/NUL -- is written DIRECTLY, exactly as
-//    before: no temp file, no rename, and it is never read. The only probe
-//    is stat() on POSIX, or opening the path and asking GetFileType on
-//    Windows; nothing is ever read from -o.
-//  * On any failure exit (cg_exit with a nonzero code) the temp file, if
-//    any, is removed, and so is a REGULAR FILE at the registered output path
-//    (main() registers -o once it knows it), the way gcc deletes its output
-//    on failure: a stale earlier binary is never left looking like this
-//    run's product. A failed compile therefore deletes a pre-existing
-//    regular file at -o. It is never the input: the input is identified by
-//    device + inode (volume serial + file index on Windows), not by name
-//    or contents, and a target that is the input is left alone.
-//  * A CRASH (a signal, not cg_exit) runs none of this: it leaves the old
-//    <out> in place, and possibly a stray `<out>.mlrc-tmp-<pid>`.
-//  * A run that writes no output never calls open_output_or_die, so it
-//    never creates a temp file and never renames anything; on success it
-//    does not touch -o at all. Only a failure exit deletes it.
+//    character device, Windows CON/NUL -- is written DIRECTLY: no temp file,
+//    no rename. The only probe is stat() on POSIX, or opening the path and
+//    asking GetFileType on Windows. Nothing ever reads the target.
+//  * A FAILED compile leaves the target untouched: the previous file stays
+//    exactly as it was and the exit status is nonzero. Every exit goes
+//    through cg_exit, which removes an unfinished temp file.
+//  * A CRASH (a signal, not cg_exit) leaves the target untouched as well,
+//    and may leave a stray `.mlrc-<pid>-<n>` in its directory.
 
-static uint64 cg_out_target = 0       // registered -o: deleted on a failure exit
-static uint64 cg_out_input = 0        // the input file, never deleted
-static uint64 cg_out_protect_tab = 0  // other command-line paths, never deleted
-static uint64 cg_out_protect_n = 0
 static uint64 cg_out_tmp = 0          // temp path being written, 0 = none
 static uint64 cg_out_tmp_final = 0    // where cg_out_tmp is renamed to
 static uint64 cg_out_tmp_fd = 0
+static uint64 cg_out_tmp_mode = 0     // final mode to give the temp file
+static uint64 cg_out_exec_next = 0    // the next cg_out_open is an executable
+static uint64 cg_out_forbid = 0       // -o: no source file may be this file
 
 // The compiler host, from its own build target: 0 Linux, 1 macOS,
 // 2 Windows, 3 Android; arm64 when get_arch_id() is even.
@@ -15503,20 +15504,26 @@ fn cg_host_arm64() -> uint64 {
     return 0
 }
 
-// A kernel32 export, or 0. Used only on Windows hosts.
+// A kernel32 export, resolved at run time on a Windows host. A missing
+// export is a hard error, never a silent 0: every caller depends on the
+// real function for its safety property.
 fn cg_k32(uint64 name) -> uint64 {
     uint64 h = win_load_library("kernel32.dll")
-    if h == 0 { return 0 }
-    return win_get_proc_address(h, name)
+    uint64 f = 0
+    if h != 0 { f = win_get_proc_address(h, name) }
+    if f == 0 {
+        uint64 m = "mlrc: internal error: cannot resolve kernel32!"
+        write(2, m, str_len(m))
+        write(2, name, str_len(name))
+        write(2, "\n", 1)
+        cg_exit(1)
+    }
+    return f
 }
 
 fn cg_getpid() -> uint64 {
     uint64 os = cg_host_os()
-    if os == 2 {
-        uint64 f = cg_k32("GetCurrentProcessId")
-        if f == 0 { return 0 }
-        return call_ptr_win64(f)
-    }
+    if os == 2 { return call_ptr_win64(cg_k32("GetCurrentProcessId")) }
     if os == 1 {
         if cg_host_arm64() != 0 { return syscall_raw(20, 0, 0, 0, 0, 0, 0) }
         return syscall_raw(0x2000014, 0, 0, 0, 0, 0, 0)
@@ -15525,25 +15532,33 @@ fn cg_getpid() -> uint64 {
     return syscall_raw(39, 0, 0, 0, 0, 0, 0)
 }
 
-// POSIX stat(path) into `buf` (at least 160 bytes). Returns 1 on success.
-// Linux x86_64 `stat` (4); Linux/Android arm64 `newfstatat(AT_FDCWD, ...)`
-// (79); macOS `stat64` (338). A macOS failure is reported by the carry flag
-// with a POSITIVE errno in the return register; success returns exactly 0,
-// so "result == 0" is the portable success test for all three.
-fn cg_stat(uint64 path, uint64 buf) -> uint64 {
+// POSIX stat(path) (or lstat when `nofollow`) into `buf` (160 bytes).
+// Returns 1 on success. Linux x86_64 stat 4 / lstat 6; Linux/Android arm64
+// newfstatat 79 (AT_SYMLINK_NOFOLLOW 0x100 for lstat); macOS stat64 338 /
+// lstat64 340. Darwin reports failure with CF and a POSITIVE errno, never 0,
+// so "result == 0" is the portable success test.
+fn cg_stat2(uint64 path, uint64 buf, uint64 nofollow) -> uint64 {
     memset(buf, 0, 160)
     uint64 os = cg_host_os()
     uint64 r = 1
     if os == 1 {
-        if cg_host_arm64() != 0 { r = syscall_raw(338, path, buf, 0, 0, 0, 0) } else { r = syscall_raw(0x2000152, path, buf, 0, 0, 0, 0) }
+        uint64 nr = 338
+        if nofollow != 0 { nr = 340 }
+        if cg_host_arm64() == 0 { nr = nr + 0x2000000 }
+        r = syscall_raw(nr, path, buf, 0, 0, 0, 0)
     } else if cg_host_arm64() != 0 {
-        r = syscall_raw(79, 0xFFFFFFFFFFFFFF9C, path, buf, 0, 0, 0)
+        uint64 fl = 0
+        if nofollow != 0 { fl = 0x100 }
+        r = syscall_raw(79, 0xFFFFFFFFFFFFFF9C, path, buf, fl, 0, 0)
     } else {
-        r = syscall_raw(4, path, buf, 0, 0, 0, 0)
+        uint64 nr2 = 4
+        if nofollow != 0 { nr2 = 6 }
+        r = syscall_raw(nr2, path, buf, 0, 0, 0, 0)
     }
     if r == 0 { return 1 }
     return 0
 }
+fn cg_stat(uint64 path, uint64 buf) -> uint64 { return cg_stat2(path, buf, 0) }
 
 // st_mode / st_dev / st_ino from a cg_stat buffer, per host layout.
 fn cg_stat_mode(uint64 buf) -> uint64 {
@@ -15558,25 +15573,24 @@ fn cg_stat_dev(uint64 buf) -> uint64 {
 }
 fn cg_stat_ino(uint64 buf) -> uint64 { return load64(buf + 8) }
 
-// Windows: open `path` for reading (no data is read), and fill `info`
-// (52 bytes, BY_HANDLE_FILE_INFORMATION) plus return GetFileType in
-// `*type_out`. Returns 1 if the path could be opened.
+// Windows: open `path` for reading (no data is read) and report its
+// GetFileType in `*type_out` and its BY_HANDLE_FILE_INFORMATION in `info`
+// (56 bytes). Returns 0 if the path could not be opened, 1 if everything
+// was obtained, 2 if it opened but GetFileInformationByHandle failed.
 fn cg_win_probe(uint64 path, uint64 info, uint64 type_out) -> uint64 {
     uint64 h = file_open(path, 0)
     if h > 0xFFFFFFFFFFFFF000 || h == 0 { return 0 }
-    uint64 gft = cg_k32("GetFileType")
-    uint64 t = 0
-    if gft != 0 { t = call_ptr_win64(gft, h) }
+    uint64 t = call_ptr_win64(cg_k32("GetFileType"), h)
     store64(type_out, t)
     memset(info, 0, 56)
-    uint64 gfi = cg_k32("GetFileInformationByHandle")
-    if gfi != 0 { call_ptr_win64(gfi, h, info) }
+    uint64 ok = call_ptr_win64(cg_k32("GetFileInformationByHandle"), h, info)
     file_close(h)
+    if (ok & 0xFFFFFFFF) == 0 { return 2 }
     return 1
 }
 
-// Classify an output path: 0 = regular file or does not exist (write via a
-// temp file), 1 = exists and is something else (write directly).
+// Classify a target: 0 = regular file or does not exist (temp + rename),
+// 1 = exists and is something else (write directly).
 fn cg_out_is_special(uint64 path) -> uint64 {
     uint64 os = cg_host_os()
     if os == 2 {
@@ -15592,8 +15606,10 @@ fn cg_out_is_special(uint64 path) -> uint64 {
     return 1
 }
 
-// 1 when `a` and `b` name the same existing file (same device and inode;
-// on Windows the same volume serial number and file index).
+// 1 when `a` and `b` may be the same existing file: same device and inode
+// on POSIX; same volume serial number and file index on Windows. When both
+// exist but their identity cannot be read, the answer is 1 -- "not provably
+// different" -- because every caller uses this to REFUSE a write.
 fn cg_same_file(uint64 a, uint64 b) -> uint64 {
     if a == 0 || b == 0 { return 0 }
     uint64 os = cg_host_os()
@@ -15602,9 +15618,15 @@ fn cg_same_file(uint64 a, uint64 b) -> uint64 {
         uint8[64] ib
         uint8[8] ta
         uint8[8] tb
-        if cg_win_probe(a, ia, ta) == 0 { return 0 }
-        if cg_win_probe(b, ib, tb) == 0 { return 0 }
+        uint64 pa = cg_win_probe(a, ia, ta)
+        if pa == 0 { return 0 }
+        uint64 pb = cg_win_probe(b, ib, tb)
+        if pb == 0 { return 0 }
+        // A device (CON, NUL, a pipe) is never a disk file, so it cannot be
+        // the same file as one; GetFileInformationByHandle does not work on
+        // it, which must not read as "maybe the same".
         if load64(ta) != 1 || load64(tb) != 1 { return 0 }
+        if pa == 2 || pb == 2 { return 1 }
         if load32(ia + 28) != load32(ib + 28) { return 0 }
         if load32(ia + 44) != load32(ib + 44) { return 0 }
         if load32(ia + 48) != load32(ib + 48) { return 0 }
@@ -15622,8 +15644,7 @@ fn cg_same_file(uint64 a, uint64 b) -> uint64 {
 fn cg_unlink(uint64 path) {
     uint64 os = cg_host_os()
     if os == 2 {
-        uint64 f = cg_k32("DeleteFileA")
-        if f != 0 { call_ptr_win64(f, path) }
+        call_ptr_win64(cg_k32("DeleteFileA"), path)
         return
     }
     if os == 1 {
@@ -15638,10 +15659,8 @@ fn cg_rename(uint64 from, uint64 to) -> uint64 {
     uint64 os = cg_host_os()
     uint64 r = 1
     if os == 2 {
-        uint64 f = cg_k32("MoveFileExA")
-        if f == 0 { return 0 }
         // MOVEFILE_REPLACE_EXISTING (1); nonzero return = success.
-        if call_ptr_win64(f, from, to, 1) != 0 { return 1 }
+        if (call_ptr_win64(cg_k32("MoveFileExA"), from, to, 1) & 0xFFFFFFFF) != 0 { return 1 }
         return 0
     }
     if os == 1 {
@@ -15655,61 +15674,155 @@ fn cg_rename(uint64 from, uint64 to) -> uint64 {
     return 0
 }
 
-// Called by main() once it knows the input and output paths of a compile.
-@export
-fn cg_out_register(uint64 input_path, uint64 output_path) {
-    cg_out_input = input_path
-    cg_out_target = output_path
-}
-
-// A path named on the command line that is not -o (the input before the
-// argument loop has identified it, a --model file, ...). The failure cleanup
-// never deletes a target that is the same file as one of these.
-@export
-fn cg_out_protect(uint64 path) {
-    if cg_out_protect_tab == 0 { cg_out_protect_tab = cg_alloc(64 * 8) }
-    if cg_out_protect_n >= 64 { return }
-    store64(cg_out_protect_tab + cg_out_protect_n * 8, path)
-    cg_out_protect_n = cg_out_protect_n + 1
-}
-
-fn cg_out_is_protected(uint64 path) -> uint64 {
-    if cg_same_file(path, cg_out_input) != 0 { return 1 }
-    uint64 i = 0
-    while i < cg_out_protect_n {
-        if cg_same_file(path, load64(cg_out_protect_tab + i * 8)) != 0 { return 1 }
-        i = i + 1
+// fchmod(fd, mode) on POSIX (Linux x86_64 91, arm64 52, macOS 124).
+fn cg_fchmod(uint64 fd, uint64 mode) {
+    uint64 os = cg_host_os()
+    if os == 2 { return }
+    if os == 1 {
+        if cg_host_arm64() != 0 { syscall_raw(124, fd, mode, 0, 0, 0, 0) } else { syscall_raw(0x200007C, fd, mode, 0, 0, 0, 0) }
+        return
     }
-    return 0
+    if cg_host_arm64() != 0 { syscall_raw(52, fd, mode, 0, 0, 0, 0) } else { syscall_raw(91, fd, mode, 0, 0, 0, 0) }
 }
 
-// Open `path` for writing the compiler's output. See the block comment
-// above. Returns what file_open returns (an error value on failure).
+// Create `path` exclusively for writing, never following a symlink. Returns
+// the fd/handle, or 0xFFFFFFFFFFFFFFFF when the name already exists
+// (anything there -- a file, a directory, a symlink) and
+// 0xFFFFFFFFFFFFFFFE for any other failure.
+fn cg_create_excl(uint64 path) -> uint64 {
+    uint64 os = cg_host_os()
+    if os == 2 {
+        // CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, NORMAL, NULL).
+        // CREATE_NEW fails on ANY existing name, a symlink included.
+        // Both resolved BEFORE the call: resolving GetLastError afterwards
+        // (LoadLibraryA / GetProcAddress) could overwrite the error code.
+        uint64 cf = cg_k32("CreateFileA")
+        uint64 gle = cg_k32("GetLastError")
+        uint64 h = call_ptr_win64(cf, path, 0x40000000, 0, 0, 1, 0x80, 0)
+        if h == 0xFFFFFFFFFFFFFFFF || h == 0 {
+            uint64 e = call_ptr_win64(gle) & 0xFFFFFFFF
+            if e == 80 || e == 183 { return 0xFFFFFFFFFFFFFFFF }   // FILE_EXISTS / ALREADY_EXISTS
+            return 0xFFFFFFFFFFFFFFFE
+        }
+        return h
+    }
+    uint8[160] lb
+    if os == 1 {
+        // Darwin signals failure with CF, which syscall_raw cannot see: a
+        // failed open returns a small positive errno that looks like an fd.
+        // So test for the name first with lstat (which does not follow a
+        // link); O_EXCL|O_NOFOLLOW then still refuses anything planted in
+        // between, and a refused open is treated as a failure below.
+        if cg_stat2(path, lb, 1) != 0 { return 0xFFFFFFFFFFFFFFFF }
+        uint64 mnr = 0x2000005
+        if cg_host_arm64() != 0 { mnr = 5 }
+        // O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW = 0x1 | 0x200 | 0x800 | 0x100
+        uint64 mfd = syscall_raw(mnr, path, 0xB01, 384, 0, 0, 0)
+        if cg_stat2(path, lb, 1) == 0 { return 0xFFFFFFFFFFFFFFFE }
+        if (cg_stat_mode(lb) & 0xF000) != 0x8000 { return 0xFFFFFFFFFFFFFFFE }
+        return mfd
+    }
+    uint64 r = 0
+    if cg_host_arm64() != 0 {
+        // openat(AT_FDCWD, ...); arm64 O_NOFOLLOW is 0x8000.
+        r = syscall_raw(56, 0xFFFFFFFFFFFFFF9C, path, 0x80C1, 384, 0, 0)
+    } else {
+        // O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW = 0x1 | 0x40 | 0x80 | 0x20000
+        r = syscall_raw(2, path, 0x200C1, 384, 0, 0, 0)
+    }
+    if r == 0xFFFFFFFFFFFFFFEF { return 0xFFFFFFFFFFFFFFFF }   // -EEXIST
+    if r >= 0xFFFFFFFFFFFFF001 { return 0xFFFFFFFFFFFFFFFE }
+    return r
+}
+
+// The output about to be opened is an executable (sets its final mode).
+@export
+fn cg_out_mark_executable() {
+    cg_out_exec_next = 1
+}
+
+// main() names its -o here before compiling; cg_out_check_source refuses a
+// source file that is that same file.
+@export
+fn cg_out_set_forbidden(uint64 path) {
+    cg_out_forbid = path
+}
+
+// Called for every source file as it is opened (the main input and each
+// import). Writing the output would replace it, so stop before compiling.
+@export
+fn cg_out_check_source(uint64 src_path) {
+    if cg_out_forbid == 0 { return }
+    if cg_same_file(src_path, cg_out_forbid) == 0 { return }
+    write(2, "mlrc: refusing to overwrite a source file with output: ", 55)
+    write(2, cg_out_forbid, str_len(cg_out_forbid))
+    write(2, " is ", 4)
+    write(2, src_path, str_len(src_path))
+    write(2, "\n", 1)
+    cg_exit(2)
+}
+
+// Open `path` for writing compiler output (see the block comment above).
+// Returns the fd/handle, or an error value >= 0xFFFFFFFF.
+@export
 fn cg_out_open(uint64 path) -> uint64 {
+    uint64 want_exec = cg_out_exec_next
+    cg_out_exec_next = 0
     if cg_out_is_special(path) != 0 { return file_open(path, 1) }
+    // Final mode: the existing file's, or 0755 / 0644 for a new one.
+    uint64 mode = 420
+    if want_exec != 0 { mode = 493 }
+    if cg_host_os() != 2 {
+        uint8[160] ob
+        if cg_stat(path, ob) != 0 {
+            mode = cg_stat_mode(ob) & 4095
+            if want_exec != 0 && (mode & 73) == 0 { mode = mode | ((mode & 292) >> 2) }
+        }
+    }
+    // The temp file lives in the target's directory (same filesystem, so the
+    // rename is atomic): everything up to and including the last separator.
     uint64 pl = str_len(path)
+    uint64 dl = 0
+    uint64 k = 0
+    while k < pl {
+        uint64 c = load8(path + k)
+        if c == 47 || (c == 92 && cg_host_os() == 2) { dl = k + 1 }
+        k = k + 1
+    }
     uint8[24] pidb
     uint64 pidl = fmt_uint(pidb, cg_getpid())
-    uint64 sfx = ".mlrc-tmp-"
-    uint64 sl = str_len(sfx)
-    uint64 tmp = cg_alloc(pl + sl + pidl + 1)
-    memcpy(tmp, path, pl)
-    memcpy(tmp + pl, sfx, sl)
-    memcpy(tmp + pl + sl, pidb, pidl)
-    store8(tmp + pl + sl + pidl, 0)
-    uint64 fd = file_open(tmp, 1)
-    if fd > 0xFFFFFFFFFFFFF000 { return fd }
-    cg_out_tmp = tmp
-    cg_out_tmp_final = path
-    cg_out_tmp_fd = fd
-    return fd
+    uint64 tmp = cg_alloc(dl + 32 + pidl)
+    uint64 n = 0
+    while n < 64 {
+        memcpy(tmp, path, dl)
+        uint64 q = tmp + dl
+        memcpy(q, ".mlrc-", 6)
+        memcpy(q + 6, pidb, pidl)
+        store8(q + 6 + pidl, 45)
+        uint8[24] nb
+        uint64 nl = fmt_uint(nb, n)
+        memcpy(q + 7 + pidl, nb, nl)
+        store8(q + 7 + pidl + nl, 0)
+        uint64 fd = cg_create_excl(tmp)
+        if fd == 0xFFFFFFFFFFFFFFFE { return fd }
+        if fd != 0xFFFFFFFFFFFFFFFF {
+            cg_out_tmp = tmp
+            cg_out_tmp_final = path
+            cg_out_tmp_fd = fd
+            cg_out_tmp_mode = mode
+            return fd
+        }
+        n = n + 1
+    }
+    return 0xFFFFFFFFFFFFFFFE
 }
 
-// Close an fd from open_output_or_die. For a temp file this is the point of
-// success: the write is complete, so it is renamed over the target. A
-// failure to rename is a failed compile (the temp file is removed).
+// Close an fd from cg_out_open. For a temp file this is the point of
+// success: the write is complete, so it gets its final mode and is renamed
+// over the target. A failure to rename is a failed compile.
 @export
 fn cg_out_close(uint64 fd) {
+    if cg_out_tmp != 0 && fd == cg_out_tmp_fd { cg_fchmod(fd, cg_out_tmp_mode) }
     file_close(fd)
     if cg_out_tmp == 0 || fd != cg_out_tmp_fd { return }
     uint64 t = cg_out_tmp
@@ -15724,29 +15837,17 @@ fn cg_out_close(uint64 fd) {
     cg_out_tmp = 0
 }
 
-// Failure cleanup: remove an unfinished temp file and a regular file at the
-// registered output path (never the input). Idempotent.
-fn cg_out_fail_cleanup() {
-    if cg_out_tmp != 0 {
+// Every exit of the compiler goes through here (it replaces the exit()
+// builtin in the compiler's own sources; the separate runner program does
+// not). A nonzero code removes an unfinished temp file; the target itself is
+// never touched on failure.
+@export
+fn cg_exit(uint64 code) {
+    if code != 0 && cg_out_tmp != 0 {
         uint64 t = cg_out_tmp
         cg_out_tmp = 0
         cg_unlink(t)
     }
-    if cg_out_target != 0 {
-        uint64 o = cg_out_target
-        cg_out_target = 0
-        if cg_out_is_special(o) == 0 && cg_out_is_protected(o) == 0 {
-            cg_unlink(o)
-        }
-    }
-}
-
-// Every exit of the compiler goes through here (it replaces the exit()
-// builtin in the compiler's own sources; the separate runner program does
-// not). A nonzero code runs the output cleanup first.
-@export
-fn cg_exit(uint64 code) {
-    if code != 0 { cg_out_fail_cleanup() }
     exit(code)
 }
 

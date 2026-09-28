@@ -6899,6 +6899,28 @@ mlrc --version                        # print the compiler version
 mlrc --help                           # usage info
 ```
 
+### How the output file is written
+
+The output (`-o`, or the default name) is written to a temporary file
+`.mlrc-<pid>-<n>` in the same directory and renamed over the target only
+once it is complete. So:
+
+- A **failed** compile (or any error exit) leaves an existing `-o` exactly
+  as it was and exits non-zero; only the unfinished temporary file is
+  removed. A **crash** also leaves `-o` untouched, but may leave a
+  `.mlrc-<pid>-<n>` file behind.
+- Replacing by rename means: a symlink at `-o` becomes a regular file (the
+  link's target is not written); other hardlinks to the old file keep the
+  old contents; the old file's permissions are kept (an executable output
+  also gets the execute bits where it has read bits), and a new executable
+  is `0755`, anything else `0644`. On Windows a read-only `-o` cannot be
+  replaced.
+- A pipe, a terminal, `/dev/null` or another device (`CON`, `NUL` on
+  Windows) is written directly, with no temporary file.
+- The output may not be one of the source files -- the input or any
+  import, however it is spelled (`./x.mlr`, a symlink, a hardlink):
+  `mlrc` refuses with exit status 2 before writing anything.
+
 ### `mlr` runner
 
 <!-- fence: cli-mlr-runner -->

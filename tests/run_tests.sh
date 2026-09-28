@@ -8595,7 +8595,8 @@ rm -rf "$DYD"
 # by compile() calling exit(1) from underneath the harness. The difference is
 # visible on disk: a hard exit skips mig_scratch_clear and leaves the staged
 # rewrite at FULL content (measured at 4,379,185 bytes for an assembled unit,
-# and 55 bytes for a small one); a returned refusal unwinds and truncates it.
+# and 55 bytes for a small one); a returned refusal unwinds and removes it
+# (mig_scratch_clear deletes the scratch file; it used to truncate it).
 # It also distinguishes "the original does not build" from "the rewrite does
 # not build", which used to collapse into one anonymous non-zero exit.
 TOTAL=$((TOTAL + 1))
@@ -8605,7 +8606,7 @@ cp "$BAD_SRC" "$BAD_SRC.orig"
 BAD_OUT=$($MLRC lc --fix=types "$BAD_SRC" 2>&1); BAD_ST=$?
 BAD_SCRATCH=$(stat -c%s "$BAD_SRC.lcverify.mlr" 2>/dev/null || echo missing)
 if [ "$BAD_ST" != "0" ] && echo "$BAD_OUT" | grep -q "ORIGINAL build unit" && \
-   cmp -s "$BAD_SRC" "$BAD_SRC.orig" && [ "$BAD_SCRATCH" = "0" ]; then
+   cmp -s "$BAD_SRC" "$BAD_SRC.orig" && [ "$BAD_SCRATCH" = "missing" ]; then
     PASS=$((PASS + 1)); echo "  lc_unbuildable_original_refused_and_scratch_cleared: PASS"
 else
     echo "FAIL: lc_unbuildable_original_refused_and_scratch_cleared (exit $BAD_ST, scratch $BAD_SCRATCH, got '$BAD_OUT')"; FAIL=$((FAIL + 1))
@@ -17323,14 +17324,12 @@ else
 fi
 rm -rf "$SHV_DIR"
 
-# --- Output files: temp + rename on success, gcc-style delete on failure -----
-# A regular-file -o is written as `<out>.mlrc-tmp-<pid>` and renamed over
-# <out> once complete; any failure exit deletes the temp file and a regular
-# file at -o (the gcc convention), so a stale earlier binary never looks like
-# this run's output. Pipes and character devices are written directly and
-# never read. A run that writes no -o never touches it on success. The input
-# (and any other file named on the command line) is never deleted; -o naming
-# the input -- by path, ./path, a symlink or a hardlink -- is refused (exit 2).
+# --- Output files: exclusive temp file + rename on success; -o untouched on failure
+# A regular-file -o is written to `.mlrc-<pid>-<n>` in its directory (created
+# O_EXCL|O_NOFOLLOW, 0600) and renamed over -o once complete. A failed compile
+# leaves -o exactly as it was and exits nonzero. Pipes and character devices
+# are written directly and never read. No source file -- the input or any
+# import, by path, ./path, symlink or hardlink -- can be the output (exit 2).
 # build/mlrc is called directly so the default fat mode is covered too.
 TOTAL=$((TOTAL + 1))
 SO_DIR=$(mktemp -d)
@@ -17339,9 +17338,9 @@ SO_WHY=""
 SO_BIN="$DIR/../build/mlrc"
 printf 'fn main() { exit(3) }\n' > "$SO_DIR/ok.mlr"
 printf 'fn main() { exit(undefined_thing) }\n' > "$SO_DIR/bad.mlr"
+printf 'fn main( {\n' > "$SO_DIR/syn.mlr"
 so_run() { (cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" "$@" >/dev/null 2>&1); }
-# 1. success replaces the file (a new inode), the result is executable;
-#    a failure afterwards deletes it -- single-arch and fat.
+# 1. success replaces the file by rename (new inode), executable 0755.
 for so_mode in "--arch=x86_64" ""; do
     so_run $so_mode ok.mlr -o out
     SO_I1=$(stat -c %i "$SO_DIR/out" 2>/dev/null)
@@ -17350,55 +17349,79 @@ for so_mode in "--arch=x86_64" ""; do
     if [ -z "$SO_I1" ] || [ "$SO_I1" = "$SO_I2" ]; then
         SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: output not replaced by rename]"
     fi
-    if [ -n "$so_mode" ] && ! [ -x "$SO_DIR/out" ]; then
-        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: output not executable]"
-    fi
-    so_run $so_mode bad.mlr -o out
-    if [ $? -eq 0 ] || [ -e "$SO_DIR/out" ]; then
-        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: failed compile left -o in place]"
-    fi
 done
-# 2. errors before compiling (argument errors) also delete a regular -o.
+rm -f "$SO_DIR/out"
 so_run --arch=x86_64 ok.mlr -o out
-so_run --arch=bogus ok.mlr -o out
-if [ -e "$SO_DIR/out" ]; then SO_OK=0; SO_WHY="$SO_WHY [--arch=bogus left -o in place]"; fi
-# 3. a run that writes no -o leaves it alone, even when it fails.
-so_run --arch=x86_64 ok.mlr -o out
-cp "$SO_DIR/out" "$SO_DIR/out.orig"
-so_run --arch=x86_64 --emit=ir bad.mlr -o out
-so_run --arch=x86_64 --nvptx-dump-literals ok.mlr -o out
-so_run check bad.mlr -o out
-if ! cmp -s "$SO_DIR/out" "$SO_DIR/out.orig"; then SO_OK=0; SO_WHY="$SO_WHY [--emit=ir / dump / check touched -o]"; fi
-# 4. never the input: path, ./path, symlink, hardlink -- refused, unchanged.
-cp "$SO_DIR/ok.mlr" "$SO_DIR/keep.mlr"
-SO_MD5=$(md5sum < "$SO_DIR/keep.mlr")
-ln -s keep.mlr "$SO_DIR/keep_sym"
-ln "$SO_DIR/keep.mlr" "$SO_DIR/keep_hard"
-for so_out in keep.mlr ./keep.mlr keep_sym keep_hard; do
-    so_run --arch=x86_64 keep.mlr -o "$so_out"
+[ "$(stat -c %a "$SO_DIR/out")" = "755" ] || { SO_OK=0; SO_WHY="$SO_WHY [new executable is not 0755]"; }
+# ...an existing file keeps its mode (made executable if it was not).
+chmod 700 "$SO_DIR/out"; so_run --arch=x86_64 ok.mlr -o out
+[ "$(stat -c %a "$SO_DIR/out")" = "700" ] || { SO_OK=0; SO_WHY="$SO_WHY [old mode 700 not kept]"; }
+chmod 640 "$SO_DIR/out"; so_run --arch=x86_64 ok.mlr -o out
+[ "$(stat -c %a "$SO_DIR/out")" = "750" ] || { SO_OK=0; SO_WHY="$SO_WHY [old mode 640 not made executable as 750]"; }
+# 2. every kind of failure leaves -o exactly as it was.
+printf 'notes\n' > "$SO_DIR/notes.txt"
+for so_args in "--arch=x86_64 bad.mlr" "--arch=x86_64 syn.mlr" "--arch=x86_64 nonexist.mlr" "bad.mlr" "--arch=bogus ok.mlr" "--emit=bogus ok.mlr"; do
+    so_run $so_args -o notes.txt
     SO_RC=$?
-    if [ "$SO_RC" != "2" ] || [ "$(md5sum < "$SO_DIR/keep.mlr")" != "$SO_MD5" ]; then
-        SO_OK=0; SO_WHY="$SO_WHY [-o $so_out: rc=$SO_RC, input changed or not refused]"
+    if [ "$SO_RC" = "0" ] || [ "$(cat "$SO_DIR/notes.txt")" != "notes" ]; then
+        SO_OK=0; SO_WHY="$SO_WHY [$so_args: rc=$SO_RC or -o changed]"
     fi
 done
-# ...and an argument error with -o naming the input deletes nothing.
-so_run --arch=bogus keep.mlr -o keep.mlr
-if [ "$(md5sum < "$SO_DIR/keep.mlr")" != "$SO_MD5" ]; then SO_OK=0; SO_WHY="$SO_WHY [--arch=bogus with -o input changed the input]"; fi
-# ...but a byte-identical COPY is a different file and is a legal -o.
-cp "$SO_DIR/keep.mlr" "$SO_DIR/copy.mlr"
-so_run --arch=x86_64 keep.mlr -o copy.mlr
-if [ $? -ne 0 ]; then SO_OK=0; SO_WHY="$SO_WHY [-o an identical copy of the input was refused]"; fi
-# 5. character devices are written directly and survive a failure.
+# 3. no source file can be the output: the input or an import, by path,
+#    ./path, symlink or hardlink.
+printf 'fn helper() -> uint64 { return 4 }\n' > "$SO_DIR/lib.mlr"
+printf 'import "lib.mlr"\nfn main() { exit(helper()) }\n' > "$SO_DIR/app.mlr"
+cp "$SO_DIR/lib.mlr" "$SO_DIR/lib.orig"; cp "$SO_DIR/app.mlr" "$SO_DIR/app.orig"
+ln -s lib.mlr "$SO_DIR/lib_sym"; ln "$SO_DIR/lib.mlr" "$SO_DIR/lib_hard"
+ln -s app.mlr "$SO_DIR/app_sym"; ln "$SO_DIR/app.mlr" "$SO_DIR/app_hard"
+for so_out in app.mlr ./app.mlr app_sym app_hard lib.mlr ./lib.mlr lib_sym lib_hard; do
+    so_run --arch=x86_64 app.mlr -o "$so_out"
+    SO_RC=$?
+    if [ "$SO_RC" != "2" ] || ! cmp -s "$SO_DIR/lib.mlr" "$SO_DIR/lib.orig" || ! cmp -s "$SO_DIR/app.mlr" "$SO_DIR/app.orig"; then
+        SO_OK=0; SO_WHY="$SO_WHY [-o $so_out: rc=$SO_RC, a source changed or was not refused]"
+    fi
+done
+# ...but a byte-identical COPY of a source is a different file: a legal -o.
+cp "$SO_DIR/lib.mlr" "$SO_DIR/copy.mlr"
+so_run --arch=x86_64 app.mlr -o copy.mlr
+if [ $? -ne 0 ]; then SO_OK=0; SO_WHY="$SO_WHY [-o an identical copy of an import was refused]"; fi
+# 4. a symlink at -o is replaced by the output; its target is not written.
+printf 'target\n' > "$SO_DIR/tgt.txt"; ln -s tgt.txt "$SO_DIR/sl"
+so_run --arch=x86_64 ok.mlr -o sl
+if [ -L "$SO_DIR/sl" ] || [ "$(cat "$SO_DIR/tgt.txt")" != "target" ]; then SO_OK=0; SO_WHY="$SO_WHY [symlink at -o was followed or kept]"; fi
+# 5. a -o name at NAME_MAX-10 characters works (the temp name is short).
+SO_LONG=$(printf 'x%.0s' $(seq 1 245))
+so_run --arch=x86_64 ok.mlr -o "$SO_LONG"
+[ -f "$SO_DIR/$SO_LONG" ] || { SO_OK=0; SO_WHY="$SO_WHY [245-character -o failed]"; }
+# 6. character devices are written directly and survive.
 so_run --arch=x86_64 bad.mlr -o /dev/null
-if [ ! -c /dev/null ]; then SO_OK=0; SO_WHY="$SO_WHY [/dev/null is no longer a character device]"; fi
-# 6. nothing left behind.
-if ls "$SO_DIR" | grep -q "mlrc-tmp"; then SO_OK=0; SO_WHY="$SO_WHY [a .mlrc-tmp file was left]"; fi
+[ -c /dev/null ] || { SO_OK=0; SO_WHY="$SO_WHY [/dev/null is no longer a character device]"; }
+# 7. nothing left behind.
+if ls -a "$SO_DIR" | grep -q "^\.mlrc-"; then SO_OK=0; SO_WHY="$SO_WHY [a .mlrc- temp file was left]"; fi
 if [ "$SO_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  output_temp_rename_and_failure_cleanup: PASS (rename on success, gcc-style delete on failure, output-less runs untouched, input never touched, devices direct)"
+    PASS=$((PASS + 1)); echo "  output_temp_rename_failure_leaves_output: PASS (rename on success, modes, failures leave -o, sources refused, symlink replaced, long name, devices direct)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: output_temp_rename_and_failure_cleanup$SO_WHY"
+    FAIL=$((FAIL + 1)); echo "FAIL: output_temp_rename_failure_leaves_output$SO_WHY"
 fi
 rm -rf "$SO_DIR"
+
+# A file or symlink planted at the compiler's temp name must never be opened
+# or followed. The run below plants symlinks to victim.txt at every temp name
+# this process could use first (`.mlrc-<pid>-0..2`, and the older
+# `<out>.mlrc-tmp-<pid>` shape), then execs the compiler under the same pid.
+# The victim must be untouched and the output must still be written.
+TOTAL=$((TOTAL + 1))
+PS_DIR=$(mktemp -d)
+printf 'fn main() { exit(3) }\n' > "$PS_DIR/ok.mlr"
+printf 'victim data\n' > "$PS_DIR/victim.txt"
+(cd "$PS_DIR" && ulimit -v 2000000; timeout 20 sh -c 'for n in 0 1 2; do ln -s victim.txt .mlrc-$$-$n; done; ln -s victim.txt out.mlrc-tmp-$$; exec "$0" --arch=x86_64 ok.mlr -o out' "$DIR/../build/mlrc" >/dev/null 2>&1)
+PS_RC=$?
+if [ "$PS_RC" = "0" ] && [ "$(cat "$PS_DIR/victim.txt")" = "victim data" ] && [ -x "$PS_DIR/out" ] && [ ! -L "$PS_DIR/out" ]; then
+    PASS=$((PASS + 1)); echo "  output_temp_ignores_planted_symlinks: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: output_temp_ignores_planted_symlinks (rc=$PS_RC victim='$(head -c 20 "$PS_DIR/victim.txt" | tr -d '\0')')"
+fi
+rm -rf "$PS_DIR"
 
 # -o /dev/stdout into a pipe used to hang forever (the old code read -o).
 # Nothing reads -o now: the pipe is written directly.
