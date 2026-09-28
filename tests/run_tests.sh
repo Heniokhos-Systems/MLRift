@@ -2250,7 +2250,16 @@ if [ "$(uname -m)" != "x86_64" ] && [ "$(uname -m)" != "amd64" ]; then
     PASS=$((PASS + 1))
     SKIP=$((SKIP + 1))
     echo "  emit_obj_readelf: SKIP (non-x86_64 host)"
-elif command -v readelf > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_obj_$$.o ]; then
+elif ! command -v readelf > /dev/null 2>&1; then
+    PASS=$((PASS + 1))
+    SKIP=$((SKIP + 1))
+    echo "  emit_obj_readelf: SKIP (readelf not installed)"
+elif [ ! -f $SUITE_TMP/mlrc_obj_$$.o ]; then
+    # The .o comes from the -c compile above; its absence is a compiler
+    # failure, not a missing tool.
+    FAIL=$((FAIL + 1))
+    echo "FAIL: emit_obj_readelf (no .o from the -c compile)"
+else
     sections=$(readelf -S $SUITE_TMP/mlrc_obj_$$.o 2>/dev/null)
     has_text=$(echo "$sections" | grep -c '\.text')
     has_symtab=$(echo "$sections" | grep -c '\.symtab')
@@ -2264,10 +2273,6 @@ elif command -v readelf > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_obj_$$.o ]; the
         FAIL=$((FAIL + 1))
         echo "  emit_obj_readelf: FAIL (text=$has_text symtab=$has_symtab main=$has_main add=$has_add)"
     fi
-else
-    PASS=$((PASS + 1))
-    SKIP=$((SKIP + 1))
-    echo "  emit_obj_readelf: SKIP (readelf not found or .o missing)"
 fi
 rm -f $SUITE_TMP/mlrc_obj_$$.mlr $SUITE_TMP/mlrc_obj_$$.o $SUITE_TMP/mlrc_obj_c_$$.o
 
@@ -4062,8 +4067,17 @@ fn main() {
 KREOF
 MLRCBIN="$DIR/../build/mlrc"
 cat "$DIR/../src/bcj.mlr" "$DIR/../src/runner.mlr" > $SUITE_TMP/mlrc_rt_kr_$$.mlr
-if "$MLRCBIN" $SUITE_TMP/mlrc_rt_$$.mlr -o $SUITE_TMP/mlrc_rt_$$.mlrbo > /dev/null 2>&1 \
-   && "$MLRCBIN" --arch=$ARCH $SUITE_TMP/mlrc_rt_kr_$$.mlr -o $SUITE_TMP/mlrc_rt_kr_$$ > /dev/null 2>&1; then
+# Both compiles are the compiler's own job, so either failing is a FAIL of
+# this row -- never a skip: a regression in compiling src/runner.mlr or
+# src/bcj.mlr is exactly what this row exists to catch, and no other row
+# builds the runner.
+RT_FAT_OK=0; RT_RUN_OK=0
+"$MLRCBIN" $SUITE_TMP/mlrc_rt_$$.mlr -o $SUITE_TMP/mlrc_rt_$$.mlrbo > /dev/null 2>&1 && RT_FAT_OK=1
+"$MLRCBIN" --arch=$ARCH $SUITE_TMP/mlrc_rt_kr_$$.mlr -o $SUITE_TMP/mlrc_rt_kr_$$ > /dev/null 2>&1 && RT_RUN_OK=1
+if [ "$RT_FAT_OK" != "1" ] || [ "$RT_RUN_OK" != "1" ]; then
+    FAIL=$((FAIL + 1))
+    echo "  mlrbo_roundtrip: FAIL (compile failed: fat .mlrbo ok=$RT_FAT_OK, runner (runner.mlr+bcj.mlr) ok=$RT_RUN_OK)"
+else
     chmod +x $SUITE_TMP/mlrc_rt_kr_$$
     out=$($SUITE_TMP/mlrc_rt_kr_$$ $SUITE_TMP/mlrc_rt_$$.mlrbo 2>&1)
     code=$?
@@ -4074,10 +4088,6 @@ if "$MLRCBIN" $SUITE_TMP/mlrc_rt_$$.mlr -o $SUITE_TMP/mlrc_rt_$$.mlrbo > /dev/nu
         FAIL=$((FAIL + 1))
         echo "  mlrbo_roundtrip: FAIL (out='$out' code=$code)"
     fi
-else
-    PASS=$((PASS + 1))
-    SKIP=$((SKIP + 1))
-    echo "  mlrbo_roundtrip: SKIP (runner build)"
 fi
 rm -f $SUITE_TMP/mlrc_rt_$$.mlr $SUITE_TMP/mlrc_rt_kr_$$.mlr $SUITE_TMP/mlrc_rt_$$.mlrbo $SUITE_TMP/mlrc_rt_kr_$$
 
@@ -16771,14 +16781,15 @@ LAL_OK=1
 LAL_WHY=""
 printf 'static uint64 N = 4\nfn main() -> uint64 {\n    uint64[N] a\n    return 0\n}\n' > "$LAL_DIR/a.mlr"
 printf 'struct P { u64 x u64 y }\nstatic uint64 N = 4\nfn main() -> uint64 {\n    P[N] a\n    return 0\n}\n' > "$LAL_DIR/b.mlr"
-for lf in a b; do
+printf 'const u64 N = 4\nfn main() -> uint64 {\n    u8[N] a\n    return 0\n}\n' > "$LAL_DIR/c.mlr"
+for lf in a b c; do
     LAL_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$LAL_DIR/$lf.mlr" -o "$LAL_DIR/$lf.bin" 2>&1 >/dev/null) )
-    if [ $? -eq 0 ] || ! echo "$LAL_OUT" | grep -q "expected a compile-time integer constant"; then
+    if [ $? -eq 0 ] || ! echo "$LAL_OUT" | grep -q "array size must be an integer literal"; then
         LAL_OK=0; LAL_WHY="$LAL_WHY [$lf.mlr: named-constant size not refused]"
     fi
 done
 if [ "$LAL_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  local_array_size_must_be_literal: PASS (named-constant sizes refused for scalar and struct locals)"
+    PASS=$((PASS + 1)); echo "  local_array_size_must_be_literal: PASS (static-var and const sizes refused for scalar and struct locals, with the array-size message)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: local_array_size_must_be_literal$LAL_WHY"
 fi
@@ -16873,7 +16884,11 @@ fi
 # -fsyntax-only mode against a three-line stand-in for hip_runtime.h
 # (__global__, __shared__, blockIdx/threadIdx): no ROCm tool is involved.
 TOTAL=$((TOTAL + 1))
-if command -v g++ >/dev/null 2>&1 && [ -f "$HLT_DIR/k.out.hip" ]; then
+if ! command -v g++ >/dev/null 2>&1; then
+    skip_row hip_amd_local_array_text_is_valid_cpp "g++ not installed"
+elif [ ! -f "$HLT_DIR/k.out.hip" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: hip_amd_local_array_text_is_valid_cpp (the compile wrote no .hip to check)"
+else
     { printf '#define __global__\n#define __shared__ static\nstruct D3 { unsigned x, y, z; }; static D3 blockIdx, threadIdx, blockDim;\n'
       grep -v "hip/hip_runtime.h" "$HLT_DIR/k.out.hip"; } > "$HLT_DIR/k.cpp"
     HLT_GXX=$(g++ -std=c++17 -fsyntax-only "$HLT_DIR/k.cpp" 2>&1)
@@ -16882,8 +16897,6 @@ if command -v g++ >/dev/null 2>&1 && [ -f "$HLT_DIR/k.out.hip" ]; then
     else
         FAIL=$((FAIL + 1)); echo "FAIL: hip_amd_local_array_text_is_valid_cpp ('$(echo "$HLT_GXX" | grep -m1 error)')"
     fi
-else
-    skip_row hip_amd_local_array_text_is_valid_cpp "g++ not installed, or no .hip to check"
 fi
 rm -rf "$HLT_DIR"
 
@@ -17252,6 +17265,127 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: compiler_oom_is_clean$CAO_WHY"
 fi
 rm -rf "$CAO_DIR"
+
+# --- std/sha256.mlr: correct digests, and no allocation to fail -------------
+# std/sha256.mlr is compiled into the compiler (the --target=esp32 image hash)
+# and is a library for user programs. Its round-constant table is static and
+# the one-shot context is a local array, so nothing in it can fail to
+# allocate. Two checks, IR and legacy:
+#  - sha256_vectors: six prefixes of a fixed pattern hash to the digests
+#    Python's hashlib gives (pinned below);
+#  - sha256_no_alloc: with every alloc() the 200 MB-capped process allows
+#    already used up, sha256_hash("abc") still returns the FIPS 180-4
+#    digest (exit 7). The allocating version wrote through 0 here (139).
+TOTAL=$((TOTAL + 2))
+SHV_DIR=$(mktemp -d)
+SHV_WANT='e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+6ab0dba1f4f1dfbb37b4f9eeb092c09fca4900ad32bdcd147d8dde35d6c87c35
+e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b
+4324d65f3c103567f5589c710bc08f8523f929a9272e3af36fc968e52abc6c27
+39e3d7b6b5d075d37d053ad89b24b41bef4f3c29760c84447cab3f3be1882241
+1e9bc38cbf860b9ec31918b065f9b52476c549a782e0e7990bed8ce3868d2371'
+SHV_OK=1; SHV_WHY=""
+SHN_OK=1; SHN_WHY=""
+for sb in "" "--legacy"; do
+    if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=$RUN_ARCH $sb tests/sha256/vectors.mlr -o "$SHV_DIR/v.bin" >/dev/null 2>&1); then
+        SHV_GOT=$(timeout 10 "$SHV_DIR/v.bin")
+        [ "$SHV_GOT" = "$SHV_WANT" ] || { SHV_OK=0; SHV_WHY="$SHV_WHY [${sb:-ir}: digests differ]"; }
+    else
+        SHV_OK=0; SHV_WHY="$SHV_WHY [${sb:-ir}: compile failed]"
+    fi
+    if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=$RUN_ARCH $sb tests/sha256/no_alloc.mlr -o "$SHV_DIR/n.bin" >/dev/null 2>&1); then
+        (ulimit -v 200000; timeout 20 "$SHV_DIR/n.bin") >/dev/null 2>&1
+        SHN_RC=$?
+        [ "$SHN_RC" = "7" ] || { SHN_OK=0; SHN_WHY="$SHN_WHY [${sb:-ir}: exit $SHN_RC, not 7]"; }
+    else
+        SHN_OK=0; SHN_WHY="$SHN_WHY [${sb:-ir}: compile failed]"
+    fi
+done
+if [ "$SHV_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  sha256_vectors: PASS (6 digests match hashlib, IR+legacy)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: sha256_vectors$SHV_WHY"
+fi
+if [ "$SHN_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  sha256_no_alloc: PASS (correct digest with memory exhausted, IR+legacy)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: sha256_no_alloc$SHN_WHY"
+fi
+rm -rf "$SHV_DIR"
+
+# --- A failed compile leaves no stale output at -o ---------------------------
+# main() truncates an existing output file just before compiling, so a
+# compile that fails in any way leaves an empty file, not the previous
+# build's binary (which could be mistaken for fresh output). It must never
+# touch the input: -o naming the input -- literally, as ./x.mlr, or through a
+# symlink -- is refused (exit 2) with the input unchanged. Checked in the
+# single-arch and the default fat mode (build/mlrc called directly, since
+# the make-test wrapper always adds --arch).
+TOTAL=$((TOTAL + 1))
+SO_DIR=$(mktemp -d)
+SO_OK=1
+SO_WHY=""
+SO_BIN="$DIR/../build/mlrc"
+printf 'fn main() { exit(3) }\n' > "$SO_DIR/ok.mlr"
+printf 'fn main() { exit(undefined_thing) }\n' > "$SO_DIR/bad.mlr"
+for so_mode in "--arch=x86_64" ""; do
+    (cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" $so_mode ok.mlr -o out >/dev/null 2>&1)
+    if [ ! -s "$SO_DIR/out" ]; then
+        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: good compile wrote nothing]"
+    fi
+    (cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" $so_mode bad.mlr -o out >/dev/null 2>&1)
+    SO_RC=$?
+    if [ "$SO_RC" = "0" ]; then
+        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: bad compile exited 0]"
+    elif [ -s "$SO_DIR/out" ]; then
+        SO_OK=0; SO_WHY="$SO_WHY [${so_mode:-fat}: failed compile left the previous output at -o]"
+    fi
+done
+# Only a file this compiler could have written is emptied: a text file at -o
+# survives a failed compile untouched.
+printf 'not a build product\n' > "$SO_DIR/notes.txt"
+(cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" --arch=x86_64 bad.mlr -o notes.txt >/dev/null 2>&1)
+if [ "$(cat "$SO_DIR/notes.txt")" != "not a build product" ]; then
+    SO_OK=0; SO_WHY="$SO_WHY [a non-build-product file at -o was modified]"
+fi
+# A run that writes no output (--nvptx-dump-literals exits 0 after printing)
+# must leave the default output path alone even when a build product is there.
+(cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" --arch=x86_64 ok.mlr -o ok >/dev/null 2>&1)
+SO_SZ=$(wc -c < "$SO_DIR/ok")
+(cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" --arch=x86_64 --nvptx-dump-literals ok.mlr >/dev/null 2>&1)
+if [ "$SO_SZ" = "0" ] || [ "$(wc -c < "$SO_DIR/ok")" != "$SO_SZ" ]; then
+    SO_OK=0; SO_WHY="$SO_WHY [--nvptx-dump-literals touched the default output path]"
+fi
+cp "$SO_DIR/ok.mlr" "$SO_DIR/keep.mlr"
+SO_MD5=$(md5sum < "$SO_DIR/keep.mlr")
+ln -s keep.mlr "$SO_DIR/keep_link"
+for so_out in keep.mlr ./keep.mlr keep_link; do
+    (cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" --arch=x86_64 keep.mlr -o "$so_out" >/dev/null 2>&1)
+    SO_RC=$?
+    if [ "$SO_RC" != "2" ] || [ "$(md5sum < "$SO_DIR/keep.mlr")" != "$SO_MD5" ]; then
+        SO_OK=0; SO_WHY="$SO_WHY [-o $so_out: rc=$SO_RC, input changed or not refused]"
+    fi
+done
+if [ "$SO_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  failed_compile_leaves_no_stale_output: PASS (single-arch + fat: stale output emptied; non-build files and output-less runs untouched; input refused as -o by path, ./path and symlink)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: failed_compile_leaves_no_stale_output$SO_WHY"
+fi
+rm -rf "$SO_DIR"
+
+# --hip-source-only only means something with --target=hip-amd; alone it is
+# refused rather than silently ignored.
+TOTAL=$((TOTAL + 1))
+HSO_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --hip-source-only tests/golden/nvptx_add_f32.mlr -o /tmp/mlrc_hso_$$ 2>&1 >/dev/null) )
+HSO_RC=$?
+HSO_HELP=$("$DIR/../build/mlrc" --help 2>&1)
+if [ "$HSO_RC" != "0" ] && echo "$HSO_OUT" | grep -q "requires --target=hip-amd" \
+   && echo "$HSO_HELP" | grep -q -- "--target=hip-amd" && echo "$HSO_HELP" | grep -q -- "--hip-source-only"; then
+    PASS=$((PASS + 1)); echo "  hip_source_only_requires_hip_target: PASS (refused alone; both flags in --help)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: hip_source_only_requires_hip_target (rc=$HSO_RC '$(echo "$HSO_OUT" | head -1)')"
+fi
+rm -f /tmp/mlrc_hso_$$ /tmp/mlrc_hso_$$.*
 
 # --- Summary ---
 echo ""

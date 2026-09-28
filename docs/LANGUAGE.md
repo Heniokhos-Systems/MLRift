@@ -4619,10 +4619,14 @@ offset within element `i`.
 
 The size of every array -- local or static, scalar or struct element -- must
 be an integer literal (decimal, `0x`, or `0b`) greater than zero. A named
-constant is refused (`uint64[N] a` is an error: "expected a compile-time
-integer constant here"), and so is a zero size (`u8[0] b`, `u8[0x0] b`:
-"array size must be greater than zero"). A declaration whose total size is
-over 1,000,000,000 bytes is refused as too large to compile.
+constant is refused, and that includes a `const` (see
+[§10](#10-static-variables-and-constants)), even though a `const` is a
+compile-time integer constant elsewhere: `const u64 N = 4` then `u8[N] a`
+is an error, "array size must be an integer literal (named constants,
+including `const`, are not accepted here)". A zero size is refused too
+(`u8[0] b`, `u8[0x0] b`: "array size must be greater than zero"). A
+declaration whose total size is over 1,000,000,000 bytes is refused as too
+large to compile.
 
 ---
 

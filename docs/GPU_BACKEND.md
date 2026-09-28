@@ -158,6 +158,10 @@ New `mlrc` flag: `--target=hip-amd`. When set:
      (simpler than emitting both sides ourselves)
 4. MLRift forks/exec's `hipcc --genco out.hip -o out.co --offload-arch=gfx1100`
    (gfx1100 is 7800XT; gfx1030/1031/1032 for RDNA2, sm_XY for NVIDIA).
+   `--hip-source-only` (only valid with `--target=hip-amd`; refused
+   otherwise) stops after writing `out.hip` and does not fork hipcc -- for
+   reading or pinning the emitted HIP text on a machine without ROCm, or
+   without running anything from the ROCm toolchain.
 5. MLRift emits the host ELF, embedding `out.co` as a data blob via a
    `.gpu_module` section.
 6. At runtime, host calls `hipModuleLoadData(blob_ptr)` to load the

@@ -65,16 +65,19 @@ const u64 SHA256_OFF_LENLO  = 100
 const u64 SHA256_OFF_LENHI  = 104
 
 // ---------------------------------------------------------------------------
-// Round-constant table (FIPS 180-4), lazily allocated once and cached —
-// mirrors the std/font.mlr pattern of a static pointer plus a first-call
-// guard so repeated hashing doesn't repeatedly re-populate it.
+// Round-constant table (FIPS 180-4), filled once on first use and cached.
+// The table lives in static storage, not in an alloc() buffer, so there is
+// no allocation that could fail: this file is part of the compiler itself
+// (the --target=esp32 image hash) as well as a library for user programs,
+// and neither should be able to write the table through a null pointer.
 // ---------------------------------------------------------------------------
 
+static u32[64] sha256_k_store
 static u64 sha256_k_ptr = 0
 
 fn sha256_k_table() -> u64 {
     if sha256_k_ptr != 0 { return sha256_k_ptr }
-    u64 k = alloc(256)
+    u64 k = sha256_k_store
     store32(k + 0, 0x428a2f98)
     store32(k + 4, 0x71374491)
     store32(k + 8, 0xb5c0fbcf)
@@ -453,11 +456,14 @@ fn sha256_final(u64 ctx, u64 out32) {
 }
 
 // Convenience one-shot: hash `len` bytes at `data` and write the 32-byte
-// digest to `out32` without the caller having to manage a context.
+// digest to `out32` without the caller having to manage a context. The
+// context is a local array of SHA256_CTX_SIZE (112) bytes -- an array size
+// must be a literal, so the number is spelled out -- rather than an alloc()
+// buffer, so the one-shot hash has no allocation that could fail.
 fn sha256_hash(u64 data, u64 len, u64 out32) {
-    u64 ctx = alloc(SHA256_CTX_SIZE)
+    u8[112] ctx_buf
+    u64 ctx = ctx_buf
     sha256_init(ctx)
     sha256_update(ctx, data, len)
     sha256_final(ctx, out32)
-    dealloc(ctx)
 }

@@ -2688,6 +2688,115 @@ fn nvptx_snapshot_ast(uint64 root, uint64 source) {
     nvptx_snap_src = source
 }
 
+// 1 when writing output_path would destroy the input: -o spells the input
+// path, or an existing file at -o is byte-identical to the input (the same
+// file reached through another spelling such as ./x.mlr, or a link). A real
+// build product is never byte-identical to its own .mlr source. An
+// unreadable comparison also answers 1, the side that destroys nothing.
+fn output_is_input(uint64 input_path, uint64 output_path) -> uint64 {
+    if input_path == 0 || output_path == 0 { return 0 }
+    if str_eq_full(input_path, output_path) != 0 { return 1 }
+    uint64 ofd = file_open(output_path, 0)
+    if ofd > 0xFFFFFFFFFFFFF000 { return 0 }
+    uint64 ifd = file_open(input_path, 0)
+    if ifd > 0xFFFFFFFFFFFFF000 { file_close(ofd)  return 0 }
+    uint64 osz = file_size(ofd)
+    uint64 isz = file_size(ifd)
+    uint64 same = 0
+    // Two empty files: overwriting an empty file destroys nothing (and an
+    // earlier failed compile leaves exactly such an empty output behind).
+    if isz == osz && isz != 0 {
+        uint64 cb = 65536
+        uint64 ba = cg_alloc(cb)
+        uint64 bb = cg_alloc(cb)
+        same = 1
+        uint64 done = 0
+        while done < isz && same != 0 {
+            uint64 want = isz - done
+            if want > cb { want = cb }
+            uint64 ga = file_read(ifd, ba, want)
+            uint64 gb = file_read(ofd, bb, want)
+            if ga != want || gb != want {
+                done = isz
+            } else {
+                uint64 k = 0
+                while k < want {
+                    if load8(ba + k) != load8(bb + k) { same = 0  k = want }
+                    k = k + 1
+                }
+                done = done + want
+            }
+        }
+        dealloc(ba)
+        dealloc(bb)
+    }
+    file_close(ifd)
+    file_close(ofd)
+    return same
+}
+
+// A failed compile must not leave a previous build's output at -o, where it
+// could be mistaken for the product of this one (the same hazard as a stale
+// .ptx sidecar). main() calls this ONCE, just before dispatching to
+// compile() / compile_fat(), after the output_is_input refusal: it
+// truncates an existing output file to zero bytes, so every way the compile
+// can end short of writing the output -- any error exit(1), an
+// out-of-memory stop, even a crash -- leaves an empty file rather than the
+// old binary. A successful compile then writes the output as before. Doing
+// it here, up front, is what makes it cover every exit path without
+// touching any of them. output_is_input is re-checked here so this function
+// can never be the thing that destroys the input, whatever calls it.
+//
+// Only a file this compiler could have written is touched (the same "never
+// destroy a file we cannot prove we wrote" rule as the .ptx sidecar): it
+// must start with the magic of one of its outputs -- ELF, the MLRB fat
+// container, PE (MZ), Mach-O (32/64-bit, either byte order, or fat), a COFF
+// x86_64/arm64 object, an esp-image (0xE9), or the --emit=asm listing's
+// header. Anything else -- including every .mlr source -- is left alone. A
+// raw freestanding flat image has no magic and is therefore never
+// truncated: the safe side.
+fn stale_output_is_ours(uint64 fd) -> uint64 {
+    uint8[32] hb
+    uint64 got = file_read(fd, hb, 27)
+    if got > 0xFFFFFFFFFFFFF000 { return 0 }
+    if got < 2 { return 0 }
+    uint64 b0 = load8(hb)
+    uint64 b1 = load8(hb + 1)
+    if b0 == 0x4D && b1 == 0x5A { return 1 }                   // MZ (PE)
+    if b0 == 0x64 && (b1 == 0x86 || b1 == 0xAA) { return 1 }   // COFF x64 / arm64 .obj
+    if b0 == 0xE9 { return 1 }                                  // esp-image
+    if got < 4 { return 0 }
+    uint64 w = load8(hb) | (load8(hb + 1) << 8) | (load8(hb + 2) << 16) | (load8(hb + 3) << 24)
+    if w == 0x464C457F { return 1 }                             // \x7fELF
+    if w == 0x42524C4D { return 1 }                             // MLRB
+    if w == 0xFEEDFACF || w == 0xCFFAEDFE { return 1 }          // Mach-O 64
+    if w == 0xFEEDFACE || w == 0xCEFAEDFE { return 1 }          // Mach-O 32
+    if w == 0xBEBAFECA || w == 0xCAFEBABE { return 1 }          // Mach-O fat
+    if got >= 27 {
+        uint64 lm = "; KernRift assembly listing"
+        uint64 i = 0
+        while i < 27 {
+            if load8(hb + i) != load8(lm + i) { return 0 }
+            i = i + 1
+        }
+        return 1
+    }
+    return 0
+}
+
+fn truncate_stale_output(uint64 input_path, uint64 output_path) {
+    if output_path == 0 { return }
+    if output_is_input(input_path, output_path) != 0 { return }
+    uint64 ofd = file_open(output_path, 0)
+    if ofd > 0xFFFFFFFFFFFFF000 { return }
+    uint64 ours = stale_output_is_ours(ofd)
+    file_close(ofd)
+    if ours == 0 { return }
+    uint64 tfd = file_open(output_path, 1)
+    if tfd > 0xFFFFFFFFFFFFF000 { return }
+    file_close(tfd)
+}
+
 // A build WITHOUT --target=nvptx must not leave a sidecar from an EARLIER
 // build beside the new host binary.
 //
@@ -7489,6 +7598,10 @@ fn main() {
                 write(1, nvk_help, str_len(nvk_help))
                 uint64 nvd_help = "  --nvptx-dump-literals     print each float literal's PTX bits (needs --arch=)\n"
                 write(1, nvd_help, str_len(nvd_help))
+                uint64 hip_help = "  --target=hip-amd          also emit <output>.hip for each @kernel and compile it\n                            with /opt/rocm/bin/hipcc (FORKS hipcc; prefer amdgpu-native)\n"
+                write(1, hip_help, str_len(hip_help))
+                uint64 hso_help = "  --hip-source-only         --target=hip-amd: write <output>.hip, do not run hipcc\n"
+                write(1, hso_help, str_len(hso_help))
                 write(1, "  --targets=<list>         custom fat binary subset\n", 52)
                 write(1, "                              e.g. linux-x64,macos-arm64,win-x64\n", 65)
                 write(1, "  --emit=elfexe|macho|pe|android        single-target executable\n", 65)
@@ -7683,6 +7796,14 @@ fn main() {
     // a global other passes (like the builtin-shadow check's fmt_uint
     // exemption) can read before codegen actually runs.
     if emit_ir_mode == 0 || emit_mode == 3 { codegen_will_use_legacy = 1 }
+
+    // --hip-source-only only means something together with --target=hip-amd.
+    // On its own it would be silently ignored -- refuse it instead.
+    if hip_source_only != 0 && target_gpu == 0 {
+        uint64 hso_err = "mlrc: error: --hip-source-only requires --target=hip-amd\n"
+        write(2, hso_err, str_len(hso_err))
+        exit(1)
+    }
 
     // Auto-set target_os from emit_mode if not explicitly set
     if emit_mode == 1 && target_os == 0 { target_os = 1 }
@@ -7958,8 +8079,11 @@ fn main() {
 
     // Defensive: refuse to write the compiled output over the source file.
     // Guards against bugs in the output-derivation logic above ever producing
-    // output_path == input_path (which would silently truncate user source).
-    if input_path != 0 && str_eq_full(output_path, input_path) != 0 {
+    // output_path == input_path (which would silently truncate user source),
+    // and against -o naming the input by another spelling (`-o ./x.mlr`) or
+    // through a link: output_is_input also answers 1 when the existing file
+    // at -o is byte-identical to the input.
+    if output_is_input(input_path, output_path) != 0 {
         write(2, "mlrc: refusing to overwrite input file with output: ", 52)
         write(2, input_path, str_len(input_path))
         write(2, "\n", 1)
@@ -8104,6 +8228,13 @@ fn main() {
             exit(1)
         }
     }
+
+    // Only for a run that will write output_path. --emit=ir (6) dumps to
+    // stdout, and --nvptx-dump-literals prints the literal table and exits 0
+    // before any output is written: in both, a file at -o (or at the default
+    // output path) is not this run's to touch -- truncating it there once
+    // emptied a committed example binary that a test merely scanned.
+    if emit_mode != 6 && nvptx_dump_lits == 0 { truncate_stale_output(input_path, output_path) }
 
     if want_fat != 0 {
         compile_fat(input_path, output_path)
