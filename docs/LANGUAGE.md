@@ -423,6 +423,119 @@ u8  byte   = 0xFF
 | `<<=` | left shift     |
 | `>>=` | right shift    |
 
+### Reserved words
+
+MLRift has **50** reserved words — keywords that cannot be used as
+identifiers. This list is re-derived directly from `src/lexer.mlr`'s
+`classify_keyword` function (the exact set of strings passed to
+`match_keyword`), not copied from anywhere else:
+
+`asm`, `at`, `bool`, `break`, `char`, `const`, `continue`, `defer`,
+`device`, `double`, `else`, `enum`, `extern`, `f16`, `f32`, `f64`,
+`false`, `float`, `fn`, `for`, `i16`, `i32`, `i64`, `i8`, `if`, `import`,
+`in`, `int16`, `int32`, `int64`, `int8`, `loop`, `match`, `return`,
+`sizeof`, `static`, `struct`, `true`, `type`, `u16`, `u32`, `u64`, `u8`,
+`uint16`, `uint32`, `uint64`, `uint8`, `unsafe`, `volatile`, `while`.
+
+`byte` and `addr` are deliberately **not** on this list — see §2's note
+on why. `let` is also not on this list, and unlike every word above it,
+naming a variable `let` works fine: `u64 let = 42; println(let)` prints
+`42`. Reaching for `let` out of habit from another language fails
+differently than every other reserved word — not with a parse error at
+the declaration, but with `error: use of undeclared identifier 'let'`
+wherever `let x = ...` is then written, because the parser reads `let`
+as an ordinary (undeclared) identifier in expression position, not as a
+keyword it rejects.
+
+### Scoping is flat, not lexical
+
+MLRift has no block scoping. `if`, `while`, and `for` bodies do **not**
+introduce a new variable namespace — they share the enclosing function's
+flat local table. A bare `{ ... }` block on its own (not attached to
+`if`/`while`/`for`/`fn`) is not valid syntax at all
+(`error at line N: unexpected '{' in expression`), so there is no way to
+open a scope purely for shadowing.
+
+Two consequences follow from the flat table:
+
+- Redeclaring the same name **twice at the same level** (e.g. two
+  `u64 x = ...` back to back in a function body) is a compile error:
+  `redefinition of variable in same scope 'x'`.
+- Redeclaring the same name **inside an `if`/`while` body** is *not* an
+  error, and it is *not* a new variable — it silently reuses the exact
+  same storage slot as the outer variable of that name, on every
+  backend and both architectures:
+
+  <!-- fence: if-scope-alias-branch-taken -->
+  ```mlr
+  u64 x = 10
+  if true {
+      u64 x = 20    // NOT a new x -- same slot as the outer x
+      println(x)    // 20
+  }
+  println(x)        // 20, not 10 -- the "inner" declaration overwrote it
+  ```
+
+  Taking the branch that never runs the redeclaration proves it really
+  is the same slot, not a copy made on entry to the block:
+
+  <!-- fence: if-scope-alias-branch-not-taken -->
+  ```mlr
+  u64 x = 10
+  if false {
+      u64 x = 20
+      println(x)
+  }
+  println(x)         // 10 -- the branch never ran, so nothing aliased it
+  ```
+
+  If you need two variables with the same name in the same function,
+  rename one of them.
+
+A **new** name (not a redeclaration of an outer one) introduced only
+inside an `if`/`while` body behaves differently again, and the two
+backends disagree with each other about it — this is defect 40.
+On the default (IR) backend, referencing that name after the block ends
+is a compile error, even though the exact same source compiles fine
+under `--legacy` (this is illustrative, not a fenced/compiled example —
+by construction it fails on the very backend this document's other
+examples are checked against): `if true { u64 y = 99 }` followed by
+`println(y)` outside that block.
+
+Default backend: `error: use of undeclared identifier 'y'` (after a
+`warning: unused variable (prefix with _ to suppress) 'y'` on the
+declaration itself — the checker sees the declaration but not the later
+read). `--legacy`: compiles and runs clean, printing `99` — `--legacy`
+never pops block scopes at all,
+so the name stays visible (and the storage stays live) past the end of
+the block that introduced it. Don't rely on either behavior: treat a
+name declared inside a block as dead once the block ends, and don't
+count on the default backend to catch every such use — the next section
+shows a case (a genuinely undeclared name, never declared anywhere) where
+the same backend does *not* catch it either.
+
+### Assignment to an undeclared name is accepted
+
+<!-- fence: undeclared-assign-accepted -->
+```mlr
+some_typo = 42     // no error -- 'some_typo' was never declared
+println(some_typo)
+```
+
+On the **default (IR) backend**, this compiles and runs, printing `42`.
+There is no check that the left-hand side of a bare assignment refers to
+an already-declared local — filed as defect 3. A misspelled variable
+name is silently treated as valid code instead of being rejected; watch
+for this especially after renaming a variable, since only one of the two
+spellings needs a live declaration for the mistake to go unnoticed.
+
+`--legacy` does **not** share this gap: the identical source is rejected
+at compile time, `error: use of undeclared identifier 'some_typo'`. The
+two backends disagree here in the opposite direction from the scoping
+case above — `--legacy` is the stricter one this time. Don't rely on
+either backend to catch a typo'd assignment for you; the safe assumption
+is "the default backend will let this through."
+
 ---
 
 ## 4. Operators
@@ -732,8 +845,48 @@ for i in 0..n {
 }
 ```
 
-`0..n` is an **exclusive** range — `i` takes values `0, 1, ..., n-1`. There
-is no inclusive `..=` form; use `0..n+1` when you need it.
+`0..n` is an **exclusive** range — `i` takes values `0, 1, ..., n-1`.
+There is also an **inclusive** form, `0..=n`, which visits `n` as well:
+
+<!-- fence: for-inclusive-range -->
+```mlr
+for i in 0..=3 {
+    println(i)
+}
+```
+
+Both range endpoints are evaluated exactly once, before the first
+iteration — not re-evaluated on every trip. Assigning to a variable the
+end bound was computed from does not lengthen or shorten a loop already
+in progress:
+
+<!-- fence: for-bound-snapshot -->
+```mlr
+u64 n = 3
+u64 count = 0
+for i in 0..n {
+    n = 100
+    count = count + 1
+}
+println(count)   // 3, not 100
+```
+
+The `in` keyword is optional — `for i 0..3` parses identically to
+`for i in 0..3`:
+
+<!-- fence: for-no-in-range -->
+```mlr
+for i 0..3 {
+    println(i)
+}
+```
+
+Two other spellings that look plausible do **not** parse: a `for` with
+no loop variable at all (`for 0..3 { ... }` — `error: expected
+identifier, got integer '0'`), and a `for` given a boolean condition
+instead of a range (`for i < 3 { ... }` — `error: unexpected token in
+expression`, since `for` always expects `IDENT [in] RANGE`, never a
+`while`-style condition).
 
 ### break and continue
 
@@ -745,6 +898,100 @@ while true {
     // ...
 }
 ```
+
+### loop
+
+`loop { ... }` is sugar for `while 1 == 1 { ... }` — an explicit infinite
+loop, exited with `break` or `return`:
+
+<!-- fence: loop-break -->
+```mlr
+u64 i = 0
+loop {
+    i = i + 1
+    if i >= 3 { break }
+}
+println(i)
+```
+
+This prints `3` on the default backend, on both architectures. **Under
+`--legacy` the loop body never runs at all** — the identical source
+compiles clean and exits 0, but prints nothing and leaves `i` at `0`;
+the parser's hand-built `1 == 1` desugar (`src/parser.mlr:1144-1180`)
+evaluates as false only on that backend, even though writing the
+condition out literally as `while 1 == 1 { ... }` or `while true { ... }`
+works correctly on every backend and architecture. This is a live
+discrepancy, not yet filed under a defect number as of this writing —
+treat `loop` as default-backend-only until it is.
+
+### defer
+
+`defer { ... }` schedules a block to run at every exit from the
+*enclosing function* — every `return`, the tuple-return forms, and the
+implicit fall-through at the end of the body. Multiple defers in one
+function run in LIFO order (last registered, first run):
+
+<!-- fence: defer-lifo -->
+```mlr
+fn work() {
+    defer { println(1) }
+    defer { println(2) }
+    println(0)
+}
+
+fn main() {
+    work()
+    exit(0)
+}
+```
+
+Calling `work()` prints `0`, `2`, `1`. `defer` is function-scoped, not
+block-scoped: one lexically inside an `if` body is still part of the
+enclosing function's single defer stack, not tied to that block.
+
+`exit(n)` bypasses every pending defer — it is a direct syscall, not a
+`return`, so nothing scheduled by `defer` runs:
+
+<!-- fence: defer-bypassed-by-exit -->
+```mlr
+fn work() {
+    defer { println(1) }
+    println(0)
+    exit(0)
+}
+
+fn main() {
+    work()
+}
+```
+
+Calling `work()` prints only `0` — the `defer { println(1) }` never
+fires. Defers do run at a tuple return, including the 3-tuple form:
+
+<!-- fence: defer-tuple-return -->
+```mlr
+fn triple(u64 x) -> u64 {
+    defer { println(999) }
+    return (x, x * 2, x * 3)
+}
+
+fn main() {
+    (u64 a, u64 b, u64 c) = triple(5)
+    println(a)
+    println(b)
+    println(c)
+    exit(0)
+}
+```
+
+This prints `999`, `5`, `10`, `15` — the deferred block runs before
+`triple` actually hands control back to the caller, and the destructured
+values are unaffected by it.
+
+`defer` needs the default IR backend. `--legacy` refuses it outright,
+for all three examples above: `error: \`defer\` requires the IR backend
+(drop --legacy)`. There is no partial or silently-wrong behavior here,
+unlike `loop` — it is a clean compile-time refusal.
 
 ### match
 
@@ -758,8 +1005,62 @@ match opcode {
 ```
 
 Arms are tested top-to-bottom. Each arm matches an integer literal or a
-named integer constant. There is no default arm — if no arm matches, the
-match is a no-op.
+named integer constant. If no arm matches and there is no `_` arm (see
+below), the match is a no-op — execution falls through to whatever
+follows the `match` statement:
+
+<!-- fence: match-noarm-noop -->
+```mlr
+u64 opcode = 99
+match opcode {
+    1 => { println("one") }
+    2 => { println("two") }
+}
+println("after")
+```
+
+This prints only `after` — none of the two arms matches `99`, and there
+is no default arm here, so the `match` body simply does nothing.
+
+`_` **is** a real default/catch-all arm — it fires whenever nothing
+above it matched. A pattern can also be an inclusive or exclusive range
+(`lo..=hi` / `lo..hi`), or a comma-separated list of alternatives that
+matches if *any* of them does:
+
+<!-- fence: match-wildcard-range-multi -->
+```mlr
+fn classify(u64 b) -> u64 {
+    match b {
+        0..=31     => { return 1 }
+        32, 33, 34 => { return 2 }
+        35..126    => { return 3 }
+        _          => { return 9 }
+    }
+    return 0
+}
+
+fn main() {
+    println(classify(10))
+    println(classify(33))
+    println(classify(50))
+    println(classify(126))
+    println(classify(200))
+    exit(0)
+}
+```
+
+This prints `1`, `2`, `3`, `9`, `9` — `33` hits the comma-list arm
+before `35..126` is even tried, and `126` is excluded from `35..126`
+because that range is exclusive, so (like `200`) it falls through to
+`_`. Comma-separated multi-value arms work on both backends;
+**range patterns need the default IR backend** — `--legacy` refuses them outright:
+`error: range patterns require the IR backend (drop --legacy)`. `_` and
+comma-separated arms are unaffected by `--legacy`.
+
+`match` is a statement only here — there is no `match`-as-expression
+form (a `match` cannot appear on the right-hand side of an assignment)
+and no bare-statement arm body (every arm's body must be a `{ ... }`
+block, even for one statement).
 
 ### return
 
