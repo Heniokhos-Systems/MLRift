@@ -73,8 +73,7 @@ fn main() {
 Statements do not require trailing semicolons. Semicolons are accepted and
 ignored — useful when you want to write multiple statements on one line.
 
-Block comments work as shown above, but two real, verified holes remain,
-each filed as its own compiler defect:
+Block comments work as shown above, but two real, verified holes remain:
 
 - A function body containing **only** a block comment fails to parse:
   `fn f() { /* only */ }` → `error at line 1: unexpected token in
@@ -2281,10 +2280,8 @@ fn main() {
 **Assigning a struct-by-value call's result to an already-declared
 variable can segfault under `--legacy`** — a separate crash from the
 one above, on the default backend's own well-behaved struct-typed
-parameter. Exactly when it crashes is narrower than "every such
-assignment" — worked out in full below — but the simplest case, a
-plain `s = get(a)` with no binary operator anywhere, already
-segfaults —
+parameter. The simplest case, a plain `s = get(a)` with no binary
+operator anywhere, already segfaults:
 
 <!-- fence: struct-call-existing-var-assign-crash-legacy -->
 ```mlr
@@ -2305,10 +2302,373 @@ fn main() {
 ```
 
 — reproducible crash, both architectures under `--legacy`, empty
-stdout (the process dies before printing anything). A **declaration**
-initializer is always safe, whether or not it involves arithmetic, and
-regardless of operand order within that arithmetic — none of these
-four crash, on any config:
+stdout (the process dies before printing anything).
+
+**There is no known general rule for exactly when this crashes** — it
+is not simply "used as a binary operand", and not simply "the struct
+call is the last subexpression evaluated"; measured counterexamples
+against both ideas follow. This section states only what was directly
+measured, as two sets of examples, not a rule. `f`/`f2` below are
+ordinary recursive functions with nothing struct-related about their
+own parameters — included specifically to rule out "the compiler
+happened to inline this one away" as an explanation, and because
+nesting a struct-by-value call inside another call's arguments turns
+out to matter on its own, independent of arithmetic.
+
+**Confirmed crashing under `--legacy`, both architectures, empty
+stdout, every one of these:**
+
+<!-- fence: struct-call-nested-call-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn f(u64 v) -> u64 {
+    if v > 1000 { return f(v - 1) }
+    return v + 10
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = f(get(a))
+    println(s)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-nested-call-arg-first-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn f2(u64 v, u64 w) -> u64 {
+    if v > 1000 { return f2(v - 1, w) }
+    return v + w
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = f2(get(a), 5)
+    println(s)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-nested-call-arg-second-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn f2(u64 v, u64 w) -> u64 {
+    if v > 1000 { return f2(v - 1, w) }
+    return v + w
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = f2(5, get(a))
+    println(s)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-two-calls-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = get(a) + get(a)
+    println(s)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-subtract-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = 0 - get(a)
+    println(s)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-parens-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = (get(a))
+    println(s)
+    exit(0)
+}
+```
+
+**Confirmed safe under `--legacy`, both architectures, every one of
+these:**
+
+<!-- fence: struct-call-mul-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = get(a) * 1
+    println(s)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-eq-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = get(a) == 1
+    println(s)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-if-eq-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    if get(a) == 1 { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-if-var-eq-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 1
+    if s == get(a) { println(1) } else { println(0) }
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-while-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    while get(a) == 0 {
+        a.x = 1
+    }
+    println(a.x)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-arr-store-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64[2] arr
+    arr[0] = get(a)
+    println(arr[0])
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-field-store-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    Point b
+    b.x = get(a)
+    println(b.x)
+    exit(0)
+}
+```
+
+Multiplication, equality, an `if` condition either way round, a
+`while` condition, an array-element store, and a struct-field store
+are all fine. Addition of two struct calls, subtraction, and a bare
+parenthesized call, assigned into an existing variable, are not —
+alongside the plain `s = get(a)` shown at the top, these are the only
+distinguishing feature found so far, and no consistent story ties them
+together across every case measured (multiplication is safe but
+addition of two struct calls is not; equality is safe but subtraction
+is not).
+
+**The crash also occurs when a struct-by-value call is nested inside
+another call's arguments, in any argument position** — both
+`f2(get(a), 5)` (struct call first) and `f2(5, get(a))` (struct call
+second) crash, shown above.
+
+**Wrapping the nested call in a fresh declaration does not help.** A
+declaration initializer is *not* always safe regardless of what it
+contains: `u64 t = f(get(a))` crashes exactly like the assignment
+form, even though `t` is a brand new variable declared for the first
+time right there:
+
+<!-- fence: struct-call-decl-nested-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn f(u64 v) -> u64 {
+    if v > 1000 { return f(v - 1) }
+    return v + 10
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 t = f(get(a))
+    println(t)
+    exit(0)
+}
+```
+
+<!-- fence: struct-call-decl-nested-arg-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn f2(u64 v, u64 w) -> u64 {
+    if v > 1000 { return f2(v - 1, w) }
+    return v + w
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 t = f2(5, get(a))
+    println(t)
+    exit(0)
+}
+```
+
+Both reproducible crashes, both architectures under `--legacy`, empty
+stdout. **"Use a fresh declaration" is therefore not itself the fix —
+only binding the struct-by-value call *directly*, with nothing else on
+that line, is measured safe:**
+
+<!-- fence: struct-call-bind-first-ok-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn f(u64 v) -> u64 {
+    if v > 1000 { return f(v - 1) }
+    return v + 10
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 g1 = get(a)
+    u64 t = f(g1)
+    println(t)
+    exit(0)
+}
+```
+
+`11` on every config, including `--legacy`, both architectures —
+identical to `struct-call-decl-nested-crash-legacy` above except that
+`get(a)` is bound to its own variable (`g1`) on its own line first,
+and `f` is then called on `g1` instead of on `get(a)` directly.
+
+The same bind-first pattern is safe when the bound scalar is later
+used in arithmetic on an existing variable, not just as another
+call's argument:
 
 <!-- fence: struct-call-decl-init-ok -->
 ```mlr
@@ -2348,253 +2708,16 @@ fn main() {
 }
 ```
 
-<!-- fence: struct-call-decl-init-binary-ok -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn get(Point p) -> u64 {
-    return p.x
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 t = 0 + get(a)
-    println(t)     // 1
-    exit(0)
-}
-```
-
-<!-- fence: struct-call-decl-init-binary-ok-legacy -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn get(Point p) -> u64 {
-    return p.x
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 t = 0 + get(a)
-    println(t)     // 1
-    exit(0)
-}
-```
-
-So `u64 t = get(a)` (a fresh declaration) is always safe. **The safe
-fix is to introduce a new variable with `TYPE name = ...`, never to
-assign a struct-by-value call's result into a variable that already
-has a value** — "assign the call to its own variable" is only safe
-advice if that variable is being declared for the first time right
-there, not merely distinct from any other variable in scope.
-
-**Assigning into an existing variable does not always crash, though —
-it depends on where the struct-argument call falls in evaluation
-order.** `t = get(a) + 0` (an *assignment*, not a declaration, to an
-already-existing `t`) does **not** crash:
-
-<!-- fence: struct-call-assign-call-first-ok -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn get(Point p) -> u64 {
-    return p.x
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 t = 0
-    t = get(a) + 0
-    println(t)
-    exit(0)
-}
-```
-
-<!-- fence: struct-call-assign-call-first-ok-legacy -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn get(Point p) -> u64 {
-    return p.x
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 t = 0
-    t = get(a) + 0
-    println(t)
-    exit(0)
-}
-```
-
-**`1` on every config.** Swap the operand order in that same
-assignment — `t = 0 + get(a)` instead of `t = get(a) + 0`, nothing
-else different — and it segfaults under `--legacy`:
-
-<!-- fence: struct-call-assign-call-last-ok-ir -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn get(Point p) -> u64 {
-    return p.x
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 t = 0
-    t = 0 + get(a)
-    println(t)
-    exit(0)
-}
-```
-
-<!-- fence: struct-call-assign-call-last-crash-legacy -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn get(Point p) -> u64 {
-    return p.x
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 t = 0
-    t = 0 + get(a)
-    println(t)
-    exit(0)
-}
-```
-
-The default backend runs both operand orders fine (`1`); `--legacy`
-runs the first and crashes on the second, from the exact same
-assignment-to-an-existing-variable shape with only the operand order
-reversed.
-
-**The same split shows up in call-argument position, not just binary
-operand position** — an assignment to an existing variable whose RHS
-is a plain call is safe when the struct-typed argument is not the
-call's last argument, and crashes when it is:
-
-<!-- fence: struct-call-arg-position-first-ok -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn getk(Point p, u64 k) -> u64 {
-    return p.x + k
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 s = 0
-    s = getk(a, 0)
-    println(s)
-    exit(0)
-}
-```
-
-<!-- fence: struct-call-arg-position-first-ok-legacy -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn getk(Point p, u64 k) -> u64 {
-    return p.x + k
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 s = 0
-    s = getk(a, 0)
-    println(s)
-    exit(0)
-}
-```
-
-<!-- fence: struct-call-arg-position-last-ok-ir -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn getm(u64 k, Point p) -> u64 {
-    return p.x + k
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 s = 0
-    s = getm(0, a)
-    println(s)
-    exit(0)
-}
-```
-
-<!-- fence: struct-call-arg-position-last-crash-legacy -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn getm(u64 k, Point p) -> u64 {
-    return p.x + k
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 s = 0
-    s = getm(0, a)
-    println(s)
-    exit(0)
-}
-```
-
-`getk(Point p, u64 k)` — the struct-typed parameter declared *first*,
-so `a` is the first argument evaluated, not the last — assigns clean
-into an existing `s` on every config. `getm(u64 k, Point p)` — same
-two parameters, struct-typed one declared *last*, `a` evaluated last
-— crashes under `--legacy`, identical shape otherwise. A genuinely
-non-inlinable (recursive) function shows the same crash, ruling out
-"the compiler happened to inline this one" as an alternative
-explanation:
-
-<!-- fence: struct-call-recursive-assign-crash-legacy -->
-```mlr
-struct Point { u64 x  u64 y }
-
-fn getr(Point p) -> u64 {
-    if p.y > 100 { return getr(p) }
-    return p.x
-}
-
-fn main() {
-    Point a
-    a.x = 1
-    u64 s = 0
-    s = s + getr(a)
-    println(s)
-    exit(0)
-}
-```
-
-**The boundary as actually measured, stated as narrowly as the
-evidence supports:** assigning into an already-declared variable
-crashes under `--legacy` specifically when the struct-argument-copying
-call is the *last* subexpression evaluated on the right-hand side —
-whether that's the whole RHS on its own (`s = get(a)`), the last
-operand of a binary expression regardless of which operator (`+` or
-`-`, both crash the same way), the last operand after other calls
-(struct-typed or not), or the struct-typed argument occupying the last
-parameter position in its own call. It does not matter whether the
-function is trivial or recursive. A declaration initializer is safe
-regardless of any of this. I looked at the `--legacy` assembly
-(`--emit=asm`) for a minimal safe/crash pair to try to name the actual
-mechanism (a specific clobbered register, most likely, given the
-shape of the boundary) and could not read it off confidently enough to
-state one — the above is the measured boundary, not a claimed cause.
+**The one pattern measured safe everywhere, and the only advice this
+section gives: bind every struct-by-value call to its own freshly
+declared variable, alone on its own line, with nothing else in that
+declaration's initializer — then use only the resulting scalar
+afterward.** Never write a struct-by-value call as a sub-expression of
+anything else — not an assignment to an existing variable, not another
+call's argument, not even a fresh declaration's initializer — under
+`--legacy`. This is narrower than "declarations are safe": a
+declaration is only safe when the struct-by-value call is the entire
+initializer and nothing wraps it.
 
 **On the default backend, whether `return p` hands back the caller's
 own pointer or a copy depends on inlining, not on how the caller
