@@ -412,24 +412,61 @@ u8  byte   = 0xFF
 
 An uninitialized local (`TYPE name` with no `= initializer`) is **not**
 guaranteed to read `0`. In isolation it usually does, on every config —
-but that is not because the declaration itself zeroes anything:
+and on the default (IR) backend, that really is because the declaration
+itself zeroes it: lowering a scalar declaration with no initializer
+compiles a constant-zero store at the point of that declaration, every
+time the declaration executes — not once, on entry to the function.
+`--legacy` has no equivalent lowering:
 
 <!-- fence: uninit-local-default-backend -->
 ```mlr
-println(dirty())
-println(reads_uninit())
+fn dirty() -> u64 {
+    u64 a = 0xDEADBEEF
+    u64 b = 0xCAFEBABE
+    return a + b
+}
+
+fn reads_uninit() -> u64 {
+    u64 x
+    u64 y
+    return x + y
+}
+
+fn main() {
+    println(dirty())
+    println(reads_uninit())
+    exit(0)
+}
 ```
 
 On the **default (IR) backend**, `reads_uninit()`'s two uninitialized
 locals consistently read `0`, printing `0` after `dirty()`'s own
-(unrelated) result — IR appears to zero a function's locals on entry,
-regardless of what an earlier function call left on the stack.
-**`--legacy` does not**:
+(unrelated) result — each of `x` and `y`'s declarations zeroes its own
+slot at the point it executes; the loop example below is the same
+mechanism firing again on every iteration, not a different one.
+**`--legacy` does not** — nothing in its codegen path stores anything
+for an uninitialized declaration, so whatever the stack slot already
+held survives:
 
 <!-- fence: uninit-local-legacy-leaks-stack -->
 ```mlr
-println(dirty())
-println(reads_uninit())
+fn dirty() -> u64 {
+    u64 a = 0xDEADBEEF
+    u64 b = 0xCAFEBABE
+    return a + b
+}
+
+fn reads_uninit() -> u64 {
+    u64 x
+    u64 y
+    return x + y
+}
+
+fn main() {
+    println(dirty())
+    println(reads_uninit())
+    exit(0)
+}
 ```
 
 Under `--legacy`, `reads_uninit()`'s two uninitialized locals read back
@@ -444,7 +481,9 @@ and worth pinning — a real caller won't get this same number back).
 The same split shows up inside a single function, across loop
 iterations, and is what "garbage" understates: it isn't just
 uninitialized-once garbage, the *pattern* of when it's re-zeroed
-differs per backend too:
+differs per backend too — because the zeroing (or lack of it) happens
+at the declaration, and a loop body's declaration executes once per
+iteration, not once for the whole loop:
 
 <!-- fence: uninit-local-loop-reinit-ir -->
 ```mlr
@@ -457,9 +496,10 @@ while iter < 2 {
 }
 ```
 
-On the default backend this prints `0`, `0` — each loop iteration's
-`u64 v` is freshly zeroed, even though the previous iteration left `55`
-in the same stack slot. The identical source under `--legacy`:
+On the default backend this prints `0`, `0` — each loop iteration
+re-executes `u64 v`'s declaration, and the zeroing fires again each
+time, even though the previous iteration left `55` in the same stack
+slot. The identical source under `--legacy`:
 
 <!-- fence: uninit-local-loop-reinit-legacy -->
 ```mlr
@@ -474,8 +514,8 @@ while iter < 2 {
 
 prints `0`, `55` — the first iteration's uninitialized read happens to
 be `0` (nothing dirtied that slot yet), but the second iteration's `v`
-reads back the `55` the first iteration wrote, because `--legacy` never
-re-zeroes it.
+reads back the `55` the first iteration wrote, because `--legacy`'s
+declaration lowering never stores anything there to begin with.
 
 **Never rely on an uninitialized local's value, in any form.** Always
 write an explicit initializer.
@@ -571,6 +611,43 @@ undeclared name is accepted" section below has a case (a name that was
 never declared anywhere at all, not even inside a block) where the
 default backend does *not* catch it.
 
+**A `for` loop's own induction variable is a further exception to "IR
+really does pop the block's scope" above — it is not treated as a name
+newly declared inside the loop body, and stays readable after the loop
+ends, on every config, IR included:**
+
+<!-- fence: for-induction-var-visible-on-ir -->
+```mlr
+for i in 0..2 {
+    println(i)
+}
+println(i)
+```
+
+prints `0`, `1`, `2` on the default (IR) backend — the loop body runs
+for `i = 0` and `i = 1` (`0..2` is exclusive), then the trailing
+`println(i)` reads `2`, the post-loop value, instead of hitting
+`error: use of undeclared identifier 'i'` the way a name newly declared
+inside an `if` body would. The identical source under `--legacy`:
+
+<!-- fence: for-induction-var-visible-on-legacy -->
+```mlr
+for i in 0..2 {
+    println(i)
+}
+println(i)
+```
+
+prints the same `0`, `1`, `2` — both backends keep `i` visible past the
+end of the loop, so this is not part of the IR-vs-`--legacy` split
+above; it is a property of `for`'s induction variable specifically, on
+both backends. This is also why the `defer`-inside-a-`for`-loop example
+further down (in "Control flow") reads the loop variable as its
+post-loop value (`i` is `3` after `for i in 0..3`) rather than hitting
+an undeclared-identifier error the way a genuinely block-scoped name
+would: the loop variable is visible past the end of the loop on every
+config, so there is nothing left to fail to resolve.
+
 **Redeclaring a name that already exists in an enclosing scope is a
 separate case, and behaves identically on both backends** — this is
 not part of the defect-40 split:
@@ -644,8 +721,8 @@ The identical source, compiled with `--legacy`, is refused at the read:
 
 <!-- fence: undeclared-assign-refused-on-legacy -->
 ```mlr
-some_typo = 42     // no error -- 'some_typo' was never declared
-println(some_typo)
+some_typo = 42     // the assignment itself is still accepted here too
+println(some_typo) // but --legacy refuses this read: 'some_typo' was never declared
 ```
 
 ---
@@ -760,11 +837,11 @@ comparison, which a reader cannot see from the declaration alone.
 
 The gap goes further, and the two backends do not even agree with each
 other on where it appears. Verified with a struct field and a
-function-call result, both declared `i64`, plus a bare negated literal
-— full transcripts in this rebase's task report; not re-checked by this
-document's own automated gate, which only compiles the default IR
-backend on x86_64 and arm64, so the `--legacy` column below is a
-point-in-time measurement, not a continuously-gated claim:
+function-call result, both declared `i64`, plus a bare negated literal —
+not re-checked by this document's own automated gate, which only
+compiles the default IR backend on x86_64 and arm64, so the `--legacy`
+column below is a point-in-time measurement, not a continuously-gated
+claim:
 
 | expression | default (IR) backend | `--legacy` |
 |---|---|---|
@@ -876,9 +953,9 @@ marker and `f`'s return value, not all three markers a naive reading of
 the source suggests — the `println(11)` and `println(12)` their bodies
 should have printed are silently dropped, on all four host
 configurations above and under `--O0`. This is per-argument, not a
-truncation after the first unused parameter: verified separately (see
-this rebase's task report for the transcript) that giving `f` the body
-`return x + z` instead (only `y` unused) drops only `q()`'s side effect
+truncation after the first unused parameter: verified separately that
+giving `f` the body `return x + z` instead (only `y` unused) drops only
+`q()`'s side effect
 — `p()` and `r()` both still run, and `q()` is the *middle* argument,
 not the last. Filed as defect 23: an argument expression's side effects
 survive only if the compiler can see the corresponding parameter is
@@ -1042,13 +1119,33 @@ while true {
 
 `loop { ... }` is *intended* as sugar for `while 1 == 1 { ... }`, but
 **its exit test does not actually test `1 == 1` — it reads whatever
-token happens to sit at a fixed position elsewhere in the compiled
-file, on every backend and both architectures. Filed as defect 41.**
-This is not a backend-specific quirk: it is a general miscompile of a
-control-flow keyword, and an edit anywhere in the file — in code that
-`loop` never calls and has nothing to do with — can silently disable a
-`loop`'s body, or silently make it run, depending on what that edit
-happens to be.
+token happens to sit at token index 35 (the 36th token, counting from
+the start of the compiled token stream, including any imported files),
+on every backend and both architectures. Filed as defect 41.**
+
+**Whether the loop runs at all depends on what's sitting at that index,
+and the two backends fail in opposite directions when it isn't a
+comparison operator — which is the common case**, since nothing about
+`loop` controls what token 35 turns out to be:
+
+- On the **default (IR) backend**, the lowering that picks a comparison
+  op for the desugared `1 == 1` starts from `IR_CMP_EQ` and only
+  overwrites that choice if the token it reads back is one of the six
+  comparison operators. When it isn't, that starting choice survives —
+  the condition still lowers as `1 == 1`, which is true, so **the loop
+  runs**.
+- Under **`--legacy`**, the constant-fold path that would evaluate the
+  same comparison at compile time starts its result at `0` and only
+  sets it to `1` if that same token is recognized as one of the six
+  comparison operators. When it isn't, the result stays `0` — **the
+  body never runs**.
+
+When token 35 genuinely is a comparison operator, both backends
+separately recover the same, correct truth value from it — that
+special case is shown first below — but most edits to a file do not
+happen to land a comparison operator on that exact position; an edit
+that lands ordinary code there instead is where the two backends
+disagree, shown second below.
 
 **Mechanism, in outline** (the parser's `loop`-desugaring function
 builds the `Compare` node for `1 == 1` by hand, instead of parsing it
@@ -1057,9 +1154,15 @@ both the IR lowering and the `--legacy` codegen's constant-folding path
 expect a *token index* to look the operator up by. Reading a small
 integer that means "the `==` operator" back as "the token at this index
 in the file" fetches whatever token really lives there — which has
-nothing to do with `loop` at all).
+nothing to do with `loop` at all). The index counts every token from
+the start of compilation, including tokens pulled in by `import` —
+editing only an imported helper file can move a different token into
+position 35 and flip the *importing* file's `loop`, with nothing in the
+importing file itself touched. Any edit before token 35 (in this file
+or an import) can shift what lands there; an edit after token 35 never
+matters, because the position being read is already fixed by then.
 
-The clearest way to see it: two files, identical except for one
+The comparison-operator case: two files, identical except for one
 comparison operator inside a function the loop never calls:
 
 <!-- fence: loop-token-dependence-false -->
@@ -1115,10 +1218,73 @@ The two files are byte-identical except for `<` versus `>=` inside
 loop body never runs, `i` stays at its initial value); the second
 prints `3` (the loop runs normally). Both results are identical across
 all four configs (`--arch=x86_64`/`--arch=arm64`, default backend and
-`--legacy`) — this is not a backend split. `unrelated()`'s five padding
+`--legacy`) — because token 35 really is a comparison operator in both
+files and both backends read it correctly, this particular pair does
+not show the two backends splitting. `unrelated()`'s five padding
 locals and the bare `0` statement carry no meaning of their own; they
 exist only to move the `<`/`>=` token to the exact position defect 41
-reads, which is the point being demonstrated, not incidental noise.
+reads.
+
+**Dropping just one of those padding statements moves token 35 off the
+comparison operator and onto ordinary code — and that is where the two
+backends actually split**, on every architecture. Same file shape, same
+`<`, only one fewer `_pN` declaration:
+
+<!-- fence: loop-non-comparison-token-ir -->
+```mlr
+fn unrelated(u64 a, u64 b) -> u64 {
+    u64 _p1 = 0
+    u64 _p2 = 0
+    u64 _p3 = 0
+    u64 _p4 = 0
+    u64 _p5 = 0
+    if a < b { return 1 }
+    return 0
+}
+
+fn main() {
+    u64 i = 0
+    loop {
+        i = i + 1
+        if i >= 3 { break }
+    }
+    println(i)
+    exit(0)
+}
+```
+
+On the default (IR) backend this prints `3` — the loop runs, per the
+`IR_CMP_EQ` fallback above. The identical source, compiled under
+`--legacy`:
+
+<!-- fence: loop-non-comparison-token-legacy -->
+```mlr
+fn unrelated(u64 a, u64 b) -> u64 {
+    u64 _p1 = 0
+    u64 _p2 = 0
+    u64 _p3 = 0
+    u64 _p4 = 0
+    u64 _p5 = 0
+    if a < b { return 1 }
+    return 0
+}
+
+fn main() {
+    u64 i = 0
+    loop {
+        i = i + 1
+        if i >= 3 { break }
+    }
+    println(i)
+    exit(0)
+}
+```
+
+prints `0` — the body never runs, per the constant-fold-to-`0` fallback
+above. Same file, same token 35, opposite outcome per backend: this is
+the actual backend split, reached by removing exactly one padding
+statement from the pair above — no comparison operator was touched to
+get here.
 
 Do not use `loop` for anything you depend on. `while 1 == 1 { ... }`
 and `while true { ... }` are both parsed from real source text and are
@@ -1152,9 +1318,11 @@ enclosing function's single defer stack, not tied to that block.
 
 **"Not tied to that block" is stronger than it sounds — `defer` has no
 runtime semantics of its own.** Registering one unconditionally
-reserves its spot on the function's exit stack the moment the parser
-sees it, regardless of whether the surrounding branch is ever taken or
-the surrounding loop iteration actually runs. Filed as **defect 45**:
+reserves its spot on the function's exit stack when the compiler lowers
+that statement to IR — a fixed point during compilation, not the moment
+the parser first sees it, and not tied to whether the surrounding
+branch is ever taken or the surrounding loop iteration actually runs at
+run time. Filed as **defect 45**:
 
 <!-- fence: defer-fires-in-untaken-branch -->
 ```mlr
@@ -1195,9 +1363,11 @@ fn main() {
 This `defer` sits inside a 3-iteration loop, textually, but it fires
 once: `100 + i` where `i` is `3` (the post-loop value), not `0`, `1`, or
 `2` — prints `103`, then `999`. Both of these are the same underlying
-behavior: a `defer` is hoisted to function scope unconditionally at
-parse time, with no regard for whether the block it's lexically inside
-actually ran, or how many times.
+behavior: lowering a function body to IR visits each `defer` statement's
+AST node exactly once, structurally, and pushes it onto the function's
+exit stack at that point — during compilation, not at parse time — with
+no regard for whether the block it's lexically inside actually ran, or
+how many times.
 
 There is also a hard capacity limit, unrelated to the hoisting bug
 above: only the first **32** defers registered in one function actually
@@ -1296,7 +1466,7 @@ values are unaffected by it.
 `defer` needs the default IR backend. `--legacy` refuses it outright,
 for every form above — there is no partial or silently-wrong behavior
 here, unlike `loop` and defects 45/46 above: it is a clean compile-time
-refusal, `error: \`defer\` requires the IR backend (drop --legacy)`:
+refusal, ``error: `defer` requires the IR backend (drop --legacy)``:
 
 <!-- fence: defer-refused-on-legacy -->
 ```mlr
@@ -1339,7 +1509,7 @@ match opcode {
 println("after")
 ```
 
-This prints only `after` — none of the two arms matches `99`, and there
+This prints only `after` — neither of the two arms matches `99`, and there
 is no default arm here, so the `match` body simply does nothing.
 
 `_` **is** a real default/catch-all arm — it fires whenever nothing

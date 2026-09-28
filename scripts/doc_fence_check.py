@@ -86,9 +86,8 @@ expect_stdout, transform, note):
                        GPU hardware dispatch from this script).
                        `expect_stdout` refused. This is the *only* mode
                        that inspects a `@kernel` body's contents at all --
-                       see the `synthetic-gpu-*` demo fences below and
-                       Step 6(c) in the task report for the measured
-                       contrast against plain `--arch`.
+                       see the `synthetic-gpu-*` demo fences below for the
+                       measured contrast against plain `--arch`.
   sh-executed       -- every real command line in the fence is run for
                        real (with generic placeholder filenames like
                        `<file.mlr>` substituted for a real fixture),
@@ -105,7 +104,12 @@ expect_stdout, transform, note):
                        defect is fixed and the pinned (currently broken)
                        output stops matching. No source transform support
                        (no row has needed one yet); add it the same way
-                       fragment-wrapped's is wired if one ever does.
+                       fragment-wrapped's is wired if one ever does. A
+                       fence whose own content already starts a line with
+                       `fn main(` is a complete program, not a bare
+                       fragment -- it is compiled verbatim (no wrapping,
+                       no preamble) with `--legacy` added, the same shape
+                       distinction `refused` makes below.
   refused           -- for a doc claim that a form is *refused* (a compile-time
                        error), not merely that it prints something. Wraps the
                        fence like fragment-wrapped, requires the compile to
@@ -115,7 +119,11 @@ expect_stdout, transform, note):
                        Each entry in `arch` may carry a `-legacy` suffix
                        (`x86_64-legacy`) to compile that architecture with
                        `--legacy` added; a bare arch name uses the default
-                       backend. No source transform support.
+                       backend. No source transform support. A fence whose
+                       own content already starts a line with `fn main(`
+                       is a complete program, not a bare fragment -- it is
+                       compiled verbatim, exactly like `whole-program`,
+                       instead of being wrapped in a second `fn main`.
 
 `arch` may be a comma-separated list (e.g. `x86_64,arm64`); every named
 arch is tried independently for the modes that take one, and all must pass.
@@ -199,8 +207,6 @@ EXEC_MODES = {
     "legacy-fragment-wrapped",
     "refused",
 }
-# Modes that run a produced binary and can therefore honour `expect_stdout`.
-STDOUT_CAPABLE_MODES = {"whole-program", "fragment-wrapped", "arch-asm", "legacy-fragment-wrapped"}
 KNOWN_TRANSFORMS = {"uniquify-redeclarations"}
 
 BUDGETS = {"elided": 5, "extern-link": 2, "not-mlrift": 5, "placeholder": 3, "amd-only": 0}
@@ -510,8 +516,8 @@ def build_fragment_source_uniquified(fragment_lines, preamble_block):
     variable in same scope' error: a reader who copies this exact block
     into one file and compiles it hits that error too. That is a real
     finding about the doc (filed, not silently worked around -- see the
-    manifest note), but Task 0 does not edit doc prose, so this transform
-    lets the block's six *individual* builtin calls still be verified
+    manifest note); doc prose is out of scope for this transform, so it
+    instead lets the block's six *individual* builtin calls still be verified
     end-to-end: give every *repeat* declaration of the same name a numbered
     suffix (`old` -> `old__2`, `old__3`, ...) so the generated program still
     runs as one flat `fn main`, in the original order, with every other
@@ -777,11 +783,28 @@ def check_exec_row(row, fence, args, workdir, preambles, fences_by_label):
         pblock = preambles.get(preamble_ref) if preamble_ref else None
         if preamble_ref and pblock is None:
             raise Fail(label, mode, f"preamble_ref {preamble_ref!r} not found in preambles file")
+        # A fence may already be a complete program (its own `fn main(`) instead of a bare
+        # statement fragment -- detected the same way `refused` detects it, from the fence's own
+        # content, not a manifest column, so a doc snippet that needs to show a helper function
+        # alongside `main` (not just a hoisted preamble) can still be pinned under --legacy: it is
+        # compiled verbatim, exactly like `whole-program`, just with `--legacy` added. Wrapping an
+        # already-whole-program fence in a second `fn main` would fail for the wrong reason (a
+        # duplicate `fn main`), not the one being pinned.
+        is_whole_program = any(l.strip().startswith("fn main(") for l in fence["content"])
+        if is_whole_program and preamble_ref:
+            raise Fail(
+                label, mode,
+                "fence already has its own fn main (whole-program shape) but a preamble_ref was "
+                "also given -- a preamble only applies to the wrapped-fragment shape",
+            )
         for arch in archs:
             tmpdir = Path(tempfile.mkdtemp(prefix=f"{label}-{arch}-legacy-", dir=workdir))
             src_path = tmpdir / f"{label}.mlr"
             out_path = tmpdir / "out"
-            src = build_fragment_source(fence["content"], pblock)
+            if is_whole_program:
+                src = build_verbatim_source(fence["content"])
+            else:
+                src = build_fragment_source(fence["content"], pblock)
             src_path.write_text(src)
             res = compile_and_run(
                 args.mlrc, src_path, arch, out_path, extra_flags=["--legacy"], expect_rc=expect_rc
@@ -808,10 +831,9 @@ def check_exec_row(row, fence, args, workdir, preambles, fences_by_label):
         # (e.g. `x86_64-legacy`) to compile that one architecture with `--legacy` added; an entry
         # with no suffix compiles under the default backend. This mixes default- and
         # `--legacy`-backend refusals in one row without a second mode, and is deliberately the
-        # smallest step toward the per-row-declares-the---legacy-outcome design the review
-        # recommended for Task 12 -- extending it to a real "outcome" column (same /
-        # different-pinned-stdout / refused:<substring>) for every mode is that task's job, not
-        # this one's.
+        # smallest step toward a per-row outcome design -- extending this to a real "outcome"
+        # column (same / different-pinned-stdout / refused:<substring>) for every mode is future
+        # work, not done here.
         #
         # A row's fence may be either shape a doc snippet already comes in: a bare statement
         # fragment (wrapped in fn main(), like fragment-wrapped) or a complete program with its
@@ -1220,7 +1242,7 @@ def main():
             budget_failures.append(
                 f"exempt class {cls!r} has {n} row(s), budget is {effective_budget} "
                 f"(base {base_budget}{', overridden' if cls in overrides else ''}) -- "
-                f"needs a written reason in the task report"
+                f"needs an override with a reason in tests/golden/language_md_fence_budget_overrides.tsv"
             )
             print(f"FAIL  budget: {budget_failures[-1]}", file=sys.stderr)
 
@@ -1234,7 +1256,7 @@ def main():
             budget_failures.append(
                 f"execution mode {cls!r} has {n} row(s), budget is {effective_budget} "
                 f"(base {base_budget}{', overridden' if cls in overrides else ''}) -- "
-                f"needs a written reason in the task report"
+                f"needs an override with a reason in tests/golden/language_md_fence_budget_overrides.tsv"
             )
             print(f"FAIL  budget: {budget_failures[-1]}", file=sys.stderr)
 
