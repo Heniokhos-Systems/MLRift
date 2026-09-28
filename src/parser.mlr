@@ -177,6 +177,30 @@ fn expect(uint32 kind) -> uint64 {
     return advance_tok()
 }
 
+// Review round 3, R2-2: the static-array-size and two `device` block
+// literal readers (src/parser.mlr, none of them go through
+// parse_int_token) already learned `0b` in fix round 2 (R2 of the prior
+// review), but none of them checked that the token they'd just consumed
+// was actually an IntLit at all. The lexer's `0b`-with-no-digits and
+// `0b<65+ digits>` guards (src/lexer.mlr) correctly emit a TokenKind.Error
+// token for those, but an Error token's TEXT still starts with the same
+// "0" and "b" bytes an IntLit would -- a byte-blind decoder reads it as
+// though it were valid, producing 0 (empty digits) or an unbounded/
+// wrapped value (too many digits) instead of refusing. Base refuses
+// every one of these cells outright (a malformed token never reaches
+// these readers as something already consumed and half-decoded). This
+// helper closes that: called immediately after consuming the literal
+// token, before any byte decoding happens, in all three readers plus the
+// `enum` value reader (R2-1).
+fn parser_require_intlit(uint64 tok) {
+    if tok_kind_at(tok) == 2 { return }
+    diag_loc_head(tok, 0)
+    write(2, "expected a compile-time integer constant here", 45)
+    write(2, "\n", 1)
+    diag_span_of(tok)
+    exit(1)
+}
+
 fn at_kind(uint32 kind) -> uint64 {
     if cur_kind() == kind { return 1 }
     return 0
@@ -2397,6 +2421,7 @@ fn parse_module() -> uint64 {
             if cur_kind() == 14 {
                 advance_tok()
                 uint64 size_tok = advance_tok()
+                parser_require_intlit(size_tok)
                 // Parse the integer literal from the token text
                 uint64 stsz_start = tok_start_at(size_tok)
                 uint64 stsz_len = tok_len_at(size_tok)
@@ -2464,6 +2489,7 @@ fn parse_module() -> uint64 {
                 // 160, so elements 5+ ALIASED OTHER STATICS -- memory
                 // corruption, not merely a lost store.
                 if sstruct_si != 0xFFFFFFFF { elem_sz = struct_total_size(sstruct_si) }
+                require_array_byte_ceiling(stsz_val, elem_sz, size_tok)
                 static_declare_array(name_tok, stsz_val * elem_sz)
                 static_set_elem_size_last(elem_sz)
                 if sstruct_si != 0xFFFFFFFF { static_struct_register(name_tok, sstruct_si) }
@@ -2709,12 +2735,28 @@ fn parse_module() -> uint64 {
                 if eat(34) != 0 {
                     // explicit value
                     uint64 val_tok = advance_tok()
+                    // Review round 3, R2-1: the fourth ad hoc literal
+                    // reader that never went through parse_int_token --
+                    // found by the reviewer after this port's original
+                    // "no fourth reader" grep (which only searched for the
+                    // `0x`-prefix-detection shape) missed it, since this
+                    // reader's hex branch has the same shape but its
+                    // decimal fallback ALSO silently absorbed a `0b`
+                    // prefix. Every other digit-accumulation loop in src/
+                    // was checked at that point and is a float literal,
+                    // inline-asm hex, a register name, or a table offset --
+                    // none of them read a source-level integer literal the
+                    // way this one and the three parser.mlr readers do.
+                    parser_require_intlit(val_tok)
                     uint64 tstart = tok_start_at(val_tok)
                     uint64 tlen = tok_len_at(val_tok)
-                    // Parse the integer literal from source: decimal, or
-                    // 0x-prefixed hex (e.g. `FLAG = 0x10`). Previously this
-                    // ran an unconditional base-10 loop, so a hex literal
-                    // was misread digit-by-digit (`0x10` -> 7210).
+                    // Parse the integer literal from source: decimal, 0x-
+                    // prefixed hex (e.g. `FLAG = 0x10`), or 0b-prefixed
+                    // binary. Previously this ran an unconditional base-10
+                    // loop when it wasn't 0x, so a hex literal was misread
+                    // digit-by-digit (`0x10` -> 7210) and a binary literal
+                    // even more so (`0b100` -> 11100, since decimal-digit-
+                    // folding on 'b' -> 11 flows straight into the loop).
                     next_val = 0
                     uint64 vi = 0
                     uint64 vbase = 10
@@ -2727,6 +2769,9 @@ fn parse_module() -> uint64 {
                         unsafe { *(a1 as uint8) -> c1 }
                         if c1 == 120 || c1 == 88 {
                             vbase = 16
+                            vi = 2
+                        } else if c1 == 98 || c1 == 66 {
+                            vbase = 2
                             vi = 2
                         }
                     }
@@ -2789,6 +2834,7 @@ fn parse_module() -> uint64 {
             expect(93)  // `at`
             // Parse base address literal
             uint64 base_tok = advance_tok()
+            parser_require_intlit(base_tok)
             uint64 base_start = tok_start_at(base_tok)
             uint64 base_len = tok_len_at(base_tok)
             uint64 base_val = 0
@@ -2843,6 +2889,7 @@ fn parse_module() -> uint64 {
                 expect(93)  // `at`
                 // Parse field offset literal
                 uint64 off_tok = advance_tok()
+                parser_require_intlit(off_tok)
                 uint64 off_start = tok_start_at(off_tok)
                 uint64 off_len = tok_len_at(off_tok)
                 uint64 off_val = 0

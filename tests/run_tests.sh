@@ -8666,10 +8666,29 @@ LCV_ST=$?
 # assertion that also accepted a type-check refusal is what let the fault
 # go stale unnoticed in round 1; this row is back to checking the ONE path
 # it exists to prove is live.
+LCV_MISMATCH_OK=0
 if [ "$LCV_ST" != "0" ] && grep -qi "mismatch" $SUITE_TMP/lcv_out_$$ && cmp -s "$LCV" "${LCV}.orig"; then
+    LCV_MISMATCH_OK=1
+fi
+# Review finding R2-7: "MISMATCH" alone doesn't prove mig_bytes_equal's
+# EQUAL-LENGTH comparison branch (src/living.mlr: `if len_b == len_a {
+# same = mig_bytes_equal(...) }`) is what found it -- a leg whose before/
+# after byte counts simply DIFFER reports the same "VERIFY MISMATCH"
+# text without ever calling mig_bytes_equal at all (`same` stays its
+# initial 0). The i64 fault's IR-backend legs (linked executable) do
+# differ in length (a signed compare pulls in extra instructions) and
+# don't exercise it; the legacy legs (relocatable object) are the ones
+# that must have EQUAL before/after byte counts for this to be real
+# evidence. Extract every "(N vs M bytes)" pair and require at least one
+# MISMATCH line where N == M.
+LCV_EQLEN_OK=0
+while read -r lcv_n lcv_m; do
+    if [ "$lcv_n" = "$lcv_m" ]; then LCV_EQLEN_OK=1; fi
+done < <(grep -oE '\([0-9]+ vs [0-9]+ bytes\)' $SUITE_TMP/lcv_out_$$ | grep -oE '[0-9]+' | paste - -)
+if [ "$LCV_MISMATCH_OK" = "1" ] && [ "$LCV_EQLEN_OK" = "1" ]; then
     PASS=$((PASS + 1)); echo "  lc_harness_rejects_and_leaves_file: PASS"
 else
-    echo "FAIL: lc_harness_rejects_and_leaves_file (exit $LCV_ST, or the file was modified)"; FAIL=$((FAIL + 1))
+    echo "FAIL: lc_harness_rejects_and_leaves_file (exit $LCV_ST, mismatch=$LCV_MISMATCH_OK, equal-length leg seen=$LCV_EQLEN_OK, or the file was modified)"; FAIL=$((FAIL + 1))
 fi
 rm -f "$LCV" "${LCV}.orig" $SUITE_TMP/lcv_out_$$ "${LCV}.lcverify.mlr" "${LCV}.lcverify.o"
 
@@ -16527,8 +16546,17 @@ TOTAL=$((TOTAL + 1))
 F2_DIR=$(mktemp -d)
 F2_OK=1
 F2_WHY=""
-printf 'device Dev0 at 0b1000 {\n    reg0 at 0b100 : u32\n}\nfn main() -> uint64 { return 0 }\n' > "$F2_DIR/bin.mlr"
-printf 'device Dev0 at 8 {\n    reg0 at 4 : u32\n}\nfn main() -> uint64 { return 0 }\n' > "$F2_DIR/dec.mlr"
+# Round-3 finding R2-3: the original fixture never READ Dev0.reg0, so the
+# baked-in MMIO address (device_base(dev_idx) + dev_off, emitted as an
+# immediate by src/codegen.mlr's device-field-read codegen) was never
+# actually present in the object -- the row passed even on the round-1
+# compiler, which had the bug (verified: this exact fixture, with the read
+# added, produces DIFFERENT md5s for the 0b and decimal forms on the
+# round-1 binary, and IDENTICAL md5s on the current one -- see the round-3
+# report for the actual hashes). Reading the field is what makes the
+# address observable in the emitted bytes at all.
+printf 'device Dev0 at 0b1000 {\n    reg0 at 0b100 : u32\n}\nfn main() -> uint64 {\n    u32 v = Dev0.reg0\n    return 0\n}\n' > "$F2_DIR/bin.mlr"
+printf 'device Dev0 at 8 {\n    reg0 at 4 : u32\n}\nfn main() -> uint64 {\n    u32 v = Dev0.reg0\n    return 0\n}\n' > "$F2_DIR/dec.mlr"
 if (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$F2_DIR/bin.mlr" -o "$F2_DIR/bin.o" >/dev/null 2>&1) && \
    (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$F2_DIR/dec.mlr" -o "$F2_DIR/dec.o" >/dev/null 2>&1); then
     F2_M1=$(md5sum "$F2_DIR/bin.o" | awk '{print $1}')
@@ -16543,6 +16571,85 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: defect_f2_device_base_and_field_offset_0b$F2_WHY"
 fi
 rm -rf "$F2_DIR"
+
+# --- Review round 3, R2-1: enum values, the fourth 0b-literal reader ------
+TOTAL=$((TOTAL + 1))
+F2_DIR=$(mktemp -d)
+F2_OK=1
+F2_WHY=""
+printf 'enum E { A = 0b100 }\nfn main() -> uint64 { return E.A }\n' > "$F2_DIR/bin.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$F2_DIR/bin.mlr" -o "$F2_DIR/bin.bin" >/dev/null 2>&1); then
+    chmod +x "$F2_DIR/bin.bin"
+    "$F2_DIR/bin.bin"
+    F2_RC=$?
+    [ "$F2_RC" -eq 4 ] || { F2_OK=0; F2_WHY="$F2_WHY [enum A=0b100 -> $F2_RC not 4]"; }
+else
+    F2_OK=0; F2_WHY="$F2_WHY [enum 0b value rejected]"
+fi
+# Malformed forms (no digits / 65+ digits) must be refused, not silently
+# misread as a stray identifier's decimal-folded bytes.
+printf 'enum E { A = 0b }\nfn main() -> uint64 { return 0 }\n' > "$F2_DIR/bad1.mlr"
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$F2_DIR/bad1.mlr" -o "$F2_DIR/bad1.bin" >/dev/null 2>&1); then
+    F2_OK=0; F2_WHY="$F2_WHY [enum A=0b (no digits) wrongly accepted]"
+fi
+if [ "$F2_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  defect_f2_enum_value_0b: PASS (0b100=4, malformed refused)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: defect_f2_enum_value_0b$F2_WHY"
+fi
+rm -rf "$F2_DIR"
+
+# --- Defect 35: unbounded compile-time allocation proportional to an -------
+# absurd array's declared size (KernRift port candidates register). Fixed
+# by require_array_byte_ceiling (src/codegen.mlr), checked before any
+# allocation or slot-counting loop runs, at every one of the four sites
+# that declare an array from a source-level size: static scalar arrays and
+# static struct arrays (src/parser.mlr), and local scalar/struct arrays on
+# both the IR backend (src/ir.mlr) and the two legacy backends
+# (src/codegen.mlr x86_64, src/codegen_aarch64.mlr arm64). These fixtures
+# feed the compiler a declared array size in the billions-of-elements
+# range, which is exactly the shape that used to crash or hang -- wrapped
+# in `ulimit -v` per the mandatory safety rule from this defect sweep's
+# round 3 (an uncapped probe of one of these exact shapes OOM-killed the
+# review session), even though the fix means none of them should attempt
+# a large allocation at all anymore.
+TOTAL=$((TOTAL + 1))
+D35_DIR=$(mktemp -d)
+D35_OK=1
+D35_WHY=""
+printf 'static uint64[0xFFFFFFFF] a\nfn main() -> uint64 { return 0 }\n' > "$D35_DIR/a.mlr"
+D35_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/a.mlr" -o "$D35_DIR/a.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$D35_OUT" | grep -q "too large to compile"; then
+    D35_OK=0; D35_WHY="$D35_WHY [static uint64[0xFFFFFFFF] not refused]"
+fi
+printf 'struct P { u64 x u64 y }\nstatic P[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$D35_DIR/b.mlr"
+D35_OUT2=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/b.mlr" -o "$D35_DIR/b.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$D35_OUT2" | grep -q "too large to compile"; then
+    D35_OK=0; D35_WHY="$D35_WHY [static struct P[100000000] not refused]"
+fi
+printf 'fn main() -> uint64 {\n    uint64[0xFFFFFFFFFFFFFFFF] arr\n    return 0\n}\n' > "$D35_DIR/c.mlr"
+D35_OUT3=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/c.mlr" -o "$D35_DIR/c.bin" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$D35_OUT3" | grep -q "too large to compile"; then
+    D35_OK=0; D35_WHY="$D35_WHY [local uint64[0xFFFF...FFFF] IR not refused]"
+fi
+D35_OUT4=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS --emit=obj "$D35_DIR/c.mlr" -o "$D35_DIR/c.o" 2>&1 >/dev/null) )
+if [ $? -eq 0 ] || ! echo "$D35_OUT4" | grep -q "too large to compile"; then
+    D35_OK=0; D35_WHY="$D35_WHY [local uint64[0xFFFF...FFFF] --emit=obj not refused]"
+fi
+# Positive control: the array size KernRift's build/krc2 (read-only
+# reference) is confirmed to compile cleanly under the same capped
+# environment must still build here too.
+printf 'static uint64[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$D35_DIR/ok.mlr"
+D35_OK_RC=$( (cd "$RR" && ulimit -v 4000000; timeout 20 $MLRC $MLRC_FLAGS "$D35_DIR/ok.mlr" -o "$D35_DIR/ok.bin" >/dev/null 2>&1); echo $? )
+if [ "$D35_OK_RC" != "0" ]; then
+    D35_OK=0; D35_WHY="$D35_WHY [static uint64[100000000], the KernRift-validated legitimate case, wrongly refused]"
+fi
+if [ "$D35_OK" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  defect_35_array_size_ceiling: PASS (4 pathological shapes refused; legitimate 800MB case still builds)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: defect_35_array_size_ceiling$D35_WHY"
+fi
+rm -rf "$D35_DIR"
 
 # --- Port 3: two float-initializer refusals ---------------------------------
 # Ported from KernRift src/type_check.kr:795/799. Before this, `f64 y = 5`
@@ -16617,6 +16724,23 @@ fi
 printf '@bbbbbbbbbbbbbbbb\nfn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$DP4_DIR/d.mlr"
 if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP4_DIR/d.mlr" -o "$DP4_DIR/d.bin" >/dev/null 2>&1); then
     DP4_OK=0; DP4_WHY="$DP4_WHY [16 b's wrongly accepted as the annotation]"
+fi
+# R2-5: is_builtin()/legacy-backend disagreement over fmt_uint (F8) is
+# gated on codegen_will_use_legacy, not emit_ir_mode directly -- fmt_uint
+# has no legacy Call dispatch at all, so it must be exempt whenever THIS
+# compile will actually run legacy codegen, which is true for --legacy
+# AND for --emit=obj alone (emit_mode==3 forces legacy regardless of
+# emit_ir_mode; the original R2-5 bug only checked emit_ir_mode==0, which
+# --emit=obj alone never sets).
+printf 'fn fmt_uint(uint64 buf, uint64 val) -> uint64 { return 0 }\nfn main() -> uint64 { return 0 }\n' > "$DP4_DIR/e.mlr"
+if ! (cd "$RR" && $MLRC $MLRC_FLAGS --emit=obj "$DP4_DIR/e.mlr" -o "$DP4_DIR/e.o" >/dev/null 2>&1); then
+    DP4_OK=0; DP4_WHY="$DP4_WHY [R2-5: unannotated fmt_uint under --emit=obj alone wrongly refused]"
+fi
+if ! (cd "$RR" && $MLRC $MLRC_FLAGS --legacy "$DP4_DIR/e.mlr" -o "$DP4_DIR/e2.bin" >/dev/null 2>&1); then
+    DP4_OK=0; DP4_WHY="$DP4_WHY [R2-5: unannotated fmt_uint under --legacy wrongly refused]"
+fi
+if (cd "$RR" && $MLRC $MLRC_FLAGS "$DP4_DIR/e.mlr" -o "$DP4_DIR/e3.bin" >/dev/null 2>&1); then
+    DP4_OK=0; DP4_WHY="$DP4_WHY [R2-5: unannotated fmt_uint under default IR wrongly accepted]"
 fi
 if [ "$DP4_OK" = "1" ]; then
     PASS=$((PASS + 1)); echo "  defect_port4_builtin_shadow_is_error: PASS (unannotated refused with a truthful message; @builtin_fallback escapes it; near-miss spellings do not)"

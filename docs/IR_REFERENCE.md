@@ -765,8 +765,13 @@ AST-level DCE seeds only `main` and `@export`. Anything reachable **only**
 through a compiler-internal rewrite — not through a `Call` node in the AST —
 is invisible to it and gets pruned. Upstream hit this twice (a freestanding
 `_start`, and `@builtin_override` providers reached only via override
-resolution). If you add a lowering that synthesises a call, seed its target
-explicitly or it will be pruned before codegen sees it.
+resolution — upstream's own name; a 2026-09-28 defect sweep ported the
+underlying builtin-shadow check into MLRift and renamed it
+`@builtin_fallback` here, since the annotation does not make the
+annotated body win at call sites the way "override" implies — the
+builtin still wins, the annotation only marks the shadow as deliberate).
+If you add a lowering that synthesises a call, seed its target explicitly
+or it will be pruned before codegen sees it.
 
 ---
 
@@ -1105,8 +1110,10 @@ differences:
 
 KernRift has a `--target=none` / `target_os == 4` bare-metal target: a
 lowering layer (`ir_bm_*`), 39 `target_os == 4` sites, `@builtin_override`
-providers for `write` and `alloc`, and four per-architecture trap-instruction
-choke points that refuse to emit `SYSCALL` / `SVC` / `ECALL` / `SIMCALL`.
+providers for `write` and `alloc` (upstream's own name for the annotation;
+see §9's note — MLRift's port of the underlying check calls it
+`@builtin_fallback`), and four per-architecture trap-instruction choke
+points that refuse to emit `SYSCALL` / `SVC` / `ECALL` / `SIMCALL`.
 
 **MLRift has none of it.** Verified: zero `target_os == 4` occurrences in the
 entire tree, and `--target=none` is rejected by argument parsing

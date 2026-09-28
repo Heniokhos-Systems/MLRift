@@ -284,6 +284,19 @@ static uint64 fn_ret_struct_count = 0
 
 // IR backend mode: when 1, use SSA IR + register allocator + x86_64 emitter
 static uint64 emit_ir_mode = 1
+// Review round 3, R2-5: whether THIS compile will actually run legacy
+// codegen is NOT simply `emit_ir_mode == 0` (--legacy). main()'s dispatch
+// (src/main.mlr, "if emit_ir_mode != 0 && arch == 0 && emit_mode != 3")
+// shows legacy also runs whenever emit_mode == 3 (--emit=obj), REGARDLESS
+// of emit_ir_mode -- --emit=obj alone, with no --legacy, still compiles
+// through the legacy backend. The F8 fix (src/analysis.mlr's builtin-
+// shadow check, fmt_uint exemption) originally checked emit_ir_mode == 0
+// directly, so an unannotated user `fmt_uint` under `--emit=obj` (no
+// --legacy) was still wrongly refused -- base allowed it. main() sets
+// this right after argv parsing finishes (both emit_mode, a LOCAL
+// variable there, and emit_ir_mode are known by that point), before
+// semantic analysis runs.
+static uint64 codegen_will_use_legacy = 0
 
 // Debug info: DWARF line table infrastructure
 static uint64 debug_info_mode = 0
@@ -435,6 +448,19 @@ fn emit_byte(uint8 b) {
         uint64 new_cap = out_cap * 2
         if new_cap < 4096 { new_cap = 4096 }
         uint64 new_buf = alloc(new_cap)
+        // Defect 35: alloc()'s result was never checked here -- under
+        // memory pressure (a legitimately huge static array's zero-fill
+        // driving many doublings, or genuine system exhaustion) alloc()
+        // returning a failure sentinel meant the memcpy right after this
+        // used to dereference it and segfault. The array-size ceiling
+        // above (require_array_byte_ceiling) keeps this path from ever
+        // being reached by an absurd declared size, but this checks the
+        // allocation itself too, as the direct fix defect 35 names.
+        if new_buf == 0 {
+            uint64 oom_m = "mlrc: out of memory growing the output buffer\n"
+            write(2, oom_m, str_len(oom_m))
+            exit(1)
+        }
         memcpy(new_buf, out_buf, out_len)
         dealloc(out_buf)
         out_buf = new_buf
@@ -1758,6 +1784,75 @@ fn slice_len_lookup(uint64 ptr_off) -> uint64 {
 }
 
 @export
+// Port of defect 35 (KernRift port candidates register): the compiler
+// allocates a HOST-SIDE buffer proportional to a static or local array's
+// DECLARED size while compiling, and that allocation's result was never
+// checked. `static uint64[100000000] a` (800,000,000 bytes) is real,
+// legitimate code -- KernRift's build/krc2 (read-only reference) compiles
+// it cleanly under a capped environment -- but `static uint64[0xFFFFFFFF]`
+// (~34 GB) or a struct array at the same element count both crash this
+// compiler (rc 139) under the same cap, because src/codegen.mlr's
+// emit_byte grows the output buffer geometrically (double the cap, alloc,
+// memcpy, dealloc) and never checks whether that alloc succeeded -- once
+// the process is under enough memory pressure that alloc() returns a null/
+// failure sentinel, the immediately following memcpy dereferences it and
+// segfaults. The equivalent LOCAL-array declaration (src/ir.mlr,
+// src/codegen.mlr, src/codegen_aarch64.mlr) has two more failure shapes
+// entirely: the IR backend happily compiles a local array whose size
+// overflows/is absurd by emitting a RUNTIME alloc() call sized from the
+// declared count, so the COMPILER exits 0 and the resulting BINARY
+// segfaults when it actually runs; the legacy backends (x86_64 and
+// aarch64) instead compute the local array's stack-slot count with a
+// loop that increments one slot at a time (`while si < n_slots { var_count
+// = var_count + 1 ... }`), an O(count) compile-time loop that, for a
+// declared count near 2^64, does not so much crash as never finish (the
+// "hangs under --emit=obj" shape) -- confirmed present in KernRift too
+// (src/codegen.kr has the identical loop), so there was nothing to port
+// for that specific shape; it needed an original fix (below, plus the
+// O(n)->O(1) arithmetic replacement at each of its four call sites).
+//
+// The fix applied throughout is the same shape everywhere: refuse with a
+// diagnostic, at the point the element count and element size are both
+// known and BEFORE any allocation or slot-counting loop runs, rather than
+// attempting the operation and letting it crash or hang. The ceiling is
+// checked as `count > CEILING / elem_size` specifically so the check
+// itself can never overflow regardless of how large `count` is (a naive
+// `count * elem_size > CEILING` comparison would wrap for a large enough
+// count and let a wrapped-small product sail through).
+//
+// 1,000,000,000 bytes (~953 MiB) sits comfortably above the 800,000,000-
+// byte array this port confirmed KernRift compiles cleanly under a 2 GB
+// ulimit, and comfortably below the point where this compiler's own
+// doubling buffer growth would need a peak allocation large enough to
+// risk the same unchecked-alloc crash defect 35 names.
+static uint64 ARRAY_BYTE_CEILING = 1000000000
+
+fn require_array_byte_ceiling(uint64 count, uint64 elem_size, uint64 tok) {
+    if elem_size == 0 { return }
+    if count <= ARRAY_BYTE_CEILING / elem_size { return }
+    diag_loc_head(tok, 0)
+    uint64 m1 = "array is too large to compile ("
+    write(2, m1, str_len(m1))
+    uint8[24] nb1
+    uint64 l1 = fmt_uint(nb1, count)
+    write(2, nb1, l1)
+    uint64 m2 = " elements * "
+    write(2, m2, str_len(m2))
+    uint8[24] nb2
+    uint64 l2 = fmt_uint(nb2, elem_size)
+    write(2, nb2, l2)
+    uint64 m3 = " bytes exceeds the "
+    write(2, m3, str_len(m3))
+    uint8[24] nb3
+    uint64 l3 = fmt_uint(nb3, ARRAY_BYTE_CEILING)
+    write(2, nb3, l3)
+    uint64 m4 = "-byte compile-time array size ceiling)"
+    write(2, m4, str_len(m4))
+    write(2, "\n", 1)
+    diag_span_of(tok)
+    exit(1)
+}
+
 fn static_declare_array(uint64 name_tok, uint64 byte_size) -> uint64 {
     if static_count >= STATIC_TABLE_CAP {
         write(2, "error: static_table overflow (max 2048)\n", 40)
@@ -10342,16 +10437,25 @@ fn gen_stmt(uint64 node) {
             uint64 arr_size = parse_int_token(was)
             uint32 type_tok_v = ast_data1(node)
             uint64 elem_size_v = type_tok_elem_size(type_tok_v)
+            // Defect 35 (local-array shape): a declared count near 2^64
+            // makes the slot-counting loop below (previously one increment
+            // per slot) run for a practically infinite number of
+            // iterations -- the "hangs under --emit=obj" failure shape.
+            // Refuse before computing total_bytes at all, the same ceiling
+            // the static-array and IR-backend local-array paths use.
+            require_array_byte_ceiling(arr_size, elem_size_v, was)
             uint64 total_bytes = arr_size * elem_size_v
             // Round up to 8-byte slots
             uint64 n_slots = (total_bytes + 7) / 8
-            // Allocate slots
+            // Allocate slots. Was a while-loop incrementing var_count one
+            // slot at a time -- O(n_slots) at compile time for no reason;
+            // direct arithmetic is what the loop always computed anyway.
+            // The ceiling above keeps n_slots itself bounded now, but this
+            // is also a genuine algorithmic fix independent of that: nothing
+            // here needs the loop's per-iteration side effects (there are
+            // none beyond the increment).
             uint64 arr_offset = var_count * 8
-            uint64 si = 0
-            while si < n_slots {
-                var_count = var_count + 1
-                si = si + 1
-            }
+            var_count = var_count + n_slots
             var_frame_size = var_count * 8
             uint64 arem2 = var_frame_size & 15
             if arem2 != 0 { var_frame_size = var_frame_size + 16 - arem2 }
@@ -10463,15 +10567,12 @@ fn gen_stmt(uint64 node) {
             uint64 count = 1
             if wsast != 0 {
                 count = parse_int_token(wsast)
+                require_array_byte_ceiling(count, ssize, wsast)
             }
             uint64 total_bytes = ssize * count
             uint64 n_slots = (total_bytes + 7) / 8
             uint64 struct_off = var_count * 8
-            uint64 ssi = 0
-            while ssi < n_slots {
-                var_count = var_count + 1
-                ssi = ssi + 1
-            }
+            var_count = var_count + n_slots
             var_frame_size = var_count * 8
             uint64 srem = var_frame_size & 15
             if srem != 0 { var_frame_size = var_frame_size + 16 - srem }
