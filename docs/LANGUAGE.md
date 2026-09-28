@@ -2568,15 +2568,35 @@ fn main() {
 }
 ```
 
-Multiplication, equality, an `if` condition either way round, a
-`while` condition, an array-element store, and a struct-field store
-are all fine. Addition of two struct calls, subtraction, and a bare
-parenthesized call, assigned into an existing variable, are not —
-alongside the plain `s = get(a)` shown at the top, these are the only
-distinguishing feature found so far, and no consistent story ties them
-together across every case measured (multiplication is safe but
-addition of two struct calls is not; equality is safe but subtraction
-is not).
+**Swapping operand order can flip the result, on the identical
+expression shape** — `get(a) * 1` is safe (shown above), but
+`1 * get(a)`, the same multiplication with the operands reversed, is
+not:
+
+<!-- fence: struct-call-mul-reversed-crash-legacy -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 s = 0
+    s = 1 * get(a)
+    println(s)
+    exit(0)
+}
+```
+
+Crashes, both architectures under `--legacy`, empty stdout — the exact
+mirror of `struct-call-mul-ok-legacy` above, operands reversed, nothing
+else different. Do not read anything into which operator is used, or
+into which of the safe/crashing examples above happen to share an
+operator: operand order alone is enough to move a given expression
+from one list to the other.
 
 **The crash also occurs when a struct-by-value call is nested inside
 another call's arguments, in any argument position** — both
@@ -2637,6 +2657,29 @@ Both reproducible crashes, both architectures under `--legacy`, empty
 stdout. **"Use a fresh declaration" is therefore not itself the fix —
 only binding the struct-by-value call *directly*, with nothing else on
 that line, is measured safe:**
+
+<!-- fence: struct-call-bind-first-ok -->
+```mlr
+struct Point { u64 x  u64 y }
+
+fn get(Point p) -> u64 {
+    return p.x
+}
+
+fn f(u64 v) -> u64 {
+    if v > 1000 { return f(v - 1) }
+    return v + 10
+}
+
+fn main() {
+    Point a
+    a.x = 1
+    u64 g1 = get(a)
+    u64 t = f(g1)
+    println(t)
+    exit(0)
+}
+```
 
 <!-- fence: struct-call-bind-first-ok-legacy -->
 ```mlr
