@@ -273,11 +273,15 @@ struct name — and, shown above, of an ordinary variable too
 read as the `sizeof` argument on the very next line — a second trigger
 of defect 30, alongside the `narrow-int-store-truncates` fence above).
 Struct sizes are the packed sum of field sizes (§7) — no alignment
-padding, **except an `f32` field**: `sizeof(f32)` is `4`, but a struct
-containing one still costs a full `8` for that field, not `4` —
-`struct { f32 a; u64 b }` sizes to `16` (not `12`), and
-`struct { f32 a; f32 b }` also sizes to `16` (not `8`). Filed as defect
-37.
+padding, **except a narrow float field (`f16` or `f32`)**: `sizeof(f16)`
+is `2` and `sizeof(f32)` is `4`, but a struct containing either still
+costs a full `8` for that field — `struct { f16 a; u64 b }` and
+`struct { f32 a; u64 b }` both size to `16` (not `10`/`12`), and
+`struct { f32 a; f32 b }` sizes to `16` (not `8`). Every other narrow
+field type packs correctly at its own width: `struct { i16 a; u64 b }`
+is `10`, `struct { i32 a; u64 b }` is `12`, `struct { bool a; u64 b }`
+is `9` — the exception is specific to the two narrow float types.
+Filed as defect 37.
 
 It is **not**, however, a genuine compile-time constant, usable
 everywhere a literal is required. `static u64 s = sizeof(u64)` is refused
@@ -318,14 +322,19 @@ real `u32` field, but the full, untruncated `4294967297` through an
 `4294967297`). Filed as defect 28.
 
 The struct case is worse, not better: aliasing a whole **struct type**
-also collapses to one 8-byte scalar slot, silently losing every field
-past the first. `struct Pt { u64 x; u64 y }; type PA = Pt` gives
-`sizeof(PA)` = `8`, not `16` — and a `PA`-typed variable behaves like a
-single `u64`, not a two-field struct: `PA q; q.x = 1; q.y = 2;
-println(q.x); println(q.y)` reads back `0` and `0`, on every one of the
-four configs — the writes are simply lost, same defect 28. Do not treat
-`type` as a zero-cost alias for **any** target, wide or narrow, scalar
-or struct — it always resolves to a single 64-bit scalar slot.
+also collapses to one 8-byte scalar slot, and every field is lost —
+including the **first** one, not merely the ones past it: `q.x = 5;
+println(q.x)` on its own already reads back `0`. It doesn't behave like
+a `u64` either — a real `u64` keeps a write like that. `struct Pt {
+u64 x; u64 y }; type PA = Pt` gives `sizeof(PA)` = `8`, not `16`, and
+`PA q; q.x = 1; q.y = 2; println(q.x); println(q.y)` reads back `0` and
+`0`, on every one of the four configs. It isn't silent, but the one
+diagnostic you get is misleading: the compiler prints
+`warning: variable used before initialization 'q'` even though the
+warning fires *after* both field writes, not before them. Same defect
+28. Do not treat `type` as a zero-cost alias for **any** target, wide or
+narrow, scalar or struct — it always resolves to a single 64-bit scalar
+slot that a real struct-typed variable is not.
 
 A narrow-typed alias does not even get the compiler's own (already
 misleading, see above) overflow warning that a real narrow type gets:
@@ -334,6 +343,19 @@ prints the full `300` — compare the real `u8 x = 300`, which at least
 warns, even though the warning is itself false. And an aliased type
 cannot be used as an array element type either: `B[2] arr` is a parse
 error, `expected identifier, got '['`.
+
+A `bool`/`char` alias rejects its own literal, because to the strictness
+check (above) the alias is no longer `bool`/`char`: `type T = bool;
+T t = true` and `type K = char; K k = 'Z'` both fail with
+`type mismatch: ... requires explicit cast` — the same error a
+plain-int-literal-into-a-different-type mismatch gives, and, per the
+"no cast operator" note two subsections up, there's no `as` to follow
+that advice with either. The workaround from that same note still
+applies here: assign the literal to a real `bool`/`char` local first,
+then copy it — `bool tmp = true; T t = tmp` and `char tmp = 'Z';
+K k = tmp` both compile clean, `println` following the same IR-vs-
+`--legacy` split as everywhere else (`true`/`1` for `T`, `Z`/`90` for
+`K`). Filed as defect 28.
 
 ### Literals
 
