@@ -335,6 +335,22 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     out_cap = capacity
     cg_source = source
     cg_tokens = tokens
+    // Review finding F19: diag_src() (src/analysis.mlr) prefers sema_source
+    // over cg_source when sema_source is nonzero, but sema_source is only
+    // set once per unit by sema_init() -- which runs LATER in this unit's
+    // pipeline than codegen_init (parsing and any diagnostics fired during
+    // it happen first). In-process multi-unit compilation (the `lc`
+    // migration engine's mig_verify_leg calls compile() repeatedly in one
+    // process, once per backend per unit) never reset sema_source between
+    // units, so a diagnostic fired early in THIS unit's compile -- before
+    // its own sema_init() call -- could read a PREVIOUS unit's stale
+    // sema_source buffer instead of this unit's cg_source, which is
+    // already correctly set above. Latent (no diagnostic in the current
+    // rule set fires that early), but codegen_init is the one hook every
+    // compile() path calls at the start of every unit, so resetting here
+    // closes it structurally rather than relying on no future rule ever
+    // firing before sema_init.
+    sema_source = 0
     var_table = alloc(4096 * 8)
     var_count = 0
     fn_table_cap = 2048
@@ -5241,7 +5257,12 @@ fn gen_expr(uint64 node) {
             } else {
                 uint64 id_len = tok_text_len(tok)
                 if id_len != 0 {
-                    write(2, "error: use of undeclared identifier '", 37)
+                    // Upgraded to the diag_loc_head / diag_span_of frame,
+                    // mirroring the same fix in src/ir.mlr (review finding
+                    // F10 -- read and write must be "reported the same
+                    // way", which requires both to actually carry a frame).
+                    diag_loc_head(tok, 0)
+                    write(2, "use of undeclared identifier '", 30)
                     write(2, cg_source + tok_text_start(tok), id_len)
                     write(2, "'", 1)
                     diag_sugg_reset()
@@ -5249,6 +5270,7 @@ fn gen_expr(uint64 node) {
                     diag_sugg_scan(tok, static_table, static_count)
                     diag_sugg_print()
                     write(2, "\n", 1)
+                    diag_span_of(tok)
                     exit(1)
                 }
             }

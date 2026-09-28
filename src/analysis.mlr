@@ -533,10 +533,22 @@ fn diag_col_of(uint64 start) -> uint64 {
 
 // One caret line (spaces + '^' + '~'*(len-1)) aligned under the source line
 // that was already printed. `col` is 1-based, `len` is the token length.
-fn diag_print_carets(uint64 col, uint64 len) {
+// `src`/`line_start` let the caret line echo a TAB byte-for-byte wherever
+// the source line has one (review finding F14): a plain space under a tab
+// lands at the wrong visual column the moment a terminal or editor expands
+// tabs to more than one column, since printing N spaces for N source bytes
+// only lines up under monospace-with-tab-width-1. Echoing the actual
+// whitespace byte (tab stays tab, everything else becomes a space) makes
+// the two lines expand identically under any tab width. `col` and `len`
+// are still measured in bytes, same as before -- this does not attempt to
+// track visual columns, only to stop actively fighting the terminal.
+fn diag_print_carets(uint64 src, uint64 line_start, uint64 col, uint64 len) {
     uint64 i = 1
     while i < col {
-        write(2, " ", 1)
+        uint64 p = src + line_start + i - 1
+        uint8 c = 0
+        unsafe { *(p as uint8) -> c }
+        if c == 9 { write(2, "\t", 1) } else { write(2, " ", 1) }
         i = i + 1
     }
     write(2, "^", 1)
@@ -578,7 +590,14 @@ fn diag_print_source_line(uint64 start, uint64 len, uint64 line) {
     write(2, "  ", 2)
     uint8[24] lbuf
     uint64 llen = fmt_uint(lbuf, line)
+    // Review finding F11: the caret line's leading gutter used a hardcoded
+    // width of 4, while the number line above it padded UP TO 4 but never
+    // capped DOWN to it -- a 5-plus-digit line number (reachable: e.g.
+    // std/model_path.mlr, which is over 14,000 lines) made the number line
+    // wider than the caret line's fixed gutter, misaligning the caret by
+    // (digit count - 4) columns. Both lines now share one computed width.
     uint64 pad = 4
+    if llen > pad { pad = llen }
     if llen < pad {
         uint64 sp = pad - llen
         while sp > 0 { write(2, " ", 1); sp = sp - 1 }
@@ -593,7 +612,7 @@ fn diag_print_source_line(uint64 start, uint64 len, uint64 line) {
     while sp2 > 0 { write(2, " ", 1); sp2 = sp2 - 1 }
     write(2, " | ", 3)
     uint64 col = start - line_start
-    diag_print_carets(col + 1, len)
+    diag_print_carets(src, line_start, col + 1, len)
 }
 
 // severity: 0 = error, 1 = warning
@@ -1081,17 +1100,40 @@ fn sema_collect_signatures(uint64 root) {
                 analysis_riscv32_reject_kind(sema_tok_kind(wrtype_tok_rv), wrtype_tok_rv)
             }
             // Builtin-shadowing check (ported from KernRift src/analysis.kr
-            // :1277). A user-defined function used to shadow a built-in of
-            // the same name SILENTLY -- and inconsistently: the user body
-            // won only when the inliner happened to pick it up, otherwise
-            // the builtin-dispatch chains in codegen still won. That
-            // silence is exactly the shape of bug that lets a stub like
-            // `fn str_len(uint64 s) -> uint64 { return 3 }` quietly disable
-            // every real call to the builtin str_len. So unannotated
-            // shadowing is a hard error. Deliberate shadowing opts in with
-            // @builtin_override (data4 bit 7, wired in src/parser.mlr's
-            // annotation loop above): the user body then wins at every call
-            // site, same as KernRift.
+            // :1277, adapted per review finding F1). A user-defined
+            // function with the same name as a built-in used to compile
+            // SILENTLY, with no indication of which body actually runs.
+            //
+            // KernRift's own comment at the analogous site says the user
+            // body wins "only when the inliner happened to pick it up,
+            // otherwise the builtin-dispatch chains still won" -- and in
+            // MLRift that second case is the ONLY case: call-site dispatch
+            // (src/ir.mlr / src/codegen.mlr's Call handlers) matches a
+            // callee purely by name text against the builtin table and
+            // never consults fn_sig_lookup, so the BUILTIN wins at every
+            // call site, unconditionally, on both backends, regardless of
+            // body size or annotation (independently verified: an
+            // unannotated small shadow gets silently inlined away before
+            // codegen ever sees the call, which is the only reason it ever
+            // *looked* like the user body ran; anything not inlined, and
+            // anything reachable through the annotation below, hits the
+            // builtin instead). So the refusal below reports the REAL
+            // failure mode -- silently getting the builtin when the source
+            // reads like a user function -- not KernRift's "user body wins"
+            // framing, which does not hold here.
+            //
+            // Unannotated shadowing is still a hard error, because either
+            // way the source is misleading about which body runs. The
+            // escape hatch is @builtin_fallback (data4 bit 7, wired in
+            // src/parser.mlr's annotation loop above; named _fallback, not
+            // _override, because that is what it truthfully is): "I know
+            // the builtin wins here; this body is a fallback definition,
+            // typically for a bootstrap compiler that predates the
+            // builtin." See the five sites in src/main.mlr and
+            // src/runtime.mlr that use it -- all five are semantically
+            // unchanged by the annotation, i.e. genuine suppression
+            // markers, not attempts to make the user body run.
+            //
             // Exempt:
             //   extern fns (data4 bit 3) -- `extern fn write(...)` shadowing
             //     a built-in is a documented feature;
@@ -1100,8 +1142,31 @@ fn sema_collect_signatures(uint64 root) {
             uint32 shadow_flags = ast_data4(wchild)
             uint64 wsf = shadow_flags
             if (wsf & 8) == 0 && (wsf & 64) == 0 && (wsf & 128) == 0 {
-                if is_builtin(wname) != 0 {
-                    report_error_at(wname, "function definition shadows a built-in of the same name (the user body would silently win at every call site); rename it, or annotate with @builtin_override to shadow it deliberately")
+                // is_builtin() is backend-agnostic by design (it also gates
+                // the pre-existing arg-count check just below in this file,
+                // which is correctly backend-independent -- a builtin's
+                // arity doesn't change with --legacy). But "is a builtin AT
+                // ALL" and "is a builtin the ACTIVE backend actually
+                // dispatches to" are different questions, and an audit
+                // (review finding F8) found exactly one place they
+                // disagree: fmt_uint has a real IR_FMT_UINT case in
+                // src/ir.mlr's Call(35) dispatch, but src/codegen.mlr's
+                // legacy Call(35) dispatch has no matching tok_matches
+                // branch for it at all -- under --legacy, a user `fn
+                // fmt_uint` is not shadowing anything, it is the ONLY
+                // implementation the call sites in that build can reach
+                // (confirmed: src/runtime.mlr's fmt_uint is exactly this
+                // case). Rather than teach is_builtin() a backend axis that
+                // would also perturb the unrelated arg-count check, this
+                // one confirmed gap is exempted here, where the shadow
+                // refusal is what actually needs to agree with the active
+                // backend's real dispatch.
+                uint64 shadow_is_builtin = is_builtin(wname)
+                if shadow_is_builtin != 0 && emit_ir_mode == 0 {
+                    if sema_tok_matches(wname, "fmt_uint", 8) != 0 { shadow_is_builtin = 0 }
+                }
+                if shadow_is_builtin != 0 {
+                    report_error_at(wname, "function definition shadows a built-in of the same name -- the BUILTIN wins at every call site regardless of this body (dispatch matches by name, not by which function is defined); rename this function, or annotate with @builtin_fallback if this body is a deliberate fallback for a bootstrap compiler that lacks the builtin")
                     sema_errors = sema_errors + 1
                 }
             }
@@ -2124,8 +2189,15 @@ static uint64 tc_local_gen = 0
 
 // Diagnostic mode + error tally. Default fatal: false-positive triage against
 // MLRift's own source AND the full test corpus came back clean (zero tc
-// diagnostics), so all 13 rules ship fatal. `--no-check-types` downgrades to
-// advisory (warnings only) at runtime via tc_set_fatal(0).
+// diagnostics), so every tc_diag(..., 1) call site in this file ships fatal
+// (review finding F17: this comment previously said "13 rules", which was
+// already stale before this defect sweep's second round added the Assign-
+// position C11 mirror; re-`grep -c 'tc_diag(.*, 1)' src/analysis.mlr`
+// rather than trust a hardcoded number here -- 26 at the time of this
+// edit, across roughly 20 distinct rules once call sites that enforce the
+// same rule at two AST positions, like the VarDecl/Assign C11 pair, are
+// counted once). `--no-check-types` downgrades to advisory (warnings only)
+// at runtime via tc_set_fatal(0).
 static uint64 tc_fatal_enabled = 1
 static uint64 tc_error_count = 0
 
@@ -2346,7 +2418,18 @@ fn tc_is_float_kind(uint64 tk) -> uint64 {
 // compiling std/vec_f64_mt.mlr, 4 sites).
 fn tc_static_kind_of(uint64 name_tok) -> uint64 {
     uint64 asz = static_array_size_of(name_tok)
-    if asz != 0 && asz != 0xFFFFFFFF { return 0 }
+    // Review finding F16: an array decays to a definite, known-non-float
+    // uint64 address (kind 83, IntLit's kind -- see tc_expr_kind's wkind==30
+    // arm), not "unknown" (kind 0). Returning 0 here used to also silently
+    // skip the pre-existing B1/B2 struct-mismatch check for ANY VarDecl
+    // whose initializer is a decayed array (tc_expr_kind's caller gates its
+    // whole comparison block behind `ik != 0`) -- a broader hole than just
+    // this port's two new checks. 83 keeps that gate open while still
+    // being neither a float kind nor a struct kind, so it does not itself
+    // trigger any existing rule (verified: no observable behavior change
+    // for the checks that read this today, only for ones added later that
+    // might want to tell "known non-float" apart from "couldn't tell").
+    if asz != 0 && asz != 0xFFFFFFFF { return 83 }
     uint64 fk = static_fkind_of(name_tok)
     if fk == 1 { return 96 }
     if fk == 2 { return 95 }
@@ -2468,6 +2551,38 @@ fn tc_expr_kind(uint64 node) -> uint64 {
         uint32 type_tok = ast_data1(node)
         uint64 wtt = type_tok
         return tc_kind_of_type_tok(wtt)
+    }
+    return 0
+}
+
+// True iff `node` is structurally an integer-literal expression: an IntLit
+// itself, or a UnaryOp/BinOp built only from IntLits (so `-1` and `5 + 0`
+// count, but nothing containing a Call or an Ident ever can). Used by the
+// C11 float-initializer check (review finding F12) in place of a bare
+// `ast_kind(node) == 30`, which only caught a literal written completely
+// bare -- `f64 x = -1` (UnaryOp wrapping the literal) and `f64 x = 5 + 0`
+// (BinOp of two literals) both silently bypassed it. Recursing only through
+// UnaryOp/BinOp keeps the original safety argument intact: a Call node
+// (kind 35) can never appear inside this shape, so this still can never
+// misfire on `f64 a = int_to_f64(6)` the way a general "rhs is int-kind"
+// check would (see the comment on the C11 check itself).
+fn tc_is_int_literal_expr(uint64 node) -> uint64 {
+    if node == 0 { return 0 }
+    uint32 kind = ast_kind(node)
+    uint64 wkind = kind
+    if wkind == 30 { return 1 }
+    if wkind == 34 {
+        uint32 operand = ast_child(node)
+        uint64 woperand = operand
+        return tc_is_int_literal_expr(woperand)
+    }
+    if wkind == 33 {
+        uint32 lhs = ast_child(node)
+        uint32 rhs = ast_data2(node)
+        uint64 wlhs = lhs
+        uint64 wrhs = rhs
+        if tc_is_int_literal_expr(wlhs) == 0 { return 0 }
+        return tc_is_int_literal_expr(wrhs)
     }
     return 0
 }
@@ -2680,6 +2795,24 @@ fn tc_check_stmt(uint64 node) {
         } else {
             tk = tc_kind_of_type_tok(type_tok)
         }
+        // F4 (local mirror of the static-array-decay fix in
+        // tc_static_kind_of / F16): `f64[4] la` is a LOCAL array VarDecl --
+        // parser.mlr's "TYPE[SIZE] name" branch stores the size token in
+        // data3 and leaves data4 (the struct-kind marker) at 0, so `tk`
+        // above came out as the ELEMENT's kind (96 for f64) via
+        // tc_kind_of_type_tok, exactly like the static case before its fix.
+        // `la` as a bare rvalue decays to its base address (a uint64), same
+        // as a static array (see ir.mlr's Ident lowering), so a local float
+        // array must not be registered as float-kind either -- `f64[4] la;
+        // uint64 p = la` is ordinary pointer arithmetic on a decayed local
+        // array, not a float value, and was wrongly refused by this port's
+        // C11 check until this fix. Scoped to float elements only (83, the
+        // same "definite non-float, non-struct" kind used for statics),
+        // matching this port's stated scope; local struct-element arrays
+        // (`Point[4] pts`) are unaffected -- a separate, pre-existing
+        // struct-array-decay question this port was not asked to touch.
+        uint32 wd3_tc = ast_data3(node)
+        if wd3_tc != 0 && tc_is_float_kind(tk) != 0 { tk = 83 }
         tc_local_register(name_tok, tk)
         uint32 init = ast_child(node)
         uint64 winit = init
@@ -2715,8 +2848,14 @@ fn tc_check_stmt(uint64 node) {
                 // signatures), so `f64 a = int_to_f64(6)` would misreport as
                 // integer-initializer and be falsely rejected if we checked
                 // "declared float + integer initializer" unconditionally.
-                // So that direction is restricted to a literal IntLit(30),
-                // which no builtin call can ever be.
+                // So that direction is restricted to a structural integer-
+                // literal expression (tc_is_int_literal_expr: IntLit itself,
+                // or UnaryOp/BinOp built only from IntLits), which no
+                // builtin call can ever be. Originally this only checked
+                // `ast_kind(winit) == 30` (a bare literal), which review
+                // finding F12 showed bypassed by `f64 x = -1` (UnaryOp) and
+                // `f64 x = 5 + 0` (BinOp) -- neither is a bare IntLit node,
+                // both are still definitely-integer at compile time.
                 uint64 lhs_f = tc_is_float_kind(tk)
                 uint64 rhs_f = tc_is_float_kind(ik)
                 if lhs_f == 0 && rhs_f != 0 && lhs_struct == 0 {
@@ -2724,7 +2863,7 @@ fn tc_check_stmt(uint64 node) {
                     uint64 wit2 = it2
                     tc_diag(wit2, "a float initializer in an integer variable is not converted -- the bit pattern is stored and the variable keeps its float kind; use f64_to_int() or f32_to_int()", 1)
                 }
-                if lhs_f != 0 && ast_kind(winit) == 30 {
+                if lhs_f != 0 && tc_is_int_literal_expr(winit) != 0 {
                     uint32 it3 = ast_tok(node)
                     uint64 wit3 = it3
                     tc_diag(wit3, "an integer literal does not convert to a float here -- its bits are read as a float and give ~0.0; write it with a decimal point, or use int_to_f64() / int_to_f32()", 1)
@@ -2818,8 +2957,31 @@ fn tc_check_stmt(uint64 node) {
                 uint64 watok = atok
                 tc_diag(watok, "assignment struct kind does not match", 1)
             }
-            // Float kind needs no rule here either: both the local and the
-            // static store paths now narrow/widen the value to the slot.
+            // A float-vs-float kind mismatch (f32 assigned f64 or vice
+            // versa) needs no rule here: both the local and the static
+            // store paths narrow/widen the value to the slot. An
+            // INTEGER-vs-float mismatch is a different bug (bit-pattern
+            // reinterpretation, not a narrow/widen) and is NOT covered by
+            // that conversion -- ir.mlr's Assign(11) only emits IR_ITOF for
+            // a bare-Ident RHS, never for a literal, so `f64 x = 0.0; x = 5`
+            // stored the literal 5's integer bits straight into x's f64
+            // slot with no conversion. This is the Assign mirror of the
+            // VarDecl C11 check (review finding F12 -- "the Assign mirror
+            // was not done"), using the same tc_is_int_literal_expr
+            // restriction on the float-declared-variable direction for the
+            // same reason (tc_expr_kind can't see a builtin's return kind).
+            uint64 lhs_f2 = tc_is_float_kind(lk)
+            uint64 rhs_f2 = tc_is_float_kind(rk)
+            if lhs_f2 == 0 && rhs_f2 != 0 && lhs_struct == 0 {
+                uint32 atok2 = ast_tok(node)
+                uint64 watok2 = atok2
+                tc_diag(watok2, "a float value is assigned to an integer variable without conversion -- the bit pattern is stored and the variable keeps its float kind; use f64_to_int() or f32_to_int()", 1)
+            }
+            if lhs_f2 != 0 && tc_is_int_literal_expr(wc) != 0 {
+                uint32 atok3 = ast_tok(node)
+                uint64 watok3 = atok3
+                tc_diag(watok3, "an integer literal does not convert to a float here -- its bits are read as a float and give ~0.0; write it with a decimal point, or use int_to_f64() / int_to_f32()", 1)
+            }
         }
         return
     }

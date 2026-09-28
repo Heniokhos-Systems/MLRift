@@ -2088,7 +2088,7 @@ fn parse_module() -> uint64 {
         uint64 ann_dynamic = 0
         uint64 ann_section_start = 0
         uint64 ann_section_len = 0
-        uint64 ann_builtin_override = 0
+        uint64 ann_builtin_fallback = 0
         while kind == 21 {
             advance_tok()
             // Read annotation name
@@ -2139,21 +2139,54 @@ fn parse_module() -> uint64 {
                 // docs/GPU_BACKEND.md).
                 if ann_ch5 == 100 { ann_dynamic = 1 }      // 'd' = 100
             }
-            // Check builtin_override (16 chars, starts with 'b' = 98). The
-            // deliberate escape hatch for the FnDecl builtin-shadow check in
-            // src/analysis.mlr (ported from KernRift src/analysis.kr:1277,
-            // which reads this same bit -- data4 bit 7 -- off ast_data4).
-            // Before this, every unknown annotation was silently accepted
-            // and did nothing (this whole while-loop only ever sets flags it
-            // recognizes and otherwise just skips past the arguments below),
-            // so @builtin_override compiled fine and had no effect -- the
-            // escape hatch had to be wired here before the refusal it
-            // escapes could exist at all.
+            // Check builtin_fallback (16 chars): an EXACT match, not the
+            // length+first-byte fuzz every other annotation here uses. The
+            // deliberate suppression marker for the FnDecl builtin-shadow
+            // check in src/analysis.mlr (ported from KernRift
+            // src/analysis.kr:1277, which reads this same bit -- data4 bit
+            // 7 -- off ast_data4). Before this, every unknown annotation
+            // was silently accepted and did nothing (this whole while-loop
+            // only ever sets flags it recognizes and otherwise just skips
+            // past the arguments below), so @builtin_fallback compiled fine
+            // and had no effect -- the marker had to be wired here before
+            // the refusal it suppresses could exist at all.
+            //
+            // Renamed from an earlier @builtin_override (review finding
+            // F1): the annotation does NOT make the user body override the
+            // builtin at call sites -- dispatch matches builtins by name
+            // text (is_builtin) and never consults fn_sig_lookup, so the
+            // builtin wins regardless of this annotation, at any body size,
+            // on both backends. The only thing this annotation does is tell
+            // the builtin-shadow check "I know, this body is a deliberate
+            // fallback for a bootstrap compiler that lacks the builtin, not
+            // an accidental shadow" -- see the five sites in src/main.mlr
+            // and src/runtime.mlr that use it.
+            //
+            // The length+first-byte fuzz every other annotation here uses
+            // was ALSO how the original @builtin_override name was matched,
+            // which review finding F7 flagged: `@buitlin_override` (a typo)
+            // or sixteen 'b's would have silently passed too, disabling the
+            // refusal exactly when a typo made it look like it was still in
+            // place. An exact 16-byte compare closes that for this
+            // annotation specifically; it is deliberately not applied to
+            // the other six annotations above, which is a pre-existing
+            // pattern this port did not introduce and is out of this
+            // port's scope.
             if ann_len_v == 16 {
-                uint64 ann_a6 = src_ptr + ann_start
-                uint64 ann_ch6 = 0
-                unsafe { *(ann_a6 as uint8) -> ann_ch6 }
-                if ann_ch6 == 98 { ann_builtin_override = 1 }  // 'b' = 98
+                uint64 ann_bf_want = "builtin_fallback"
+                uint64 ann_bf_match = 1
+                uint64 ann_bf_i = 0
+                while ann_bf_i < 16 {
+                    uint64 ann_bf_wa = ann_bf_want + ann_bf_i
+                    uint64 ann_bf_wc = 0
+                    unsafe { *(ann_bf_wa as uint8) -> ann_bf_wc }
+                    uint64 ann_bf_aa = src_ptr + ann_start + ann_bf_i
+                    uint64 ann_bf_ac = 0
+                    unsafe { *(ann_bf_aa as uint8) -> ann_bf_ac }
+                    if ann_bf_wc != ann_bf_ac { ann_bf_match = 0 }
+                    ann_bf_i = ann_bf_i + 1
+                }
+                if ann_bf_match != 0 { ann_builtin_fallback = 1 }
             }
             // Annotation arguments: for @section, capture the string
             // literal (minus its quotes). For everything else, skip.
@@ -2205,10 +2238,12 @@ fn parse_module() -> uint64 {
             //   bit 5 = dynamic (@dynamic; set by the extern fn path),
             //   bit 6 = method (fn StructName.name — set by parse_fn_decl;
             //           OR-preserved here, do not overwrite).
-            //   bit 7 = builtin_override (@builtin_override; deliberate
-            //           escape hatch for the builtin-shadow check in
-            //           src/analysis.mlr).
-            uint32 ann_flags = ann_noreturn | (ann_naked << 1) | (ann_export << 2) | (ann_kernel << 4) | (ann_builtin_override << 7)
+            //   bit 7 = builtin_fallback (@builtin_fallback; deliberate
+            //           suppression marker for the builtin-shadow check in
+            //           src/analysis.mlr -- the builtin still wins at call
+            //           sites, this only silences the "did you mean to
+            //           shadow it?" refusal).
+            uint32 ann_flags = ann_noreturn | (ann_naked << 1) | (ann_export << 2) | (ann_kernel << 4) | (ann_builtin_fallback << 7)
             uint32 prev_d4 = ast_data4(fn_node)
             ann_flags = ann_flags | prev_d4
             if ann_flags != 0 {
@@ -2386,6 +2421,23 @@ fn parse_module() -> uint64 {
                         else if sbcx >= 97 && sbcx <= 102 { dv = sbcx - 87 }
                         else if sbcx >= 65 && sbcx <= 70 { dv = sbcx - 55 }
                         stsz_val = stsz_val * 16 + dv
+                        stsz_i = stsz_i + 1
+                    }
+                } else if sbc0 == 48 && (sbc1 == 98 || sbc1 == 66) {
+                    // 0b... binary (F2 fix: this ad hoc reader doesn't go
+                    // through parse_int_token, so the lexer's new 0b support
+                    // silently reached it as one IntLit token with un-decoded
+                    // "0b" text, which the decimal fallback below then read
+                    // as base-10 digits -- '0','b'(=98,decimal digit 50!)
+                    // producing a wildly wrong size instead of refusing.
+                    // static uint64[0b100] a now allocates 4, not 50100.)
+                    stsz_i = 2
+                    while stsz_i < stsz_len {
+                        uint64 sbpb = src_ptr + stsz_start + stsz_i
+                        uint64 sbcb = 0
+                        unsafe { *(sbpb as uint8) -> sbcb }
+                        stsz_val = stsz_val * 2
+                        if sbcb == 49 { stsz_val = stsz_val + 1 }
                         stsz_i = stsz_i + 1
                     }
                 } else {
@@ -2760,6 +2812,21 @@ fn parse_module() -> uint64 {
                     base_val = base_val * 16 + dv
                     bi = bi + 1
                 }
+            } else if bc0 == 48 && (bc1 == 98 || bc1 == 66) {
+                // 0b... binary (F2 fix: MMIO device base address). Without
+                // this, `device Dev0 at 0b1000 { ... }` silently decoded as
+                // the decimal digits '0','b'(=50 as a fallback digit) etc.,
+                // landing on the wrong hardware register address instead of
+                // refusing -- the worst failure mode in GPU driver bring-up.
+                bi = 2
+                while bi < base_len {
+                    uint64 bpb = src_ptr + base_start + bi
+                    uint64 bcb = 0
+                    unsafe { *(bpb as uint8) -> bcb }
+                    base_val = base_val * 2
+                    if bcb == 49 { base_val = base_val + 1 }
+                    bi = bi + 1
+                }
             } else {
                 while bi < base_len {
                     uint64 bp = src_ptr + base_start + bi
@@ -2797,6 +2864,18 @@ fn parse_module() -> uint64 {
                         else if ocx >= 97 && ocx <= 102 { dv2 = ocx - 87 }
                         else if ocx >= 65 && ocx <= 70 { dv2 = ocx - 55 }
                         off_val = off_val * 16 + dv2
+                        oi = oi + 1
+                    }
+                } else if oc0 == 48 && (oc1 == 98 || oc1 == 66) {
+                    // 0b... binary (F2 fix: MMIO register field offset --
+                    // same failure mode as the device base address above).
+                    oi = 2
+                    while oi < off_len {
+                        uint64 opb = src_ptr + off_start + oi
+                        uint64 ocb = 0
+                        unsafe { *(opb as uint8) -> ocb }
+                        off_val = off_val * 2
+                        if ocb == 49 { off_val = off_val + 1 }
                         oi = oi + 1
                     }
                 } else {

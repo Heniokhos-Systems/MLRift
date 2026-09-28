@@ -1871,10 +1871,22 @@ static uint64 mig_dyn_seen = 0
 
 
 // Fault injection (--fix-inject-fault), for testing the rejection path only:
-// makes the type pass emit `f64` where a `uint64` site should become `u64`,
-// which genuinely changes emitted code (see mig_short_form for why not `u32`).
-// A harness that has never refused a bad rewrite is an unexercised branch,
-// not evidence.
+// makes the type pass emit `i64` where a `uint64` site should become `u64`,
+// which genuinely changes emitted code (see mig_short_form for why not
+// `u32`) for a fixture with a sign-sensitive operation on the value (a
+// comparison lowers to a signed vs. unsigned opcode). A harness that has
+// never refused a bad rewrite is an unexercised branch, not evidence.
+//
+// This was `f64` until review finding F9: the C11 float-initializer check
+// added to src/analysis.mlr's tc_check_stmt (ported from KernRift
+// src/type_check.kr:795, this same defect sweep) now refuses `f64 a = 1`
+// at type-check, inside compile(), before mig_verify_leg's byte-comparison
+// ever runs -- so the injected fault stopped reaching the code path it
+// exists to exercise, and the VERIFY-MISMATCH path lost its only test.
+// `i64` is a different kind of wrong (sign, not float-vs-int) that the type
+// checker has no opinion on -- `int64 a = 1` is completely ordinary code --
+// so it reaches mig_verify_leg's byte comparison exactly as the mechanism
+// was designed to be exercised.
 static uint64 mig_inject_fault = 0
 
 @export
@@ -3271,21 +3283,41 @@ fn mig_short_form(uint32 kind, uint64 out_p) -> uint64 {
     if kind == 81 { store8(out_p, 117)  store8(out_p + 1, 49)  store8(out_p + 2, 54)  return 3 }  // u16
     if kind == 82 { store8(out_p, 117)  store8(out_p + 1, 51)  store8(out_p + 2, 50)  return 3 }  // u32
     if kind == 83 {
-        // --fix-inject-fault: emit `f64` where a `uint64` site should become
+        // --fix-inject-fault: emit `i64` where a `uint64` site should become
         // `u64`. Not a migration -- it exists solely so the verification
         // harness can be observed refusing a rewrite that really does change
         // emitted code.
         //
         // The brief specified `u32` here. Measured, that does not work: for
-        // `uint64 a = 1` every integer width (u8/u16/u32/u64 and the signed
+        // `uint64 a = 1` every integer WIDTH (u8/u16/u32/u64 and the signed
         // family) emits a byte-identical object on x86_64 AND arm64 -- the
         // declared width does not change the store of a constant into an
         // 8-byte local slot, so a u32 "fault" is genuinely emission-
-        // preserving and the harness is right to accept it. `f64` moves the
-        // value through the float path and does change emitted code on both
-        // targets (70 -> 71 bytes on x86_64), so it is a fault the harness
-        // must catch.
-        if mig_inject_fault != 0 { store8(out_p, 102)  store8(out_p + 1, 54)  store8(out_p + 2, 52)  return 3 }
+        // preserving and the harness is right to accept it.
+        //
+        // `f64` (this site's original fault, through review round 1) moved
+        // the value through the float path and did change emitted code, but
+        // review finding F9 in round 2 caught that it changes MEANING, not
+        // just emission: the C11 float-initializer check added to
+        // src/analysis.mlr's tc_check_stmt in this same defect sweep now
+        // refuses `f64 a = 1` at type-check, inside compile(), before
+        // mig_verify_leg's byte comparison ever ran -- so the fault stopped
+        // reaching the mechanism it exists to test.
+        //
+        // `i64` changes SIGNEDNESS instead, which the type checker has no
+        // opinion on (`int64 a = 1` is ordinary, valid code) but which does
+        // change emitted code the moment the value is used in a way where
+        // sign matters -- a comparison lowers to IR_SCMP_* vs IR_UCMP_* (see
+        // memory/feedback_int64_unsigned_compare.md). Confirmed: for
+        // `uint64 a = 1; uint64 b = 0; if a < 2 { b = 1 }`, faulting the
+        // first declaration to `int64` changes the object's md5 (bytes stay
+        // 752 on x86_64 -- same LENGTH, different CONTENT: exactly the
+        // "genuinely different code, not just a different size" case
+        // mig_verify_leg's byte comparison is written to catch). See the
+        // fixture in tests/run_tests.sh's "lc verification harness" section,
+        // which was widened from a bare `uint64 a = 1` to include the
+        // comparison so this fault has something sign-sensitive to change.
+        if mig_inject_fault != 0 { store8(out_p, 105)  store8(out_p + 1, 54)  store8(out_p + 2, 52)  return 3 }
         store8(out_p, 117)  store8(out_p + 1, 54)  store8(out_p + 2, 52)  return 3    // u64
     }
     if kind == 84 { store8(out_p, 105)  store8(out_p + 1, 56)  return 2 }        // i8

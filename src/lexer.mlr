@@ -580,11 +580,42 @@ fn lex_one_token() {
                 emit_token(TokenKind.Error, start, pos - start, tok_line)
                 return
             }
-            // A decimal digit 2-9 immediately after the binary digits is a
-            // typo, not two tokens: without this guard "0b1012" would lex as
-            // IntLit("0b101") followed by IntLit("2") -- the stray "2" is
-            // not always where a reader would notice it went missing.
+            // Review finding F15, part 1: more than 64 binary digits cannot
+            // fit a uint64 -- parse_int_token's `result = result * 2 + bit`
+            // accumulation would silently wrap instead of refusing, exactly
+            // the "reads as a plausible but wrong number, no diagnostic"
+            // failure mode this whole port exists to close. 0x doesn't get
+            // an equivalent guard here (a pre-existing gap, and out of this
+            // port's scope -- 0b is new code, per the task brief, so there
+            // is no existing behavior for this guard to perturb).
+            if bin_n > 64 {
+                emit_token(TokenKind.Error, start, pos - start, tok_line)
+                return
+            }
+            // Review finding F15, part 2: a decimal digit 2-9 OR an
+            // identifier-start byte (letter or underscore) immediately
+            // after the binary digits is a typo, not two tokens. The
+            // digit-2-9 half was always here ("0b1012" must not lex as
+            // IntLit("0b101") + IntLit("2")). The identifier-start half is
+            // new: "0b1010_1010" and "0b1010abc" used to lex as
+            // IntLit("0b1010") followed by a separate Ident("_1010" /
+            // "abc") -- silently the value 10 wherever that trailing
+            // identifier happened to already be in scope (confirmed: with
+            // `u64 _1010 = 999` or `u64 abc = 777` declared, `u64 x =
+            // 0b1010_1010` / `0b1010abc` both silently compiled to x=10).
+            // Unlike decimal/hex literals -- where a trailing letter is
+            // deliberately NOT rejected, matching KernRift's own documented
+            // policy, and where refusing it now would be a language-wide
+            // policy change well outside this port's scope -- 0b has no
+            // legitimate suffix syntax at all (no float suffix, no
+            // exponent), so refusing here is pure safety with nothing
+            // legitimate to break.
             if pos < src_len && peek() >= 50 && peek() <= 57 {
+                advance()
+                emit_token(TokenKind.Error, start, pos - start, tok_line)
+                return
+            }
+            if pos < src_len && is_alpha(peek()) != 0 {
                 advance()
                 emit_token(TokenKind.Error, start, pos - start, tok_line)
                 return
