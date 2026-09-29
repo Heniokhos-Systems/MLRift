@@ -4297,8 +4297,8 @@ grows without bound and takes the machine down. Never compile such code
 without a cap.** `static u8[MAX_BUFFER_LEN] a` and the character literal
 `static u8['A'] buf` both do this on every config, and so does the
 lower-case `buf_size`, while `BUF_SIZE`, which has the same length,
-compiles (into a 219 MB executable, from the 219,707,944-byte gap
-above). What decides it is the computed value, not the length of the
+compiles (its array needs 219,707,944 bytes of zero-filled memory at
+load, per the gap above, while the executable file itself is tiny). What decides it is the computed value, not the length of the
 name. Each `mlrc` command below is capped and exits with status 139
 where the text says so, which the `test` lines check:
 
