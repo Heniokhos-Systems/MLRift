@@ -742,10 +742,10 @@ def sh_lines(content):
 
 def _subst_mlrc_in_sh_c(line, mlrc_path):
     """Only for lines that start `sh -c`: replace the standalone word `mlrc` with the real
-    compiler path. Every other line is returned unchanged."""
+    compiler path (shell-quoted, so a path containing spaces survives). Every other line is returned unchanged."""
     if not line.startswith("sh -c"):
         return line
-    return re.sub(r"(?<![\w./-])mlrc(?![\w.-])", mlrc_path, line)
+    return re.sub(r"(?<![\w./-])mlrc(?![\w.-])", lambda m: shlex.quote(mlrc_path), line)
 
 
 def check_sh(label, fence, row, args, tmpdir, fences_by_label):

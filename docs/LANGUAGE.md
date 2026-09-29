@@ -4033,8 +4033,11 @@ fn main() {
 ```
 
 `--legacy` has a limit of its own. Its locals live on the process stack,
-so a large one overflows it: a 16 MB local array segfaults at run time
-under `--legacy`, while the default backend, which heap-allocates it,
+so a large one overflows it. The limit is the process's stack limit
+(8 MB by default): a 16 MB local array segfaults at run time under
+`--legacy`, and runs with a raised limit (`ulimit -s 65536`). The
+compiler warns about it (`warning: large stack frame (16777296 bytes) in
+function 'main'`). The default backend heap-allocates the same array and
 runs it:
 
 <!-- fence: array-16mb-local-ir -->
@@ -4055,6 +4058,16 @@ fn main() {
     println(a[0])
     exit(0)
 }
+```
+
+The two stack limits, checked directly:
+
+<!-- fence: array-16mb-legacy-stack-limit -->
+```sh
+sh -c "printf 'fn main() { u8[16777216] a a[0] = 1 println(a[0]) exit(0) }' > big.mlr"
+sh -c "( ulimit -v 2000000; timeout 20 mlrc big.mlr --arch=x86_64 --legacy -o big ) 2>&1 | grep -q 'large stack frame (16777296 bytes)'"
+sh -c "( ulimit -s 8192; ./big ) ; test $? -eq 139"
+sh -c "( ulimit -s 65536; ./big ) | grep -qx 1"
 ```
 
 Redeclaring a local array does not carry the old contents over on the
@@ -4271,21 +4284,35 @@ fn main() {
 }
 ```
 
-Longer names crash the compiler. `mlrc` itself segfaults while reading
-the declaration of `static u8[MAX_BUFFER_LEN] a`, on every config, and
-so does a character literal as a *static* array size,
-`static u8['A'] buf`. Both need the memory cap (`ulimit -v`) to fail
-fast; without one the compile runs on for a long time instead. Each
-command below exits with status 139 (killed by `SIGSEGV`), which the
-`test` line checks:
+**Some const names, and a character literal, crash the compiler
+outright, and the compiler does not stop by itself.** The size is
+computed from the letters of the name (or from the quote characters of
+the literal) and can come out enormous. `mlrc` then keeps allocating
+memory for it until something stops the process. With a memory cap
+(`ulimit -v`) the allocation fails and `mlrc` dies with a segfault
+(exit status 139, which is a product of the cap, not something the
+input does by itself); the resident memory it reaches grows with the
+cap (hundreds of MB to over 1 GB under a 2 GB cap). **With no cap it
+grows without bound and takes the machine down. Never compile such code
+without a cap.** `static u8[MAX_BUFFER_LEN] a` and the character literal
+`static u8['A'] buf` both do this on every config, and so does the
+lower-case `buf_size`, while `BUF_SIZE`, which has the same length,
+compiles (into a 219 MB executable, from the 219,707,944-byte gap
+above). What decides it is the computed value, not the length of the
+name. Each `mlrc` command below is capped and exits with status 139
+where the text says so, which the `test` lines check:
 
 <!-- fence: array-size-compiler-crash -->
 ```sh
 sh -c "printf 'const u64 MAX_BUFFER_LEN = 16 ' > long_name.mlr"
 sh -c "printf 'static u8[MAX_BUFFER_LEN] a' >> long_name.mlr"
-sh -c "( ulimit -v 2000000; mlrc long_name.mlr --arch=x86_64 -o out ) ; test $? -eq 139"
+sh -c "( ulimit -v 2000000; timeout 20 mlrc long_name.mlr --arch=x86_64 -o out ) ; test $? -eq 139"
 sh -c "printf 'static u8[\047A\047] buf' > char_lit.mlr"
-sh -c "( ulimit -v 2000000; mlrc char_lit.mlr --arch=x86_64 -o out ) ; test $? -eq 139"
+sh -c "( ulimit -v 2000000; timeout 20 mlrc char_lit.mlr --arch=x86_64 -o out ) ; test $? -eq 139"
+sh -c "printf 'const u64 buf_size = 16 static u8[buf_size] a fn main() { exit(0) }' > lower.mlr"
+sh -c "( ulimit -v 2000000; timeout 20 mlrc lower.mlr --arch=x86_64 -o out ) ; test $? -eq 139"
+sh -c "printf 'const u64 BUF_SIZE = 16 static u8[BUF_SIZE] a fn main() { exit(0) }' > upper.mlr"
+sh -c "( ulimit -v 2000000; timeout 20 mlrc upper.mlr --arch=x86_64 -o upper_out ) ; r=$? ; rm -f upper_out ; test $r -eq 0"
 ```
 
 The character-literal crash is specific to statics. A *local*
@@ -4690,6 +4717,67 @@ The indexed sums are `3` (the bytes `02`, `01` and `00` of `0x0102`) and
 then `1`; the `load64` sum is the real total. A `[u8]` slice, as in the
 example above, is unaffected, since a byte is the element.
 
+**Stores through a slice are one byte wide too, and corrupt the
+neighbouring element.** With `v[0] = 1` and `v[1] = 1799` in the caller,
+`d[1] = 0x0303` on a `[u64]` slice writes the single byte `0x03` at byte
+offset 1, so the caller's `v[0]` becomes `769` and `v[1]` is untouched.
+Write a whole element with `store64(data + i*8, value)`, which sets
+`v[1]` to `771` and leaves `v[0]` alone:
+
+<!-- fence: slice-wide-element-store-ir -->
+```mlr
+fn put([u64] d) {
+    d[1] = 0x0303
+}
+
+fn put64([u64] d) {
+    store64(d + 8, 0x0303)
+}
+
+fn main() {
+    u64[2] v
+    v[0] = 1
+    v[1] = 1799
+    put(v, 2)
+    println(v[0])
+    println(v[1])
+    v[0] = 1
+    v[1] = 1799
+    put64(v, 2)
+    println(v[0])
+    println(v[1])
+    exit(0)
+}
+```
+
+<!-- fence: slice-wide-element-store-legacy -->
+```mlr
+fn put([u64] d) {
+    d[1] = 0x0303
+}
+
+fn put64([u64] d) {
+    store64(d + 8, 0x0303)
+}
+
+fn main() {
+    u64[2] v
+    v[0] = 1
+    v[1] = 1799
+    put(v, 2)
+    println(v[0])
+    println(v[1])
+    v[0] = 1
+    v[1] = 1799
+    put64(v, 2)
+    println(v[0])
+    println(v[1])
+    exit(0)
+}
+```
+
+`769` and `1799` after the slice store; `1` and `771` after the `store64`.
+
 ---
 
 ## 10. Static variables and constants
@@ -4708,8 +4796,8 @@ fn tick() {
 
 Static variables live in the data section for the lifetime of the
 program, zero-filled by the loader before `main` runs. An `= value`
-initializer is honoured for exactly one shape and refused for every
-other — there are three real cases, not one:
+initializer is read by its first token, and it falls into one of
+three cases:
 
 **1. A single literal, of the same kind as the static's declared type,
 is baked into the data section and read back correctly.** A literal is
