@@ -740,6 +740,14 @@ def sh_lines(content):
     return out
 
 
+def _subst_mlrc_in_sh_c(line, mlrc_path):
+    """Only for lines that start `sh -c`: replace the standalone word `mlrc` with the real
+    compiler path. Every other line is returned unchanged."""
+    if not line.startswith("sh -c"):
+        return line
+    return re.sub(r"(?<![\w./-])mlrc(?![\w.-])", mlrc_path, line)
+
+
 def check_sh(label, fence, row, args, tmpdir, fences_by_label):
     lines = sh_lines(fence["content"])
 
@@ -769,6 +777,7 @@ def check_sh(label, fence, row, args, tmpdir, fences_by_label):
             subst_ln = ln
             for placeholder, real in SH_FILE_SUBST.items():
                 subst_ln = subst_ln.replace(placeholder, real)
+            subst_ln = _subst_mlrc_in_sh_c(subst_ln, args.mlrc)
             skipped_here = any(
                 rlabel == label and (substr is None or substr in subst_ln)
                 for (rlabel, substr, reason) in SH_SKIP_RULES
@@ -838,6 +847,14 @@ def check_sh(label, fence, row, args, tmpdir, fences_by_label):
         subst_line = line
         for placeholder, real in SH_FILE_SUBST.items():
             subst_line = subst_line.replace(placeholder, real)
+        # A line that invokes mlrc from INSIDE a nested `sh -c "..."` string
+        # (needed when a row's claim is about mlrc's own process EXIT CODE,
+        # e.g. a signal-killed crash: sh-executed's per-line "must exit 0"
+        # rule can only express that by wrapping the invocation in a shell
+        # `test`). The bare-`mlrc`-as-argv[0] rewrite below only touches
+        # argv[0] after shlex.split, so it never reaches text inside that
+        # quoted string; resolve the word here, on the raw line text.
+        subst_line = _subst_mlrc_in_sh_c(subst_line, args.mlrc)
 
         skip_reason = None
         for (rlabel, substr, reason) in SH_SKIP_RULES:
@@ -1554,7 +1571,14 @@ def main():
         if cls in overrides:
             effective_budget, reason = overrides[cls]
             print(f"NOTE  budget override: {cls!r} allowed={effective_budget} (base {base_budget}): {reason}")
-        if n > effective_budget:
+        if cls in overrides and n != effective_budget:
+            budget_failures.append(
+                f"budget override for {cls!r} allows {effective_budget} but the doc has {n} -- an "
+                f"override is an EXACT count, never a ceiling (unused slack would let rows be added "
+                f"silently); set it to {n} or delete it"
+            )
+            print(f"FAIL  budget: {budget_failures[-1]}", file=sys.stderr)
+        elif n > effective_budget:
             budget_failures.append(
                 f"exempt class {cls!r} has {n} row(s), budget is {effective_budget} "
                 f"(base {base_budget}{', overridden' if cls in overrides else ''}) -- "
@@ -1568,7 +1592,14 @@ def main():
         if cls in overrides:
             effective_budget, reason = overrides[cls]
             print(f"NOTE  budget override: {cls!r} allowed={effective_budget} (base {base_budget}): {reason}")
-        if n > effective_budget:
+        if cls in overrides and n != effective_budget:
+            budget_failures.append(
+                f"budget override for {cls!r} allows {effective_budget} but the doc has {n} -- an "
+                f"override is an EXACT count, never a ceiling (unused slack would let rows be added "
+                f"silently); set it to {n} or delete it"
+            )
+            print(f"FAIL  budget: {budget_failures[-1]}", file=sys.stderr)
+        elif n > effective_budget:
             budget_failures.append(
                 f"execution mode {cls!r} has {n} row(s), budget is {effective_budget} "
                 f"(base {base_budget}{', overridden' if cls in overrides else ''}) -- "

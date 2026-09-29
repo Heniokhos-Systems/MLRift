@@ -3841,14 +3841,15 @@ bytes, `u32[10]` reserves 40, etc. Indexing is scaled automatically
 pointer to the first element, so `buffer` alone evaluates to the base
 address. Indexing is unchecked.
 
-**"Allocated on the stack" is only half true, and the half that's true
-depends on the backend and the array's total size.** `--legacy` always
-uses a real stack slot, at any size. The default IR backend uses a real
-stack slot only while `element_size * count` is **4096 bytes or
-less**; past that line it falls back to the same heap allocation
-struct locals use (§7) — a fresh, unfreed `mmap` for every
-declaration. A tight loop calling a function that declares a small
-array shows the same address every time on both backends:
+Where a local array lives depends on the backend, on its size, and on
+whether its element type is a struct. `--legacy` puts every local array
+on the real stack. The default backend puts a local array whose element
+type is a scalar type on the real stack only while `element_size *
+count` is **4096 bytes or less** (`u8[4096]` is on the stack; `u8[4097]` is not); past that, and for a
+zero-length array, it takes the same heap allocation struct locals use
+(§7), a fresh `mmap` for every declaration that is never freed. A
+function that declares a small array and returns its address returns
+the same address on every call, on both backends:
 
 <!-- fence: array-small-local-reuse-ir -->
 ```mlr
@@ -3882,11 +3883,10 @@ fn main() {
 }
 ```
 
-`1` on both backends (`u64[64]` is 512 bytes, well under the line).
-Push the same array past 4096 bytes and the two backends split — the
-default backend gives every call a fresh, never-reused address; `--legacy`
-keeps reusing the one real stack slot, exactly like the struct-local
-case in §7:
+`1` on both backends (`u64[64]` is 512 bytes). Past 4096 bytes the two
+backends split: the default backend returns a fresh address on every
+call, and `--legacy` keeps reusing the one stack slot, as in the
+struct-local case in §7:
 
 <!-- fence: array-big-local-noreuse-ir -->
 ```mlr
@@ -3920,71 +3920,185 @@ fn main() {
 }
 ```
 
-`u64[1024]` is 8192 bytes — one `u64` past the line already crosses it
-(a `u64[513]` array, 4104 bytes, already takes the heap path; `u64[512]`,
-exactly 4096 bytes, still gets the stack slot). `1` (fresh every call) on
-the default backend, `0` (same slot reused) under `--legacy`. This is not
+`u64[1024]` is 8192 bytes, so the default backend prints `1` (fresh
+every call) and `--legacy` prints `0` (same slot). The heap path is not
 bounded: a 100,000-iteration loop declaring one `u64[1024]` local per
-iteration on the default backend reaches roughly 1.2 GB of resident
-memory before exiting cleanly (measured, not part of the gated fence set
-below — the checker only compiles and diffs stdout, it has no memory-
-measurement mode; the two address-reuse fences above are what it can
-actually prove, and the growth is the direct consequence of "never
-reused").
+iteration reaches roughly 1.2 GB of resident memory on the default
+backend.
 
-Zero-initialization follows the same split, and it is **not** simply "the
-stack half is dirty and the heap half is clean" — the default backend
-zeroes a small array's storage on every declaration even though the slot
-is reused, while `--legacy` never zeroes at all:
+Where exactly the line is, for a one-byte element type:
 
-<!-- fence: array-small-zero-init-ir -->
+<!-- fence: array-stack-boundary-ir -->
 ```mlr
-fn dirty() {
-    u64[4] junk
-    junk[0] = 7141620141
-    junk[1] = 7141620141
+fn probe4096() -> u64 {
+    u8[4096] arr
+    arr[0] = 1
+    return arr
 }
 
-fn probe() -> u64 {
-    u64[4] arr
-    return arr[0]
+fn probe4097() -> u64 {
+    u8[4097] arr
+    arr[0] = 1
+    return arr
 }
 
 fn main() {
-    dirty()
-    println(probe())
+    println(probe4096() != probe4096())
+    println(probe4097() != probe4097())
     exit(0)
 }
 ```
 
-`0` under the default backend — the array is re-zeroed on redeclaration
-even though `probe`'s `arr` sits at the same stack offset `dirty`'s
-`junk` just used. `--legacy` reads real leftover bytes instead — never
-`0`, though the exact leftover value depends on the surrounding process's
-own stack contents at the moment of the call (argv/envp layout, working
-directory, and so on all shift it slightly between runs), so only "not
-zero" is safe to pin as an exact match rather than a specific number:
-
-<!-- fence: array-small-unzeroed-legacy -->
+<!-- fence: array-stack-boundary-legacy -->
 ```mlr
-fn dirty() {
-    u64[4] junk
-    junk[0] = 7141620141
-    junk[1] = 7141620141
+fn probe4096() -> u64 {
+    u8[4096] arr
+    arr[0] = 1
+    return arr
 }
 
-fn probe() -> u64 {
-    u64[4] arr
-    return arr[0]
+fn probe4097() -> u64 {
+    u8[4097] arr
+    arr[0] = 1
+    return arr
 }
 
 fn main() {
-    dirty()
-    u64 leftover = probe()
-    println(leftover != 0)
+    println(probe4096() != probe4096())
+    println(probe4097() != probe4097())
     exit(0)
 }
 ```
+
+`0` and `1` on the default backend (4096 bytes is on the stack, 4097 is
+not) and `0` and `0` under `--legacy`.
+
+A struct-element array takes the heap path on the default backend at
+every size, not only past 4096 bytes: `P[1]`, `P[256]` and `P[257]`
+of a one-field struct all return a fresh address per call, while
+`--legacy` reuses one stack slot for all three:
+
+<!-- fence: struct-array-local-storage-ir -->
+```mlr
+struct P { u64 x }
+
+fn probe1() -> u64 {
+    P[1] arr
+    return arr
+}
+
+fn probe256() -> u64 {
+    P[256] arr
+    return arr
+}
+
+fn probe257() -> u64 {
+    P[257] arr
+    return arr
+}
+
+fn main() {
+    println(probe1() != probe1())
+    println(probe256() != probe256())
+    println(probe257() != probe257())
+    exit(0)
+}
+```
+
+<!-- fence: struct-array-local-storage-legacy -->
+```mlr
+struct P { u64 x }
+
+fn probe1() -> u64 {
+    P[1] arr
+    return arr
+}
+
+fn probe256() -> u64 {
+    P[256] arr
+    return arr
+}
+
+fn probe257() -> u64 {
+    P[257] arr
+    return arr
+}
+
+fn main() {
+    println(probe1() != probe1())
+    println(probe256() != probe256())
+    println(probe257() != probe257())
+    exit(0)
+}
+```
+
+`--legacy` has a limit of its own. Its locals live on the process stack,
+so a large one overflows it: a 16 MB local array segfaults at run time
+under `--legacy`, while the default backend, which heap-allocates it,
+runs it:
+
+<!-- fence: array-16mb-local-ir -->
+```mlr
+fn main() {
+    u8[16777216] a
+    a[0] = 1
+    println(a[0])
+    exit(0)
+}
+```
+
+<!-- fence: array-16mb-local-legacy -->
+```mlr
+fn main() {
+    u8[16777216] a
+    a[0] = 1
+    println(a[0])
+    exit(0)
+}
+```
+
+Redeclaring a local array does not carry the old contents over on the
+default backend, and does on `--legacy`. One function that reads
+`arr[0]` and then writes it, called twice, shows both:
+
+<!-- fence: array-redeclare-contents-ir -->
+```mlr
+fn probe() -> u64 {
+    u64[4] arr
+    u64 seen = arr[0]
+    arr[0] = 99
+    return seen
+}
+
+fn main() {
+    u64 r0 = probe()
+    u64 r1 = probe()
+    println(r0)
+    println(r1)
+    exit(0)
+}
+```
+
+<!-- fence: array-redeclare-contents-legacy -->
+```mlr
+fn probe() -> u64 {
+    u64[4] arr
+    u64 seen = arr[0]
+    arr[0] = 99
+    return seen
+}
+
+fn main() {
+    u64 r0 = probe()
+    u64 r1 = probe()
+    println(r0)
+    println(r1)
+    exit(0)
+}
+```
+
+`0` and `0` on the default backend; `0` and `99` under `--legacy`,
+where the first call's write is still in the slot.
 
 ### Static arrays
 
@@ -4010,21 +4124,65 @@ fn main() {
 
 All integer element widths (`u8`/`u16`/`u32`/`u64`, `i8`/`i16`/`i32`/`i64`)
 are supported and indexing is scaled automatically — `counters[5]` reads
-8 bytes from offset `5*8`. (In compilers older than 2.6.3, wider element
-types silently miscompiled; upgrade if you see garbage reads.)
+8 bytes from offset `5*8`.
 
 Static arrays are zero-initialized by the loader.
 
-### Array sizes: named constants, zero, and a crash
+### Array sizes: named constants, zero length, and character literals
 
-**An array size given as a `const` name, rather than a literal digit
-sequence, silently produces the wrong storage size — the array itself
-still works, but it is not the size the source says.** Same defect
-family as §10's constant-expression bugs: a reader trusts the size
-token's raw source bytes rather than its actual kind, and a name is not
-a digit sequence. Measured with the
-address gap to an adjacent variable, which is exact and deterministic
-(the two variables' *declared* sizes would put them 16 bytes apart):
+**An array size must be a literal digit sequence. A `const` name in its
+place compiles, and gives an array whose size depends on the letters of
+the name.** The declared value of the constant plays no part: `const u64 A = 16`
+and `const u64 A = 100` both size an array at the same wrong number. The
+size below is the address gap from the array to the next static, which
+should be 16 in every case here:
+
+<!-- fence: const-array-size-names-ir -->
+```mlr
+const u64 N = 16
+const u64 AB = 16
+const u64 SIZE = 16
+static u8[N] a
+static u8[AB] b
+static u8[SIZE] c
+static u8[8] tail
+
+fn main() {
+    u64 pa = a
+    u64 pb = b
+    u64 pc = c
+    u64 pt = tail
+    println(pb - pa)
+    println(pc - pb)
+    println(pt - pc)
+    exit(0)
+}
+```
+
+<!-- fence: const-array-size-names-legacy -->
+```mlr
+const u64 N = 16
+const u64 AB = 16
+const u64 SIZE = 16
+static u8[N] a
+static u8[AB] b
+static u8[SIZE] c
+static u8[8] tail
+
+fn main() {
+    u64 pa = a
+    u64 pb = b
+    u64 pc = c
+    u64 pt = tail
+    println(pb - pa)
+    println(pc - pb)
+    println(pt - pc)
+    exit(0)
+}
+```
+
+Gaps of `32`, `192` and `37944` for the names `N`, `AB` and `SIZE`. `QQ`
+gives `368`, and `BUF_SIZE` gives `219707944`:
 
 <!-- fence: const-array-size-static-garbage-ir -->
 ```mlr
@@ -4054,9 +4212,157 @@ fn main() {
 }
 ```
 
-`368`, not `16`, identically on both backends and both architectures.
-The same bug reaches local arrays, with a different (still wrong, still
-deterministic) number per backend:
+The array is not the size the source says, so indexing inside the size
+you wrote can be indexing outside the array. With `A` the gap is 24, and
+`a[24]` lands on the next static:
+
+<!-- fence: const-array-size-overwrite-ir -->
+```mlr
+const u64 A = 16
+static u8[A] a
+static u8[8] marker
+
+fn main() {
+    a[24] = 200
+    println(marker[0])
+    exit(0)
+}
+```
+
+<!-- fence: const-array-size-overwrite-legacy -->
+```mlr
+const u64 A = 16
+static u8[A] a
+static u8[8] marker
+
+fn main() {
+    a[24] = 200
+    println(marker[0])
+    exit(0)
+}
+```
+
+Some names are large enough to be fatal. The size of a `BUF_SIZE` array
+is the 219,707,944-byte gap above, and a local `u8[BUF_SIZE]` runs on the
+default backend and segfaults at run time under `--legacy`, where the
+frame does not fit on the stack:
+
+<!-- fence: const-array-size-bufsize-local-ir -->
+```mlr
+const u64 BUF_SIZE = 16
+
+fn main() {
+    u8[BUF_SIZE] a
+    a[0] = 1
+    println(a[0])
+    exit(0)
+}
+```
+
+<!-- fence: const-array-size-bufsize-local-legacy -->
+```mlr
+const u64 BUF_SIZE = 16
+
+fn main() {
+    u8[BUF_SIZE] a
+    a[0] = 1
+    println(a[0])
+    exit(0)
+}
+```
+
+Longer names crash the compiler. `mlrc` itself segfaults while reading
+the declaration of `static u8[MAX_BUFFER_LEN] a`, on every config, and
+so does a character literal as a *static* array size,
+`static u8['A'] buf`. Both need the memory cap (`ulimit -v`) to fail
+fast; without one the compile runs on for a long time instead. Each
+command below exits with status 139 (killed by `SIGSEGV`), which the
+`test` line checks:
+
+<!-- fence: array-size-compiler-crash -->
+```sh
+sh -c "printf 'const u64 MAX_BUFFER_LEN = 16 ' > long_name.mlr"
+sh -c "printf 'static u8[MAX_BUFFER_LEN] a' >> long_name.mlr"
+sh -c "( ulimit -v 2000000; mlrc long_name.mlr --arch=x86_64 -o out ) ; test $? -eq 139"
+sh -c "printf 'static u8[\047A\047] buf' > char_lit.mlr"
+sh -c "( ulimit -v 2000000; mlrc char_lit.mlr --arch=x86_64 -o out ) ; test $? -eq 139"
+```
+
+The character-literal crash is specific to statics. A *local*
+`u8['A']` compiles and gets its 65 bytes (the gap to the next local is 72
+on the default backend, 65 rounded up to a multiple of 8, and 80 under
+`--legacy`, which puts 8 bytes of slack after every local array):
+
+<!-- fence: char-literal-local-size-ir -->
+```mlr
+fn probe() -> u64 {
+    u8['A'] a
+    u8[8] marker
+    u64 pa = a
+    u64 pm = marker
+    return pm - pa
+}
+
+fn main() {
+    println(probe())
+    exit(0)
+}
+```
+
+<!-- fence: char-literal-local-size-legacy -->
+```mlr
+fn probe() -> u64 {
+    u8['A'] a
+    u8[8] marker
+    u64 pa = a
+    u64 pm = marker
+    return pm - pa
+}
+
+fn main() {
+    println(probe())
+    exit(0)
+}
+```
+
+The same 8 bytes of slack are why a `const`-sized *local* array shows a
+different gap per backend. With the correct literal size `u8[16]` the
+gap is 16 on the default backend and 24 under `--legacy`:
+
+<!-- fence: array-local-literal-gap-ir -->
+```mlr
+fn probe() -> u64 {
+    u8[16] a
+    u8[8] marker
+    u64 pa = a
+    u64 pm = marker
+    return pm - pa
+}
+
+fn main() {
+    println(probe())
+    exit(0)
+}
+```
+
+<!-- fence: array-local-literal-gap-legacy -->
+```mlr
+fn probe() -> u64 {
+    u8[16] a
+    u8[8] marker
+    u64 pa = a
+    u64 pm = marker
+    return pm - pa
+}
+
+fn main() {
+    println(probe())
+    exit(0)
+}
+```
+
+and with `QQ`, the wrong size is `368` on the default backend and `376`
+under `--legacy` (`368` plus the same 8):
 
 <!-- fence: const-array-size-local-garbage-ir -->
 ```mlr
@@ -4094,73 +4400,129 @@ fn main() {
 }
 ```
 
-`368` on the default backend, `376` under `--legacy` — both wrong, and
-different from each other. Do not size an array with anything but a
-literal digit sequence.
+**A zero-length array declaration is accepted, and what it does depends
+on where it is declared.** A *static* `u64[0]` is not an array: the name
+becomes a scalar located at the address of the *next* static declared
+after it. Reading it reads that static's storage:
 
-**A character-literal array size crashes the compiler itself** — not a
-diagnostic, not a refused-with-a-message compile, a raw segfault of
-`mlrc` while it is still reading the declaration, on every one of the
-four configs:
-
-<!-- fence: char-literal-array-size-crashes-compiler -->
-```text
-$ cat crash.mlr
-static u8['A'] buf
-
-fn main() {
-    buf[0] = 1
-    println(buf[0])
-    exit(0)
-}
-$ ( ulimit -v 2000000; timeout 20 ./build/mlrc crash.mlr --arch=x86_64 -o /tmp/out )
-Segmentation fault (core dumped)
-$ echo "exit=$?"
-exit=139
-```
-
-Never use a character literal as an array size.
-
-**A zero-length array declaration is accepted, but the name it declares
-stops being an array at all — it silently becomes a plain scalar holding
-the value `0`,** while every other array name (any size `1` or greater)
-still reads as the base address:
-
-<!-- fence: zero-length-static-array-scalar-ir -->
+<!-- fence: zero-length-static-aliases-next-ir -->
 ```mlr
 static u64[0] a
 static u64[4] b
 
 fn main() {
+    b[0] = 5
     println(a)
-    u64 bnz = 0
-    if b != 0 { bnz = 1 }
-    println(bnz)
     exit(0)
 }
 ```
 
-<!-- fence: zero-length-static-array-scalar-legacy -->
+<!-- fence: zero-length-static-aliases-next-legacy -->
 ```mlr
 static u64[0] a
 static u64[4] b
 
 fn main() {
+    b[0] = 5
     println(a)
-    u64 bnz = 0
-    if b != 0 { bnz = 1 }
-    println(bnz)
     exit(0)
 }
 ```
 
-`0` for `a` (it reads as a value, and that value happens to be `0`,
-consistent with a zero-length region), `1` for `b != 0` (a real array
-name is a nonzero address) — identically on every config. `a[0]`, once
-`a` has decayed to a plain scalar rather than a base address, is no
-longer a safe operation to reason about from the declared type alone —
-do not index a zero-length array.
+`5`: `a` reads `b[0]`. The declaration also erases the next static's
+initializer, which reads `0`; a static declared *before* the zero-length
+one is unaffected:
 
+<!-- fence: zero-length-static-erases-next-init-ir -->
+```mlr
+static u64 before = 777
+static u64[0] a
+static u64 next = 999
+
+fn main() {
+    println(before)
+    println(next)
+    exit(0)
+}
+```
+
+<!-- fence: zero-length-static-erases-next-init-legacy -->
+```mlr
+static u64 before = 777
+static u64[0] a
+static u64 next = 999
+
+fn main() {
+    println(before)
+    println(next)
+    exit(0)
+}
+```
+
+`777` and `0`, not `777` and `999`. Writing through the zero-length name
+overwrites the next static on the default backend, and crashes the
+program under `--legacy`:
+
+<!-- fence: zero-length-static-write-ir -->
+```mlr
+static u64[0] a
+static u64 next = 999
+
+fn main() {
+    a[0] = 12345
+    println(next)
+    exit(0)
+}
+```
+
+<!-- fence: zero-length-static-write-legacy -->
+```mlr
+static u64[0] a
+static u64 next = 999
+
+fn main() {
+    a[0] = 12345
+    println(next)
+    exit(0)
+}
+```
+
+A *local* `u64[0]` is an ordinary address: nonzero, fresh on every call
+on the default backend (a zero-length array is not on the stack path
+there) and the same slot every call under `--legacy`. Do not declare a
+zero-length static array.
+
+<!-- fence: zero-length-local-address-ir -->
+```mlr
+fn probe() -> u64 {
+    u64[0] a
+    return a
+}
+
+fn main() {
+    u64 a0 = probe()
+    u64 a1 = probe()
+    println(a0 != 0)
+    println(a0 != a1)
+    exit(0)
+}
+```
+
+<!-- fence: zero-length-local-address-legacy -->
+```mlr
+fn probe() -> u64 {
+    u64[0] a
+    return a
+}
+
+fn main() {
+    u64 a0 = probe()
+    u64 a1 = probe()
+    println(a0 != 0)
+    println(a0 != a1)
+    exit(0)
+}
+```
 ### Struct arrays
 
 Fixed-size arrays of struct instances work both locally and statically:
@@ -4220,6 +4582,114 @@ The caller side explicitly passes the length as a normal second argument.
 This is the classic C `(ptr, len)` pattern with a nicer symbolic name for
 the length inside the callee.
 
+**Indexing a slice reads one byte, whatever the element type.** The
+`[TYPE]` in a slice parameter only supplies the `.len` sugar. `data[i]`
+is a one-byte load at byte offset `i`, on every config, so on a `[u64]`
+slice it does not select the `i`-th `u64`. With `buf[0] = 0x0102` and
+`buf[1] = 1000`, `data[0]` is `2` (the low byte of `0x0102`), `data[1]`
+is `1` (its next byte), and `data[8]` is `232` (the low byte of
+`1000`). A loop that sums `data[i]` for `i` in `0..data.len` therefore
+adds the first few *bytes* of the first element: over `[0x0102, 1000,
+1000000]` it gives `3`, and over `[1, 1000, 1000000]` it gives `1`. Read wider elements with the pointer builtins
+and an explicit stride: `load64(data + i*8)` gives `1000` for the
+`i = 1` element and sums that array to `1001001`:
+
+<!-- fence: slice-wide-element-indexing-ir -->
+```mlr
+fn probe([u64] data) -> u64 {
+    println(data[0])
+    println(data[1])
+    println(data[8])
+    println(load64(data + 8))
+    return 0
+}
+
+fn sum_indexed([u64] data) -> u64 {
+    u64 total = 0
+    u64 i = 0
+    u64 n = data.len
+    while i < n {
+        total = total + data[i]
+        i = i + 1
+    }
+    return total
+}
+
+fn sum_load64([u64] data) -> u64 {
+    u64 total = 0
+    u64 i = 0
+    u64 n = data.len
+    while i < n {
+        total = total + load64(data + i*8)
+        i = i + 1
+    }
+    return total
+}
+
+fn main() {
+    u64[3] vals
+    vals[0] = 0x0102
+    vals[1] = 1000
+    vals[2] = 1000000
+    probe(vals, 3)
+    println(sum_indexed(vals, 3))
+    vals[0] = 1
+    println(sum_indexed(vals, 3))
+    println(sum_load64(vals, 3))
+    exit(0)
+}
+```
+
+<!-- fence: slice-wide-element-indexing-legacy -->
+```mlr
+fn probe([u64] data) -> u64 {
+    println(data[0])
+    println(data[1])
+    println(data[8])
+    println(load64(data + 8))
+    return 0
+}
+
+fn sum_indexed([u64] data) -> u64 {
+    u64 total = 0
+    u64 i = 0
+    u64 n = data.len
+    while i < n {
+        total = total + data[i]
+        i = i + 1
+    }
+    return total
+}
+
+fn sum_load64([u64] data) -> u64 {
+    u64 total = 0
+    u64 i = 0
+    u64 n = data.len
+    while i < n {
+        total = total + load64(data + i*8)
+        i = i + 1
+    }
+    return total
+}
+
+fn main() {
+    u64[3] vals
+    vals[0] = 0x0102
+    vals[1] = 1000
+    vals[2] = 1000000
+    probe(vals, 3)
+    println(sum_indexed(vals, 3))
+    vals[0] = 1
+    println(sum_indexed(vals, 3))
+    println(sum_load64(vals, 3))
+    exit(0)
+}
+```
+
+The indexed sums are `3` (the bytes `02`, `01` and `00` of `0x0102`) and
+then `1`; the `load64` sum is the real total. A `[u8]` slice, as in the
+example above, is unaffected, since a byte is the element.
+
 ---
 
 ## 10. Static variables and constants
@@ -4242,18 +4712,20 @@ initializer is honoured for exactly one shape and refused for every
 other — there are three real cases, not one:
 
 **1. A single literal, of the same kind as the static's declared type,
-is baked into the data section and read back correctly.** This works
-today; it did not in older builds, which is why "treated as zero" was
-ever written here.
+is baked into the data section and read back correctly.** A literal is
+not narrowed to the static's width: `static u8 b = 300` reads back
+`300`, not `44`.
 
 <!-- fence: static-init-scalar-and-truncation-ir -->
 ```mlr
 static u64 counter = 42
 static u64 truncated = 1 + 1
+static u8 wide = 300
 
 fn main() {
     println(counter)
     println(truncated)
+    println(wide)
     exit(0)
 }
 ```
@@ -4262,26 +4734,57 @@ fn main() {
 ```mlr
 static u64 counter = 42
 static u64 truncated = 1 + 1
+static u8 wide = 300
 
 fn main() {
     println(counter)
     println(truncated)
+    println(wide)
     exit(0)
 }
 ```
 
 **2. Anything after that first literal token is silently dropped, not
-evaluated.** `truncated`'s initializer is the expression `1 + 1`, but
-only the `1` is a literal — the reader takes it and stops, so `truncated`
-is `1`, not `2`. Identically `42` and `1`, not `42` and `2`, on every
-config — the same "only the first literal token survives" bug the
-`const` section below describes, applying here too because both readers
-share code.
+evaluated.** `truncated`'s initializer is the expression `1 + 1`; only
+the `1` is taken, so it reads `1`, not `2`. A leading `-` belongs to the
+literal and is kept, and `true` is accepted and reads `1`:
 
-**3. Anything whose *first* token is not itself a matching literal — a
-name (`const` or `static`), a call, a string, or a literal of the wrong
-kind for the static's declared type — is a hard compile error, not a
-silent zero:**
+<!-- fence: static-init-sign-and-bool-ir -->
+```mlr
+static i64 a = -1 + 3
+static i64 b = -7
+static bool t = true
+
+fn main() {
+    println(a)
+    println(b)
+    println(t)
+    exit(0)
+}
+```
+
+<!-- fence: static-init-sign-and-bool-legacy -->
+```mlr
+static i64 a = -1 + 3
+static i64 b = -7
+static bool t = true
+
+fn main() {
+    println(a)
+    println(b)
+    println(t)
+    exit(0)
+}
+```
+
+`println` prints the bit patterns of `-1` and `-7` as unsigned
+numbers, `18446744073709551615` and `18446744073709551609`; `-1 + 3`
+reads `-1`.
+
+**3. Anything else is a hard compile error, not a silent zero.** That
+covers a first token that is a name (a `const` or another `static`) or
+a call, and a literal of the wrong kind for the static's type. Each has
+its own diagnostic:
 
 <!-- fence: static-init-identifier-refused -->
 ```mlr
@@ -4294,8 +4797,54 @@ fn main() {
 }
 ```
 
-The real diagnostic: `a static initialiser must be an integer, character
-or float literal`.
+`a static initialiser must be an integer, character or float literal`;
+the same message for a call such as `static u64 dst = seven()`:
+
+<!-- fence: static-init-call-refused -->
+```mlr
+fn seven() -> u64 { return 7 }
+static u64 dst = seven()
+
+fn main() {
+    println(dst)
+    exit(0)
+}
+```
+
+A string literal, a float literal into an integer static, and an integer
+literal into a float static are refused with their own messages:
+
+<!-- fence: static-init-string-refused -->
+```mlr
+static u64 s = "hello"
+
+fn main() {
+    exit(0)
+}
+```
+
+<!-- fence: static-init-float-into-int-refused -->
+```mlr
+static u64 f = 5.0
+
+fn main() {
+    exit(0)
+}
+```
+
+<!-- fence: static-init-int-into-float-refused -->
+```mlr
+static f64 f = 5
+
+fn main() {
+    exit(0)
+}
+```
+
+`a static cannot be initialised with a string literal`, `a float literal
+cannot initialise an integer static (its IEEE-754 bits would be stored
+verbatim)` and `an integer literal cannot initialise a float static (its
+bits would be read back as IEEE-754); write 5.0, not 5`.
 
 A static **array**'s initializer is refused unconditionally, regardless
 of what it contains — there is no literal-array-initializer syntax at
@@ -4310,17 +4859,14 @@ fn main() {
 }
 ```
 
-The real diagnostic: `static array initialisers are not implemented
-(the array would be silently zero-filled)` — worded as if the old
-silent behaviour still happened, because the message predates the fix
-that turned it into a hard error.
+The real diagnostic is `static array initialisers are not
+implemented (the array would be silently zero-filled)` — a refusal that
+describes what the compiler no longer does.
 
 A scalar static's own **comparison** operators do not follow its
 declared signedness the way a local variable's do — see §4's
 `signed-comparison-declaration-site` example, which pins `static i64 g
-= -5; g < 3` at `0` (false) on every config: a `static` never carries
-the flag that makes `<`/`<=`/`>`/`>=` read a declared-`i64` value as
-signed, regardless of backend.
+= -5; g < 3` at `0` (false) on every config.
 
 ### const
 
@@ -4331,16 +4877,19 @@ const u64 UART_BASE = 0x3F201000
 ```
 
 `const` creates a compile-time integer constant. At use sites the value is
-inlined — there is no runtime storage. **The same "only the first literal
-token survives" reader as the static-initializer case above applies
-here too, silently:**
+inlined — there is no runtime storage. Only a single decimal or `0x`
+literal is safe as its value. Everything else measured compiles without
+a diagnostic and gives a wrong value, and unlike a `static` initializer
+none of it is refused. An expression keeps only its first literal:
 
 <!-- fence: const-multiply-first-token-ir -->
 ```mlr
 const u64 X = 5 * 2
+const u64 Y = 0x1F
 
 fn main() {
     println(X)
+    println(Y)
     exit(0)
 }
 ```
@@ -4348,16 +4897,145 @@ fn main() {
 <!-- fence: const-multiply-first-token-legacy -->
 ```mlr
 const u64 X = 5 * 2
+const u64 Y = 0x1F
 
 fn main() {
     println(X)
+    println(Y)
     exit(0)
 }
 ```
 
-`5`, not `10`, on every config — `* 2` is silently discarded rather than
-evaluated or refused. There is no diagnostic. Write the already-computed
-literal instead of an expression in a `const`.
+`5`, not `10`; a plain `0x1F` is `31`. A name or a `sizeof` as the value gives `0`, where the
+same name as a `static` initializer is a hard error:
+
+<!-- fence: const-name-and-sizeof-silent-zero-ir -->
+```mlr
+const u64 A = 7
+const u64 B = A
+const u64 K = sizeof(u64)
+
+fn main() {
+    println(B)
+    println(K)
+    exit(0)
+}
+```
+
+<!-- fence: const-name-and-sizeof-silent-zero-legacy -->
+```mlr
+const u64 A = 7
+const u64 B = A
+const u64 K = sizeof(u64)
+
+fn main() {
+    println(B)
+    println(K)
+    exit(0)
+}
+```
+
+Malformed literal forms are accepted too, in a `const` and in a
+`static` alike, with the same wrong values: `0X1F` (capital `X`) is
+`0`, `0b1010` is `0`, `1_0` is `1`, and `0x_1F` is `72`, a value that
+reading only the first token does not explain:
+
+<!-- fence: const-malformed-literals-ir -->
+```mlr
+const u64 A = 0X1F
+const u64 B = 0b1010
+const u64 C = 1_0
+const u64 D = 0x_1F
+
+fn main() {
+    println(A)
+    println(B)
+    println(C)
+    println(D)
+    exit(0)
+}
+```
+
+<!-- fence: const-malformed-literals-legacy -->
+```mlr
+const u64 A = 0X1F
+const u64 B = 0b1010
+const u64 C = 1_0
+const u64 D = 0x_1F
+
+fn main() {
+    println(A)
+    println(B)
+    println(C)
+    println(D)
+    exit(0)
+}
+```
+
+<!-- fence: static-malformed-literals-ir -->
+```mlr
+static u64 A = 0X1F
+static u64 B = 0b1010
+static u64 C = 1_0
+static u64 D = 0x_1F
+
+fn main() {
+    println(A)
+    println(B)
+    println(C)
+    println(D)
+    exit(0)
+}
+```
+
+<!-- fence: static-malformed-literals-legacy -->
+```mlr
+static u64 A = 0X1F
+static u64 B = 0b1010
+static u64 C = 1_0
+static u64 D = 0x_1F
+
+fn main() {
+    println(A)
+    println(B)
+    println(C)
+    println(D)
+    exit(0)
+}
+```
+
+In an ordinary local initializer the same three spellings are refused,
+each as a stray identifier after a `0` or `1`:
+
+<!-- fence: local-0x1f-refused -->
+```mlr
+fn main() {
+    u64 a = 0X1F
+    println(a)
+    exit(0)
+}
+```
+
+<!-- fence: local-1_0-refused -->
+```mlr
+fn main() {
+    u64 a = 1_0
+    println(a)
+    exit(0)
+}
+```
+
+<!-- fence: local-0b1010-refused -->
+```mlr
+fn main() {
+    u64 a = 0b1010
+    println(a)
+    exit(0)
+}
+```
+
+`use of undeclared identifier 'X1F'`, `'_0'` and `'b1010'`. Write
+decimal or lower-case `0x` literals, and put computed values in code.
 
 ---
 
@@ -4397,7 +5075,47 @@ unsafe { *(addr as u8)  = some_byte } // store
 
 The cast type determines access width. Supported cast types:
 `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64` (plus the long
-forms `uint8`..`int64`). `unsafe { ... }` is just a marker block, but
+forms `uint8`..`int64`). A signed cast type does not sign-extend a load:
+a byte of `0xFF` loaded through `i8` is `255`, and `0xFFFF` through
+`i16` is `65535`:
+
+<!-- fence: unsafe-signed-load-no-sign-extend-ir -->
+```mlr
+fn main() {
+    u8[16] scratch
+    u64 addr = scratch
+    u64 addr2 = addr + 8
+    store8(addr, 0xFF)
+    store16(addr2, 0xFFFF)
+    u64 a = 0
+    u64 b = 0
+    unsafe { *(addr as i8) -> a }
+    unsafe { *(addr2 as i16) -> b }
+    println(a)
+    println(b)
+    exit(0)
+}
+```
+
+<!-- fence: unsafe-signed-load-no-sign-extend-legacy -->
+```mlr
+fn main() {
+    u8[16] scratch
+    u64 addr = scratch
+    u64 addr2 = addr + 8
+    store8(addr, 0xFF)
+    store16(addr2, 0xFFFF)
+    u64 a = 0
+    u64 b = 0
+    unsafe { *(addr as i8) -> a }
+    unsafe { *(addr2 as i16) -> b }
+    println(a)
+    println(b)
+    exit(0)
+}
+```
+
+An `unsafe { ... }` block is not a general scope, and
 **it takes exactly one pointer operation, not "one or more" — a second
 statement inside the same block is a parse error**, not a second
 operation performed:
@@ -4418,10 +5136,31 @@ fn main() {
 ```
 
 The real diagnostic: `expected '}', got token`, pointing at the second
-statement's own line — the parser accepted exactly one pointer operation
-and then expected the block to close. Write two separate
-`unsafe { ... }` blocks instead, exactly as both earlier examples on
-this page already do.
+statement's own line. An empty block and a statement that is not a
+pointer operation are parse errors as well:
+
+<!-- fence: unsafe-empty-refused -->
+```mlr
+fn main() {
+    unsafe { }
+    exit(0)
+}
+```
+
+<!-- fence: unsafe-non-pointer-refused -->
+```mlr
+fn main() {
+    u64 x = 0
+    unsafe { x = 5 }
+    println(x)
+    exit(0)
+}
+```
+
+`expected token, got '}'` for the empty block, and `expected token, got
+identifier 'x'` for the assignment. Write two separate `unsafe { ... }`
+blocks where two operations are needed, as the load-and-store example
+above does.
 
 There is a third pointer-statement form beyond load (`->`) and store
 (`=`): a **compound store**, `*(addr as TYPE) OP= val`, for all ten
