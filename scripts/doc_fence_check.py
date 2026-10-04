@@ -1474,19 +1474,23 @@ def preflight_tools(fences, manifest_rows):
             )
     return errors
 
-# --- lint for absence pins in `sh-executed` rows --------------------------------------------------
-# Absence ("the compiled code has no X") is easy to write so that it also passes when the producer
-# printed nothing (a disassembler pointed at a missing file, a stub that exits 0): a count piped into
-# `grep -qx 0`, `test ... -eq 0`, `grep -c ... | grep -qxv 1`, `wc -l`, a negation placed after a pipe,
-# or an `||` / `;` chain that lets a failed step fall through. So absence has exactly ONE allowed
-# spelling, an allowlist rather than a list of known-bad idioms:
-#     PRODUCER > F && grep -q "CONTROL" F && ! grep -q[E] PATTERN F
-# i.e. every `!` in a line starts a `&&` segment of the form `! grep -q... PATTERN FILE` (or the
-# binary-equality form `! cmp -s A B`, whose operands the same line's earlier `&&` compiles produce),
-# an earlier segment holds a positive `grep -q CONTROL FILE` on the same FILE, and a line that holds a
-# `! grep` has no `||` and no `;` outside quotes. Count comparisons against zero are refused outright.
+# --- lint and runtime check for absence pins in `sh-executed` rows -------------------------------
+# Absence ("the compiled code has no X", "these two binaries differ") is easy to write so that it also
+# passes when the producer printed nothing or an operand is missing: a count piped into `grep -qx 0`,
+# `test ... -eq 0`, `grep -c ... | grep -qxv 1`, `wc -l`, a negation after a pipe, an `||` / `;` chain that
+# lets a failed step fall through, `cmp` (which exits 2 on a missing file, so `! cmp -s` succeeds).
+# Two layers, because a syntactic list can never be complete:
+#  1. `lint_sh_line`, a fast filter. The one spelling of absence it accepts is
+#         PRODUCER > F && grep -q "CONTROL" F && ! grep -q[E] PATTERN F
+#     (every `!` starts a `&&` segment of that form, behind a positive control on the same FILE, with no
+#     `||` or `;` on the line) and, for inequality of two binaries,
+#         ... && test -s A && test -s B && ! cmp -s A B       (a loop may end `|| exit 1`, which can only
+#     turn a failure into an abort, never mask one). Zero comparisons on counts are refused outright.
+#  2. `starved_producer_check`, the backstop that does not care how a pin is spelled: every sh line naming
+#     a tool is re-run with the tools stubbed to exit 0 and print nothing and MUST fail; every `cmp` line is
+#     re-run with each operand's compile redirected to another name (the operand deleted) and MUST fail.
 _NEG_GREP = re.compile(r"^! grep -a?q\w* (?:\"[^\"]*\"|\S+) (\S+)$")
-_NEG_CMP = re.compile(r"^! cmp -s \S+ \S+(?: \|\| exit 1)?(?:;.*)?$")
+_NEG_CMP = re.compile(r"^! cmp -s (\S+) (\S+)(?: \|\| exit 1)?(?:;.*)?$")
 _ZERO_TESTS = [
     (re.compile(r"grep -qx\s+(?:0|\"0\"|'0')(?![\w.])"), "`grep -qx 0` (a zero count or a bare zero) -- vacuous when the producer prints nothing"),
     (re.compile(r"grep -(?:\w*x\w*v|\w*v\w*x)\w*"), "`grep -qxv` -- an inverted count test"),
@@ -1516,6 +1520,11 @@ def lint_sh_line(line):
                 problems.append(f"`! grep` on {fname} has no earlier positive `grep -q CONTROL {fname}` segment")
         elif _NEG_CMP.match(s):
             matched += 1
+            ca, cb = _NEG_CMP.match(s).groups()
+            for operand in (ca, cb):
+                if f"test -s {operand}" not in segs[:i]:
+                    problems.append(f"`! cmp -s {ca} {cb}` without an earlier `test -s {operand}` segment "
+                                    f"(cmp exits 2 on a missing file, so the negation would succeed)")
     if bangs != matched:
         problems.append(f"{bangs - matched} `!` that does not start a `&&` segment of the form `! grep -q... PATTERN FILE` "
                         f"(a negation after a pipe, before a producer, or in a `;`/`||` chain)")
@@ -1530,7 +1539,7 @@ NEG_PIN_SELFTEST = [
     # (name, line, must_be_refused)
     ("doc form, llvm-objdump", "sh -c 'mlrc a.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 > k3.d && grep -q \"svc\" k3.d && ! grep -qE \"ldar|stlr\" k3.d'", False),
     ("doc form, --emit=asm listing", "sh -c 'mlrc a.mlr --arch=x86_64 --emit=asm -o k1.s && grep -aq \"syscall\" k1.s && ! grep -aq \"mfence\" k1.s'", False),
-    ("doc form, binary inequality", "sh -c 'mlrc a.mlr --arch=x86_64 -o p1 && mlrc b.mlr --arch=x86_64 -o p2 && ! cmp -s p1 p2'", False),
+    ("doc form, binary inequality", "sh -c 'mlrc a.mlr --arch=x86_64 -o p1 && mlrc b.mlr --arch=x86_64 -o p2 && test -s p1 && test -s p2 && ! cmp -s p1 p2'", False),
     ("old idiom: count into grep -qx 0", "sh -c 'mlrc a.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 | grep -cE \"dsb|dmb\" | grep -qx 0'", True),
     ("A: grep -c on a file into grep -qx 0", "sh -c 'mlrc a.mlr --arch=x86_64 --emit=asm -o k1.s && grep -ac mfence k1.s | grep -qx 0'", True),
     ("B: quoted zero", "sh -c 'llvm-objdump k3 | grep -cE p | grep -qx \"0\"'", True),
@@ -1541,6 +1550,9 @@ NEG_PIN_SELFTEST = [
     ("G: ; chain with 2>&1", "sh -c 'llvm-objdump k3 > k3.d 2>&1; ! grep -qE p k3.d'", True),
     ("H: ; and || fall-through", "sh -c 'llvm-objdump k3 > k3.d; ! grep -qE p k3.d || grep -q svc k3.d'", True),
     ("I: wc -l into grep -qx 0", "sh -c 'llvm-objdump k3 | grep p | wc -l | grep -qx 0'", True),
+    ("doc form, loop with guarded cmp", "sh -c 'for r in a b; do mlrc m.mlr -o m1 && test -s r1 && test -s m1 && ! cmp -s r1 m1 || exit 1; done'", False),
+    ("! cmp -s, operand B unguarded", "sh -c 'mlrc a.mlr -o p1 && mlrc b.mlr -o p2 && test -s p1 && ! cmp -s p1 p2'", True),
+    ("! cmp -s, no guards (missing operand passes)", "sh -c 'mlrc a.mlr -o p1 && mlrc b.mlr -o p2 && ! cmp -s p1 p2'", True),
     ("negation with no control", "sh -c 'llvm-objdump k3 > k3.d && ! grep -qE p k3.d'", True),
     ("control on a different file", "sh -c 'llvm-objdump k3 > k3.d && grep -q svc other.d && ! grep -qE p k3.d'", True),
     ("|| after a pin", "sh -c 'llvm-objdump k3 > k3.d && grep -q svc k3.d && ! grep -qE p k3.d || true'", True),
@@ -1570,6 +1582,81 @@ def check_negative_pins(fences, manifest_rows):
             for why in lint_sh_line(line):
                 errors.append(f"FAIL {f['label']!r}: unsafe absence pin: {why} ({line[:80]}...)")
     return errors
+
+
+_TOOL_RES = {tool: re.compile(r"(?<![\w-])" + re.escape(tool) + r"(?![\w-])") for tool in SH_REQUIRED_TOOLS}
+_CMP_OPERANDS = re.compile(r"cmp -s (\S+) (\S+?)(?=\s|;|&|\||'|\"|$)")
+
+
+def _exec_sh_line(line, args, cwd, env):
+    subst = line
+    for placeholder, real in SH_FILE_SUBST.items():
+        subst = subst.replace(placeholder, real)
+    subst = _subst_mlrc_in_sh_c(subst, args.mlrc)
+    argv = shlex.split(subst)
+    if argv and argv[0] == "mlrc":
+        argv[0] = args.mlrc
+    try:
+        return subprocess.run(argv, cwd=cwd, capture_output=True, timeout=60, text=True, env=env).returncode
+    except subprocess.TimeoutExpired:
+        return RUN_CMD_TIMEOUT_SENTINEL
+
+
+def starved_producer_check(fences, manifest_rows, args):
+    """Runtime backstop for absence pins (see the block comment above). Returns a list of FAIL strings."""
+    errors = []
+    import os
+    stubdir = Path(tempfile.mkdtemp(prefix="doc_fence_stubs-"))
+    for tool in SH_REQUIRED_TOOLS:
+        stub = stubdir / tool
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    stub_env = dict(os.environ, PATH=f"{stubdir}{os.pathsep}{os.environ.get('PATH', '')}")
+    real_env = dict(os.environ)
+    n_runs = 0
+    try:
+        for f in fences:
+            row = manifest_rows.get(f["label"])
+            if not row or row.get("mode") != "sh-executed":
+                continue
+            label = f["label"]
+            lines = sh_lines(f["content"])
+            tool_idx = [i for i, l in enumerate(lines) if any(rx.search(l) for rx in _TOOL_RES.values())]
+            cmp_idx = [i for i, l in enumerate(lines) if _CMP_OPERANDS.search(l)]
+            if not tool_idx and not cmp_idx:
+                continue
+            if tool_idx:
+                d = Path(tempfile.mkdtemp(prefix="doc_fence_starved-"))
+                shutil.copy(args.sh_fixtures / "stub.mlr", d / "f.mlr")
+                n_runs += 1
+                for i, line in enumerate(lines):
+                    rc = _exec_sh_line(line, args, d, stub_env)
+                    if i in tool_idx and rc == 0:
+                        errors.append(f"FAIL {label!r}: this line still PASSES with objdump/llvm-objdump/qemu-aarch64-static "
+                                      f"replaced by stubs that print nothing (a vacuous pin): {line[:140]}")
+                shutil.rmtree(d, ignore_errors=True)
+            if cmp_idx:
+                d = Path(tempfile.mkdtemp(prefix="doc_fence_starved-"))
+                shutil.copy(args.sh_fixtures / "stub.mlr", d / "f.mlr")
+                n_runs += 1
+                for line in lines:
+                    _exec_sh_line(line, args, d, real_env)  # real run: creates every source file
+                for i in cmp_idx:
+                    line = lines[i]
+                    for m in _CMP_OPERANDS.finditer(line):
+                        for operand in m.groups():
+                            for other in m.groups():
+                                (d / other).unlink(missing_ok=True)
+                            mutated, k = re.subn(r"-o " + re.escape(operand) + r"(?=[\s;&|'\"]|$)", "-o " + operand + ".starved", line)
+                            if k == 0:
+                                errors.append(f"FAIL {label!r}: cannot starve cmp operand {operand!r} (no `-o {operand}` in the line): {line[:120]}")
+                                continue
+                            if _exec_sh_line(mutated, args, d, real_env) == 0:
+                                errors.append(f"FAIL {label!r}: this cmp line still PASSES with operand {operand!r} missing "
+                                              f"(cmp exits 2, so a negation succeeds): {line[:140]}")
+        return errors, n_runs
+    finally:
+        shutil.rmtree(stubdir, ignore_errors=True)
 
 
 def main():
@@ -1649,6 +1736,12 @@ def main():
 
     hard_errors.extend(preflight_tools(fences, manifest_rows))
     hard_errors.extend(check_negative_pins(fences, manifest_rows))
+    starved_runs = 0
+    if not hard_errors:
+        starved_errors, starved_runs = starved_producer_check(fences, manifest_rows, args)
+        hard_errors.extend(starved_errors)
+        if not starved_errors:
+            print(f"PASS  starved-producer check: {starved_runs} fence re-runs with tools stubbed / cmp operands removed, every tool line and cmp line failed")
 
     if hard_errors:
         for e in hard_errors:

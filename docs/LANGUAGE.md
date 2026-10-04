@@ -5495,14 +5495,14 @@ unmapped in an ordinary process, so a performed load is a segmentation fault
 
 <!-- fence: volatile-block-dead-load -->
 ```sh
-sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 volatile { *(a as u32) -> w } exit(0) }' > dead.mlr"
-sh -c 'mlrc dead.mlr --arch=x86_64 -o e1 && ./e1'
-sh -c 'mlrc dead.mlr --arch=arm64 -o e3 && qemu-aarch64-static ./e3'
+sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 volatile { *(a as u32) -> w } println(7) exit(0) }' > dead.mlr"
+sh -c 'mlrc dead.mlr --arch=x86_64 -o e1 && ./e1 | grep -qx 7'
+sh -c 'mlrc dead.mlr --arch=arm64 -o e3 && qemu-aarch64-static ./e3 | grep -qx 7'
 sh -c 'mlrc dead.mlr --arch=x86_64 --legacy -o e2 && ./e2; test $? -eq 139'
 sh -c 'mlrc dead.mlr --arch=arm64 --legacy -o e4 && qemu-aarch64-static ./e4; test $? -eq 139'
-sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 unsafe { *(a as u32) -> w } exit(0) }' > deadu.mlr"
-sh -c 'mlrc deadu.mlr --arch=x86_64 -o h1 && ./h1'
-sh -c 'mlrc deadu.mlr --arch=arm64 -o h3 && qemu-aarch64-static ./h3'
+sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 unsafe { *(a as u32) -> w } println(7) exit(0) }' > deadu.mlr"
+sh -c 'mlrc deadu.mlr --arch=x86_64 -o h1 && ./h1 | grep -qx 7'
+sh -c 'mlrc deadu.mlr --arch=arm64 -o h3 && qemu-aarch64-static ./h3 | grep -qx 7'
 sh -c 'mlrc deadu.mlr --arch=x86_64 --legacy -o h2 && ./h2; test $? -eq 139'
 sh -c 'mlrc deadu.mlr --arch=arm64 --legacy -o h4 && qemu-aarch64-static ./h4; test $? -eq 139'
 sh -c "printf 'fn main() { u64 a = 4096 u32 v = vload32(a) exit(0) }' > live.mlr"
@@ -5784,21 +5784,21 @@ sh -c "printf 'device D at 4096 { A at 0 : bogus } fn main() { u64 x = D.A exit(
 sh -c "printf 'device D at 4096 { A at 0 : bool } fn main() { u64 x = D.A exit(x) }' > bool.mlr"
 sh -c "printf 'device D at 4096 { A at 0 : i8 } fn main() { u64 x = D.A exit(x) }' > i8.mlr"
 sh -c "printf 'device D at 4096 { A at 0 : u8 } fn main() { u64 x = D.A exit(x) }' > u8.mlr"
-sh -c 'mlrc f32.mlr --arch=x86_64 -o q1 && mlrc u64.mlr --arch=x86_64 -o q2 && cmp -s q1 q2'
-sh -c 'mlrc f32.mlr --arch=x86_64 -o q1 && mlrc u32.mlr --arch=x86_64 -o q2 && ! cmp -s q1 q2'
-sh -c 'mlrc bogus.mlr --arch=x86_64 -o q1 && mlrc u64.mlr --arch=x86_64 -o q2 && cmp -s q1 q2'
-sh -c 'mlrc bool.mlr --arch=x86_64 -o q1 && mlrc u8.mlr --arch=x86_64 -o q2 && cmp -s q1 q2'
-sh -c 'mlrc i8.mlr --arch=x86_64 -o q1 && mlrc u8.mlr --arch=x86_64 -o q2 && cmp -s q1 q2'
-sh -c 'mlrc f32.mlr --arch=x86_64 --legacy -o q1 && mlrc u64.mlr --arch=x86_64 --legacy -o q2 && cmp -s q1 q2'
-sh -c 'mlrc f32.mlr --arch=x86_64 --legacy -o q1 && mlrc u32.mlr --arch=x86_64 --legacy -o q2 && ! cmp -s q1 q2'
-sh -c 'mlrc bogus.mlr --arch=x86_64 --legacy -o q1 && mlrc u64.mlr --arch=x86_64 --legacy -o q2 && cmp -s q1 q2'
-sh -c 'mlrc bool.mlr --arch=x86_64 --legacy -o q1 && mlrc u8.mlr --arch=x86_64 --legacy -o q2 && cmp -s q1 q2'
-sh -c 'mlrc i8.mlr --arch=x86_64 --legacy -o q1 && mlrc u8.mlr --arch=x86_64 --legacy -o q2 && cmp -s q1 q2'
-sh -c 'mlrc f32.mlr --arch=arm64 --legacy -o q1 && mlrc u64.mlr --arch=arm64 --legacy -o q2 && cmp -s q1 q2'
-sh -c 'mlrc f32.mlr --arch=arm64 --legacy -o q1 && mlrc u32.mlr --arch=arm64 --legacy -o q2 && ! cmp -s q1 q2'
-sh -c 'mlrc bogus.mlr --arch=arm64 --legacy -o q1 && mlrc u64.mlr --arch=arm64 --legacy -o q2 && cmp -s q1 q2'
-sh -c 'mlrc bool.mlr --arch=arm64 --legacy -o q1 && mlrc u8.mlr --arch=arm64 --legacy -o q2 && cmp -s q1 q2'
-sh -c 'mlrc i8.mlr --arch=arm64 --legacy -o q1 && mlrc u8.mlr --arch=arm64 --legacy -o q2 && cmp -s q1 q2'
+sh -c 'mlrc f32.mlr --arch=x86_64 -o q1a && mlrc u64.mlr --arch=x86_64 -o q1b && cmp -s q1a q1b'
+sh -c 'mlrc f32.mlr --arch=x86_64 -o q2a && mlrc u32.mlr --arch=x86_64 -o q2b && test -s q2a && test -s q2b && ! cmp -s q2a q2b'
+sh -c 'mlrc bogus.mlr --arch=x86_64 -o q3a && mlrc u64.mlr --arch=x86_64 -o q3b && cmp -s q3a q3b'
+sh -c 'mlrc bool.mlr --arch=x86_64 -o q4a && mlrc u8.mlr --arch=x86_64 -o q4b && cmp -s q4a q4b'
+sh -c 'mlrc i8.mlr --arch=x86_64 -o q5a && mlrc u8.mlr --arch=x86_64 -o q5b && cmp -s q5a q5b'
+sh -c 'mlrc f32.mlr --arch=x86_64 --legacy -o q6a && mlrc u64.mlr --arch=x86_64 --legacy -o q6b && cmp -s q6a q6b'
+sh -c 'mlrc f32.mlr --arch=x86_64 --legacy -o q7a && mlrc u32.mlr --arch=x86_64 --legacy -o q7b && test -s q7a && test -s q7b && ! cmp -s q7a q7b'
+sh -c 'mlrc bogus.mlr --arch=x86_64 --legacy -o q8a && mlrc u64.mlr --arch=x86_64 --legacy -o q8b && cmp -s q8a q8b'
+sh -c 'mlrc bool.mlr --arch=x86_64 --legacy -o q9a && mlrc u8.mlr --arch=x86_64 --legacy -o q9b && cmp -s q9a q9b'
+sh -c 'mlrc i8.mlr --arch=x86_64 --legacy -o q10a && mlrc u8.mlr --arch=x86_64 --legacy -o q10b && cmp -s q10a q10b'
+sh -c 'mlrc f32.mlr --arch=arm64 --legacy -o q11a && mlrc u64.mlr --arch=arm64 --legacy -o q11b && cmp -s q11a q11b'
+sh -c 'mlrc f32.mlr --arch=arm64 --legacy -o q12a && mlrc u32.mlr --arch=arm64 --legacy -o q12b && test -s q12a && test -s q12b && ! cmp -s q12a q12b'
+sh -c 'mlrc bogus.mlr --arch=arm64 --legacy -o q13a && mlrc u64.mlr --arch=arm64 --legacy -o q13b && cmp -s q13a q13b'
+sh -c 'mlrc bool.mlr --arch=arm64 --legacy -o q14a && mlrc u8.mlr --arch=arm64 --legacy -o q14b && cmp -s q14a q14b'
+sh -c 'mlrc i8.mlr --arch=arm64 --legacy -o q15a && mlrc u8.mlr --arch=arm64 --legacy -o q15b && cmp -s q15a q15b'
 ```
 
 **The base address must be a literal, and an identifier is not an error.**
@@ -5810,10 +5810,10 @@ configuration.
 ```sh
 sh -c "printf 'const u64 BASE = 4096 device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > lit.mlr"
 sh -c "printf 'const u64 BASE = 4096 device D at BASE { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > cbase.mlr"
-sh -c 'mlrc lit.mlr --arch=x86_64 -o p1 && mlrc cbase.mlr --arch=x86_64 -o p2 && ! cmp -s p1 p2'
-sh -c 'mlrc lit.mlr --arch=x86_64 --legacy -o p1 && mlrc cbase.mlr --arch=x86_64 --legacy -o p2 && ! cmp -s p1 p2'
-sh -c 'mlrc lit.mlr --arch=arm64 -o p1 && mlrc cbase.mlr --arch=arm64 -o p2 && ! cmp -s p1 p2'
-sh -c 'mlrc lit.mlr --arch=arm64 --legacy -o p1 && mlrc cbase.mlr --arch=arm64 --legacy -o p2 && ! cmp -s p1 p2'
+sh -c 'mlrc lit.mlr --arch=x86_64 -o p16a && mlrc cbase.mlr --arch=x86_64 -o p16b && test -s p16a && test -s p16b && ! cmp -s p16a p16b'
+sh -c 'mlrc lit.mlr --arch=x86_64 --legacy -o p17a && mlrc cbase.mlr --arch=x86_64 --legacy -o p17b && test -s p17a && test -s p17b && ! cmp -s p17a p17b'
+sh -c 'mlrc lit.mlr --arch=arm64 -o p18a && mlrc cbase.mlr --arch=arm64 -o p18b && test -s p18a && test -s p18b && ! cmp -s p18a p18b'
+sh -c 'mlrc lit.mlr --arch=arm64 --legacy -o p19a && mlrc cbase.mlr --arch=arm64 --legacy -o p19b && test -s p19a && test -s p19b && ! cmp -s p19a p19b'
 ```
 
 A binary (`0b…`) or underscore-separated (`0x1_000`) literal is refused,
@@ -5987,8 +5987,8 @@ as `DSB SY` are refused.
 ```sh
 sh -c 'for m in "nop" "ret" "eret" "wfi" "wfe" "sev" "isb" "dsb sy" "dsb ish" "dmb sy" "dmb ish"; do printf "fn main() { asm(\"%s\") exit(0) }" "$m" > m.mlr; mlrc m.mlr --arch=arm64 -o m1 && mlrc m.mlr --arch=arm64 --legacy -o m2 || exit 1; done'
 sh -c 'printf "fn main() { asm(\"svc \043%s\") exit(0) }" 0 > m.mlr; mlrc m.mlr --arch=arm64 -o m1 && mlrc m.mlr --arch=arm64 --legacy -o m2'
-sh -c 'printf "fn main() { asm(\"mrs x0, hcr_el2\") exit(0) }" > ref.mlr; for f in "" --legacy; do mlrc ref.mlr --arch=arm64 $f -o r1 || exit 1; for r in ccsidr_el1 clidr_el1 cntfrq_el0 cntp_ctl_el0 cntp_tval_el0 csselr_el1 currentel daif elr_el1 esr_el1 far_el1 mair_el1 mpidr_el1 sctlr_el1 sp_el0 spsr_el1 tcr_el1 tpidr_el0 tpidr_el1 ttbr0_el1 ttbr1_el1 vbar_el1; do printf "fn main() { asm(\"mrs x0, %s\") exit(0) }" "$r" > m.mlr; mlrc m.mlr --arch=arm64 $f -o m1 && ! cmp -s r1 m1 || exit 1; done; done'
-sh -c 'printf "fn main() { asm(\"msr hcr_el2, x0\") exit(0) }" > ref.mlr; for f in "" --legacy; do mlrc ref.mlr --arch=arm64 $f -o r1 || exit 1; for r in cntfrq_el0 cntp_ctl_el0 cntp_tval_el0 csselr_el1 daif elr_el1 esr_el1 far_el1 mair_el1 sctlr_el1 sp_el0 spsr_el1 tcr_el1 tpidr_el0 tpidr_el1 ttbr0_el1 ttbr1_el1 vbar_el1; do printf "fn main() { asm(\"msr %s, x0\") exit(0) }" "$r" > m.mlr; mlrc m.mlr --arch=arm64 $f -o m1 && ! cmp -s r1 m1 || exit 1; done; done'
+sh -c 'printf "fn main() { asm(\"mrs x0, hcr_el2\") exit(0) }" > ref.mlr; for f in "" --legacy; do rm -f r1 && mlrc ref.mlr --arch=arm64 $f -o r1 || exit 1; for r in ccsidr_el1 clidr_el1 cntfrq_el0 cntp_ctl_el0 cntp_tval_el0 csselr_el1 currentel daif elr_el1 esr_el1 far_el1 mair_el1 mpidr_el1 sctlr_el1 sp_el0 spsr_el1 tcr_el1 tpidr_el0 tpidr_el1 ttbr0_el1 ttbr1_el1 vbar_el1; do printf "fn main() { asm(\"mrs x0, %s\") exit(0) }" "$r" > m.mlr; rm -f m1 && mlrc m.mlr --arch=arm64 $f -o m1 && test -s r1 && test -s m1 && ! cmp -s r1 m1 || exit 1; done; done'
+sh -c 'printf "fn main() { asm(\"msr hcr_el2, x0\") exit(0) }" > ref.mlr; for f in "" --legacy; do rm -f r1 && mlrc ref.mlr --arch=arm64 $f -o r1 || exit 1; for r in cntfrq_el0 cntp_ctl_el0 cntp_tval_el0 csselr_el1 daif elr_el1 esr_el1 far_el1 mair_el1 sctlr_el1 sp_el0 spsr_el1 tcr_el1 tpidr_el0 tpidr_el1 ttbr0_el1 ttbr1_el1 vbar_el1; do printf "fn main() { asm(\"msr %s, x0\") exit(0) }" "$r" > m.mlr; rm -f m1 && mlrc m.mlr --arch=arm64 $f -o m1 && test -s r1 && test -s m1 && ! cmp -s r1 m1 || exit 1; done; done'
 sh -c 'for m in "eret" "wfi" "wfe" "sev" "isb" "dsb sy" "dsb ish" "dmb sy" "dmb ish" "mrs x0, sctlr_el1" "msr sctlr_el1, x0"; do printf "fn main() { asm(\"%s\") exit(0) }" "$m" > m.mlr; mlrc m.mlr --arch=x86_64 -o m1 2>&1 | grep -q "unrecognized asm instruction" && mlrc m.mlr --arch=x86_64 --legacy -o m2 2>&1 | grep -q "unrecognized asm instruction" || exit 1; done'
 sh -c 'printf "fn main() { asm(\"svc \043%s\") exit(0) }" 0 > m.mlr; mlrc m.mlr --arch=x86_64 -o m1 2>&1 | grep -q "unrecognized asm instruction" && mlrc m.mlr --arch=x86_64 --legacy -o m2 2>&1 | grep -q "unrecognized asm instruction"'
 sh -c 'for m in "nop garbage" "wfi xyz" "isb sy" "svc 0" "DSB SY" "NOP"; do printf "fn main() { asm(\"%s\") exit(0) }" "$m" > m.mlr; mlrc m.mlr --arch=arm64 -o m1 2>&1 | grep -q "unrecognized asm instruction" && mlrc m.mlr --arch=arm64 --legacy -o m2 2>&1 | grep -q "unrecognized asm instruction" || exit 1; done'
