@@ -6177,7 +6177,7 @@ sh -c 'n=1; while [ $n -le 30 ]; do printf "fn main() { u64 v = 41 u64 r = 0 asm
 sh -c 'n=0; while [ $n -le 30 ]; do printf "fn main() { u64 v = 41 u64 r = 0 asm(\"0x%08X\") in(v -> x1) out(x%d -> r) println(r) exit(0) } " $((0xAA0103E0 | n)) $n > m.mlr; mlrc m.mlr --arch=arm64 --legacy -o m1 && qemu-aarch64-static ./m1 | grep -qx 41 || exit 1; n=$((n + 1)); done'
 sh -c "printf 'fn main() { u64 v = 41 u64 r = 0 asm(\"0x91000400\") in(v -> rax) out(rax -> r) println(r) exit(0) }' > rx.mlr"
 sh -c 'mlrc rx.mlr --arch=arm64 -o r3 && qemu-aarch64-static ./r3 | grep -qx 42'
-sh -c 'mlrc rx.mlr --arch=arm64 --legacy -o r4 && qemu-aarch64-static ./r4 | grep -qx 0'
+sh -c 'mlrc rx.mlr --arch=arm64 --legacy -o r4 && test "$(qemu-aarch64-static ./r4)" = 0'
 sh -c "printf 'fn main() { u64 v = 41 u64 r = 0 asm(\"0x48 0xFF 0xC0\") in(v -> rax) out(rax -> r) println(v) println(r) exit(0) }' > io.mlr"
 sh -c 'mlrc io.mlr --arch=x86_64 -o i1 && ./i1 | paste -sd" " | grep -qx "41 42"'
 sh -c 'mlrc io.mlr --arch=x86_64 --legacy -o i2 && ./i2 | paste -sd" " | grep -qx "41 42"'

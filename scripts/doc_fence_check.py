@@ -217,7 +217,7 @@ if any executed block fails, if an exempt class exceeds its budget without
 an override, if a tool the `sh-executed` rows need (objdump, llvm-objdump, qemu-aarch64-static, and
 the arm64 binfmt handler, needed only by rows that run an arm64 executable directly) is missing -- named, with the number of fences that depend on it -- if a zero-count pin (`grep -c ... | grep -qx 0`) or an `! grep` without a positive control on the same file appears in an sh row -- if the fence set and the manifest disagree (a fence with no
 manifest row, or a manifest row with no matching fence), if a fence's own
-tag is not recognized, or if the import-order self-test fails.
+tag is not recognized, or if the import-order self-test fails, or if the absence-pin lint's own self-test fails to refuse a known bypass.
 
 Usage:
     scripts/doc_fence_check.py [--doc PATH] [--manifest PATH] [--preambles PATH]
@@ -1474,31 +1474,101 @@ def preflight_tools(fences, manifest_rows):
             )
     return errors
 
-ZERO_COUNT_RE = re.compile(r'grep -a?c[A-Za-z]* (?:"[^"]*"|\S+)(?: \S+)? *\| *grep -qx 0(?![\w.])')
+# --- lint for absence pins in `sh-executed` rows --------------------------------------------------
+# Absence ("the compiled code has no X") is easy to write so that it also passes when the producer
+# printed nothing (a disassembler pointed at a missing file, a stub that exits 0): a count piped into
+# `grep -qx 0`, `test ... -eq 0`, `grep -c ... | grep -qxv 1`, `wc -l`, a negation placed after a pipe,
+# or an `||` / `;` chain that lets a failed step fall through. So absence has exactly ONE allowed
+# spelling, an allowlist rather than a list of known-bad idioms:
+#     PRODUCER > F && grep -q "CONTROL" F && ! grep -q[E] PATTERN F
+# i.e. every `!` in a line starts a `&&` segment of the form `! grep -q... PATTERN FILE` (or the
+# binary-equality form `! cmp -s A B`, whose operands the same line's earlier `&&` compiles produce),
+# an earlier segment holds a positive `grep -q CONTROL FILE` on the same FILE, and a line that holds a
+# `! grep` has no `||` and no `;` outside quotes. Count comparisons against zero are refused outright.
+_NEG_GREP = re.compile(r"^! grep -a?q\w* (?:\"[^\"]*\"|\S+) (\S+)$")
+_NEG_CMP = re.compile(r"^! cmp -s \S+ \S+(?: \|\| exit 1)?(?:;.*)?$")
+_ZERO_TESTS = [
+    (re.compile(r"grep -qx\s+(?:0|\"0\"|'0')(?![\w.])"), "`grep -qx 0` (a zero count or a bare zero) -- vacuous when the producer prints nothing"),
+    (re.compile(r"grep -(?:\w*x\w*v|\w*v\w*x)\w*"), "`grep -qxv` -- an inverted count test"),
+    (re.compile(r"grep -a?c\w*.*(?:-eq|==|=) *\"?0\"?(?![\w.])"), "a count compared with 0"),
+    (re.compile(r"\bwc -l\b"), "`wc -l` in a pin -- a line count of nothing is 0"),
+]
+
+
+def lint_sh_line(line):
+    """Returns the list of problems with one sh line (empty = fine). Pure; also driven by the self-test."""
+    problems = []
+    for rx, why in _ZERO_TESTS:
+        if rx.search(line):
+            problems.append(why)
+    segs = [s.strip() for s in line.split("&&")]
+    segs[-1] = segs[-1].rstrip("'\" ")
+    bangs = len(re.findall(r"(?<![\w$=])!(?=\s)", line))
+    matched = 0
+    has_neg_grep = False
+    for i, s in enumerate(segs):
+        m = _NEG_GREP.match(s)
+        if m:
+            matched += 1
+            has_neg_grep = True
+            fname = m.group(1)
+            if not any(re.match(r"^grep -a?q\w* (?:\"[^\"]*\"|\S+) " + re.escape(fname) + r"$", o) for o in segs[:i]):
+                problems.append(f"`! grep` on {fname} has no earlier positive `grep -q CONTROL {fname}` segment")
+        elif _NEG_CMP.match(s):
+            matched += 1
+    if bangs != matched:
+        problems.append(f"{bangs - matched} `!` that does not start a `&&` segment of the form `! grep -q... PATTERN FILE` "
+                        f"(a negation after a pipe, before a producer, or in a `;`/`||` chain)")
+    if has_neg_grep:
+        unquoted = re.sub(r'"[^"]*"', '""', line)
+        if "||" in unquoted or ";" in unquoted:
+            problems.append("`||` or `;` on a line that holds an `! grep` pin: a failed step can fall through to a later success")
+    return problems
+
+
+NEG_PIN_SELFTEST = [
+    # (name, line, must_be_refused)
+    ("doc form, llvm-objdump", "sh -c 'mlrc a.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 > k3.d && grep -q \"svc\" k3.d && ! grep -qE \"ldar|stlr\" k3.d'", False),
+    ("doc form, --emit=asm listing", "sh -c 'mlrc a.mlr --arch=x86_64 --emit=asm -o k1.s && grep -aq \"syscall\" k1.s && ! grep -aq \"mfence\" k1.s'", False),
+    ("doc form, binary inequality", "sh -c 'mlrc a.mlr --arch=x86_64 -o p1 && mlrc b.mlr --arch=x86_64 -o p2 && ! cmp -s p1 p2'", False),
+    ("old idiom: count into grep -qx 0", "sh -c 'mlrc a.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 | grep -cE \"dsb|dmb\" | grep -qx 0'", True),
+    ("A: grep -c on a file into grep -qx 0", "sh -c 'mlrc a.mlr --arch=x86_64 --emit=asm -o k1.s && grep -ac mfence k1.s | grep -qx 0'", True),
+    ("B: quoted zero", "sh -c 'llvm-objdump k3 | grep -cE p | grep -qx \"0\"'", True),
+    ("C: negation after a pipe", "sh -c 'llvm-objdump k3 | ! grep -qE p'", True),
+    ("D: negated producer", "sh -c '! llvm-objdump k3 | grep -qE p'", True),
+    ("E: test on a count", "sh -c 'test $(llvm-objdump k3 | grep -c p) -eq 0'", True),
+    ("F: inverted count test", "sh -c 'llvm-objdump k3 | grep -c p | grep -qxv 1'", True),
+    ("G: ; chain with 2>&1", "sh -c 'llvm-objdump k3 > k3.d 2>&1; ! grep -qE p k3.d'", True),
+    ("H: ; and || fall-through", "sh -c 'llvm-objdump k3 > k3.d; ! grep -qE p k3.d || grep -q svc k3.d'", True),
+    ("I: wc -l into grep -qx 0", "sh -c 'llvm-objdump k3 | grep p | wc -l | grep -qx 0'", True),
+    ("negation with no control", "sh -c 'llvm-objdump k3 > k3.d && ! grep -qE p k3.d'", True),
+    ("control on a different file", "sh -c 'llvm-objdump k3 > k3.d && grep -q svc other.d && ! grep -qE p k3.d'", True),
+    ("|| after a pin", "sh -c 'llvm-objdump k3 > k3.d && grep -q svc k3.d && ! grep -qE p k3.d || true'", True),
+]
+
+
+def check_negative_pins_selftest():
+    """Standing self-test of the lint, like the import-order self-test: returns (ok, message)."""
+    wrong = []
+    for name, line, refused in NEG_PIN_SELFTEST:
+        got = bool(lint_sh_line(line))
+        if got != refused:
+            wrong.append(f"{name}: expected {'refused' if refused else 'accepted'}, lint said {'refused' if got else 'accepted'}")
+    n_bad = sum(1 for c in NEG_PIN_SELFTEST if c[2])
+    if wrong:
+        return False, "; ".join(wrong)
+    return True, f"{len(NEG_PIN_SELFTEST) - n_bad} accepted forms accepted, {n_bad} bypass spellings refused"
 
 
 def check_negative_pins(fences, manifest_rows):
-    """Absence in an `sh-executed` row must be written `! grep -q PATTERN FILE` behind a positive
-    `grep -q CONTROL FILE` on the SAME file -- never as a count piped into `grep -qx 0`. A disassembler
-    pointed at a missing file (or a stub that prints nothing) emits nothing on stdout, `grep -c` then
-    prints 0, and a zero-count pin passes vacuously; the positive control needs real output."""
     errors = []
     for f in fences:
         row = manifest_rows.get(f["label"])
         if not row or row.get("mode") != "sh-executed":
             continue
         for line in sh_lines(f["content"]):
-            if ZERO_COUNT_RE.search(line):
-                errors.append(f"FAIL {f['label']!r}: zero-count pin ({line[:90]}...) passes vacuously when its producer "
-                              f"prints nothing; write `PRODUCER > F && grep -q CONTROL F && ! grep -q PATTERN F`")
-            segs = [s.strip() for s in line.rstrip("'\"").split("&&")]
-            for s in segs:
-                m = re.match(r"! grep (?:-\w+ )*(?:\"[^\"]*\"|\S+) (\S+)$", s)
-                if not m:
-                    continue
-                fname = m.group(1)
-                if not any(re.match(r"grep -a?q\w* (?:\"[^\"]*\"|\S+) " + re.escape(fname) + r"$", o) for o in segs):
-                    errors.append(f"FAIL {f['label']!r}: `! grep` on {fname} has no positive `grep -q` control on the same file ({line[:90]}...)")
+            for why in lint_sh_line(line):
+                errors.append(f"FAIL {f['label']!r}: unsafe absence pin: {why} ({line[:80]}...)")
     return errors
 
 
@@ -1704,6 +1774,10 @@ def main():
         status = "PASS" if selftest_ok else "FAIL"
         stream = sys.stdout if selftest_ok else sys.stderr
         print(f"{status}  import-order self-test: {selftest_detail}", file=stream)
+        lint_ok, lint_detail = check_negative_pins_selftest()
+        selftest_ok = selftest_ok and lint_ok
+        print(f"{'PASS' if lint_ok else 'FAIL'}  absence-pin lint self-test: {lint_detail}",
+              file=sys.stdout if lint_ok else sys.stderr)
 
     print()
     print("=== census ===")
