@@ -5354,9 +5354,9 @@ sh -c 'mlrc vol.mlr --arch=x86_64 --legacy --emit=asm -o v2.s && grep -ac "mfenc
 sh -c 'mlrc vol.mlr --arch=x86_64 -o v1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 v1 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
 sh -c 'mlrc vol.mlr --arch=x86_64 --legacy -o v2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 v2 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
 sh -c 'mlrc vol.mlr --arch=arm64 -o v3 && llvm-objdump -D --triple=aarch64 v3 | grep -cE "ldar|stlr" | grep -qx 2'
-sh -c 'mlrc vol.mlr --arch=arm64 -o v3 && llvm-objdump -D --triple=aarch64 v3 | grep -cE "dsb|dmb" | grep -qx 0'
+sh -c 'mlrc vol.mlr --arch=arm64 -o v3 && llvm-objdump -D --triple=aarch64 v3 > v3.d && grep -q "svc" v3.d && ! grep -qE "dsb|dmb" v3.d'
 sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 | grep -cE "dsb.sy" | grep -qx 2'
-sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 | grep -cE "ldar|stlr" | grep -qx 0'
+sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 > v4.d && grep -q "svc" v4.d && ! grep -qE "ldar|stlr" v4.d'
 sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 | grep -oE "ldr.w[0-9]+, \[x[0-9]+\]|dsb|str.w[0-9]+" | sed "s/^ldr.*/L/;s/dsb/F/;s/^str.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
 sh -c "printf 'fn main() { dsb() dmb() exit(0) }' > bar.mlr"
 sh -c 'mlrc bar.mlr --arch=x86_64 --emit=asm -o b1.s && grep -ac "mfence" b1.s | grep -qx 2'
@@ -5365,7 +5365,7 @@ sh -c 'mlrc bar.mlr --arch=arm64 -o b3 && llvm-objdump -D --triple=aarch64 b3 | 
 sh -c 'mlrc bar.mlr --arch=arm64 --legacy -o b4 && llvm-objdump -D --triple=aarch64 b4 | grep -cE "dsb.sy|dmb.ish" | grep -qx 2'
 sh -c 'mlrc bar.mlr --arch=arm64 -o b3 && llvm-objdump -D --triple=aarch64 b3 | grep -oE "dsb|dmb" | sed "s/dsb/D/;s/dmb/M/" | tr -d "[:space:]" | grep -qx DM'
 sh -c 'mlrc bar.mlr --arch=arm64 --legacy -o b4 && llvm-objdump -D --triple=aarch64 b4 | grep -oE "dsb|dmb" | sed "s/dsb/D/;s/dmb/M/" | tr -d "[:space:]" | grep -qx DM'
-sh -c 'mlrc vol.mlr --arch=arm64 --emit=asm -o v3.s && grep -aci ldar v3.s | grep -qx 0'
+sh -c 'mlrc vol.mlr --arch=arm64 --emit=asm -o v3.s && grep -aq "svc" v3.s && ! grep -aqi ldar v3.s'
 ```
 
 The `--emit=asm` listing prints no mnemonic for the `LDAR` and `STLR` words
@@ -5414,10 +5414,10 @@ default backend, where the builtins are not.
 <!-- fence: volatile-block-barrier-census -->
 ```sh
 sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 volatile { *(a as u32) -> w } volatile { *(a as u32) = 1 } exit(w) }' > blk.mlr"
-sh -c 'mlrc blk.mlr --arch=x86_64 --emit=asm -o k1.s && grep -ac "mfence" k1.s | grep -qx 0'
+sh -c 'mlrc blk.mlr --arch=x86_64 --emit=asm -o k1.s && grep -aq "syscall" k1.s && ! grep -aq "mfence" k1.s'
 sh -c 'mlrc blk.mlr --arch=x86_64 --legacy --emit=asm -o k2.s && grep -ac "mfence" k2.s | grep -qx 2'
 sh -c 'mlrc blk.mlr --arch=x86_64 --legacy -o k2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 k2 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
-sh -c 'mlrc blk.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 | grep -cE "ldar|stlr|dsb|dmb" | grep -qx 0'
+sh -c 'mlrc blk.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 > k3.d && grep -q "svc" k3.d && ! grep -qE "ldar|stlr|dsb|dmb" k3.d'
 sh -c 'mlrc blk.mlr --arch=arm64 --legacy -o k4 && llvm-objdump -D --triple=aarch64 k4 | grep -cE "dsb.sy" | grep -qx 1'
 sh -c 'mlrc blk.mlr --arch=arm64 --legacy -o k4 && llvm-objdump -D --triple=aarch64 k4 | grep -cE "dmb.ish" | grep -qx 1'
 sh -c 'mlrc blk.mlr --arch=arm64 --legacy -o k4 && llvm-objdump -D --triple=aarch64 k4 | grep -oE "ldr.w[0-9]+, \[x[0-9]+\]|dsb|dmb|str.w[0-9]+" | sed "s/^ldr.*/L/;s/dsb/D/;s/dmb/M/;s/^str.*/S/" | tr -d "[:space:]" | grep -qx LDMS'
@@ -5440,9 +5440,9 @@ sh -c "printf 'fn main() { u64 a = 4096 volatile { *(a as u32) += 5 } exit(0) }'
 sh -c 'mlrc cmp.mlr --arch=x86_64 --emit=asm -o c1.s && grep -ac "mfence" c1.s | grep -qx 1'
 sh -c 'mlrc cmp.mlr --arch=x86_64 --legacy --emit=asm -o c2.s && grep -ac "mfence" c2.s | grep -qx 1'
 sh -c 'mlrc cmp.mlr --arch=arm64 -o c3 && llvm-objdump -D --triple=aarch64 c3 | grep -cE "ldar" | grep -qx 1'
-sh -c 'mlrc cmp.mlr --arch=arm64 -o c3 && llvm-objdump -D --triple=aarch64 c3 | grep -cE "stlr|dsb|dmb" | grep -qx 0'
+sh -c 'mlrc cmp.mlr --arch=arm64 -o c3 && llvm-objdump -D --triple=aarch64 c3 > c3.d && grep -q "svc" c3.d && ! grep -qE "stlr|dsb|dmb" c3.d'
 sh -c 'mlrc cmp.mlr --arch=arm64 --legacy -o c4 && llvm-objdump -D --triple=aarch64 c4 | grep -cE "dsb.sy" | grep -qx 1'
-sh -c 'mlrc cmp.mlr --arch=arm64 --legacy -o c4 && llvm-objdump -D --triple=aarch64 c4 | grep -cE "dmb|stlr" | grep -qx 0'
+sh -c 'mlrc cmp.mlr --arch=arm64 --legacy -o c4 && llvm-objdump -D --triple=aarch64 c4 > c4.d && grep -q "svc" c4.d && ! grep -qE "dmb|stlr" c4.d'
 ```
 
 **A non-volatile `unsafe` load can get a volatile barrier on `--legacy`.**
@@ -5453,9 +5453,9 @@ backend emits neither. (Only the `f64` case was measured.)
 <!-- fence: unsafe-float-load-legacy-barrier -->
 ```sh
 sh -c "printf 'fn main() { u8[16] s u64 a = s f64 x = 0.0 unsafe { *(a as f64) -> x } exit(0) }' > uf.mlr"
-sh -c 'mlrc uf.mlr --arch=x86_64 --emit=asm -o u1.s && grep -ac "mfence" u1.s | grep -qx 0'
+sh -c 'mlrc uf.mlr --arch=x86_64 --emit=asm -o u1.s && grep -aq "syscall" u1.s && ! grep -aq "mfence" u1.s'
 sh -c 'mlrc uf.mlr --arch=x86_64 --legacy --emit=asm -o u2.s && grep -ac "mfence" u2.s | grep -qx 1'
-sh -c 'mlrc uf.mlr --arch=arm64 -o u3 && llvm-objdump -D --triple=aarch64 u3 | grep -cE "ldar|dsb|dmb" | grep -qx 0'
+sh -c 'mlrc uf.mlr --arch=arm64 -o u3 && llvm-objdump -D --triple=aarch64 u3 > u3.d && grep -q "svc" u3.d && ! grep -qE "ldar|dsb|dmb" u3.d'
 sh -c 'mlrc uf.mlr --arch=arm64 --legacy -o u4 && llvm-objdump -D --triple=aarch64 u4 | grep -cE "dsb.sy" | grep -qx 1'
 sh -c 'mlrc uf.mlr --arch=arm64 --legacy -o u4 && llvm-objdump -D --triple=aarch64 u4 | grep -cE "ldar|dsb|dmb" | grep -qx 1'
 ```
@@ -5612,10 +5612,10 @@ sh -c 'mlrc ac.mlr --arch=x86_64 -o z1 && objdump -D -b binary -mi386:x86-64 -M 
 sh -c 'mlrc ac.mlr --arch=x86_64 --legacy -o z2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 z2 | grep -c "lock xchg QWORD" | grep -qx 1'
 sh -c 'mlrc ac.mlr --arch=arm64 -o x3 && llvm-objdump -D --triple=aarch64 x3 | grep -cE "ldar.x|stlr.x" | grep -qx 2'
 sh -c 'mlrc ac.mlr --arch=arm64 -o x3 && llvm-objdump -D --triple=aarch64 x3 | grep -cE "ldaxr|stlxr" | grep -qx 4'
-sh -c 'mlrc ac.mlr --arch=arm64 -o x3 && llvm-objdump -D --triple=aarch64 x3 | grep -cE "ldxr|stxr" | grep -qx 0'
+sh -c 'mlrc ac.mlr --arch=arm64 -o x3 && llvm-objdump -D --triple=aarch64 x3 > x3.d && grep -q "svc" x3.d && ! grep -qE "ldxr|stxr" x3.d'
 sh -c 'mlrc ac.mlr --arch=arm64 --legacy -o x4 && llvm-objdump -D --triple=aarch64 x4 | grep -cE "ldar.x|stlr.x" | grep -qx 2'
 sh -c 'mlrc ac.mlr --arch=arm64 --legacy -o x4 && llvm-objdump -D --triple=aarch64 x4 | grep -cE "ldaxr|stlxr" | grep -qx 4'
-sh -c 'mlrc ac.mlr --arch=arm64 --legacy -o x4 && llvm-objdump -D --triple=aarch64 x4 | grep -cE "ldxr|stxr" | grep -qx 0'
+sh -c 'mlrc ac.mlr --arch=arm64 --legacy -o x4 && llvm-objdump -D --triple=aarch64 x4 > x4.d && grep -q "svc" x4.d && ! grep -qE "ldxr|stxr" x4.d'
 sh -c "printf 'fn main() { asm(\"0xC85F7C00\") asm(\"0xC8007C00\") exit(0) }' > plain.mlr"
 sh -c 'mlrc plain.mlr --arch=arm64 -o x5 && llvm-objdump -D --triple=aarch64 x5 | grep -cE "ldxr|stxr" | grep -qx 2'
 ```
@@ -5709,7 +5709,7 @@ sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:
 sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -c "movzx" | grep -qx 2'
 sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -cE "ldar.x" | grep -qx 4'
 sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -cE "stlr.x" | grep -qx 4'
-sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -cE "ldarb|ldarh|stlrb|stlrh|ldar.w|stlr.w|dsb|dmb" | grep -qx 0'
+sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 > d3.d && grep -q "svc" d3.d && ! grep -qE "ldarb|ldarh|stlrb|stlrh|ldar.w|stlr.w|dsb|dmb" d3.d'
 sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -oE "ldar|stlr" | sed "s/ldar/L/;s/stlr/S/" | tr -d "[:space:]" | grep -qx LLLLSSSS'
 sh -c "printf 'fn main() { asm(\"0x08DFFC00\") asm(\"0x48DFFC00\") asm(\"0x889FFC00\") asm(\"0x88DFFC00\") dsb() dmb() exit(0) }' > ctl.mlr"
 sh -c 'mlrc ctl.mlr --arch=arm64 -o d5 && llvm-objdump -D --triple=aarch64 d5 | grep -cE "ldarb|ldarh|stlrb|stlrh|ldar.w|stlr.w|dsb|dmb" | grep -qx 6'
@@ -5760,13 +5760,13 @@ accesses with their barriers:
 sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > ok.mlr"
 sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.Z D.Z = 5 exit(x) }' > nofield.mlr"
 sh -c 'mlrc ok.mlr --arch=x86_64 --emit=asm -o o1.s && grep -ac "mfence" o1.s | grep -qx 2'
-sh -c 'mlrc nofield.mlr --arch=x86_64 --emit=asm -o n1.s && grep -ac "mfence" n1.s | grep -qx 0'
+sh -c 'mlrc nofield.mlr --arch=x86_64 --emit=asm -o n1.s && grep -aq "syscall" n1.s && ! grep -aq "mfence" n1.s'
 sh -c 'mlrc ok.mlr --arch=x86_64 --legacy --emit=asm -o o2.s && grep -ac "mfence" o2.s | grep -qx 2'
-sh -c 'mlrc nofield.mlr --arch=x86_64 --legacy --emit=asm -o n2.s && grep -ac "mfence" n2.s | grep -qx 0'
+sh -c 'mlrc nofield.mlr --arch=x86_64 --legacy --emit=asm -o n2.s && grep -aq "syscall" n2.s && ! grep -aq "mfence" n2.s'
 sh -c 'mlrc ok.mlr --arch=arm64 -o o3 && llvm-objdump -D --triple=aarch64 o3 | grep -cE "ldar|stlr" | grep -qx 2'
-sh -c 'mlrc nofield.mlr --arch=arm64 -o n3 && llvm-objdump -D --triple=aarch64 n3 | grep -cE "ldar|stlr" | grep -qx 0'
+sh -c 'mlrc nofield.mlr --arch=arm64 -o n3 && llvm-objdump -D --triple=aarch64 n3 > n3.d && grep -q "svc" n3.d && ! grep -qE "ldar|stlr" n3.d'
 sh -c 'mlrc ok.mlr --arch=arm64 --legacy -o o4 && llvm-objdump -D --triple=aarch64 o4 | grep -cE "dsb.sy" | grep -qx 2'
-sh -c 'mlrc nofield.mlr --arch=arm64 --legacy -o n4 && llvm-objdump -D --triple=aarch64 n4 | grep -cE "dsb.sy" | grep -qx 0'
+sh -c 'mlrc nofield.mlr --arch=arm64 --legacy -o n4 && llvm-objdump -D --triple=aarch64 n4 > n4.d && grep -q "svc" n4.d && ! grep -qE "dsb.sy" n4.d'
 ```
 
 **A type that is not an integer type becomes a 64-bit access.** `f32`
@@ -6244,8 +6244,8 @@ sh -c 'mlrc r12.mlr --arch=x86_64 --legacy -o r2 && ./r2 | grep -qx 42'
 x86_64 (both backends), `in(b -> rbx, a -> r12)` in a function whose parameters
 are `a` and `b` does not see the original `a` in its second move: with `a = 3`,
 `b = 4` and `out(rbx -> r1, r12 -> r2)`, `r1 * 100 + r2` is `404`, not `403`.
-Other target registers are fine (`304` for `in(a -> rdx, b -> rcx)`), and so is
-the same program on arm64's default backend (`403`):
+The other targets measured were fine (`304` for `in(a -> rdx, b -> rcx)`), and
+so was the same program on arm64's default backend (`403`):
 
 <!-- fence: asm-in-pinned-parameter-swap -->
 ```sh

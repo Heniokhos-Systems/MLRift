@@ -215,7 +215,7 @@ without anyone noticing.
 Invariant: executed + exempt == total fences. Exit non-zero if that fails,
 if any executed block fails, if an exempt class exceeds its budget without
 an override, if a tool the `sh-executed` rows need (objdump, llvm-objdump, qemu-aarch64-static, and
-the arm64 binfmt handler) is missing -- named, with the number of fences that depend on it -- if the fence set and the manifest disagree (a fence with no
+the arm64 binfmt handler, needed only by rows that run an arm64 executable directly) is missing -- named, with the number of fences that depend on it -- if a zero-count pin (`grep -c ... | grep -qx 0`) or an `! grep` without a positive control on the same file appears in an sh row -- if the fence set and the manifest disagree (a fence with no
 manifest row, or a manifest row with no matching fence), if a fence's own
 tag is not recognized, or if the import-order self-test fails.
 
@@ -1451,11 +1451,56 @@ def preflight_tools(fences, manifest_rows):
                 f"fail with a masked status or pass vacuously ({', '.join(labels[:4])}"
                 f"{', ...' if len(labels) > 4 else ''}); install it or fix PATH"
             )
-    if users["qemu-aarch64-static"]:
-        names = [n for n in Path("/proc/sys/fs/binfmt_misc").glob("*aarch64*")] if Path("/proc/sys/fs/binfmt_misc").is_dir() else []
-        if not any("enabled" in n.read_text() for n in names if n.is_file()):
-            errors.append("FAIL arm64 binfmt_misc handler is not registered/enabled: arm64 executables cannot be run directly")
+    # arm64 binfmt: needed by the rows that run an arm64 executable directly (compile_and_run ->
+    # run_cmd([out_path])): whole-program / fragment-wrapped / arch-asm / legacy-fragment-wrapped rows
+    # whose arch list names arm64. The sh rows call qemu-aarch64-static explicitly and do not need it.
+    direct = []
+    for f in fences:
+        row = manifest_rows.get(f["label"])
+        if not row or row.get("mode") not in ("whole-program", "fragment-wrapped", "arch-asm", "legacy-fragment-wrapped"):
+            continue
+        if any(a.startswith("arm64") for a in (row.get("arch") or "").split(",")):
+            direct.append(f["label"])
+    if direct:
+        bm = Path("/proc/sys/fs/binfmt_misc")
+        switch = bm / "status"
+        switch_on = switch.is_file() and switch.read_text().strip() == "enabled"
+        handler_on = any(n.is_file() and "enabled" in n.read_text() for n in bm.glob("*aarch64*")) if bm.is_dir() else False
+        if not (switch_on and handler_on):
+            errors.append(
+                f"FAIL arm64 binfmt_misc is not usable (global switch enabled: {switch_on}, aarch64 handler enabled: "
+                f"{handler_on}): {len(direct)} row(s) run an arm64 executable directly ({', '.join(direct[:4])}"
+                f"{', ...' if len(direct) > 4 else ''})"
+            )
     return errors
+
+ZERO_COUNT_RE = re.compile(r'grep -a?c[A-Za-z]* (?:"[^"]*"|\S+)(?: \S+)? *\| *grep -qx 0(?![\w.])')
+
+
+def check_negative_pins(fences, manifest_rows):
+    """Absence in an `sh-executed` row must be written `! grep -q PATTERN FILE` behind a positive
+    `grep -q CONTROL FILE` on the SAME file -- never as a count piped into `grep -qx 0`. A disassembler
+    pointed at a missing file (or a stub that prints nothing) emits nothing on stdout, `grep -c` then
+    prints 0, and a zero-count pin passes vacuously; the positive control needs real output."""
+    errors = []
+    for f in fences:
+        row = manifest_rows.get(f["label"])
+        if not row or row.get("mode") != "sh-executed":
+            continue
+        for line in sh_lines(f["content"]):
+            if ZERO_COUNT_RE.search(line):
+                errors.append(f"FAIL {f['label']!r}: zero-count pin ({line[:90]}...) passes vacuously when its producer "
+                              f"prints nothing; write `PRODUCER > F && grep -q CONTROL F && ! grep -q PATTERN F`")
+            segs = [s.strip() for s in line.rstrip("'\"").split("&&")]
+            for s in segs:
+                m = re.match(r"! grep (?:-\w+ )*(?:\"[^\"]*\"|\S+) (\S+)$", s)
+                if not m:
+                    continue
+                fname = m.group(1)
+                if not any(re.match(r"grep -a?q\w* (?:\"[^\"]*\"|\S+) " + re.escape(fname) + r"$", o) for o in segs):
+                    errors.append(f"FAIL {f['label']!r}: `! grep` on {fname} has no positive `grep -q` control on the same file ({line[:90]}...)")
+    return errors
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1533,6 +1578,7 @@ def main():
             hard_errors.append(f"FAIL {lbl!r} has a non-empty sh_required_lines cell but is not named in declared_sh_required")
 
     hard_errors.extend(preflight_tools(fences, manifest_rows))
+    hard_errors.extend(check_negative_pins(fences, manifest_rows))
 
     if hard_errors:
         for e in hard_errors:
