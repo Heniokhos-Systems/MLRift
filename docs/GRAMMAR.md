@@ -100,6 +100,12 @@ type_alias  = "type" IDENT "=" type
 device_decl = "device" IDENT "at" INT_LIT "{" dev_field* "}"
 dev_field   = IDENT "at" INT_LIT ":" type access? ";"?  ","?
 access      = "rw" | "ro" | "wo"
+            (* parsed and ignored *)
+
+(* A device's base address and every field offset must be a decimal or 0x
+   literal (no 0b, no `_`); an identifier in the base position parses but is
+   not the address. A field's type should be an integer type: any other name
+   parses and becomes a 64-bit access. See LANGUAGE.md section 13. *)
 ```
 
 ## Types
@@ -176,6 +182,8 @@ unsafe_block   = "unsafe" "{" ptr_op "}"
 volatile_block = "volatile" "{" ptr_op "}"
 ptr_op     = "*" "(" expr "as" type ")" "->" IDENT          (* load  *)
            | "*" "(" expr "as" type ")" "=" expr            (* store *)
+           | "*" "(" expr "as" type ")" assign_op expr      (* compound store *)
+assign_op  = "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
 
 asm_stmt   = "asm" "(" STR_LIT ")" asm_clause*
            | "asm" "{" (STR_LIT ";"?)* "}" asm_clause*

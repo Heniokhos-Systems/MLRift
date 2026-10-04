@@ -5295,25 +5295,225 @@ prefer them unless you have a reason to use `unsafe` blocks.
 
 ### Volatile: MMIO-safe loads and stores
 
-For memory-mapped I/O, the compiler must not reorder, elide, or cache the
-access, and the memory operation must complete before anything after it.
+For memory-mapped I/O you want an access that is really performed, at the
+width you asked for, and ordered against the accesses around it. MLRift has
+two spellings for it: the `vload*` / `vstore*` builtins and the
+`volatile { ... }` block. **They are not equivalent, and what either one emits
+depends on the architecture and on the backend** — the default backend and
+`--legacy` differ on x86_64 and on arm64. This section records what each form
+actually emits, as measured on the current compiler, including the places where
+that is wrong.
 
 <!-- fence: volatile-load-store -->
 ```mlr
-u32 v = vload32(mmio_addr)     // volatile load, barrier after
-vstore32(mmio_addr, 0x01)      // volatile store, barrier before
+u32 v = vload32(mmio_addr)
+vstore32(mmio_addr, 0x01)
 ```
 
 All widths are available:
-`vload8`, `vload16`, `vload32`, `vload64`, `vstore8`..`vstore64`.
+`vload8`, `vload16`, `vload32`, `vload64`, `vstore8`..`vstore64`. The load
+builtins zero-extend into a `u64` (`vload8` of a `0x88` byte is `136`, not a
+negative number), and the store builtins write exactly the width named —
+except on arm64's default backend, covered below.
 
-The barrier emitted is:
-- **x86_64**: `mfence` (full memory fence)
-- **ARM64**: `DSB SY` (data synchronization barrier — waits for completion,
-  not just ordering)
+### What each form emits
 
-`volatile { *(addr as u32) = val }` is the equivalent block form and does
-the same thing.
+Counted from the compiled program with `objdump`, `llvm-objdump` and the
+compiler's own `--emit=asm` listing (the fences below do the counting):
+
+| form | x86_64, default | x86_64, `--legacy` | arm64, default | arm64, `--legacy` |
+|---|---|---|---|---|
+| `vload*` | width-correct load, then `mfence` | same | `LDAR` (always 64-bit), no barrier | width-correct load, then `DSB SY` |
+| `vstore*` | `mfence`, then width-correct store | same | `STLR` (always 64-bit), no barrier | `DSB SY`, then width-correct store |
+| `volatile { *(a as T) -> v }` | load only | load, then `mfence` | plain load, no barrier | load, then `DSB SY` |
+| `volatile { *(a as T) = v }` | store only | `mfence`, then store | plain store, no barrier | `DMB ISH`, then store |
+| `volatile { *(a as T) OP= v }` | `mfence` after the load, nothing around the store | same | `LDAR` (64-bit) load, plain store | `DSB SY` after the load, nothing around the store |
+| `dsb()` / `dmb()` | `mfence` | `mfence` | `DSB SY` / `DMB ISH` | same |
+
+What to take from it:
+
+- On **x86_64** the builtins emit the same pattern on both backends: a
+  width-correct `mov` with an `mfence` after a load and before a store.
+- On **arm64 with `--legacy`** the builtins are a width-correct load or store
+  bracketed by `DSB SY`, which waits for the access to complete.
+- On **arm64 with the default backend** the builtins emit no barrier
+  instruction at all. `LDAR` and `STLR` are the acquire and release forms of
+  load and store: they order the access against other accesses, but they do not
+  wait for it to complete the way `DSB SY` does. If the code needs a device
+  write to have *completed* before it goes on — the usual case when it pokes a
+  register and then waits for the effect — add an explicit `dsb()`. It emits
+  `DSB SY` on arm64 on both backends (and `mfence` on x86_64).
+
+The census, one program per claim:
+
+<!-- fence: volatile-barrier-census -->
+```sh
+sh -c "printf 'fn main() { u64 a = 4096 u32 v = vload32(a) vstore32(a, 1) exit(v) }' > vol.mlr"
+sh -c 'mlrc vol.mlr --arch=x86_64 --emit=asm -o v1.s && grep -ac "mfence" v1.s | grep -qx 2'
+sh -c 'mlrc vol.mlr --arch=x86_64 --legacy --emit=asm -o v2.s && grep -ac "mfence" v2.s | grep -qx 2'
+sh -c 'mlrc vol.mlr --arch=x86_64 -o v1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 v1 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
+sh -c 'mlrc vol.mlr --arch=x86_64 --legacy -o v2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 v2 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
+sh -c 'mlrc vol.mlr --arch=arm64 -o v3 && llvm-objdump -D --triple=aarch64 v3 | grep -cE "ldar|stlr" | grep -qx 2'
+sh -c 'mlrc vol.mlr --arch=arm64 -o v3 && llvm-objdump -D --triple=aarch64 v3 | grep -cE "dsb|dmb" | grep -qx 0'
+sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 | grep -cE "dsb.sy" | grep -qx 2'
+sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 | grep -cE "ldar|stlr" | grep -qx 0'
+sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 | grep -oE "ldr.w[0-9]+, \[x[0-9]+\]|dsb|str.w[0-9]+" | sed "s/^ldr.*/L/;s/dsb/F/;s/^str.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
+sh -c "printf 'fn main() { dsb() dmb() exit(0) }' > bar.mlr"
+sh -c 'mlrc bar.mlr --arch=x86_64 --emit=asm -o b1.s && grep -ac "mfence" b1.s | grep -qx 2'
+sh -c 'mlrc bar.mlr --arch=x86_64 --legacy --emit=asm -o b2.s && grep -ac "mfence" b2.s | grep -qx 2'
+sh -c 'mlrc bar.mlr --arch=arm64 -o b3 && llvm-objdump -D --triple=aarch64 b3 | grep -cE "dsb.sy|dmb.ish" | grep -qx 2'
+sh -c 'mlrc bar.mlr --arch=arm64 --legacy -o b4 && llvm-objdump -D --triple=aarch64 b4 | grep -cE "dsb.sy|dmb.ish" | grep -qx 2'
+sh -c 'mlrc bar.mlr --arch=arm64 -o b3 && llvm-objdump -D --triple=aarch64 b3 | grep -oE "dsb|dmb" | sed "s/dsb/D/;s/dmb/M/" | tr -d "[:space:]" | grep -qx DM'
+sh -c 'mlrc bar.mlr --arch=arm64 --legacy -o b4 && llvm-objdump -D --triple=aarch64 b4 | grep -oE "dsb|dmb" | sed "s/dsb/D/;s/dmb/M/" | tr -d "[:space:]" | grep -qx DM'
+sh -c 'mlrc vol.mlr --arch=arm64 --emit=asm -o v3.s && grep -aci ldar v3.s | grep -qx 0'
+```
+
+The `--emit=asm` listing prints no mnemonic for the `LDAR` and `STLR` words
+(the last line of the fence pins that: it finds none), which is why the arm64
+lines use `llvm-objdump`.
+
+#### arm64, default backend: the width is ignored
+
+Every `vload*` and `vstore*` on arm64's default backend is a **64-bit** access,
+whatever the suffix says. `vload8` reads eight bytes and `vstore8` writes eight,
+overwriting its seven neighbours. The other three configurations are
+width-correct. The fence builds one program four ways: it fills a word with
+`0x1122334455667788`, another with all ones, does `vstore8(a + 8, 0xAA)`, and
+prints `vload8`, `vload32`, and the second word.
+
+<!-- fence: volatile-width-per-backend -->
+```sh
+sh -c "printf 'fn main() { u8[16] s u64 a = s store64(a, 0x1122334455667788) store64(a + 8, 0xFFFFFFFFFFFFFFFF) vstore8(a + 8, 0xAA) println(vload8(a)) println(vload32(a)) println(load64(a + 8)) exit(0) }' > w.mlr"
+sh -c 'mlrc w.mlr --arch=x86_64 -o w1 && ./w1 | paste -sd" " | grep -qx "136 1432778632 18446744073709551530"'
+sh -c 'mlrc w.mlr --arch=x86_64 --legacy -o w2 && ./w2 | paste -sd" " | grep -qx "136 1432778632 18446744073709551530"'
+sh -c 'mlrc w.mlr --arch=arm64 --legacy -o w3 && qemu-aarch64-static ./w3 | paste -sd" " | grep -qx "136 1432778632 18446744073709551530"'
+sh -c 'mlrc w.mlr --arch=arm64 -o w4 && qemu-aarch64-static ./w4 | paste -sd" " | grep -qx "1234605616436508552 1234605616436508552 170"'
+```
+
+x86_64 (either backend) and arm64 `--legacy` print `136`, `1432778632` and
+`18446744073709551530` — the low byte, the low four bytes, and the all-ones word
+with only its low byte replaced. Arm64's default backend prints
+`1234605616436508552` twice (the whole word, `0x1122334455667788`) and `170`
+(the whole second word, now `0xAA`). Until this is fixed, `--legacy` is the
+only configuration measured above in which the `vload*` / `vstore*` builtins are
+both width-correct and barriered on both architectures.
+
+### The block form is not the same thing
+
+`volatile { *(addr as T) = val }` and `volatile { *(addr as T) -> dest }` look
+like the builtins' block spelling. They are not. Measured:
+
+**The barriers differ from the builtins'** — the table above has the rows. On the
+default backend (both architectures) the plain block load and store have no
+barrier at all; on
+`--legacy` the arm64 store barrier is `DMB ISH`, not the builtin's `DSB SY`.
+The block form is width-correct on every configuration, including arm64's
+default backend, where the builtins are not.
+
+<!-- fence: volatile-block-barrier-census -->
+```sh
+sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 volatile { *(a as u32) -> w } volatile { *(a as u32) = 1 } exit(w) }' > blk.mlr"
+sh -c 'mlrc blk.mlr --arch=x86_64 --emit=asm -o k1.s && grep -ac "mfence" k1.s | grep -qx 0'
+sh -c 'mlrc blk.mlr --arch=x86_64 --legacy --emit=asm -o k2.s && grep -ac "mfence" k2.s | grep -qx 2'
+sh -c 'mlrc blk.mlr --arch=x86_64 --legacy -o k2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 k2 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
+sh -c 'mlrc blk.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 | grep -cE "ldar|stlr|dsb|dmb" | grep -qx 0'
+sh -c 'mlrc blk.mlr --arch=arm64 --legacy -o k4 && llvm-objdump -D --triple=aarch64 k4 | grep -cE "dsb.sy" | grep -qx 1'
+sh -c 'mlrc blk.mlr --arch=arm64 --legacy -o k4 && llvm-objdump -D --triple=aarch64 k4 | grep -cE "dmb.ish" | grep -qx 1'
+sh -c 'mlrc blk.mlr --arch=arm64 --legacy -o k4 && llvm-objdump -D --triple=aarch64 k4 | grep -oE "ldr.w[0-9]+, \[x[0-9]+\]|dsb|dmb|str.w[0-9]+" | sed "s/^ldr.*/L/;s/dsb/D/;s/dmb/M/;s/^str.*/S/" | tr -d "[:space:]" | grep -qx LDMS'
+sh -c 'mlrc blk.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 | grep -cE "ldr.w|str.w" | grep -qx 2'
+sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 u64 x = 0 volatile { *(a as u8) -> w } volatile { *(a as u16) -> x } volatile { *(a as u8) = 1 } volatile { *(a as u16) = 2 } exit(w + x) }' > bw.mlr"
+sh -c 'mlrc bw.mlr --arch=x86_64 -o n1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n1 | grep -v rsp | grep -c "BYTE PTR" | grep -qx 2'
+sh -c 'mlrc bw.mlr --arch=x86_64 -o n1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n1 | grep -v rsp | grep -cE "[, ]WORD PTR" | grep -qx 2'
+sh -c 'mlrc bw.mlr --arch=x86_64 --legacy -o n2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n2 | grep -v rsp | grep -c "BYTE PTR" | grep -qx 2'
+sh -c 'mlrc bw.mlr --arch=x86_64 --legacy -o n2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n2 | grep -v rsp | grep -cE "[, ]WORD PTR" | grep -qx 2'
+sh -c 'mlrc bw.mlr --arch=arm64 -o n3 && llvm-objdump -D --triple=aarch64 n3 | grep -cE "ldrb|ldrh|strb|strh" | grep -qx 4'
+sh -c 'mlrc bw.mlr --arch=arm64 --legacy -o n4 && llvm-objdump -D --triple=aarch64 n4 | grep -cE "ldrb|ldrh|strb|strh" | grep -qx 4'
+```
+
+**The compound form `volatile { *(a as T) OP= v }` barriers only its read half.**
+The store half of the read-modify-write has no barrier on any configuration:
+
+<!-- fence: volatile-block-compound-census -->
+```sh
+sh -c "printf 'fn main() { u64 a = 4096 volatile { *(a as u32) += 5 } exit(0) }' > cmp.mlr"
+sh -c 'mlrc cmp.mlr --arch=x86_64 --emit=asm -o c1.s && grep -ac "mfence" c1.s | grep -qx 1'
+sh -c 'mlrc cmp.mlr --arch=x86_64 --legacy --emit=asm -o c2.s && grep -ac "mfence" c2.s | grep -qx 1'
+sh -c 'mlrc cmp.mlr --arch=arm64 -o c3 && llvm-objdump -D --triple=aarch64 c3 | grep -cE "ldar" | grep -qx 1'
+sh -c 'mlrc cmp.mlr --arch=arm64 -o c3 && llvm-objdump -D --triple=aarch64 c3 | grep -cE "stlr|dsb|dmb" | grep -qx 0'
+sh -c 'mlrc cmp.mlr --arch=arm64 --legacy -o c4 && llvm-objdump -D --triple=aarch64 c4 | grep -cE "dsb.sy" | grep -qx 1'
+sh -c 'mlrc cmp.mlr --arch=arm64 --legacy -o c4 && llvm-objdump -D --triple=aarch64 c4 | grep -cE "dmb|stlr" | grep -qx 0'
+```
+
+**A non-volatile `unsafe` load can get a volatile barrier on `--legacy`.**
+`unsafe { *(a as f64) -> x }` — nothing volatile about it — is followed by a
+barrier on `--legacy`: `mfence` on x86_64 and `DSB SY` on arm64. The default
+backend emits neither. (Only the `f64` case was measured.)
+
+<!-- fence: unsafe-float-load-legacy-barrier -->
+```sh
+sh -c "printf 'fn main() { u8[16] s u64 a = s f64 x = 0.0 unsafe { *(a as f64) -> x } exit(0) }' > uf.mlr"
+sh -c 'mlrc uf.mlr --arch=x86_64 --emit=asm -o u1.s && grep -ac "mfence" u1.s | grep -qx 0'
+sh -c 'mlrc uf.mlr --arch=x86_64 --legacy --emit=asm -o u2.s && grep -ac "mfence" u2.s | grep -qx 1'
+sh -c 'mlrc uf.mlr --arch=arm64 -o u3 && llvm-objdump -D --triple=aarch64 u3 | grep -cE "ldar|dsb|dmb" | grep -qx 0'
+sh -c 'mlrc uf.mlr --arch=arm64 --legacy -o u4 && llvm-objdump -D --triple=aarch64 u4 | grep -cE "dsb.sy" | grep -qx 1'
+sh -c 'mlrc uf.mlr --arch=arm64 --legacy -o u4 && llvm-objdump -D --triple=aarch64 u4 | grep -cE "ldar|dsb|dmb" | grep -qx 1'
+```
+
+**On the default backend, a block load's destination is typed as a float.** Reading
+the destination back prints it as an `f64`, and so does a copy of it: a `5` in
+memory prints `0.000000`. On `--legacy` the
+same program prints `5`:
+
+<!-- fence: volatile-block-dest-f64 -->
+```sh
+sh -c "printf 'fn main() { u8[16] s u64 a = s store64(a, 5) u64 w = 0 volatile { *(a as u32) -> w } println(w) u64 t = w println(t) exit(0) }' > dst.mlr"
+sh -c 'mlrc dst.mlr --arch=x86_64 -o d1 && ./d1 | paste -sd" " | grep -qx "0.000000 0.000000"'
+sh -c 'mlrc dst.mlr --arch=x86_64 --legacy -o d2 && ./d2 | paste -sd" " | grep -qx "5 5"'
+sh -c 'mlrc dst.mlr --arch=arm64 -o d3 && qemu-aarch64-static ./d3 | paste -sd" " | grep -qx "0.000000 0.000000"'
+sh -c 'mlrc dst.mlr --arch=arm64 --legacy -o d4 && qemu-aarch64-static ./d4 | paste -sd" " | grep -qx "5 5"'
+```
+
+**On the default backend, a block load whose destination is never read is
+deleted** — the access is not performed, so a load that exists only for its
+side effect (reading a status register to clear it, say) silently does nothing.
+`unsafe { *(a as T) -> w }` is deleted the same way. `--legacy` performs the
+load, and so does `vload32` on every configuration. The address `4096` is
+unmapped in an ordinary process, so a performed load is a segmentation fault
+(exit status 139 from the shell) and a deleted one exits 0:
+
+<!-- fence: volatile-block-dead-load -->
+```sh
+sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 volatile { *(a as u32) -> w } exit(0) }' > dead.mlr"
+sh -c 'mlrc dead.mlr --arch=x86_64 -o e1 && ./e1'
+sh -c 'mlrc dead.mlr --arch=arm64 -o e3 && qemu-aarch64-static ./e3'
+sh -c 'mlrc dead.mlr --arch=x86_64 --legacy -o e2 && ./e2; test $? -eq 139'
+sh -c 'mlrc dead.mlr --arch=arm64 --legacy -o e4 && qemu-aarch64-static ./e4; test $? -eq 139'
+sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 unsafe { *(a as u32) -> w } exit(0) }' > deadu.mlr"
+sh -c 'mlrc deadu.mlr --arch=x86_64 -o h1 && ./h1'
+sh -c 'mlrc deadu.mlr --arch=arm64 -o h3 && qemu-aarch64-static ./h3'
+sh -c "printf 'fn main() { u64 a = 4096 u32 v = vload32(a) exit(0) }' > live.mlr"
+sh -c 'mlrc live.mlr --arch=x86_64 -o f1 && ./f1; test $? -eq 139'
+sh -c 'mlrc live.mlr --arch=arm64 -o f3 && qemu-aarch64-static ./f3; test $? -eq 139'
+sh -c 'mlrc live.mlr --arch=x86_64 --legacy -o f2 && ./f2; test $? -eq 139'
+sh -c 'mlrc live.mlr --arch=arm64 --legacy -o f4 && qemu-aarch64-static ./f4; test $? -eq 139'
+```
+
+**The destination of a block load may be undeclared on the default backend, and
+is an error on `--legacy`.** This is the same split as an undeclared assignment
+(§3): the default backend declares the name implicitly, as the float above;
+`--legacy` refuses it as soon as it is used:
+
+<!-- fence: volatile-block-undeclared-dest -->
+```sh
+sh -c "printf 'fn main() { u8[16] s u64 a = s volatile { *(a as u32) -> w } println(w) exit(0) }' > und.mlr"
+sh -c 'mlrc und.mlr --arch=x86_64 -o g1 && ./g1 | grep -qx 0.000000'
+sh -c 'mlrc und.mlr --arch=arm64 -o g3 && qemu-aarch64-static ./g3 | grep -qx 0.000000'
+sh -c 'mlrc und.mlr --arch=x86_64 --legacy -o g2 2>&1 | grep -q "undeclared identifier"'
+sh -c 'mlrc und.mlr --arch=arm64 --legacy -o g4 2>&1 | grep -q "undeclared identifier"'
+```
+
+For MMIO, prefer the builtins, and on arm64's default backend add `dsb()` where
+completion matters.
 
 ### Atomic operations
 
@@ -5331,17 +5531,118 @@ u64 old = atomic_or(addr, mask)
 u64 old = atomic_xor(addr, mask)
 ```
 
-These compile to `LOCK`-prefixed instructions on x86_64 and `LDXR`/`STXR`
+These compile to `LOCK`-prefixed instructions on x86_64 and `LDAXR`/`STLXR`
 exclusive pairs on ARM64. `atomic_cas` returns `1` on success, `0` on
 failure.
+That is the rule for `atomic_cas` and the read-modify-write family;
+`atomic_load` and `atomic_store` are the exceptions, and the table below has
+them.
+
+The two return conventions differ, and mixing them up is silent: `atomic_cas`
+returns a *condition* (`1` or `0`), not the previous value, while `atomic_add`,
+`atomic_sub`, `atomic_and`, `atomic_or` and `atomic_xor` return the **previous
+value**. A failed `atomic_cas` leaves memory unchanged. The fence runs the
+builtins on all four configurations. The program prints
+`5 1 9 0 9 9 10 7 255 15 63 62`: `atomic_load` (`5`); the successful
+`atomic_cas(a, 7, 9)` (`1`), then the word, now `9`; the failed
+`atomic_cas(a, 7, 11)` (`0`), then the word, still `9`; `atomic_add(a, 1)`
+returning the old `9`; `atomic_sub(a, 3)` returning the old `10`, then the word,
+now `7`; and, from `255`, `atomic_and` returning `255`, `atomic_or` returning
+`15`, `atomic_xor` returning `63`, then the word, now `62`:
+
+<!-- fence: atomic-results -->
+```sh
+sh -c "printf 'fn main() { u8[64] s u64 a = s store64(a, 5) println(atomic_load(a)) atomic_store(a, 7) println(atomic_cas(a, 7, 9)) println(load64(a)) println(atomic_cas(a, 7, 11)) println(load64(a)) println(atomic_add(a, 1)) println(atomic_sub(a, 3)) println(load64(a)) store64(a, 255) println(atomic_and(a, 15)) println(atomic_or(a, 48)) println(atomic_xor(a, 1)) println(load64(a)) exit(0) }' > at.mlr"
+sh -c 'mlrc at.mlr --arch=x86_64 -o a1 && ./a1 | paste -sd" " | grep -qx "5 1 9 0 9 9 10 7 255 15 63 62"'
+sh -c 'mlrc at.mlr --arch=x86_64 --legacy -o a2 && ./a2 | paste -sd" " | grep -qx "5 1 9 0 9 9 10 7 255 15 63 62"'
+sh -c 'mlrc at.mlr --arch=arm64 -o a3 && qemu-aarch64-static ./a3 | paste -sd" " | grep -qx "5 1 9 0 9 9 10 7 255 15 63 62"'
+sh -c 'mlrc at.mlr --arch=arm64 --legacy -o a4 && qemu-aarch64-static ./a4 | paste -sd" " | grep -qx "5 1 9 0 9 9 10 7 255 15 63 62"'
+```
+
+All eight operate on a full 64-bit word: `atomic_add(a, 1)` on a word holding
+`0xFFFFFFFF` carries into bit 32, `atomic_load` returns all eight bytes of a
+word, and `atomic_store` of `0xAABB` over an all-ones word leaves `0xAABB`, not
+`0xFFFFFFFFFFFFAABB`.
+
+<!-- fence: atomic-is-64-bit -->
+```sh
+sh -c "printf 'fn main() { u8[64] s u64 a = s store64(a, 0xFFFFFFFF) atomic_add(a, 1) println(load64(a)) store64(a + 16, 0x1122334455667788) println(atomic_load(a + 16)) store64(a + 24, 0xFFFFFFFFFFFFFFFF) atomic_store(a + 24, 0xAABB) println(load64(a + 24)) exit(0) }' > wd.mlr"
+sh -c 'mlrc wd.mlr --arch=x86_64 -o b1 && ./b1 | paste -sd" " | grep -qx "4294967296 1234605616436508552 43707"'
+sh -c 'mlrc wd.mlr --arch=x86_64 --legacy -o b2 && ./b2 | paste -sd" " | grep -qx "4294967296 1234605616436508552 43707"'
+sh -c 'mlrc wd.mlr --arch=arm64 -o b3 && qemu-aarch64-static ./b3 | paste -sd" " | grep -qx "4294967296 1234605616436508552 43707"'
+sh -c 'mlrc wd.mlr --arch=arm64 --legacy -o b4 && qemu-aarch64-static ./b4 | paste -sd" " | grep -qx "4294967296 1234605616436508552 43707"'
+```
+
+What is emitted, by counting instructions in the disassembly:
+
+| builtin | x86_64 (both backends) | arm64 (both backends) |
+|---|---|---|
+| `atomic_load` | plain load, then `mfence` | `LDAR` |
+| `atomic_store` | `LOCK`-prefixed `xchg` | `STLR` |
+| `atomic_cas` | `LOCK CMPXCHG` | `LDAXR` / `STLXR` retry loop |
+| `atomic_add`, `atomic_sub` | `LOCK XADD` | `LDAXR` / `STLXR` retry loop |
+| `atomic_and`, `atomic_or`, `atomic_xor` | `LOCK CMPXCHG` | `LDAXR` / `STLXR` retry loop |
+
+The arm64 forms are `LDAXR`/`STLXR` — the acquire/release exclusives — not the
+plain `LDXR`/`STXR`; the fences count zero of the plain forms.
+
+<!-- fence: atomic-instruction-census -->
+```sh
+sh -c "printf 'fn main() { u8[16] s u64 a = s store64(a, 5) u64 v = atomic_load(a) atomic_store(a, 7) u64 c = atomic_cas(a, 7, 9) u64 o = atomic_add(a, 1) exit(0) }' > ac.mlr"
+sh -c 'mlrc ac.mlr --arch=x86_64 --emit=asm -o x1.s && grep -ac "mfence" x1.s | grep -qx 1'
+sh -c 'mlrc ac.mlr --arch=x86_64 --emit=asm -o x1.s && grep -ac "lock" x1.s | grep -qx 3'
+sh -c 'mlrc ac.mlr --arch=x86_64 --legacy --emit=asm -o x2.s && grep -ac "mfence" x2.s | grep -qx 1'
+sh -c 'mlrc ac.mlr --arch=x86_64 --legacy --emit=asm -o x2.s && grep -ac "lock" x2.s | grep -qx 3'
+sh -c 'mlrc ac.mlr --arch=x86_64 -o z1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 z1 | grep -c "lock xchg QWORD" | grep -qx 1'
+sh -c 'mlrc ac.mlr --arch=x86_64 --legacy -o z2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 z2 | grep -c "lock xchg QWORD" | grep -qx 1'
+sh -c 'mlrc ac.mlr --arch=arm64 -o x3 && llvm-objdump -D --triple=aarch64 x3 | grep -cE "ldar.x|stlr.x" | grep -qx 2'
+sh -c 'mlrc ac.mlr --arch=arm64 -o x3 && llvm-objdump -D --triple=aarch64 x3 | grep -cE "ldaxr|stlxr" | grep -qx 4'
+sh -c 'mlrc ac.mlr --arch=arm64 -o x3 && llvm-objdump -D --triple=aarch64 x3 | grep -cE "ldxr|stxr" | grep -qx 0'
+sh -c 'mlrc ac.mlr --arch=arm64 --legacy -o x4 && llvm-objdump -D --triple=aarch64 x4 | grep -cE "ldar.x|stlr.x" | grep -qx 2'
+sh -c 'mlrc ac.mlr --arch=arm64 --legacy -o x4 && llvm-objdump -D --triple=aarch64 x4 | grep -cE "ldaxr|stlxr" | grep -qx 4'
+sh -c 'mlrc ac.mlr --arch=arm64 --legacy -o x4 && llvm-objdump -D --triple=aarch64 x4 | grep -cE "ldxr|stxr" | grep -qx 0'
+sh -c "printf 'fn main() { asm(\"0xC85F7C00\") asm(\"0xC8007C00\") exit(0) }' > plain.mlr"
+sh -c 'mlrc plain.mlr --arch=arm64 -o x5 && llvm-objdump -D --triple=aarch64 x5 | grep -cE "ldxr|stxr" | grep -qx 2'
+```
+
+<!-- fence: atomic-rmw-instruction-census -->
+```sh
+sh -c "printf 'fn main() { u8[16] s u64 a = s u64 o1 = atomic_add(a, 1) u64 o2 = atomic_sub(a, 1) u64 o3 = atomic_and(a, 1) u64 o4 = atomic_or(a, 1) u64 o5 = atomic_xor(a, 1) u64 o6 = atomic_cas(a, 1, 2) exit(0) }' > rmw.mlr"
+sh -c 'mlrc rmw.mlr --arch=x86_64 -o y1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 y1 | grep -c "lock xadd QWORD" | grep -qx 2'
+sh -c 'mlrc rmw.mlr --arch=x86_64 -o y1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 y1 | grep -c "lock cmpxchg QWORD" | grep -qx 4'
+sh -c 'mlrc rmw.mlr --arch=x86_64 --legacy -o y2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 y2 | grep -c "lock xadd QWORD" | grep -qx 2'
+sh -c 'mlrc rmw.mlr --arch=x86_64 --legacy -o y2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 y2 | grep -c "lock cmpxchg QWORD" | grep -qx 4'
+sh -c 'mlrc rmw.mlr --arch=arm64 -o y3 && llvm-objdump -D --triple=aarch64 y3 | grep -cE "ldaxr.x" | grep -qx 6'
+sh -c 'mlrc rmw.mlr --arch=arm64 -o y3 && llvm-objdump -D --triple=aarch64 y3 | grep -cE "stlxr.w[0-9]+, x" | grep -qx 6'
+sh -c 'mlrc rmw.mlr --arch=arm64 --legacy -o y4 && llvm-objdump -D --triple=aarch64 y4 | grep -cE "ldaxr.x" | grep -qx 6'
+sh -c 'mlrc rmw.mlr --arch=arm64 --legacy -o y4 && llvm-objdump -D --triple=aarch64 y4 | grep -cE "stlxr.w[0-9]+, x" | grep -qx 6'
+```
+
+A misaligned address: x86_64 performs the atomic anyway; arm64 faults — a bus
+error (exit status 135 from the shell) under `qemu-aarch64-static`, which is
+where this was measured:
+
+<!-- fence: atomic-unaligned -->
+```sh
+sh -c "printf 'fn main() { u8[64] s u64 a = s + 1 atomic_add(a, 1) println(7) exit(0) }' > ua.mlr"
+sh -c 'mlrc ua.mlr --arch=x86_64 -o c1 && ./c1 | grep -qx 7'
+sh -c 'mlrc ua.mlr --arch=x86_64 --legacy -o c2 && ./c2 | grep -qx 7'
+sh -c 'mlrc ua.mlr --arch=arm64 -o c3 && qemu-aarch64-static ./c3; test $? -eq 135'
+sh -c 'mlrc ua.mlr --arch=arm64 --legacy -o c4 && qemu-aarch64-static ./c4; test $? -eq 135'
+```
 
 ---
 
 ## 13. Device blocks (MMIO)
 
 For driver code, a `device` block describes a hardware register set at a
-fixed base address. Field reads and writes compile directly to volatile
-loads and stores of the right width — with the proper memory barriers.
+fixed base address. A field read or write is a load or store at
+`base + offset`, bracketed by the same barriers as `vload*` / `vstore*` —
+which, as §12 shows, depends on the architecture and the backend, and is
+**wrong in width on arm64's default backend**. These are compile-time
+declarations: nothing in this section is executed, because running a register
+access would touch whatever lives at that address. The fences only compile the
+programs and inspect the machine code.
 
 <!-- fence: device-uart-block -->
 ```mlr
@@ -5365,13 +5666,177 @@ Syntax:
 
 - `device NAME at ADDR { ... }` declares a device rooted at `ADDR`.
 - `FIELD at OFFSET : TYPE [rw|ro|wo]` declares a register. The access
-  specifier (`rw`, `ro`, `wo`) is currently optional and parsed-but-ignored
-  — future versions will enforce it.
-- Supported field types: `u8`, `u16`, `u32`, `u64` (and signed variants).
+  specifier (`rw`, `ro`, `wo`) is parsed and ignored — see below.
+- Field types: `u8`, `u16`, `u32`, `u64` (and signed variants). Any other type
+  name is **not** refused — see below.
 
-A read like `UART0.Data` emits a `vloadN` of the right width at
-`0x3F201000 + 0x00`. A write like `UART0.Ctrl = 1` emits a `vstoreN` with
-the appropriate barrier.
+### What a field access emits
+
+One program with four fields (`u8`, `u16`, `u32`, `u64`) and a read and a write
+of each:
+
+<!-- fence: device-access-census -->
+```sh
+sh -c "printf 'device D at 0x100000000 { A at 0 : u8 B at 8 : u16 C at 16 : u32 E at 24 : u64 } fn main() { u64 a = D.A u64 b = D.B u64 c = D.C u64 e = D.E D.A = 1 D.B = 2 D.C = 3 D.E = 4 exit(a + b + c + e) }' > dev.mlr"
+sh -c 'mlrc dev.mlr --arch=x86_64 --emit=asm -o d1.s && grep -ac "mfence" d1.s | grep -qx 8'
+sh -c 'mlrc dev.mlr --arch=x86_64 --legacy --emit=asm -o d2.s && grep -ac "mfence" d2.s | grep -qx 8'
+sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -oE "mfence|[a-z0-9]+,[A-Z]+ PTR \[r[a-z0-9+x]*\]|mov +[A-Z]+ PTR \[r[a-z0-9+x]*\]" | sed "s/mfence/F/;s/^mov .*/S/;s/.*,.*PTR.*/L/" | tr -d "[:space:]" | grep -qx LFLFLFLFFSFSFSFS'
+sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -c "BYTE PTR" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -cE "[, ]WORD PTR" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -c "DWORD PTR" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -c "QWORD PTR" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -c "movzx" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -oE "mfence|[a-z0-9]+,[A-Z]+ PTR \[r[a-z0-9+x]*\]|mov +[A-Z]+ PTR \[r[a-z0-9+x]*\]" | sed "s/mfence/F/;s/^mov .*/S/;s/.*,.*PTR.*/L/" | tr -d "[:space:]" | grep -qx LFLFLFLFFSFSFSFS'
+sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -c "BYTE PTR" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -cE "[, ]WORD PTR" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -c "DWORD PTR" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -c "QWORD PTR" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -c "movzx" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -cE "ldar.x" | grep -qx 4'
+sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -cE "stlr.x" | grep -qx 4'
+sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -cE "ldarb|ldarh|stlrb|stlrh|ldar.w|stlr.w|dsb|dmb" | grep -qx 0'
+sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -oE "ldar|stlr" | sed "s/ldar/L/;s/stlr/S/" | tr -d "[:space:]" | grep -qx LLLLSSSS'
+sh -c "printf 'fn main() { asm(\"0x08DFFC00\") asm(\"0x48DFFC00\") asm(\"0x889FFC00\") asm(\"0x88DFFC00\") dsb() dmb() exit(0) }' > ctl.mlr"
+sh -c 'mlrc ctl.mlr --arch=arm64 -o d5 && llvm-objdump -D --triple=aarch64 d5 | grep -cE "ldarb|ldarh|stlrb|stlrh|ldar.w|stlr.w|dsb|dmb" | grep -qx 6'
+sh -c 'mlrc dev.mlr --arch=arm64 --legacy -o d4 && llvm-objdump -D --triple=aarch64 d4 | grep -cE "dsb.sy" | grep -qx 8'
+sh -c 'mlrc dev.mlr --arch=arm64 --legacy -o d4 && llvm-objdump -D --triple=aarch64 d4 | grep -cE "ldrb|ldrh|strb|strh" | grep -qx 4'
+sh -c 'mlrc dev.mlr --arch=arm64 --legacy -o d4 && llvm-objdump -D --triple=aarch64 d4 | grep -cE "ldr.w|str.w" | grep -qx 2'
+sh -c 'mlrc dev.mlr --arch=arm64 --legacy -o d4 && llvm-objdump -D --triple=aarch64 d4 | grep -oE "ldr[bh]?.[wx][0-9]+, \[x[0-9]+\]|str[bh]?.[wx][0-9]+, \[x[0-9]+\]|dsb" | sed "s/^ldr.*/L/;s/^str.*/S/;s/dsb/F/" | tr -d "[:space:]" | grep -qx LFLFLFLFFSFSFSFS'
+```
+
+- **x86_64, both backends:** a width-correct access per field (`movzx` for the
+  1- and 2-byte loads, so those loads zero-extend) and an `mfence` after every
+  read and before every write — eight in all for this program.
+- **arm64, `--legacy`:** a width-correct `LDRB`/`LDRH`/`LDR` (w register) for
+  the narrower fields, or the `STR` counterpart, with `DSB SY` after every read
+  and before every write — eight in all.
+- **arm64, default backend:** a 64-bit `LDAR` per read and a 64-bit `STLR` per
+  write, **whatever the field's declared width**, and no `DSB`. A `u8` register
+  is read and written as eight bytes, which on real hardware means touching its
+  seven neighbours. This is the same defect as the `vload*` family in §12 and
+  has the same workaround (`--legacy`).
+
+A compound assignment on a field (`D.A += 1`) is one read and one write, each
+with its barrier. Declaring a field `ro` does not stop a write to it, and
+declaring it `wo` does not stop a read — both compile and both emit the access:
+
+<!-- fence: device-access-specifiers-ignored -->
+```sh
+sh -c "printf 'device D at 4096 { R at 0 : u32 ro W at 8 : u32 wo } fn main() { D.R = 1 u64 x = D.W exit(x) }' > acc.mlr"
+sh -c 'mlrc acc.mlr --arch=x86_64 --emit=asm -o s1.s && grep -ac "mfence" s1.s | grep -qx 2'
+sh -c 'mlrc acc.mlr --arch=x86_64 --legacy --emit=asm -o s2.s && grep -ac "mfence" s2.s | grep -qx 2'
+sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { D.A += 1 exit(0) }' > drmw.mlr"
+sh -c 'mlrc drmw.mlr --arch=x86_64 --emit=asm -o t1.s && grep -ac "mfence" t1.s | grep -qx 2'
+sh -c 'mlrc drmw.mlr --arch=x86_64 --legacy --emit=asm -o t2.s && grep -ac "mfence" t2.s | grep -qx 2'
+sh -c 'mlrc drmw.mlr --arch=arm64 -o t3 && llvm-objdump -D --triple=aarch64 t3 | grep -cE "ldar|stlr" | grep -qx 2'
+sh -c 'mlrc drmw.mlr --arch=arm64 --legacy -o t4 && llvm-objdump -D --triple=aarch64 t4 | grep -cE "dsb.sy" | grep -qx 2'
+```
+
+### Mistakes that are not errors
+
+**An unknown field emits nothing.** `D.Z` where `D` has no field `Z` is
+accepted, and neither the read nor the write of it produces any access or any
+barrier, on any configuration: there is no load behind the read and no store
+behind the write. The control program, which names a real field, emits two
+accesses with their barriers:
+
+<!-- fence: device-unknown-field-no-access -->
+```sh
+sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > ok.mlr"
+sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.Z D.Z = 5 exit(x) }' > nofield.mlr"
+sh -c 'mlrc ok.mlr --arch=x86_64 --emit=asm -o o1.s && grep -ac "mfence" o1.s | grep -qx 2'
+sh -c 'mlrc nofield.mlr --arch=x86_64 --emit=asm -o n1.s && grep -ac "mfence" n1.s | grep -qx 0'
+sh -c 'mlrc ok.mlr --arch=x86_64 --legacy --emit=asm -o o2.s && grep -ac "mfence" o2.s | grep -qx 2'
+sh -c 'mlrc nofield.mlr --arch=x86_64 --legacy --emit=asm -o n2.s && grep -ac "mfence" n2.s | grep -qx 0'
+sh -c 'mlrc ok.mlr --arch=arm64 -o o3 && llvm-objdump -D --triple=aarch64 o3 | grep -cE "ldar|stlr" | grep -qx 2'
+sh -c 'mlrc nofield.mlr --arch=arm64 -o n3 && llvm-objdump -D --triple=aarch64 n3 | grep -cE "ldar|stlr" | grep -qx 0'
+sh -c 'mlrc ok.mlr --arch=arm64 --legacy -o o4 && llvm-objdump -D --triple=aarch64 o4 | grep -cE "dsb.sy" | grep -qx 2'
+sh -c 'mlrc nofield.mlr --arch=arm64 --legacy -o n4 && llvm-objdump -D --triple=aarch64 n4 | grep -cE "dsb.sy" | grep -qx 0'
+```
+
+**A type that is not an integer type becomes a 64-bit access.** `f32`
+and even a name that is not a type at all (`bogus`) compile and are read and
+written as 8 bytes — the output is byte-identical to a `u64` field's. `bool` is
+one byte, like `u8`, and the signed spellings (`i8` here) load exactly like the
+unsigned ones — zero-extended, not sign-extended:
+
+<!-- fence: device-field-types -->
+```sh
+sh -c "printf 'device D at 4096 { A at 0 : f32 } fn main() { u64 x = D.A exit(x) }' > f32.mlr"
+sh -c "printf 'device D at 4096 { A at 0 : u64 } fn main() { u64 x = D.A exit(x) }' > u64.mlr"
+sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.A exit(x) }' > u32.mlr"
+sh -c "printf 'device D at 4096 { A at 0 : bogus } fn main() { u64 x = D.A exit(x) }' > bogus.mlr"
+sh -c "printf 'device D at 4096 { A at 0 : bool } fn main() { u64 x = D.A exit(x) }' > bool.mlr"
+sh -c "printf 'device D at 4096 { A at 0 : i8 } fn main() { u64 x = D.A exit(x) }' > i8.mlr"
+sh -c "printf 'device D at 4096 { A at 0 : u8 } fn main() { u64 x = D.A exit(x) }' > u8.mlr"
+sh -c 'mlrc f32.mlr --arch=x86_64 -o q1 && mlrc u64.mlr --arch=x86_64 -o q2 && cmp -s q1 q2'
+sh -c 'mlrc f32.mlr --arch=x86_64 -o q1 && mlrc u32.mlr --arch=x86_64 -o q2 && ! cmp -s q1 q2'
+sh -c 'mlrc bogus.mlr --arch=x86_64 -o q1 && mlrc u64.mlr --arch=x86_64 -o q2 && cmp -s q1 q2'
+sh -c 'mlrc bool.mlr --arch=x86_64 -o q1 && mlrc u8.mlr --arch=x86_64 -o q2 && cmp -s q1 q2'
+sh -c 'mlrc i8.mlr --arch=x86_64 -o q1 && mlrc u8.mlr --arch=x86_64 -o q2 && cmp -s q1 q2'
+sh -c 'mlrc f32.mlr --arch=x86_64 --legacy -o q1 && mlrc u64.mlr --arch=x86_64 --legacy -o q2 && cmp -s q1 q2'
+sh -c 'mlrc f32.mlr --arch=x86_64 --legacy -o q1 && mlrc u32.mlr --arch=x86_64 --legacy -o q2 && ! cmp -s q1 q2'
+sh -c 'mlrc bogus.mlr --arch=x86_64 --legacy -o q1 && mlrc u64.mlr --arch=x86_64 --legacy -o q2 && cmp -s q1 q2'
+sh -c 'mlrc bool.mlr --arch=x86_64 --legacy -o q1 && mlrc u8.mlr --arch=x86_64 --legacy -o q2 && cmp -s q1 q2'
+sh -c 'mlrc i8.mlr --arch=x86_64 --legacy -o q1 && mlrc u8.mlr --arch=x86_64 --legacy -o q2 && cmp -s q1 q2'
+sh -c 'mlrc f32.mlr --arch=arm64 --legacy -o q1 && mlrc u64.mlr --arch=arm64 --legacy -o q2 && cmp -s q1 q2'
+sh -c 'mlrc f32.mlr --arch=arm64 --legacy -o q1 && mlrc u32.mlr --arch=arm64 --legacy -o q2 && ! cmp -s q1 q2'
+sh -c 'mlrc bogus.mlr --arch=arm64 --legacy -o q1 && mlrc u64.mlr --arch=arm64 --legacy -o q2 && cmp -s q1 q2'
+sh -c 'mlrc bool.mlr --arch=arm64 --legacy -o q1 && mlrc u8.mlr --arch=arm64 --legacy -o q2 && cmp -s q1 q2'
+sh -c 'mlrc i8.mlr --arch=arm64 --legacy -o q1 && mlrc u8.mlr --arch=arm64 --legacy -o q2 && cmp -s q1 q2'
+```
+
+**The base address must be a literal, and an identifier is not an error.**
+`device D at BASE` with `const u64 BASE = 4096` compiles, but the base it uses
+is **not** 4096: the generated code differs from `device D at 4096` on every
+configuration.
+
+<!-- fence: device-const-base-ignored -->
+```sh
+sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > ok.mlr"
+sh -c "printf 'const u64 BASE = 4096 device D at BASE { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > cbase.mlr"
+sh -c 'mlrc ok.mlr --arch=x86_64 -o p1 && mlrc cbase.mlr --arch=x86_64 -o p2 && ! cmp -s p1 p2'
+sh -c 'mlrc ok.mlr --arch=x86_64 --legacy -o p1 && mlrc cbase.mlr --arch=x86_64 --legacy -o p2 && ! cmp -s p1 p2'
+sh -c 'mlrc ok.mlr --arch=arm64 -o p1 && mlrc cbase.mlr --arch=arm64 -o p2 && ! cmp -s p1 p2'
+sh -c 'mlrc ok.mlr --arch=arm64 --legacy -o p1 && mlrc cbase.mlr --arch=arm64 --legacy -o p2 && ! cmp -s p1 p2'
+```
+
+A binary (`0b…`) or underscore-separated (`0x1_000`) literal is refused,
+because the lexer reads `0` and then an identifier; the same holds for a field
+offset (`A at 0b100`). The three refusals:
+
+<!-- fence: device-binary-address-refused -->
+```mlr
+device D at 0b1000 {
+    A at 0 : u32
+}
+
+fn main() {
+    exit(0)
+}
+```
+
+<!-- fence: device-underscore-address-refused -->
+```mlr
+device D at 0x1_000 {
+    A at 0 : u32
+}
+
+fn main() {
+    exit(0)
+}
+```
+
+<!-- fence: device-binary-offset-refused -->
+```mlr
+device D at 4096 {
+    A at 0b100 : u32
+}
+
+fn main() {
+    exit(0)
+}
+```
 
 Device blocks sit on top of the volatile builtins — there is no hidden
 mechanism, just a convenient named-register syntax.
@@ -5380,7 +5845,25 @@ mechanism, just a convenient named-register syntax.
 
 ## 14. Inline assembly
 
-The `asm` keyword emits raw machine instructions at the call site.
+The `asm` keyword emits raw machine instructions at the call site. There is no
+assembler behind it: a string is looked up in a fixed table of instruction names
+for the architecture being compiled for, and anything else must be written as
+raw hex bytes. The two tables are separate — only `nop` and `ret` exist in both
+— and a name from the other architecture's table is a compile error:
+
+<!-- fence: asm-unrecognized-refused -->
+```mlr
+fn main() {
+    asm("mov rax, rbx")
+    exit(0)
+}
+```
+
+The diagnostic contains `unrecognized asm instruction`, on both backends and
+both architectures (`mov rax, rbx` is in neither table). Every x86_64 name below
+except `nop` and `ret` is refused when compiling for arm64, and every arm64 form
+except those two is refused on x86_64; the fences in "Supported instructions"
+check each name in both directions.
 
 ### Single instruction
 
@@ -5404,7 +5887,7 @@ asm {
 
 ### Raw hex bytes
 
-When the assembler doesn't recognize a mnemonic, drop to hex:
+When the instruction is not in the table, drop to hex:
 
 <!-- fence: asm-raw-hex-bytes -->
 ```mlr
@@ -5412,19 +5895,105 @@ asm("0x0F 0x01 0xD9")    // vmmcall (x86_64)
 asm("0xD503201F")        // nop (ARM64)
 ```
 
+**Raw hex is not architecture-aware, and it is not validated.** The two lines
+above are each meaningful on one architecture only, and the fence compiles both
+on both — the compiler does not object. On x86_64 the string is a sequence of
+`0x`-prefixed bytes (so `asm("0xD503201F")` emits the single byte `0xD5`); on
+arm64 it is one 32-bit word whose digits are accumulated, spaces skipped, the
+`x` of a later `0x` counting as a zero digit, and only the low 32 bits kept (so
+`asm("0x0F 0x01 0xD9")` emits the word `0x000100D9`). Beyond that, almost nothing
+is checked, on either backend:
+
+- a non-hex digit counts as `0`: `asm("0xZZ")` emits the byte `00` on x86_64 and
+  `asm("0xZZZZ")` the word `00000000` on arm64;
+- on x86_64 a one-digit byte is mis-read: `asm("0x0F 0x1")` emits `0f 10`, not
+  `0f 01`; and trailing text after the bytes (`asm("0x90 junk")`) is ignored;
+- on arm64 the digits form one number: `asm("0x50")` is the word `00000050`, and
+  a value of more than eight digits keeps only its low 32 bits
+  (`asm("0xD503201F00")` emits `03201f00`);
+- only a string of at least four characters starting `0x` is hex at all; `0x5`
+  is "unrecognized asm instruction".
+
+So write exactly two hex digits per x86_64 byte, and check an arm64 word's digit
+count yourself.
+
+<!-- fence: asm-raw-hex-unvalidated -->
+```sh
+sh -c 'for f in "" --legacy; do printf "fn main() { asm(\"0xDEADBEEF\") asm(\"0x50\") asm(\"0xZZZZ\") asm(\"0x0F 0x01 0xD9\") asm(\"0xD503201F00\") asm(\"0xCAFEBABE\") exit(0) } "  > w.mlr; mlrc w.mlr --arch=arm64 $f -o w1 && od -An -v -tx1 w1 | tr -d "[:space:]" | grep -q efbeadde5000000000000000d9000100001f2003bebafeca || exit 1; done'
+sh -c 'for f in "" --legacy; do printf "fn main() { asm(\"0xDE 0xAD 0xBE 0xEF\") asm(\"0x0F 0x1\") asm(\"0xZZ\") asm(\"0x90 junk\") asm(\"0xD503201F\") asm(\"0xCA 0xFE 0xBA 0xBE\") exit(0) } " > w.mlr; mlrc w.mlr --arch=x86_64 $f -o w1 && od -An -v -tx1 w1 | tr -d "[:space:]" | grep -q deadbeef0f100090d5cafebabe || exit 1; done'
+sh -c 'for a in x86_64 arm64; do for f in "" --legacy; do printf "fn main() { asm(\"0x5\") exit(0) } " > w.mlr; mlrc w.mlr --arch=$a $f -o w1 2>&1 | grep -q "unrecognized asm instruction" || exit 1; done; done'
+```
+
 ### Supported instructions
 
-**x86_64**: `nop`, `ret`, `hlt`, `int3`, `iretq`, `cli`, `sti`, `cpuid`,
-`rdmsr`, `wrmsr`, `lgdt [rax]`, `lidt [rax]`, `invlpg [rax]`, `ltr ax`,
-`swapgs`, control-register moves (`mov cr0, rax`, etc.), port I/O
-(`in al, dx`, `out dx, al`, wide variants).
+These are the compiler's instruction tables; every name in them is compiled by
+the fences below. Both are matched by **prefix** for the
+forms that carry an operand — any text after `mov cr0, rax`, `lgdt [rax]`,
+`in al, dx`, `dmb ish` or `dsb sy` is silently ignored, so `dmb ishst` assembles
+as `dmb ish` and `dsb syfoo` as `dsb sy` — while the single-word names must
+match exactly (`nop garbage` and `cli junk` are refused). Names are
+case-sensitive.
 
-**ARM64**: `nop`, `ret`, `eret`, `wfi`, `wfe`, `sev`, barriers (`isb`,
-`dsb sy/ish`, `dmb sy/ish`), `svc #N`, and `mrs` / `msr` for 20+ system
-registers including `SCTLR_EL1`, `VBAR_EL1`, `TCR_EL1`, `MAIR_EL1`,
-`MPIDR_EL1`, `CurrentEL`.
+**x86_64** — 39 names:
 
-For anything not in the built-in table, use the raw hex form.
+- `nop`, `ret`, `hlt`, `int3`, `iretq`, `cli`, `sti`, `cld`, `std`, `pushfq`,
+  `popfq`, `syscall`, `cpuid`, `rdtsc`, `rdmsr`, `wrmsr`, `swapgs`;
+- `lgdt [rax]`, `lidt [rax]`, `invlpg [rax]`, `ltr ax` — the operand is fixed;
+- control-register moves, exactly `mov cr0, rax`, `mov cr3, rax`,
+  `mov cr4, rax` and `mov rax, cr0`, `mov rax, cr3`, `mov rax, cr4`;
+- port I/O, `in al, dx`, `in ax, dx`, `in eax, dx`, `out dx, al`,
+  `out dx, ax`, `out dx, eax`, and the short forms `inb`, `inw`, `ind`, `outb`,
+  `outw`, `outd`.
+
+There is no register-to-register `mov`, no `push`/`pop` of a register, and no
+`call`/`jmp` through a register — all refused; use raw hex.
+
+<!-- fence: asm-x86-mnemonics -->
+```sh
+sh -c 'for m in "cld" "cli" "cpuid" "hlt" "in al, dx" "in ax, dx" "inb" "ind" "in eax, dx" "int3" "invlpg [rax]" "inw" "iretq" "lgdt [rax]" "lidt [rax]" "ltr ax" "mov cr0, rax" "mov cr3, rax" "mov cr4, rax" "mov rax, cr0" "mov rax, cr3" "mov rax, cr4" "nop" "outb" "outd" "out dx, al" "out dx, ax" "out dx, eax" "outw" "popfq" "pushfq" "rdmsr" "rdtsc" "ret" "std" "sti" "swapgs" "syscall" "wrmsr"; do printf "fn main() { asm(\"%s\") exit(0) }" "$m" > m.mlr; mlrc m.mlr --arch=x86_64 -o m1 && mlrc m.mlr --arch=x86_64 --legacy -o m2 || exit 1; done'
+sh -c 'for m in "mov rax, rbx" "push rax" "pop rax" "call rax" "jmp rax" "pause" "lfence" "rdtscp" "sysret" "int 0x80" "nop garbage" "cli junk" "NOP" "CLI"; do printf "fn main() { asm(\"%s\") exit(0) }" "$m" > m.mlr; mlrc m.mlr --arch=x86_64 -o m1 2>&1 | grep -q "unrecognized asm instruction" && mlrc m.mlr --arch=x86_64 --legacy -o m2 2>&1 | grep -q "unrecognized asm instruction" || exit 1; done'
+sh -c 'for m in "cld" "cli" "cpuid" "hlt" "in al, dx" "in ax, dx" "inb" "ind" "in eax, dx" "int3" "invlpg [rax]" "inw" "iretq" "lgdt [rax]" "lidt [rax]" "ltr ax" "mov cr0, rax" "mov cr3, rax" "mov cr4, rax" "mov rax, cr0" "mov rax, cr3" "mov rax, cr4" "outb" "outd" "out dx, al" "out dx, ax" "out dx, eax" "outw" "popfq" "pushfq" "rdmsr" "rdtsc" "std" "sti" "swapgs" "syscall" "wrmsr"; do printf "fn main() { asm(\"%s\") exit(0) }" "$m" > m.mlr; mlrc m.mlr --arch=arm64 -o m1 2>&1 | grep -q "unrecognized asm instruction" && mlrc m.mlr --arch=arm64 --legacy -o m2 2>&1 | grep -q "unrecognized asm instruction" || exit 1; done'
+sh -c 'for f in "" --legacy; do printf "fn main() { asm(\"0xDE 0xAD 0xBE 0xEF\") asm(\"mov cr0, rax junk\") asm(\"in al, dx junk\") asm(\"lgdt [rax] junk\") asm(\"0xCA 0xFE 0xBA 0xBE\") exit(0) } " > w.mlr; mlrc w.mlr --arch=x86_64 $f -o w1 && od -An -v -tx1 w1 | tr -d "[:space:]" | grep -q deadbeef0f22c0ec0f0110cafebabe || exit 1; done'
+```
+
+**ARM64** — `nop`, `ret`, `eret`, `wfi`, `wfe`, `sev`, `isb`, `dsb sy`,
+`dsb ish`, `dmb sy`, `dmb ish`, `svc #N`, `mrs xN, <sysreg>` and
+`msr <sysreg>, xN`. Plain `svc 0` (no `#`), `isb sy`, and upper-case names such
+as `DSB SY` are refused.
+
+`mrs` and `msr` accept **different** register sets, in lower case only.
+`msr` takes 18: `cntfrq_el0`, `cntp_ctl_el0`, `cntp_tval_el0`, `csselr_el1`,
+`daif`, `elr_el1`, `esr_el1`, `far_el1`, `mair_el1`, `sctlr_el1`, `sp_el0`,
+`spsr_el1`, `tcr_el1`, `tpidr_el0`, `tpidr_el1`, `ttbr0_el1`, `ttbr1_el1`,
+`vbar_el1`. `mrs` takes those same 18 **plus four read-only registers**:
+`ccsidr_el1`, `clidr_el1`, `currentel` and `mpidr_el1` — 22 in all.
+
+<!-- fence: asm-arm64-mnemonics -->
+```sh
+sh -c 'for m in "nop" "ret" "eret" "wfi" "wfe" "sev" "isb" "dsb sy" "dsb ish" "dmb sy" "dmb ish"; do printf "fn main() { asm(\"%s\") exit(0) }" "$m" > m.mlr; mlrc m.mlr --arch=arm64 -o m1 && mlrc m.mlr --arch=arm64 --legacy -o m2 || exit 1; done'
+sh -c 'printf "fn main() { asm(\"svc \043%s\") exit(0) }" 0 > m.mlr; mlrc m.mlr --arch=arm64 -o m1 && mlrc m.mlr --arch=arm64 --legacy -o m2'
+sh -c 'printf "fn main() { asm(\"mrs x0, hcr_el2\") exit(0) }" > ref.mlr; for f in "" --legacy; do mlrc ref.mlr --arch=arm64 $f -o r1 || exit 1; for r in ccsidr_el1 clidr_el1 cntfrq_el0 cntp_ctl_el0 cntp_tval_el0 csselr_el1 currentel daif elr_el1 esr_el1 far_el1 mair_el1 mpidr_el1 sctlr_el1 sp_el0 spsr_el1 tcr_el1 tpidr_el0 tpidr_el1 ttbr0_el1 ttbr1_el1 vbar_el1; do printf "fn main() { asm(\"mrs x0, %s\") exit(0) }" "$r" > m.mlr; mlrc m.mlr --arch=arm64 $f -o m1 && ! cmp -s r1 m1 || exit 1; done; done'
+sh -c 'printf "fn main() { asm(\"msr hcr_el2, x0\") exit(0) }" > ref.mlr; for f in "" --legacy; do mlrc ref.mlr --arch=arm64 $f -o r1 || exit 1; for r in cntfrq_el0 cntp_ctl_el0 cntp_tval_el0 csselr_el1 daif elr_el1 esr_el1 far_el1 mair_el1 sctlr_el1 sp_el0 spsr_el1 tcr_el1 tpidr_el0 tpidr_el1 ttbr0_el1 ttbr1_el1 vbar_el1; do printf "fn main() { asm(\"msr %s, x0\") exit(0) }" "$r" > m.mlr; mlrc m.mlr --arch=arm64 $f -o m1 && ! cmp -s r1 m1 || exit 1; done; done'
+sh -c 'for m in "eret" "wfi" "wfe" "sev" "isb" "dsb sy" "dsb ish" "dmb sy" "dmb ish" "mrs x0, sctlr_el1" "msr sctlr_el1, x0"; do printf "fn main() { asm(\"%s\") exit(0) }" "$m" > m.mlr; mlrc m.mlr --arch=x86_64 -o m1 2>&1 | grep -q "unrecognized asm instruction" && mlrc m.mlr --arch=x86_64 --legacy -o m2 2>&1 | grep -q "unrecognized asm instruction" || exit 1; done'
+sh -c 'printf "fn main() { asm(\"svc \043%s\") exit(0) }" 0 > m.mlr; mlrc m.mlr --arch=x86_64 -o m1 2>&1 | grep -q "unrecognized asm instruction" && mlrc m.mlr --arch=x86_64 --legacy -o m2 2>&1 | grep -q "unrecognized asm instruction"'
+sh -c 'for m in "nop garbage" "wfi xyz" "isb sy" "svc 0" "DSB SY" "NOP"; do printf "fn main() { asm(\"%s\") exit(0) }" "$m" > m.mlr; mlrc m.mlr --arch=arm64 -o m1 2>&1 | grep -q "unrecognized asm instruction" && mlrc m.mlr --arch=arm64 --legacy -o m2 2>&1 | grep -q "unrecognized asm instruction" || exit 1; done'
+```
+
+**An unknown system-register name is not an error — it assembles to the wrong
+instruction.** A name that is not in the table — including the upper-case spelling
+(`SCTLR_EL1`), a register in the wrong direction (`msr currentel, x0`), or any
+register the table lacks (`hcr_el2`) — is accepted and assembles with a zero
+system-register field instead: `mrs x0, hcr_el2` assembles to `d5300000`, which
+names no `HCR_EL2` and is not any register in the tables above. And an `svc` immediate is not range-checked: `svc #65536`
+overflows into the opcode and assembles to `d4200001`, which is `brk #0`; a
+non-numeric immediate (`svc #abc`) is `svc #0`. Both backends, the same words:
+
+<!-- fence: asm-arm64-encodings -->
+```sh
+sh -c 'for f in "" --legacy; do printf "fn main() { asm(\"0xDEADBEEF\") asm(\"mrs x0, sctlr_el1\") asm(\"mrs x0, SCTLR_EL1\") asm(\"mrs x0, hcr_el2\") asm(\"msr SCTLR_EL1, x0\") asm(\"msr currentel, x0\") asm(\"0xCAFEBABE\") exit(0) } "  > w.mlr; mlrc w.mlr --arch=arm64 $f -o w1 && od -An -v -tx1 w1 | tr -d "[:space:]" | grep -q efbeadde001038d5000030d5000030d5000010d5000010d5bebafeca || exit 1; done'
+sh -c 'for f in "" --legacy; do printf "fn main() { asm(\"0xDEADBEEF\") asm(\"svc \043%s\") asm(\"svc \043%s\") asm(\"svc \043%s\") asm(\"0xCAFEBABE\") exit(0) } " 5 65536 abc > w.mlr; mlrc w.mlr --arch=arm64 $f -o w1 && od -An -v -tx1 w1 | tr -d "[:space:]" | grep -q efbeaddea10000d4010020d4010000d4bebafeca || exit 1; done'
+sh -c 'for f in "" --legacy; do printf "fn main() { asm(\"0xDEADBEEF\") asm(\"dmb ishst\") asm(\"dsb syfoo\") asm(\"0xCAFEBABE\") exit(0) } "  > w.mlr; mlrc w.mlr --arch=arm64 $f -o w1 && od -An -v -tx1 w1 | tr -d "[:space:]" | grep -q efbeaddebf3b03d59f3f03d5bebafeca || exit 1; done'
+```
 
 ### I/O constraints
 
@@ -5449,7 +6018,9 @@ fn main() {
 }
 ```
 
-A `cpuid` helper with both inputs and outputs:
+A `cpuid` helper with both inputs and outputs. The program prints `1` if the
+value it builds from `rbx` and `rcx` is non-zero (on x86 it always is), so the
+output does not depend on the CPU:
 
 <!-- fence: asm-cpuid-inout-operands -->
 ```mlr
@@ -5465,38 +6036,227 @@ fn cpuid_signature() -> u64 {
         out(rax -> a, rbx -> b, rcx -> c, rdx -> d)
     return (b << 32) | c
 }
+
+fn main() {
+    if cpuid_signature() != 0 {
+        println(1)
+    }
+    exit(0)
+}
+```
+
+That fence is x86_64 only, and it has to *call* the helper. An `asm` string
+inside a function that nothing calls is never looked at, on any configuration: an
+unknown mnemonic there compiles. A version of the example that merely declares
+the helper would therefore compile on arm64, `cpuid` and all, and prove nothing.
+Called, the same string is refused:
+
+<!-- fence: asm-uncalled-function-not-checked -->
+```sh
+sh -c "printf 'fn unused() { asm(\"bogus_mnemonic\") } fn main() { exit(0) }' > unc.mlr"
+sh -c "printf 'fn used() { asm(\"bogus_mnemonic\") } fn main() { used() exit(0) }' > cal.mlr"
+sh -c 'mlrc unc.mlr --arch=x86_64 -o u1'
+sh -c 'mlrc unc.mlr --arch=x86_64 --legacy -o u1'
+sh -c 'mlrc unc.mlr --arch=arm64 -o u1'
+sh -c 'mlrc unc.mlr --arch=arm64 --legacy -o u1'
+sh -c 'mlrc cal.mlr --arch=x86_64 -o c1 2>&1 | grep -q "unrecognized asm instruction"'
+sh -c 'mlrc cal.mlr --arch=x86_64 --legacy -o c1 2>&1 | grep -q "unrecognized asm instruction"'
+sh -c 'mlrc cal.mlr --arch=arm64 -o c1 2>&1 | grep -q "unrecognized asm instruction"'
+sh -c 'mlrc cal.mlr --arch=arm64 --legacy -o c1 2>&1 | grep -q "unrecognized asm instruction"'
 ```
 
 **Clause semantics**:
-- `in(<var> -> <reg>, ...)` — before the block runs, MLRift emits a
-  `mov <reg>, <local_slot>` for each pair. Inputs are load-only; the
-  named variable is not updated after the block.
-- `out(<reg> -> <var>, ...)` — after the block runs, MLRift emits a
-  `mov <local_slot>, <reg>` for each pair. Outputs are store-only.
-- `clobbers(<reg>, ...)` — accepted syntactically but currently
-  **advisory**. You still must list every register your block writes
-  under `out(...)` if you need its value, and every register whose
-  prior contents you don't care about should not be relied on after
-  the block. The compiler does not yet save/restore clobbered
-  callee-saved registers.
+- `in(<var> -> <reg>, ...)` — before the block runs, each variable's value is
+  copied into its register. Inputs are load-only: the variable is not updated
+  after the block, even if the block changed the register.
+- `out(<reg> -> <var>, ...)` — after the block runs, each register's value is
+  copied into its variable. Outputs are store-only.
+- The clauses must come immediately after the asm form (a line break before
+  `in` is fine), before any other statement, and each side is a plain register
+  name or local variable: a memory operand such as `in([v] -> rax)` is a parse
+  error, and so is a statement between the block and its clause.
+- `clobbers(<reg>, ...)` — accepted and **ignored**: the names are not even
+  checked (`clobbers(bogus_register)` compiles), and listing a register does not
+  protect it. See below.
 
-**Register names**:
-- **x86_64**: `rax` `rcx` `rdx` `rbx` `rsp` `rbp` `rsi` `rdi` `r8` …
-  `r15`. No 32-bit or 8-bit aliases yet — use the 64-bit form even if
-  the instruction operates on a sub-register.
-- **ARM64**: `x0` … `x30`. No `w` (32-bit) aliases.
+The two parse errors, on all four configurations:
 
-**Limitations** (V1):
-- Clauses must come immediately after the closing `)` or `}` of the
-  asm form, before any other statement.
-- Clobbers list is parsed but emits no save/restore code — list an
-  output or pick non-conflicting registers.
-- Only integer GPRs are accepted; no SSE/NEON register constraints.
-- No memory-operand constraints (Rust's `in("rax") [ptr]` — not yet).
-- Pinned-parameter inputs (rbx/r12 on x86_64, picked by the compiler
-  for parameter slots 0 and 1) are handled correctly — MLRift
-  emits a reg-reg move instead of a stack reload so pinning stays
-  transparent.
+<!-- fence: asm-memory-operand-refused -->
+```mlr
+fn main() {
+    u64 v = 1
+    asm("nop") in([v] -> rax)
+    exit(0)
+}
+```
+
+The diagnostic is `expected identifier, got '['`.
+
+<!-- fence: asm-clause-after-statement-refused -->
+```mlr
+fn main() {
+    u64 v = 1
+    asm("nop")
+    println(7)
+    in(v -> rax)
+    exit(0)
+}
+```
+
+The diagnostic is `unexpected 'in' in expression`.
+
+**Register names — and this is where the backends differ.**
+
+- **x86_64**, both backends: `rax` `rcx` `rdx` `rbx` `rsp` `rbp` `rsi` `rdi`
+  `r8` … `r15`. No 32-bit or 8-bit aliases (`eax` is refused) and no vector
+  registers (`xmm0` is refused). An unknown name is an error, `unknown
+  inline-asm constraint register`, as is an operand that is not a local
+  variable (`inline-asm constraint variable not found`).
+- **ARM64, `--legacy`**: `x0` … `x30`, all of them, as inputs and as outputs.
+  An unknown register name or an unknown variable is silently ignored — the
+  program in the second fence below prints `7`, the initial value of its output
+  variable — so a typo, or an x86 name, leaves the variable untouched.
+- **ARM64, default backend**: the clauses take the **x86 register names**, not
+  `x0`…: `in(v -> x0)` is refused with the x86 list in the message. The name
+  stands for the arm64 register with the same *encoding number* — `rax` is `x0`,
+  `rcx` `x1`, `rdx` `x2`, `rbx` `x3`, `rsp` `x4`, `rbp` `x5`, `rsi` `x6`, `rdi`
+  `x7`, `r8` … `r15` are `x8` … `x15` — so only `x0` … `x15` can be reached, and
+  `x16` … `x30` cannot be named at all.
+
+The same program, `asm("0x91000400") in(v -> rax) out(rax -> r)` (`add x0, x0, #1`)
+with `v = 41`, gives `r = 42` on the arm64 default backend and `r = 0` on arm64
+`--legacy`, where `rax` is not a name it knows:
+
+<!-- fence: asm-in-out-register-names -->
+```sh
+sh -c 'for f in "" --legacy; do for r in rax rcx rdx rbx rsi rdi r8 r9 r10 r11 r12 r13 r14 r15; do printf "fn main() { u64 v = 41 u64 r = 0 asm(\"nop\") in(v -> %s) out(%s -> r) println(r) exit(0) } " $r $r > c.mlr; mlrc c.mlr --arch=x86_64 $f -o c1 && ./c1 | grep -qx 41 || exit 1; done; done'
+sh -c "printf 'fn main() { u64 v = 41 u64 r = 0 asm(\"nop\") in(v -> x0) out(x0 -> r) println(r) exit(0) }' > xz.mlr"
+sh -c 'mlrc xz.mlr --arch=x86_64 -o z1 2>&1 | grep -q "unknown inline-asm constraint register .x0."'
+sh -c 'mlrc xz.mlr --arch=x86_64 --legacy -o z2 2>&1 | grep -q "unknown inline-asm constraint register .x0."'
+sh -c 'mlrc xz.mlr --arch=arm64 -o z3 2>&1 | grep -q "unknown inline-asm constraint register .x0."'
+sh -c 'mlrc xz.mlr --arch=arm64 --legacy -o z4 && qemu-aarch64-static ./z4 | grep -qx 41'
+sh -c "printf 'fn main() { u64 v = 41 u64 r = 0 asm(\"nop\") in(v -> x30) out(x30 -> r) println(r) exit(0) }' > x30.mlr"
+sh -c 'mlrc x30.mlr --arch=arm64 -o z5 2>&1 | grep -q "unknown inline-asm constraint register .x30."'
+sh -c 'mlrc x30.mlr --arch=arm64 --legacy -o z6 && qemu-aarch64-static ./z6 | grep -qx 41'
+sh -c 'set -- rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15; n=1; for r in "$@"; do printf "fn main() { u64 v = 41 u64 r = 0 asm(\"0x%08X\") in(v -> %s) out(rax -> r) println(r) exit(0) } " $((0xAA0003E0 | (n << 16))) $r > m.mlr; mlrc m.mlr --arch=arm64 -o m1 && qemu-aarch64-static ./m1 | grep -qx 41 || exit 1; n=$((n + 1)); done'
+sh -c 'n=1; while [ $n -le 30 ]; do printf "fn main() { u64 v = 41 u64 r = 0 asm(\"0x%08X\") in(v -> x%d) out(x0 -> r) println(r) exit(0) } " $((0xAA0003E0 | (n << 16))) $n > m.mlr; mlrc m.mlr --arch=arm64 --legacy -o m1 && qemu-aarch64-static ./m1 | grep -qx 41 || exit 1; n=$((n + 1)); done'
+sh -c 'n=0; while [ $n -le 30 ]; do printf "fn main() { u64 v = 41 u64 r = 0 asm(\"0x%08X\") in(v -> x1) out(x%d -> r) println(r) exit(0) } " $((0xAA0103E0 | n)) $n > m.mlr; mlrc m.mlr --arch=arm64 --legacy -o m1 && qemu-aarch64-static ./m1 | grep -qx 41 || exit 1; n=$((n + 1)); done'
+sh -c "printf 'fn main() { u64 v = 41 u64 r = 0 asm(\"0x91000400\") in(v -> rax) out(rax -> r) println(r) exit(0) }' > rx.mlr"
+sh -c 'mlrc rx.mlr --arch=arm64 -o r3 && qemu-aarch64-static ./r3 | grep -qx 42'
+sh -c 'mlrc rx.mlr --arch=arm64 --legacy -o r4 && qemu-aarch64-static ./r4 | grep -qx 0'
+sh -c "printf 'fn main() { u64 v = 41 u64 r = 0 asm(\"0x48 0xFF 0xC0\") in(v -> rax) out(rax -> r) println(v) println(r) exit(0) }' > io.mlr"
+sh -c 'mlrc io.mlr --arch=x86_64 -o i1 && ./i1 | paste -sd" " | grep -qx "41 42"'
+sh -c 'mlrc io.mlr --arch=x86_64 --legacy -o i2 && ./i2 | paste -sd" " | grep -qx "41 42"'
+```
+
+<!-- fence: asm-in-out-errors -->
+```sh
+sh -c "printf 'fn main() { u64 v = 41 u64 r = 7 asm(\"0x91000400\") in(v -> bogus) out(bogus -> r) println(r) exit(0) }' > bog.mlr"
+sh -c 'mlrc bog.mlr --arch=x86_64 -o b1 2>&1 | grep -q "unknown inline-asm constraint register .bogus."'
+sh -c 'mlrc bog.mlr --arch=x86_64 --legacy -o b2 2>&1 | grep -q "unknown inline-asm constraint register .bogus."'
+sh -c 'mlrc bog.mlr --arch=arm64 -o b3 2>&1 | grep -q "unknown inline-asm constraint register .bogus."'
+sh -c 'mlrc bog.mlr --arch=arm64 --legacy -o b4 && qemu-aarch64-static ./b4 | grep -qx 7'
+sh -c "printf 'fn main() { u64 v = 41 u64 r = 7 asm(\"nop\") in(nosuch -> rax) out(rax -> r) println(r) exit(0) }' > nov.mlr"
+sh -c 'mlrc nov.mlr --arch=x86_64 -o n1 2>&1 | grep -q "constraint variable not found: .nosuch."'
+sh -c 'mlrc nov.mlr --arch=x86_64 --legacy -o n2 2>&1 | grep -q "constraint variable not found: .nosuch."'
+sh -c 'mlrc nov.mlr --arch=arm64 -o n3 2>&1 | grep -q "constraint variable not found: .nosuch."'
+sh -c 'mlrc nov.mlr --arch=arm64 --legacy -o n4 && qemu-aarch64-static ./n4 | grep -qx 7'
+sh -c "printf 'fn main() { u64 v = 1 asm(\"nop\") in(v -> xmm0) println(v) exit(0) }' > xmm.mlr"
+sh -c 'mlrc xmm.mlr --arch=x86_64 -o x1 2>&1 | grep -q "unknown inline-asm constraint register .xmm0."'
+sh -c 'mlrc xmm.mlr --arch=x86_64 --legacy -o x2 2>&1 | grep -q "unknown inline-asm constraint register .xmm0."'
+sh -c 'mlrc xmm.mlr --arch=arm64 -o x3 2>&1 | grep -q "unknown inline-asm constraint register .xmm0."'
+sh -c 'mlrc xmm.mlr --arch=arm64 --legacy -o x4'
+sh -c "printf 'fn main() { u64 v = 1 asm(\"nop\") in(v -> eax) println(v) exit(0) }' > eax.mlr"
+sh -c 'mlrc eax.mlr --arch=x86_64 -o e1 2>&1 | grep -q "unknown inline-asm constraint register .eax."'
+sh -c 'mlrc eax.mlr --arch=x86_64 --legacy -o e2 2>&1 | grep -q "unknown inline-asm constraint register .eax."'
+```
+
+**`clobbers(...)` does nothing.** On x86_64 the compiler keeps the first two
+parameters of a function in `rbx` and `r12`. A function that zeroes `rbx` behind
+the compiler's back therefore loses its first parameter, **with or without**
+`clobbers(rbx)`: `f(30, 12)` returns `12`, not `42`, both ways, on both backends.
+To protect a register, save and restore it yourself inside the block — `push rbx`
+is `0x53` and `pop rbx` is `0x5B` as raw hex, and with
+`asm { "0x53"; "0x31 0xDB"; "0x5B" }` the same function returns `42`.
+
+<!-- fence: asm-clobbers-ignored -->
+```sh
+sh -c "printf 'fn main() { u64 v = 1 asm(\"nop\") clobbers(bogus_register) println(v) exit(0) }' > cb.mlr"
+sh -c 'mlrc cb.mlr --arch=x86_64 -o a1 && mlrc cb.mlr --arch=x86_64 --legacy -o a2 && mlrc cb.mlr --arch=arm64 -o a3 && mlrc cb.mlr --arch=arm64 --legacy -o a4'
+sh -c "printf 'fn f(u64 a, u64 b) -> u64 { asm(\"0x31 0xDB\") clobbers(rbx) return a + b } fn main() { println(f(30, 12)) exit(0) }' > cl.mlr"
+sh -c "printf 'fn f(u64 a, u64 b) -> u64 { asm(\"0x31 0xDB\") return a + b } fn main() { println(f(30, 12)) exit(0) }' > nocl.mlr"
+sh -c 'mlrc cl.mlr --arch=x86_64 -o c1 && ./c1 | grep -qx 12'
+sh -c 'mlrc cl.mlr --arch=x86_64 --legacy -o c2 && ./c2 | grep -qx 12'
+sh -c 'mlrc nocl.mlr --arch=x86_64 -o c3 && ./c3 | grep -qx 12'
+sh -c 'mlrc nocl.mlr --arch=x86_64 --legacy -o c4 && ./c4 | grep -qx 12'
+sh -c "printf 'fn f(u64 a, u64 b) -> u64 { asm { \"0x53\"; \"0x31 0xDB\"; \"0x5B\" } return a + b } fn main() { println(f(30, 12)) exit(0) }' > sv.mlr"
+sh -c 'mlrc sv.mlr --arch=x86_64 -o s1 && ./s1 | grep -qx 42'
+sh -c 'mlrc sv.mlr --arch=x86_64 --legacy -o s2 && ./s2 | grep -qx 42'
+```
+
+**An `in(...)` list is a sequence of moves, not a parallel assignment.** Those
+same pinned registers make one case wrong on x86_64 (both backends): swapping
+the parameters through `rbx` and `r12`, `in(b -> rbx, a -> r12)`, moves `b` into
+`rbx` — which is where `a` lives — and then reads `a` back from the clobbered
+register. With `a = 3`, `b = 4` and `out(rbx -> r1, r12 -> r2)`, `r1 * 100 + r2`
+is `404`, not `403`. Targets that are not the pinned registers are fine (`304`
+for `in(a -> rdx, b -> rcx)`), and so is the same program on arm64's default
+backend (`403`):
+
+<!-- fence: asm-in-pinned-parameter-swap -->
+```sh
+sh -c "printf 'fn g(u64 a, u64 b) -> u64 { u64 r1 = 0 u64 r2 = 0 asm(\"nop\") in(a -> rdx, b -> rcx) out(rdx -> r1, rcx -> r2) return r1 * 100 + r2 } fn h(u64 a, u64 b) -> u64 { u64 r1 = 0 u64 r2 = 0 asm(\"nop\") in(b -> rbx, a -> r12) out(rbx -> r1, r12 -> r2) return r1 * 100 + r2 } fn main() { println(g(3, 4)) println(h(3, 4)) exit(0) }' > sw.mlr"
+sh -c 'mlrc sw.mlr --arch=x86_64 -o s1 && ./s1 | paste -sd" " | grep -qx "304 404"'
+sh -c 'mlrc sw.mlr --arch=x86_64 --legacy -o s2 && ./s2 | paste -sd" " | grep -qx "304 404"'
+sh -c 'mlrc sw.mlr --arch=arm64 -o s3 && qemu-aarch64-static ./s3 | paste -sd" " | grep -qx "304 403"'
+```
+
+### `@naked` bodies
+
+`@naked` (§19) suppresses the prologue and epilogue, so the function body is
+whatever you write. Two things the compiler does **not** do for you (measured on x86_64 and arm64,
+default backend and `--legacy`):
+
+**It does not add a return.** A naked function must end in its own
+`asm("ret")`. Falling off the end of the body, or writing `return`, does not
+return to the caller: control runs on into the code that follows it. In the
+fence's program that is `second`, the next function in the source, so the
+caller's `println(1)` never runs and `second` prints `2`; with `asm("ret")` it
+prints `1` then `2`:
+
+<!-- fence: asm-naked-return -->
+```sh
+sh -c "printf '@naked fn first() { asm(\"ret\") } fn second() { println(2) exit(0) } fn main() { first() println(1) second() exit(0) }' > ok.mlr"
+sh -c "printf '@naked fn first() { asm(\"nop\") return } fn second() { println(2) exit(0) } fn main() { first() println(1) second() exit(0) }' > ret.mlr"
+sh -c "printf '@naked fn first() { asm(\"nop\") } fn second() { println(2) exit(0) } fn main() { first() println(1) second() exit(0) }' > off.mlr"
+sh -c 'for f in "" --legacy; do mlrc ok.mlr --arch=x86_64 $f -o o1 && ./o1 | paste -sd" " | grep -qx "1 2" || exit 1; mlrc ok.mlr --arch=arm64 $f -o o2 && qemu-aarch64-static ./o2 | paste -sd" " | grep -qx "1 2" || exit 1; done'
+sh -c 'for f in "" --legacy; do mlrc ret.mlr --arch=x86_64 $f -o o1 && ./o1 | paste -sd" " | grep -qx "2" || exit 1; mlrc ret.mlr --arch=arm64 $f -o o2 && qemu-aarch64-static ./o2 | paste -sd" " | grep -qx "2" || exit 1; done'
+sh -c 'for f in "" --legacy; do mlrc off.mlr --arch=x86_64 $f -o o1 && ./o1 | paste -sd" " | grep -qx "2" || exit 1; mlrc off.mlr --arch=arm64 $f -o o2 && qemu-aarch64-static ./o2 | paste -sd" " | grep -qx "2" || exit 1; done'
+```
+
+**On `--legacy`, a naked function's own locals and parameters overwrite the
+caller's.** The compiler skips only the prologue and epilogue, and the body's
+locals still get stack slots — in the caller's frame. A naked function with
+three locals overwrote three of the caller's locals, on x86_64 and on arm64
+(and on arm64 the first parameter's value landed on a fourth: even a body that is
+a lone `asm("ret")` overwrote a caller local when it declared a parameter). The
+default backend preserved the caller's locals in every program below. The only
+shape measured safe on all four configurations has no parameters and no locals
+and a body of `asm("ret")`:
+
+<!-- fence: asm-naked-caller-frame -->
+```sh
+sh -c "printf '@naked fn clobber(u64 x) { u64 t = 99 u64 u = 98 u64 w = 97 asm(\"ret\") } fn main() { u64 a = 1111 u64 b = 2222 u64 c = 3333 u64 d = 4444 clobber(5) println(a) println(b) println(c) println(d) exit(0) }' > cl.mlr"
+sh -c 'mlrc cl.mlr --arch=x86_64 -o k1 && ./k1 | paste -sd" " | grep -qx "1111 2222 3333 4444"'
+sh -c 'mlrc cl.mlr --arch=arm64 -o k2 && qemu-aarch64-static ./k2 | paste -sd" " | grep -qx "1111 2222 3333 4444"'
+sh -c 'mlrc cl.mlr --arch=x86_64 --legacy -o k3 && ./k3 | paste -sd" " | grep -qx "99 98 97 4444"'
+sh -c 'mlrc cl.mlr --arch=arm64 --legacy -o k4 && qemu-aarch64-static ./k4 | paste -sd" " | grep -qx "5 99 98 97"'
+sh -c "printf '@naked fn pure() { asm(\"ret\") } fn main() { u64 a = 1111 u64 b = 2222 u64 c = 3333 u64 d = 4444 pure() println(a) println(b) println(c) println(d) exit(0) }' > pure.mlr"
+sh -c 'for f in "" --legacy; do mlrc pure.mlr --arch=x86_64 $f -o p1 && ./p1 | paste -sd" " | grep -qx "1111 2222 3333 4444" || exit 1; mlrc pure.mlr --arch=arm64 $f -o p2 && qemu-aarch64-static ./p2 | paste -sd" " | grep -qx "1111 2222 3333 4444" || exit 1; done'
+sh -c "printf '@naked fn param(u64 x) { asm(\"ret\") } fn main() { u64 a = 1111 u64 b = 2222 u64 c = 3333 u64 d = 4444 param(5) println(a) println(b) println(c) println(d) exit(0) }' > par.mlr"
+sh -c 'mlrc par.mlr --arch=arm64 --legacy -o q1 && qemu-aarch64-static ./q1 | paste -sd" " | grep -qx "5 2222 3333 4444"'
+sh -c 'mlrc par.mlr --arch=arm64 -o q2 && qemu-aarch64-static ./q2 | paste -sd" " | grep -qx "1111 2222 3333 4444"'
+```
 
 ---
 
