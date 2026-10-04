@@ -214,7 +214,8 @@ without anyone noticing.
 
 Invariant: executed + exempt == total fences. Exit non-zero if that fails,
 if any executed block fails, if an exempt class exceeds its budget without
-an override, if the fence set and the manifest disagree (a fence with no
+an override, if a tool the `sh-executed` rows need (objdump, llvm-objdump, qemu-aarch64-static, and
+the arm64 binfmt handler) is missing -- named, with the number of fences that depend on it -- if the fence set and the manifest disagree (a fence with no
 manifest row, or a manifest row with no matching fence), if a fence's own
 tag is not recognized, or if the import-order self-test fails.
 
@@ -1414,6 +1415,48 @@ def check_import_order_refusal(mlrc, workdir):
 # ---------------------------------------------------------------------------
 # Main
 
+
+# External tools the `sh-executed` rows shell out to. A missing tool is otherwise invisible: the
+# failing stage's status is masked by the last stage of the pipeline (`rc=1` instead of 127), and
+# every zero-count pin (`... | grep -c X | grep -qx 0`) passes vacuously when the producer is absent.
+# So the tools are probed up front -- present AND runnable (`--version` exits 0, which a not-found
+# stub does not) -- and a missing one is a FAIL that names the tool and the fences that need it.
+SH_REQUIRED_TOOLS = ("objdump", "llvm-objdump", "qemu-aarch64-static")
+
+
+def preflight_tools(fences, manifest_rows):
+    """Returns a list of FAIL strings (empty when every tool the sh rows use is usable)."""
+    users = {tool: [] for tool in SH_REQUIRED_TOOLS}
+    for f in fences:
+        row = manifest_rows.get(f["label"])
+        if not row or row.get("mode") != "sh-executed":
+            continue
+        text = "\n".join(sh_lines(f["content"]))
+        for tool in SH_REQUIRED_TOOLS:
+            if re.search(r"(?<![\w-])" + re.escape(tool) + r"(?![\w-])", text):
+                users[tool].append(f["label"])
+    errors = []
+    for tool, labels in users.items():
+        if not labels:
+            continue
+        ok = False
+        if shutil.which(tool):
+            try:
+                ok = subprocess.run([tool, "--version"], capture_output=True, timeout=20).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
+        if not ok:
+            errors.append(
+                f"FAIL missing tool {tool!r}: {len(labels)} sh-executed fence(s) need it and would "
+                f"fail with a masked status or pass vacuously ({', '.join(labels[:4])}"
+                f"{', ...' if len(labels) > 4 else ''}); install it or fix PATH"
+            )
+    if users["qemu-aarch64-static"]:
+        names = [n for n in Path("/proc/sys/fs/binfmt_misc").glob("*aarch64*")] if Path("/proc/sys/fs/binfmt_misc").is_dir() else []
+        if not any("enabled" in n.read_text() for n in names if n.is_file()):
+            errors.append("FAIL arm64 binfmt_misc handler is not registered/enabled: arm64 executables cannot be run directly")
+    return errors
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--doc", default=str(REPO_ROOT / "docs/LANGUAGE.md"))
@@ -1488,6 +1531,8 @@ def main():
     for lbl, row in manifest_rows.items():
         if row["mode"] == "sh-executed" and row.get("sh_required_lines", "").strip() and lbl not in declared_sh_required_set:
             hard_errors.append(f"FAIL {lbl!r} has a non-empty sh_required_lines cell but is not named in declared_sh_required")
+
+    hard_errors.extend(preflight_tools(fences, manifest_rows))
 
     if hard_errors:
         for e in hard_errors:

@@ -102,10 +102,11 @@ dev_field   = IDENT "at" INT_LIT ":" type access? ";"?  ","?
 access      = "rw" | "ro" | "wo"
             (* parsed and ignored *)
 
-(* A device's base address and every field offset must be a decimal or 0x
-   literal (no 0b, no `_`); an identifier in the base position parses but is
-   not the address. A field's type should be an integer type: any other name
-   parses and becomes a 64-bit access. See LANGUAGE.md section 13. *)
+(* INT_LIT is a decimal or 0x hex literal; binary and `_`-separated spellings
+   are not recognised (inside a device declaration they are parse errors). An
+   identifier in the device base-address position still parses, but it is not
+   the address, and a field type that is not an integer type parses and becomes
+   a 64-bit access. See LANGUAGE.md section 13. *)
 ```
 
 ## Types

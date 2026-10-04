@@ -5395,8 +5395,9 @@ x86_64 (either backend) and arm64 `--legacy` print `136`, `1432778632` and
 with only its low byte replaced. Arm64's default backend prints
 `1234605616436508552` twice (the whole word, `0x1122334455667788`) and `170`
 (the whole second word, now `0xAA`). Until this is fixed, `--legacy` is the
-only configuration measured above in which the `vload*` / `vstore*` builtins are
-both width-correct and barriered on both architectures.
+only backend choice for which the `vload*` / `vstore*` builtins are
+width-correct and barriered on both architectures; the default backend is
+correct on x86_64 only.
 
 ### The block form is not the same thing
 
@@ -5459,10 +5460,11 @@ sh -c 'mlrc uf.mlr --arch=arm64 --legacy -o u4 && llvm-objdump -D --triple=aarch
 sh -c 'mlrc uf.mlr --arch=arm64 --legacy -o u4 && llvm-objdump -D --triple=aarch64 u4 | grep -cE "ldar|dsb|dmb" | grep -qx 1'
 ```
 
-**On the default backend, a block load's destination is typed as a float.** Reading
-the destination back prints it as an `f64`, and so does a copy of it: a `5` in
-memory prints `0.000000`. On `--legacy` the
-same program prints `5`:
+**On the default backend, a block load's destination is typed as a float.** The
+bits are intact — `exit(w + 1)` exits `6` for a `5` in memory, on every
+configuration — but `println(w)` and a plain `u64` copy of it print the value as
+an `f64`: `0.000000`. An `unsafe` load of the same word prints `5`, and so does
+the block load on `--legacy`:
 
 <!-- fence: volatile-block-dest-f64 -->
 ```sh
@@ -5471,13 +5473,23 @@ sh -c 'mlrc dst.mlr --arch=x86_64 -o d1 && ./d1 | paste -sd" " | grep -qx "0.000
 sh -c 'mlrc dst.mlr --arch=x86_64 --legacy -o d2 && ./d2 | paste -sd" " | grep -qx "5 5"'
 sh -c 'mlrc dst.mlr --arch=arm64 -o d3 && qemu-aarch64-static ./d3 | paste -sd" " | grep -qx "0.000000 0.000000"'
 sh -c 'mlrc dst.mlr --arch=arm64 --legacy -o d4 && qemu-aarch64-static ./d4 | paste -sd" " | grep -qx "5 5"'
+sh -c "printf 'fn main() { u8[16] s u64 a = s store64(a, 5) u64 w = 0 volatile { *(a as u32) -> w } exit(w + 1) }' > ex.mlr"
+sh -c 'mlrc ex.mlr --arch=x86_64 -o x1 && ./x1; test $? -eq 6'
+sh -c 'mlrc ex.mlr --arch=x86_64 --legacy -o x2 && ./x2; test $? -eq 6'
+sh -c 'mlrc ex.mlr --arch=arm64 -o x3 && qemu-aarch64-static ./x3; test $? -eq 6'
+sh -c 'mlrc ex.mlr --arch=arm64 --legacy -o x4 && qemu-aarch64-static ./x4; test $? -eq 6'
+sh -c "printf 'fn main() { u8[16] s u64 a = s store64(a, 5) u64 w = 0 unsafe { *(a as u32) -> w } println(w) exit(0) }' > uns.mlr"
+sh -c 'mlrc uns.mlr --arch=x86_64 -o y1 && ./y1 | grep -qx 5'
+sh -c 'mlrc uns.mlr --arch=x86_64 --legacy -o y2 && ./y2 | grep -qx 5'
+sh -c 'mlrc uns.mlr --arch=arm64 -o y3 && qemu-aarch64-static ./y3 | grep -qx 5'
+sh -c 'mlrc uns.mlr --arch=arm64 --legacy -o y4 && qemu-aarch64-static ./y4 | grep -qx 5'
 ```
 
 **On the default backend, a block load whose destination is never read is
 deleted** — the access is not performed, so a load that exists only for its
 side effect (reading a status register to clear it, say) silently does nothing.
-`unsafe { *(a as T) -> w }` is deleted the same way. `--legacy` performs the
-load, and so does `vload32` on every configuration. The address `4096` is
+`unsafe { *(a as T) -> w }` is deleted the same way. `--legacy` performs both
+loads, and so does `vload32` on every configuration. The address `4096` is
 unmapped in an ordinary process, so a performed load is a segmentation fault
 (exit status 139 from the shell) and a deleted one exits 0:
 
@@ -5491,6 +5503,8 @@ sh -c 'mlrc dead.mlr --arch=arm64 --legacy -o e4 && qemu-aarch64-static ./e4; te
 sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 unsafe { *(a as u32) -> w } exit(0) }' > deadu.mlr"
 sh -c 'mlrc deadu.mlr --arch=x86_64 -o h1 && ./h1'
 sh -c 'mlrc deadu.mlr --arch=arm64 -o h3 && qemu-aarch64-static ./h3'
+sh -c 'mlrc deadu.mlr --arch=x86_64 --legacy -o h2 && ./h2; test $? -eq 139'
+sh -c 'mlrc deadu.mlr --arch=arm64 --legacy -o h4 && qemu-aarch64-static ./h4; test $? -eq 139'
 sh -c "printf 'fn main() { u64 a = 4096 u32 v = vload32(a) exit(0) }' > live.mlr"
 sh -c 'mlrc live.mlr --arch=x86_64 -o f1 && ./f1; test $? -eq 139'
 sh -c 'mlrc live.mlr --arch=arm64 -o f3 && qemu-aarch64-static ./f3; test $? -eq 139'
@@ -5532,11 +5546,12 @@ u64 old = atomic_xor(addr, mask)
 ```
 
 These compile to `LOCK`-prefixed instructions on x86_64 and `LDAXR`/`STLXR`
-exclusive pairs on ARM64. `atomic_cas` returns `1` on success, `0` on
-failure.
-That is the rule for `atomic_cas` and the read-modify-write family;
+exclusive pairs on ARM64, for `atomic_cas` and the read-modify-write family;
 `atomic_load` and `atomic_store` are the exceptions, and the table below has
 them.
+
+`atomic_cas` returns `1` on success, `0` on
+failure.
 
 The two return conventions differ, and mixing them up is silent: `atomic_cas`
 returns a *condition* (`1` or `0`), not the previous value, while `atomic_add`,
@@ -5793,12 +5808,12 @@ configuration.
 
 <!-- fence: device-const-base-ignored -->
 ```sh
-sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > ok.mlr"
+sh -c "printf 'const u64 BASE = 4096 device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > lit.mlr"
 sh -c "printf 'const u64 BASE = 4096 device D at BASE { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > cbase.mlr"
-sh -c 'mlrc ok.mlr --arch=x86_64 -o p1 && mlrc cbase.mlr --arch=x86_64 -o p2 && ! cmp -s p1 p2'
-sh -c 'mlrc ok.mlr --arch=x86_64 --legacy -o p1 && mlrc cbase.mlr --arch=x86_64 --legacy -o p2 && ! cmp -s p1 p2'
-sh -c 'mlrc ok.mlr --arch=arm64 -o p1 && mlrc cbase.mlr --arch=arm64 -o p2 && ! cmp -s p1 p2'
-sh -c 'mlrc ok.mlr --arch=arm64 --legacy -o p1 && mlrc cbase.mlr --arch=arm64 --legacy -o p2 && ! cmp -s p1 p2'
+sh -c 'mlrc lit.mlr --arch=x86_64 -o p1 && mlrc cbase.mlr --arch=x86_64 -o p2 && ! cmp -s p1 p2'
+sh -c 'mlrc lit.mlr --arch=x86_64 --legacy -o p1 && mlrc cbase.mlr --arch=x86_64 --legacy -o p2 && ! cmp -s p1 p2'
+sh -c 'mlrc lit.mlr --arch=arm64 -o p1 && mlrc cbase.mlr --arch=arm64 -o p2 && ! cmp -s p1 p2'
+sh -c 'mlrc lit.mlr --arch=arm64 --legacy -o p1 && mlrc cbase.mlr --arch=arm64 --legacy -o p2 && ! cmp -s p1 p2'
 ```
 
 A binary (`0b…`) or underscore-separated (`0x1_000`) literal is refused,
@@ -5985,14 +6000,30 @@ instruction.** A name that is not in the table — including the upper-case spel
 register the table lacks (`hcr_el2`) — is accepted and assembles with a zero
 system-register field instead: `mrs x0, hcr_el2` assembles to `d5300000`, which
 names no `HCR_EL2` and is not any register in the tables above. And an `svc` immediate is not range-checked: `svc #65536`
-overflows into the opcode and assembles to `d4200001`, which is `brk #0`; a
-non-numeric immediate (`svc #abc`) is `svc #0`. Both backends, the same words:
+overflows into the opcode and assembles to `d4200001`, an unallocated encoding
+(the disassembler prints `<unknown>`, and the program dies with SIGILL, exit
+status 132 under `qemu-aarch64-static`; a real `brk #0`, `d4200000`, gives
+SIGTRAP, 133); a non-numeric immediate (`svc #abc`) is `svc #0`. Register numbers
+and system-register names are not range-checked or delimited either: `mrs x32,
+sctlr_el1` has its register field overflow into the system-register field and
+reads `ACTLR_EL1` into `x0` (`d5381020`); `msr sctlr_el1, x99` writes `x3` to a
+different register, `SCTLR2_EL1` (`d5181063`); and a name followed by extra text
+is accepted as the name — `mrs x0, sctlr_el1junk` is `sctlr_el1` (`d5381000`).
+Both backends, the same words and outcomes:
 
 <!-- fence: asm-arm64-encodings -->
 ```sh
 sh -c 'for f in "" --legacy; do printf "fn main() { asm(\"0xDEADBEEF\") asm(\"mrs x0, sctlr_el1\") asm(\"mrs x0, SCTLR_EL1\") asm(\"mrs x0, hcr_el2\") asm(\"msr SCTLR_EL1, x0\") asm(\"msr currentel, x0\") asm(\"0xCAFEBABE\") exit(0) } "  > w.mlr; mlrc w.mlr --arch=arm64 $f -o w1 && od -An -v -tx1 w1 | tr -d "[:space:]" | grep -q efbeadde001038d5000030d5000030d5000010d5000010d5bebafeca || exit 1; done'
 sh -c 'for f in "" --legacy; do printf "fn main() { asm(\"0xDEADBEEF\") asm(\"svc \043%s\") asm(\"svc \043%s\") asm(\"svc \043%s\") asm(\"0xCAFEBABE\") exit(0) } " 5 65536 abc > w.mlr; mlrc w.mlr --arch=arm64 $f -o w1 && od -An -v -tx1 w1 | tr -d "[:space:]" | grep -q efbeaddea10000d4010020d4010000d4bebafeca || exit 1; done'
 sh -c 'for f in "" --legacy; do printf "fn main() { asm(\"0xDEADBEEF\") asm(\"dmb ishst\") asm(\"dsb syfoo\") asm(\"0xCAFEBABE\") exit(0) } "  > w.mlr; mlrc w.mlr --arch=arm64 $f -o w1 && od -An -v -tx1 w1 | tr -d "[:space:]" | grep -q efbeaddebf3b03d59f3f03d5bebafeca || exit 1; done'
+sh -c 'for f in "" --legacy; do printf "fn main() { asm(\"0xDEADBEEF\") asm(\"mrs x32, sctlr_el1\") asm(\"msr sctlr_el1, x99\") asm(\"mrs x0, sctlr_el1junk\") asm(\"msr sctlr_el1junk, x0\") asm(\"0xCAFEBABE\") exit(0) } "  > w.mlr; mlrc w.mlr --arch=arm64 $f -o w1 && od -An -v -tx1 w1 | tr -d "[:space:]" | grep -q efbeadde201038d5631018d5001038d5001018d5bebafeca || exit 1; done'
+sh -c "printf 'fn main() { asm(\"svc \043%s\") exit(0) }' 65536 > svc.mlr"
+sh -c "printf 'fn main() { asm(\"0xD4200000\") exit(0) }' > brk.mlr"
+sh -c 'mlrc svc.mlr --arch=arm64 -o v1 && qemu-aarch64-static ./v1; test $? -eq 132'
+sh -c 'mlrc svc.mlr --arch=arm64 --legacy -o v2 && qemu-aarch64-static ./v2; test $? -eq 132'
+sh -c 'mlrc brk.mlr --arch=arm64 -o v3 && qemu-aarch64-static ./v3; test $? -eq 133'
+sh -c 'mlrc brk.mlr --arch=arm64 --legacy -o v4 && qemu-aarch64-static ./v4; test $? -eq 133'
+sh -c 'mlrc svc.mlr --arch=arm64 -o v1 && llvm-objdump -D --triple=aarch64 v1 | grep -c "d4200001.*unknown" | grep -qx 1'
 ```
 
 ### I/O constraints
@@ -6001,11 +6032,14 @@ Any `asm(...)` or `asm { ... }` may be followed by `in(...)`, `out(...)`,
 and/or `clobbers(...)` clauses that describe how registers flow between
 the block and MLRift's local variables.
 
+`rdtsc` returns the raw time-stamp-counter value in ticks, not nanoseconds, and
+the number the program prints differs on every run:
+
 <!-- fence: asm-rdtsc-out-operands -->
 ```mlr
 import "std/fmt.mlr"
 
-fn rdtsc_ns() -> u64 {
+fn rdtsc_ticks() -> u64 {
     u64 lo = 0
     u64 hi = 0
     asm { "rdtsc" } out(rax -> lo, rdx -> hi)
@@ -6013,7 +6047,7 @@ fn rdtsc_ns() -> u64 {
 }
 
 fn main() {
-    println_str(fmt_dec(rdtsc_ns()))
+    println_str(fmt_dec(rdtsc_ticks()))
     exit(0)
 }
 ```
@@ -6171,10 +6205,16 @@ sh -c 'mlrc eax.mlr --arch=x86_64 -o e1 2>&1 | grep -q "unknown inline-asm const
 sh -c 'mlrc eax.mlr --arch=x86_64 --legacy -o e2 2>&1 | grep -q "unknown inline-asm constraint register .eax."'
 ```
 
-**`clobbers(...)` does nothing.** On x86_64 the compiler keeps the first two
-parameters of a function in `rbx` and `r12`. A function that zeroes `rbx` behind
-the compiler's back therefore loses its first parameter, **with or without**
-`clobbers(rbx)`: `f(30, 12)` returns `12`, not `42`, both ways, on both backends.
+**`clobbers(...)` does nothing.** The compiler keeps live values — parameters
+and locals — in callee-saved registers such as `rbx` and `r12`; which register
+holds what depends on the backend and on the function. Zeroing a register behind
+its back corrupts whatever lives there, **with or without** a `clobbers` clause.
+With `f(a, b)` returning `a + b`, zeroing `rbx` makes `f(30, 12)` return `12`,
+not `42`, with or without `clobbers(rbx)`, on both backends. The damage is not
+uniform: zeroing `r12` loses `b` on the default backend (`30`) and nothing on
+`--legacy` (`42`); and on the default backend a local is lost too — with
+`u64 s = a * 2` and `return s + b`, zeroing `rbx` gives `12` instead of `84`,
+while `--legacy` still gives `84`.
 To protect a register, save and restore it yourself inside the block — `push rbx`
 is `0x53` and `pop rbx` is `0x5B` as raw hex, and with
 `asm { "0x53"; "0x31 0xDB"; "0x5B" }` the same function returns `42`.
@@ -6192,16 +6232,20 @@ sh -c 'mlrc nocl.mlr --arch=x86_64 --legacy -o c4 && ./c4 | grep -qx 12'
 sh -c "printf 'fn f(u64 a, u64 b) -> u64 { asm { \"0x53\"; \"0x31 0xDB\"; \"0x5B\" } return a + b } fn main() { println(f(30, 12)) exit(0) }' > sv.mlr"
 sh -c 'mlrc sv.mlr --arch=x86_64 -o s1 && ./s1 | grep -qx 42'
 sh -c 'mlrc sv.mlr --arch=x86_64 --legacy -o s2 && ./s2 | grep -qx 42'
+sh -c "printf 'fn f(u64 a, u64 b) -> u64 { u64 s = a * 2 asm(\"0x31 0xDB\") return s + b } fn main() { println(f(36, 12)) exit(0) }' > loc.mlr"
+sh -c 'mlrc loc.mlr --arch=x86_64 -o l1 && ./l1 | grep -qx 12'
+sh -c 'mlrc loc.mlr --arch=x86_64 --legacy -o l2 && ./l2 | grep -qx 84'
+sh -c "printf 'fn f(u64 a, u64 b) -> u64 { asm(\"0x45 0x31 0xE4\") return a + b } fn main() { println(f(30, 12)) exit(0) }' > r12.mlr"
+sh -c 'mlrc r12.mlr --arch=x86_64 -o r1 && ./r1 | grep -qx 30'
+sh -c 'mlrc r12.mlr --arch=x86_64 --legacy -o r2 && ./r2 | grep -qx 42'
 ```
 
-**An `in(...)` list is a sequence of moves, not a parallel assignment.** Those
-same pinned registers make one case wrong on x86_64 (both backends): swapping
-the parameters through `rbx` and `r12`, `in(b -> rbx, a -> r12)`, moves `b` into
-`rbx` — which is where `a` lives — and then reads `a` back from the clobbered
-register. With `a = 3`, `b = 4` and `out(rbx -> r1, r12 -> r2)`, `r1 * 100 + r2`
-is `404`, not `403`. Targets that are not the pinned registers are fine (`304`
-for `in(a -> rdx, b -> rcx)`), and so is the same program on arm64's default
-backend (`403`):
+**An `in(...)` list is a sequence of moves, not a parallel assignment.** On
+x86_64 (both backends), `in(b -> rbx, a -> r12)` in a function whose parameters
+are `a` and `b` does not see the original `a` in its second move: with `a = 3`,
+`b = 4` and `out(rbx -> r1, r12 -> r2)`, `r1 * 100 + r2` is `404`, not `403`.
+Other target registers are fine (`304` for `in(a -> rdx, b -> rcx)`), and so is
+the same program on arm64's default backend (`403`):
 
 <!-- fence: asm-in-pinned-parameter-swap -->
 ```sh
