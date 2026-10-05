@@ -1606,7 +1606,11 @@ def starved_producer_check(fences, manifest_rows, args):
     """Runtime backstop for absence pins (see the block comment above). Returns a list of FAIL strings."""
     errors = []
     import os
-    stubdir = Path(tempfile.mkdtemp(prefix="doc_fence_stubs-"))
+    # One root for every scratch dir this check creates, removed in the `finally` below even if a
+    # re-run raises, so no run leaves anything behind.
+    root = Path(tempfile.mkdtemp(prefix="doc_fence_starved-"))
+    stubdir = root / "stubs"
+    stubdir.mkdir()
     for tool in SH_REQUIRED_TOOLS:
         stub = stubdir / tool
         stub.write_text("#!/bin/sh\nexit 0\n")
@@ -1626,7 +1630,7 @@ def starved_producer_check(fences, manifest_rows, args):
             if not tool_idx and not cmp_idx:
                 continue
             if tool_idx:
-                d = Path(tempfile.mkdtemp(prefix="doc_fence_starved-"))
+                d = Path(tempfile.mkdtemp(prefix="tool-", dir=root))
                 shutil.copy(args.sh_fixtures / "stub.mlr", d / "f.mlr")
                 n_runs += 1
                 for i, line in enumerate(lines):
@@ -1636,7 +1640,7 @@ def starved_producer_check(fences, manifest_rows, args):
                                       f"replaced by stubs that print nothing (a vacuous pin): {line[:140]}")
                 shutil.rmtree(d, ignore_errors=True)
             if cmp_idx:
-                d = Path(tempfile.mkdtemp(prefix="doc_fence_starved-"))
+                d = Path(tempfile.mkdtemp(prefix="cmp-", dir=root))
                 shutil.copy(args.sh_fixtures / "stub.mlr", d / "f.mlr")
                 n_runs += 1
                 for line in lines:
@@ -1656,7 +1660,7 @@ def starved_producer_check(fences, manifest_rows, args):
                                               f"(cmp exits 2, so a negation succeeds): {line[:140]}")
         return errors, n_runs
     finally:
-        shutil.rmtree(stubdir, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def main():
