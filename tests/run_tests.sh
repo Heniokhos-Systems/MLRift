@@ -3978,6 +3978,35 @@ for VENC_KIND in builtins device; do
 done
 rm -f /tmp/mlrc_venc_$$.mlr /tmp/mlrc_venc_$$.s
 
+# A barrier must stop CSE of a static load. isb/dcache_flush/icache_invalidate/
+# dsb/dmb (IR ops 126-130) were missing from ir_opt_cse_invalidates, so
+# `a = g; dmb(); b = g` emitted ONE load of g and the barrier ordered nothing:
+# a value another core or a device published behind the barrier was never
+# re-read. Observing that at run time needs a second agent writing g, so pin
+# the code instead: exactly two loads of g, on both IR backends that implement
+# the barriers (riscv32 and xtensa reject ops 126-130 loudly; their fences
+# exist only as inline asm, which already invalidates).
+for BAR in "isb()" "dsb()" "dmb()" "dcache_flush(0)" "icache_invalidate(0)"; do
+    for BARCH in x86_64 arm64; do
+        TOTAL=$((TOTAL + 1))
+        printf 'static u64 g = 5\nfn main() {\n    u64 a = g\n    %s\n    u64 b = g\n    exit(a + b)\n}\n' "$BAR" > /tmp/mlrc_bcse_$$.mlr
+        BCSE_N="no listing"
+        if $MLRC --arch=$BARCH --emit=asm /tmp/mlrc_bcse_$$.mlr -o /tmp/mlrc_bcse_$$.s > /dev/null 2>&1; then
+            if [ "$BARCH" = "x86_64" ]; then
+                BCSE_N=$(grep -acE 'mov r[a-z0-9]+, \[rip' /tmp/mlrc_bcse_$$.s)
+            else
+                BCSE_N=$(grep -acE 'ldr x[0-9]+, \[x16' /tmp/mlrc_bcse_$$.s)
+            fi
+        fi
+        if [ "$BCSE_N" = "2" ]; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: barrier_stops_static_cse $BARCH $BAR (static loads: $BCSE_N, want 2)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f /tmp/mlrc_bcse_$$.mlr /tmp/mlrc_bcse_$$.s
 
 echo ""
 echo "--- v2.6 method calls ---"
