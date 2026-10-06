@@ -3921,9 +3921,10 @@ fi
 # cannot tell a permuted pair (u8 -> STLRH, u16 -> STLRB) or a W<->X swap from
 # a correct one when the witness byte lies beyond both. Each fixture writes
 # B,H,W,X then reads B,H,W,X; volatile ops are side effects that CSE, LICM and
-# DCE never move, so the order is stable. The listing prints LDAR/STLR with a
-# blank mnemonic, so match the hex word: word = base | (Rn << 5) | Rt, and only
-# the first five hex digits are independent of the registers.
+# DCE never move, so the order is stable. Match the hex word, not the text:
+# word = base | (Rn << 5) | Rt, and only the first five hex digits are
+# independent of the registers (the mnemonic text is pinned separately by
+# arm64_asm_listing_exclusive_forms below).
 VENC_BUILTINS='fn main() {
     u64 p = alloc(64)
     vstore8(p, 1)
@@ -3978,6 +3979,76 @@ for VENC_KIND in builtins device; do
 done
 rm -f /tmp/mlrc_venc_$$.mlr /tmp/mlrc_venc_$$.s
 
+# The arm64 --emit=asm decoder matched the exclusive/acquire-release class
+# with mask 0x3FE00000, which includes o2 (bit 23): its ldar/stlr arms could
+# never match, so every LDAR/STLR printed with a blank mnemonic, LDAXR printed
+# as ldxr, STLXR as stxr without its status register, and no b/h size suffix
+# ever printed. Two rows. The first feeds every single-register form at every
+# size (b/h/w/x) through raw asm words and compares the listing text with
+# llvm-mc's disassembly of the same words (LDXP 0xC87F0C20 is a pair form the
+# decoder does not claim, so it stays blank). The second pins what the backend
+# itself emits: the volatile B/H/W/X stores and loads and an atomic_add's
+# LDAXR/STLXR. Parent compiler: both red. Listing text only; no binary changes.
+AXF_WORDS="085F7C20 485F7C20 885F7C20 C85F7C20 085FFC20 485FFC20 885FFC20 C85FFC20 08027C20 48027C20 88027C20 C8027C20 0802FC20 4802FC20 8802FC20 C802FC20 08DFFC20 48DFFC20 88DFFC20 C8DFFC20 089FFC20 489FFC20 889FFC20 C89FFC20 08DF7C20 089F7C20 885FFFE0 C89FFC3F C87F0C20"
+AXF_WANT="ldxrb w0, [x1]|ldxrh w0, [x1]|ldxr w0, [x1]|ldxr x0, [x1]|ldaxrb w0, [x1]|ldaxrh w0, [x1]|ldaxr w0, [x1]|ldaxr x0, [x1]|stxrb w2, w0, [x1]|stxrh w2, w0, [x1]|stxr w2, w0, [x1]|stxr w2, x0, [x1]|stlxrb w2, w0, [x1]|stlxrh w2, w0, [x1]|stlxr w2, w0, [x1]|stlxr w2, x0, [x1]|ldarb w0, [x1]|ldarh w0, [x1]|ldar w0, [x1]|ldar x0, [x1]|stlrb w0, [x1]|stlrh w0, [x1]|stlr w0, [x1]|stlr x0, [x1]|ldlarb w0, [x1]|stllrb w0, [x1]|ldaxr w0, [sp]|stlr xzr, [x1]||"
+{
+    echo 'fn main() {'
+    echo '    asm {'
+    for AXF_W in $AXF_WORDS; do echo "        \"0x$AXF_W\""; done
+    echo '    }'
+    echo '    exit(0)'
+    echo '}'
+} > /tmp/mlrc_axf_$$.mlr
+TOTAL=$((TOTAL + 1))
+rm -f /tmp/mlrc_axf_$$.s
+AXF_GOT="(listing not produced)"
+if $MLRC --arch=arm64 --emit=asm /tmp/mlrc_axf_$$.mlr -o /tmp/mlrc_axf_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_axf_$$.s ]; then
+    AXF_GOT=""
+    for AXF_W in $AXF_WORDS; do
+        AXF_LW=$(echo "$AXF_W" | tr 'A-F' 'a-f')
+        AXF_T=$(grep -aE "^  [0-9a-f]{8}: $AXF_LW  " /tmp/mlrc_axf_$$.s | head -1 | sed -E "s/^  [0-9a-f]{8}: $AXF_LW  //")
+        AXF_GOT="$AXF_GOT$AXF_T|"
+    done
+fi
+if [ "$AXF_GOT" = "$AXF_WANT" ]; then
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: arm64_asm_listing_exclusive_forms"
+    echo "    want: $AXF_WANT"
+    echo "    got:  $AXF_GOT"
+    FAIL=$((FAIL + 1))
+fi
+AXF_SRC='fn main() {
+    u64 p = alloc(64)
+    vstore8(p, 1)
+    vstore16(p, 2)
+    vstore32(p, 3)
+    vstore64(p, 4)
+    u64 a = vload8(p)
+    u64 b = vload16(p)
+    u64 c = vload32(p)
+    u64 d = vload64(p)
+    u64 e = atomic_add(p, 1)
+    exit(a + b + c + d + e)
+}'
+AXF_WANT2="stlrb w stlrh w stlr w stlr x ldarb w ldarh w ldar w ldar x ldaxr x stlxr w x "
+printf '%s\n' "$AXF_SRC" > /tmp/mlrc_axf_$$.mlr
+TOTAL=$((TOTAL + 1))
+rm -f /tmp/mlrc_axf_$$.s
+AXF_GOT2="(listing not produced)"
+if $MLRC --arch=arm64 --emit=asm /tmp/mlrc_axf_$$.mlr -o /tmp/mlrc_axf_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_axf_$$.s ]; then
+    AXF_GOT2=$(grep -aoE '  (ld|st)[a-z]*(ar|lr|xr)[bh]? [wx][0-9]+(, [wx][0-9]+)?, \[' /tmp/mlrc_axf_$$.s \
+        | sed -E 's/^  //; s/[0-9]+//g; s/, \[$//; s/,//g' | tr '\n' ' ')
+fi
+if [ "$AXF_GOT2" = "$AXF_WANT2" ]; then
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: arm64_asm_listing_volatile_atomic_mnemonics"
+    echo "    want: $AXF_WANT2"
+    echo "    got:  $AXF_GOT2"
+    FAIL=$((FAIL + 1))
+fi
+rm -f /tmp/mlrc_axf_$$.mlr /tmp/mlrc_axf_$$.s
 
 # A barrier must stop CSE of a static load. isb/dcache_flush/icache_invalidate/
 # dsb/dmb (IR ops 126-130) were missing from ir_opt_cse_invalidates, so
