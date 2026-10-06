@@ -518,6 +518,11 @@ GPU emitters (`format_hip.mlr`, `format_amdgpu.mlr`,
 The file **is** in the build (`Makefile:14`, concatenated by the
 `cat $(SRCS)` step), so it compiles to eight dead constants.
 
+The only code that names the numbers is `ir_opt_is_side_effect`
+(`src/ir.mlr:12998`), which lists 140–147 so that DCE cannot drop a first
+producer's op and CSE invalidates across it (§9). It does not read the
+constants, and it changes no output while nothing emits the ops.
+
 **Its only live effect is squatting on 140–147**, which pushed `IR_SHL_IMM`,
 `IR_LOAD_BIS` and `IR_STORE_BIS` to 148/149/150 and created the entire
 opcode-numbering divergence with KernRift — for opcodes nothing emits.
@@ -751,15 +756,19 @@ lists, and no block is ever deleted. The complete set at HEAD:
 109..115            (atomic RMW, exec, exec_argv, set_exec)
 119 TIME_NS        126 ISB             127 DCACHE_FLUSH 128 ICACHE_INV
 129 DSB            130 DMB             131 ARR_CHECK
+140..147            (GPU host ops, §5.8: declared, never emitted)
+151 WIN_LOADLIB    152 WIN_PROCADDR
 ```
 
 The old text's version of this list omitted `FMT_UINT`, `FMT_BOOL`,
 `FMT_F64`, `STORE_BIS`, and the whole barrier/cache/`ARR_CHECK` group, and
 mislabelled "exec/set_exec (109–115)" — 109–112 are the atomic RMW ops.
 
-The function is byte-identical to KernRift's **except** for the `STORE_BIS`
-line: `op == 150` here, `op == 148` there. That single number is the clearest
-illustration of why an opcode literal must never be copied between the repos.
+The function differs from KernRift's only in numbered lines, and the
+`STORE_BIS` line is the clearest illustration of why an opcode literal must
+never be copied between the repos: `op == 150` here, `op == 148` there.
+MLRift also lists `WIN_LOADLIB`/`WIN_PROCADDR` (151/152) and the GPU host ops
+140–147; KernRift lists `MODULE_PATH` (146), which MLRift does not have.
 
 **`ir_opt_cse_is_pure(op)`** — `src/ir.mlr:13430`. Used by CSE. This is a
 *whitelist of arithmetic*, not the complement of the side-effect set; see §10
