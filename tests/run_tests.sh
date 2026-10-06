@@ -3089,6 +3089,202 @@ else
 fi
 rm -rf "$F1_D"
 
+# --- narrow volatile access width: shared fixtures ---
+# The arm64 IR backend emitted a 64-bit STLR/LDAR for EVERY volatile access,
+# whatever its width (port of KernRift 4790c23): vload8/16/32 pulled in up to
+# 7 foreign bytes, vstore8/16/32 and a narrow device-field write clobbered up
+# to 7 neighbouring bytes, and the read half of `volatile { *(a as T) OP= v }`
+# and of a device-field `OP=` loaded 64 bits. On MMIO that is a write to the
+# neighbouring registers. Every neighbour is DIRTY before each check: a
+# zero-filled page lets an over-wide load still yield the right low byte, and
+# the old device_block_read_write row (overlapping 64-bit stores that still
+# truncate to the expected reads) was never width coverage. Each program exits
+# with the number of its first failing check, 0 when all hold. The rows run on
+# the host, under qemu-aarch64 (IR and --legacy) and, as u32 twins, under
+# qemu-riscv32; x86_64, arm64 --legacy and riscv32 were always correct and pin
+# that the mirrors stay so.
+VW_MAP64='fn vw_map() {
+    u64 nr = 9
+    u64 aid = get_arch_id()
+    if aid == 2 { nr = 222 }
+    if aid == 4 { nr = 222 }
+    if aid == 6 { nr = 222 }
+    if aid == 7 { nr = 222 }
+    syscall_raw(nr, 0x66666000, 4096, 3, 0x32, 0xFFFFFFFFFFFFFFFF, 0)
+}
+fn vw_fill(u64 p) {
+    store64(p, 0x1122334455667788)
+    store64(p + 8, 0x99AABBCCDDEEFF00)
+    store64(p + 16, 0x0F0E0D0C0B0A0908)
+}
+device Fake at 0x66666000 {
+    D32 at 0x00 : u32
+    S8  at 0x04 : u8
+    H16 at 0x06 : u16
+    O32 at 0x08 : u32
+    Q64 at 0x10 : u64
+}
+'
+VW_BUILTINS_BODY='fn main() {
+    vw_map()
+    u64 p = 0x66666100
+    vw_fill(p)
+    if vload8(p + 1) != 0x77 { exit(1) }
+    if vload16(p + 2) != 0x5566 { exit(2) }
+    if vload32(p + 4) != 0x11223344 { exit(3) }
+    if vload64(p) != 0x1122334455667788 { exit(4) }
+    vstore8(p + 1, 0xA5)
+    if load64(p) != 0x112233445566A588 { exit(5) }
+    if load64(p + 8) != 0x99AABBCCDDEEFF00 { exit(6) }
+    vstore16(p + 2, 0xBEEF)
+    if load64(p) != 0x11223344BEEFA588 { exit(7) }
+    if load64(p + 8) != 0x99AABBCCDDEEFF00 { exit(8) }
+    vstore32(p + 4, 0xCAFEBABE)
+    if load64(p) != 0xCAFEBABEBEEFA588 { exit(9) }
+    if load64(p + 8) != 0x99AABBCCDDEEFF00 { exit(10) }
+    vstore64(p, 0x0102030405060708)
+    if load64(p) != 0x0102030405060708 { exit(11) }
+    if load64(p + 8) != 0x99AABBCCDDEEFF00 { exit(12) }
+    exit(0)
+}'
+VW_DEVICE_BODY='fn main() {
+    vw_map()
+    u64 p = 0x66666000
+    vw_fill(p)
+    u64 a = Fake.S8
+    u64 b = Fake.H16
+    u64 c = Fake.D32
+    u64 d = Fake.O32
+    u64 e = Fake.Q64
+    if a != 0x44 { exit(1) }
+    if b != 0x1122 { exit(2) }
+    if c != 0x55667788 { exit(3) }
+    if d != 0xDDEEFF00 { exit(4) }
+    if e != 0x0F0E0D0C0B0A0908 { exit(5) }
+    Fake.S8 = 0xA5
+    if load64(p) != 0x112233A555667788 { exit(6) }
+    if load64(p + 8) != 0x99AABBCCDDEEFF00 { exit(7) }
+    Fake.H16 = 0xBEEF
+    if load64(p) != 0xBEEF33A555667788 { exit(8) }
+    if load64(p + 8) != 0x99AABBCCDDEEFF00 { exit(9) }
+    Fake.D32 = 0xCAFEBABE
+    if load64(p) != 0xBEEF33A5CAFEBABE { exit(10) }
+    Fake.O32 = 0x12345678
+    if load64(p + 8) != 0x99AABBCC12345678 { exit(11) }
+    if load64(p + 16) != 0x0F0E0D0C0B0A0908 { exit(12) }
+    Fake.Q64 = 0x1F2E3D4C5B6A7988
+    if load64(p + 16) != 0x1F2E3D4C5B6A7988 { exit(13) }
+    if load64(p + 8) != 0x99AABBCC12345678 { exit(14) }
+    exit(0)
+}'
+# Compound forms. A 64-bit read-modify-write of an unchanged neighbour writes
+# the same bytes back, so the checks are chosen to carry or to shift foreign
+# bytes DOWN: `H16 += 1` from 0xFFFF must not carry into O32, and `/= 16` on
+# a narrow volatile pointer must not pull the next byte into the quotient.
+VW_DEVCOMPOUND_BODY='fn main() {
+    vw_map()
+    u64 p = 0x66666000
+    vw_fill(p)
+    store16(p + 6, 0xFFFF)
+    Fake.H16 += 1
+    if load16(p + 6) != 0 { exit(1) }
+    if load64(p + 8) != 0x99AABBCCDDEEFF00 { exit(2) }
+    vw_fill(p)
+    store8(p + 4, 0xFF)
+    Fake.S8 += 1
+    if load64(p) != 0x1122330055667788 { exit(3) }
+    if load64(p + 8) != 0x99AABBCCDDEEFF00 { exit(4) }
+    exit(0)
+}'
+VW_VCOMPOUND_BODY='fn main() {
+    vw_map()
+    u64 q = 0x66666200
+    vw_fill(q)
+    volatile { *(q + 1 as u8) /= 16 }
+    if load64(q) != 0x1122334455660788 { exit(1) }
+    volatile { *(q + 2 as u16) /= 16 }
+    if load64(q) != 0x1122334405560788 { exit(2) }
+    volatile { *(q + 8 as u32) /= 256 }
+    if load64(q + 8) != 0x99AABBCC00DDEEFF { exit(3) }
+    if load64(q + 16) != 0x0F0E0D0C0B0A0908 { exit(4) }
+    exit(0)
+}'
+VW_BUILTINS="$VW_MAP64$VW_BUILTINS_BODY"
+VW_DEVICE="$VW_MAP64$VW_DEVICE_BODY"
+VW_DEVCOMPOUND="$VW_MAP64$VW_DEVCOMPOUND_BODY"
+VW_VCOMPOUND="$VW_MAP64$VW_VCOMPOUND_BODY"
+# riscv32 twins: no 64-bit integers there, so u32 values and 32-bit witnesses,
+# a fixed mmap number (get_arch_id() reports 1 on riscv32 too), and a base
+# under the 0x20000000 guest window qemu-riscv32 is given with -R.
+VW_MAP32='fn vw_map() {
+    syscall_raw(222, 0x16666000, 4096, 3, 0x32, 0xFFFFFFFF, 0)
+}
+fn vw_fill(u32 p) {
+    store32(p, 0x55667788)
+    store32(p + 4, 0x11223344)
+    store32(p + 8, 0xDDEEFF00)
+    store32(p + 12, 0x99AABBCC)
+}
+device Fake at 0x16666000 {
+    D32 at 0x00 : u32
+    S8  at 0x04 : u8
+    H16 at 0x06 : u16
+    O32 at 0x08 : u32
+}
+'
+VW_RV_BUILTINS="$VW_MAP32"'fn main() {
+    vw_map()
+    u32 p = 0x16666100
+    vw_fill(p)
+    if vload8(p + 1) != 0x77 { exit(1) }
+    if vload16(p + 2) != 0x5566 { exit(2) }
+    if vload32(p + 4) != 0x11223344 { exit(3) }
+    vstore8(p + 1, 0xA5)
+    if load32(p) != 0x5566A588 { exit(4) }
+    if load32(p + 4) != 0x11223344 { exit(5) }
+    vstore16(p + 2, 0xBEEF)
+    if load32(p) != 0xBEEFA588 { exit(6) }
+    if load32(p + 4) != 0x11223344 { exit(7) }
+    vstore32(p + 4, 0xCAFEBABE)
+    if load32(p + 4) != 0xCAFEBABE { exit(8) }
+    if load32(p + 8) != 0xDDEEFF00 { exit(9) }
+    exit(0)
+}'
+VW_RV_DEVICE="$VW_MAP32"'fn main() {
+    vw_map()
+    u32 p = 0x16666000
+    vw_fill(p)
+    u32 a = Fake.S8
+    u32 b = Fake.H16
+    u32 c = Fake.D32
+    u32 d = Fake.O32
+    if a != 0x44 { exit(1) }
+    if b != 0x1122 { exit(2) }
+    if c != 0x55667788 { exit(3) }
+    if d != 0xDDEEFF00 { exit(4) }
+    Fake.S8 = 0xA5
+    if load32(p + 4) != 0x112233A5 { exit(5) }
+    if load32(p + 8) != 0xDDEEFF00 { exit(6) }
+    Fake.H16 = 0xBEEF
+    if load32(p + 4) != 0xBEEF33A5 { exit(7) }
+    if load32(p + 8) != 0xDDEEFF00 { exit(8) }
+    Fake.D32 = 0xCAFEBABE
+    if load32(p) != 0xCAFEBABE { exit(9) }
+    if load32(p + 4) != 0xBEEF33A5 { exit(10) }
+    store16(p + 6, 0xFFFF)
+    Fake.H16 += 1
+    if load32(p + 4) != 0x000033A5 { exit(11) }
+    if load32(p + 8) != 0xDDEEFF00 { exit(12) }
+    u32 q = 0x16666200
+    vw_fill(q)
+    volatile { *(q + 1 as u8) /= 16 }
+    if load32(q) != 0x55660788 { exit(13) }
+    volatile { *(q + 2 as u16) /= 16 }
+    if load32(q) != 0x05560788 { exit(14) }
+    if load32(q + 4) != 0x11223344 { exit(15) }
+    exit(0)
+}'
+
 # --- ARM64 cross-compilation tests via QEMU ---
 QEMU_A64=$(qemu_bin aarch64 || true)
 
@@ -3534,6 +3730,17 @@ fn main() {
     exit(f64_to_int(sum4(v)))
 }' 42
 
+    # Narrow volatile access width (fixtures defined above this block): IR is
+    # the defect; --legacy was always correct and pins the mirror.
+    run_test_a64 "a64_volatile_width_builtins" "$VW_BUILTINS" 0
+    run_test_a64 "a64_volatile_width_device_fields" "$VW_DEVICE" 0
+    run_test_a64 "a64_volatile_width_device_compound" "$VW_DEVCOMPOUND" 0
+    run_test_a64 "a64_volatile_width_ptr_compound" "$VW_VCOMPOUND" 0
+    run_test_a64_legacy "a64_volatile_width_builtins_legacy" "$VW_BUILTINS" 0
+    run_test_a64_legacy "a64_volatile_width_device_fields_legacy" "$VW_DEVICE" 0
+    run_test_a64_legacy "a64_volatile_width_device_compound_legacy" "$VW_DEVCOMPOUND" 0
+    run_test_a64_legacy "a64_volatile_width_ptr_compound_legacy" "$VW_VCOMPOUND" 0
+
 # --- v2.6 feature tests ---
 echo ""
 echo "--- v2.6 short type aliases ---"
@@ -3663,6 +3870,114 @@ fn main() {
     u8  s = Fake.Status
     exit(v + s)
 }' 49
+
+# Narrow volatile access width (fixtures defined above the QEMU block). These
+# compile at the host arch, so on an arm64 host they are the native coverage;
+# the a64_* twins above cover the defect from an x86_64 host via QEMU.
+run_test "volatile_width_builtins" "$VW_BUILTINS" 0
+run_test "volatile_width_device_fields" "$VW_DEVICE" 0
+run_test "volatile_width_device_compound" "$VW_DEVCOMPOUND" 0
+run_test "volatile_width_ptr_compound" "$VW_VCOMPOUND" 0
+run_test_legacy "volatile_width_builtins_legacy" "$VW_BUILTINS" 0
+run_test_legacy "volatile_width_device_fields_legacy" "$VW_DEVICE" 0
+run_test_legacy "volatile_width_device_compound_legacy" "$VW_DEVCOMPOUND" 0
+run_test_legacy "volatile_width_ptr_compound_legacy" "$VW_VCOMPOUND" 0
+
+# riscv32 mirror (hosted ELF under user-mode qemu, -R as the fixtures assume).
+# riscv32 was never wrong; the rows keep the mirror from drifting.
+QEMU_RV32=""
+if command -v qemu-riscv32-static > /dev/null 2>&1; then QEMU_RV32="qemu-riscv32-static"
+elif command -v qemu-riscv32 > /dev/null 2>&1; then QEMU_RV32="qemu-riscv32"; fi
+run_test_rv32() {
+    local name="$1"
+    local input="$2"
+    local expected="$3"
+    TOTAL=$((TOTAL + 1))
+    printf '%s\n' "$input" > /tmp/mlrc_rv32_$$.mlr
+    if $MLRC --arch=riscv32 /tmp/mlrc_rv32_$$.mlr -o /tmp/mlrc_rv32_$$ > /dev/null 2>&1; then
+        chmod +x /tmp/mlrc_rv32_$$
+        local got=0
+        timeout 10 $QEMU_RV32 -R 0x20000000 /tmp/mlrc_rv32_$$ > /dev/null 2>&1 && got=0 || got=$?
+        if [ "$got" = "$expected" ]; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: $name (expected $expected, got $got)"
+            FAIL=$((FAIL + 1))
+        fi
+    else
+        echo "FAIL: $name (cross-compilation failed)"
+        FAIL=$((FAIL + 1))
+    fi
+    rm -f /tmp/mlrc_rv32_$$.mlr /tmp/mlrc_rv32_$$
+}
+if [ -n "$QEMU_RV32" ]; then
+    run_test_rv32 "rv32_volatile_width_builtins" "$VW_RV_BUILTINS" 0
+    run_test_rv32 "rv32_volatile_width_device_and_compound" "$VW_RV_DEVICE" 0
+else
+    echo "  rv32_volatile_width: SKIP (qemu-riscv32 not installed)"
+fi
+
+# Which instruction carries each width, not just the value: the runtime rows
+# cannot tell a permuted pair (u8 -> STLRH, u16 -> STLRB) or a W<->X swap from
+# a correct one when the witness byte lies beyond both. Each fixture writes
+# B,H,W,X then reads B,H,W,X; volatile ops are side effects that CSE, LICM and
+# DCE never move, so the order is stable. The listing prints LDAR/STLR with a
+# blank mnemonic, so match the hex word: word = base | (Rn << 5) | Rt, and only
+# the first five hex digits are independent of the registers.
+VENC_BUILTINS='fn main() {
+    u64 p = alloc(64)
+    vstore8(p, 1)
+    vstore16(p, 2)
+    vstore32(p, 3)
+    vstore64(p, 4)
+    u64 a = vload8(p)
+    u64 b = vload16(p)
+    u64 c = vload32(p)
+    u64 d = vload64(p)
+    exit(a + b + c + d)
+}'
+VENC_DEVICE='device D at 0x40000000 {
+    B at 0x00 : u8
+    H at 0x08 : u16
+    W at 0x10 : u32
+    X at 0x18 : u64
+}
+fn main() {
+    D.B = 1
+    D.H = 2
+    D.W = 3
+    D.X = 4
+    u64 a = D.B
+    u64 b = D.H
+    u64 c = D.W
+    u64 e = D.X
+    exit(a + b + c + e)
+}'
+VENC_WANT="089ff 489ff 889ff c89ff 08dff 48dff 88dff c8dff "
+for VENC_KIND in builtins device; do
+    TOTAL=$((TOTAL + 1))
+    if [ "$VENC_KIND" = "builtins" ]; then
+        printf '%s\n' "$VENC_BUILTINS" > /tmp/mlrc_venc_$$.mlr
+    else
+        printf '%s\n' "$VENC_DEVICE" > /tmp/mlrc_venc_$$.mlr
+    fi
+    rm -f /tmp/mlrc_venc_$$.s
+    VENC_SEQ="(listing not produced)"
+    if $MLRC --arch=arm64 --emit=asm /tmp/mlrc_venc_$$.mlr -o /tmp/mlrc_venc_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_venc_$$.s ]; then
+        VENC_SEQ=$(grep -aoiE ': (089ff|489ff|889ff|c89ff|08dff|48dff|88dff|c8dff)' /tmp/mlrc_venc_$$.s \
+            | sed 's/^: //' | tr 'A-F' 'a-f' | tr '\n' ' ')
+    fi
+    if [ "$VENC_SEQ" = "$VENC_WANT" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: arm64_volatile_width_encodings_$VENC_KIND"
+        echo "    want: $VENC_WANT"
+        echo "    got:  $VENC_SEQ"
+        FAIL=$((FAIL + 1))
+    fi
+done
+rm -f /tmp/mlrc_venc_$$.mlr /tmp/mlrc_venc_$$.s
+
 
 echo ""
 echo "--- v2.6 method calls ---"

@@ -2441,23 +2441,44 @@ fn ir_emit_arm64_insn(uint64 ii) {
         return
     }
 
-    // ----- IR_VSTORE (94): volatile store — stlr on ARM64 -----
+    // ----- IR_VSTORE (94): volatile store — width-correct stlr on ARM64 -----
+    // Port of KernRift 4790c23 + cad932e. This used to emit a 64-bit STLR for
+    // EVERY width, so vstore8/16/32 and a narrow device-field write clobbered
+    // up to 7 neighbouring bytes (on MMIO: the neighbouring registers).
     if op == 94 {
         uint64 addr_reg = ir_a64_resolve_src(s1_v, 9)
         uint64 val_reg = ir_a64_resolve_src(s2_v, 10)
-        // STLR Xt, [Xn]: 0xC89FFC00 | (Xn << 5) | Xt
-        uint64 vs = 0xC89FFC00 | (addr_reg << 5) | val_reg
+        // Width is in the DEST slot (device-field writes and the vstore8/16/
+        // 32/64 builtins in ir.mlr). NOT dst_r: that is computed at the top of
+        // this function from dest_v, which for op 94 is the width, not a vreg.
+        uint64 vw = dest_v
+        // Size is bits 31:30 — STLRB / STLRH / STLR Wt / STLR Xt. An
+        // unrecognised width takes the narrowest form, matching x86's IR_VSTORE
+        // (losing data locally beats corrupting neighbours). Unreachable today:
+        // every producer yields 1/2/4/8.
+        uint64 vs_base = 0x089FFC00
+        if vw == 2 { vs_base = 0x489FFC00 } else if vw == 4 { vs_base = 0x889FFC00 } else if vw == 8 { vs_base = 0xC89FFC00 }
+        uint64 vs = vs_base | (addr_reg << 5) | val_reg
         emit_a64(vs)
         return
     }
 
-    // ----- IR_VLOAD (95): volatile load — ldar on ARM64 -----
+    // ----- IR_VLOAD (95): volatile load — width-correct ldar on ARM64 -----
+    // Same defect as IR_VSTORE: a 64-bit LDAR for every width, so vload8/16/32,
+    // a narrow device-field read and the read half of `volatile { *(a as T)
+    // OP= v }` (PtrLoadExpr) pulled in up to 7 foreign bytes.
     if op == 95 {
         uint64 addr_reg = ir_a64_resolve_src(s1_v, 9)
         uint64 d = dst_r
         if d == 0xFFFFFFFF { d = 9 }
-        // LDAR Xt, [Xn]: 0xC8DFFC00 | (Xn << 5) | Xt
-        uint64 vl = 0xC8DFFC00 | (addr_reg << 5) | d
+        // Width is in the IMM slot. LDARB / LDARH / LDAR Wt / LDAR Xt: the
+        // narrow forms zero-extend into Wt, and a Wt write zeroes Xt[63:32],
+        // so the 64-bit spill below stays correct and no UXTB/UXTH is needed
+        // — same as x86's movzx.
+        uint64 lw = imm
+        uint64 vl_base = 0x08DFFC00
+        if lw == 2 { vl_base = 0x48DFFC00 } else if lw == 4 { vl_base = 0x88DFFC00 } else if lw == 8 { vl_base = 0xC8DFFC00 }
+        uint64 vl = vl_base | (addr_reg << 5) | d
         emit_a64(vl)
         if dst_r == 0xFFFFFFFF {
             ir_a64_emit_store_spill(9, dest_v)
