@@ -919,10 +919,11 @@ Two consequences worth writing down:
    expressions that would have been collapsed or hoisted as `ADD`/`MUL` no
    longer are. It was only fixed for the `SHL_IMM` case.
 
-Also latent: `IR_STORE_BIS` (150) is in `ir_opt_is_side_effect` but **not** in
-`ir_opt_cse_invalidates`. Not exploitable today — 150 is created at step 11,
-strictly after the only `ir_opt_cse()` call — but it becomes a live bug the
-moment CSE is moved or re-run. Identical latent bug upstream.
+`IR_STORE_BIS` (150) used to be in `ir_opt_is_side_effect` but **not** in
+`ir_opt_cse_invalidates`. It was never exploitable — 150 is created at step
+11, strictly after the only `ir_opt_cse()` call — and it is closed now that
+the invalidating set is derived from the side-effect set (above). KernRift
+closed its copy (148) the same way.
 
 ---
 
@@ -1183,9 +1184,9 @@ re-measuring.
 11. **`IR_ARR_CHECK` is skipped entirely on arm64 + Windows** — deliberate
     (the `ExitProcess`-via-IAT sequence does not fit the short-jump pattern)
     but it means `--debug` bounds checking does not exist on that pair.
-12. **`IR_STORE_BIS` (150) is in `ir_opt_is_side_effect` but not in
-    `ir_opt_cse_invalidates`.** Not exploitable today; becomes a live bug the
-    moment CSE moves or is re-run. §10.
+12. **Closed: `IR_STORE_BIS` (150) was in `ir_opt_is_side_effect` but not in
+    `ir_opt_cse_invalidates`.** `ir_opt_cse_invalidates` is now derived from
+    the side-effect set minus a pinned exemption list. §10.
 13. **Duplicated operand-shape tables.** The "which opcodes really read
     `src2`" exclusion list and the imm-is-a-vreg set are written out in five
     separate places (§10). Any divergence between them miscompiles. Adding an
