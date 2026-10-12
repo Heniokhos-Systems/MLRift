@@ -3990,26 +3990,35 @@ fn ir_lower_expr(uint64 node) -> uint64 {
                     // Empty part: emit zero length
                     ir_emit(IR_CONST, len_v, 0, 0, 0, ir_current_bb)
                 } else if wfraw != 0 {
-                    // Raw StrPart: copy bytes from source directly (no quote strip)
-                    str_buf_grow_check(str_len + ftlen + 1)
+                    // Raw StrPart: bake the segment (escapes + brace doubling
+                    // processed) via the shared helper in codegen.mlr, so this
+                    // path agrees byte-for-byte with both legacy backends.
                     uint64 fstr_offset = str_len
-                    uint64 fsi = 0
-                    while fsi < ftlen {
-                        uint64 fch = tok_source_byte(wftok, fsi)
-                        uint64 fsp = str_buf + str_len
-                        uint8 fcb = fch
-                        unsafe { *(fsp as uint8) = fcb }
-                        str_len = str_len + 1
-                        fsi = fsi + 1
-                    }
-                    // Null-terminate
-                    uint64 fnsp = str_buf + str_len
-                    uint8 fnz = 0
-                    unsafe { *(fnsp as uint8) = fnz }
-                    str_len = str_len + 1
+                    uint64 fbaked = fstr_part_bake(wftok)
                     uint64 fstr_v = ir_new_vreg()
                     ir_emit(IR_STR_CONST, fstr_v, 0, 0, fstr_offset, ir_current_bb)
-                    ir_emit(IR_STRLEN, len_v, fstr_v, 0, 0, ir_current_bb)
+                    // The length: a runtime IR_STRLEN, exactly as before, unless
+                    // the baked segment holds an embedded NUL (`\0`, `\x00`),
+                    // where strlen would stop short while the legacy backends
+                    // copy the whole baked count -- then the compile-time
+                    // count. KernRift uses the constant always; here the
+                    // STRLEN form is kept wherever it is correct, because it is
+                    // what every f-string that compiled before was lowered to,
+                    // and swapping it would change the bytes of every one.
+                    uint64 fnul = 0
+                    uint64 fbi = 0
+                    while fbi < fbaked {
+                        uint64 fbp = str_buf + fstr_offset + fbi
+                        uint64 fbc = 0
+                        unsafe { *(fbp as uint8) -> fbc }
+                        if fbc == 0 { fnul = 1 }
+                        fbi = fbi + 1
+                    }
+                    if fnul != 0 {
+                        ir_emit(IR_CONST, len_v, 0, 0, fbaked, ir_current_bb)
+                    } else {
+                        ir_emit(IR_STRLEN, len_v, fstr_v, 0, 0, ir_current_bb)
+                    }
                     uint64 fmc = ir_new_vreg()
                     ir_emit(IR_MEMCPY, fmc, slot_v, fstr_v, len_v, ir_current_bb)
                 } else {

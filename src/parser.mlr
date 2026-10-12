@@ -59,6 +59,30 @@ fn tok_line_at(uint64 idx) -> uint32 {
     return val
 }
 
+// "file:line: error: " for a parse diagnostic at token tok_idx. The token's
+// recorded line counts from the start of import_buf -- across every file
+// imported before this one -- so a parse error in an imported file, or in a
+// main file with imports, used to print "error at line <N>" with N offset by
+// the length of every earlier file and no file name to say which. The source
+// map gives the file and the line within it. A buffer parsed on its own (not
+// import_buf) is one file and keeps its recorded line.
+fn parse_err_head(uint64 tok_idx) {
+    uint64 ln = tok_line_at(tok_idx)
+    if cg_source == import_buf && srcmap_count > 0 {
+        uint64 ts = tok_text_start(tok_idx)
+        uint64 fp = srcmap_file(ts)
+        if fp != 0 {
+            write(2, fp, str_len(fp))
+            write(2, ":", 1)
+        }
+        ln = srcmap_line(ts)
+    }
+    uint8[32] nb
+    uint64 l = fmt_uint(nb, ln)
+    write(2, nb, l)
+    write(2, ": error: ", 9)
+}
+
 fn tok_kind_name(uint64 kind) -> uint64 {
     if kind == 0 { return "end of file" }
     if kind == 1 { return "identifier" }
@@ -127,13 +151,8 @@ fn tok_kind_name(uint64 kind) -> uint64 {
 // exactly one u64 per static, plus element-size handling for u8/u16/u32/u64 and
 // struct arrays. Both are features. Refusing takes a silent wrong answer and
 // makes it a build error, which is the part that cannot wait.
-fn static_init_unsupported(uint64 what, uint64 line_num) {
-    uint8[32] nb
-    uint64 wln = line_num
-    write(2, "error at line ", 14)
-    uint64 l = fmt_uint(nb, wln)
-    write(2, nb, l)
-    write(2, ": ", 2)
+fn static_init_unsupported(uint64 what, uint64 at_tok) {
+    parse_err_head(at_tok)
     write(2, what, str_len(what))
     write(2, "\n", 1)
     write(2, "note: static data is emitted as literal bytes with no relocation and one 8-byte slot per\n", 89)
@@ -146,13 +165,8 @@ fn expect(uint32 kind) -> uint64 {
     if cur_kind() != kind {
         if parse_err_should_report() != 0 {
             p_err_reported = p_err_reported + 1
-            uint8[32] nb
-            uint32 line_num = tok_line_at(p_tok_pos)
-            uint64 wln = line_num
-            write(2, "error at line ", 14)
-            uint64 l = fmt_uint(nb, wln)
-            write(2, nb, l)
-            write(2, ": expected ", 11)
+            parse_err_head(p_tok_pos)
+            write(2, "expected ", 9)
             uint64 ename = tok_kind_name(kind)
             write(2, ename, str_len(ename))
             write(2, ", got ", 6)
@@ -747,13 +761,8 @@ fn parse_primary() -> uint64 {
     // Error
     if parse_err_should_report() != 0 {
         p_err_reported = p_err_reported + 1
-        uint8[32] nb
-        uint32 err_line = tok_line_at(p_tok_pos)
-        uint64 werr = err_line
-        write(2, "error at line ", 14)
-        uint64 l = fmt_uint(nb, werr)
-        write(2, nb, l)
-        write(2, ": unexpected ", 13)
+        parse_err_head(p_tok_pos)
+        write(2, "unexpected ", 11)
         uint64 ename = tok_kind_name(kind)
         write(2, ename, str_len(ename))
         if kind == 1 || kind == 2 || kind == 3 {
@@ -2120,8 +2129,42 @@ fn type_alias_check_cycles() {
 fn parse_module() -> uint64 {
     uint64 mod_node = ast_alloc(AstKind.Module)
 
+    // Mid-file `import` detection (ported from KernRift src/parser.kr).
+    // main.mlr's import_process() reads only a LEADING run of import lines: it
+    // stops at the first line that is not an import and appends the rest of
+    // the file verbatim, so every later `import` is never opened. The token
+    // still arrives here, where it used to drop into the catch-all
+    // `advance_tok()` below and vanish without a word -- a bogus path compiled
+    // clean and exited 0, and a real one failed later at the USE ("undefined
+    // function") while the reader stared at an import line that looked fine.
+    //
+    // The token stream is the CONCATENATION of every imported file, so "is
+    // this import at the top" is a per-FILE question, not a per-buffer one:
+    // srcmap_file() maps a byte offset back to its source file, and the
+    // leading run restarts at each file boundary. Without that, file B's
+    // perfectly legal header imports would be flagged because file A's
+    // declarations came first in the buffer.
+    //
+    // Comments and blank lines before the first import do NOT end the leading
+    // run -- import_process() skips them explicitly, and they produce no
+    // tokens here either, so the two agree.
+    uint64 imp_file = 0
+    uint64 imp_leading = 1
+
     while cur_kind() != 0 {
         uint32 kind = cur_kind()
+
+        // Track the leading-import run for the file this token came from. The
+        // source map describes import_buf only; a buffer parsed on its own
+        // (the amdgpu megakernel emitters re-lex a single .mlr file) is one
+        // file, so every token of it belongs to "file 0".
+        uint64 tf = 0
+        if cg_source == import_buf { tf = srcmap_file(tok_text_start(p_tok_pos)) }
+        if tf != imp_file {
+            imp_file = tf
+            imp_leading = 1
+        }
+        if kind != 75 { imp_leading = 0 }
 
         // Parse annotations (@export, @noreturn, @naked, @packed, @section, @kernel, @dynamic, etc)
         uint64 ann_noreturn = 0
@@ -2518,7 +2561,7 @@ fn parse_module() -> uint64 {
                 else if wstk == 94 { static_set_fkind_last(3) }
                 // An initialiser here USED TO BE SKIPPED, leaving the array
                 // zero-filled with no diagnostic. See static_init_unsupported.
-                uint32 sa_line = tok_line_at(p_tok_pos)
+                uint64 sa_line = p_tok_pos
                 if eat(34) != 0 {
                     static_init_unsupported("static array initialisers are not implemented (the array would be silently zero-filled)", sa_line)
                 }
@@ -2549,11 +2592,11 @@ fn parse_module() -> uint64 {
                 else if wstk_s == 94 { static_set_fkind_last(3) }
                 // Capture literal initializer if present
                 uint64 s_guard_val = 0
-                // The line of the `=`, captured BEFORE the initialiser is
-                // consumed: a float or a multi-token initialiser advances
-                // p_tok_pos, and a diagnostic that reported the line it had
-                // drifted to pointed at the NEXT declaration.
-                uint32 sinit_line = tok_line_at(p_tok_pos)
+                // The `=` token, captured BEFORE the initialiser is consumed:
+                // a float or a multi-token initialiser advances p_tok_pos, and
+                // a diagnostic that reported the line it had drifted to
+                // pointed at the NEXT declaration.
+                uint64 sinit_line = p_tok_pos
                 if eat(34) != 0 {
                     uint64 sinit_neg = 0
                     uint64 sinit_inv = 0
@@ -2979,6 +3022,41 @@ fn parse_module() -> uint64 {
                 eat(16)
             }
             expect(13)
+        } else if kind == 75 {
+            // `import` -- see the imp_leading note at the top of parse_module.
+            // Two ways to be wrong, and both used to compile clean:
+            //
+            //   1. No path at all (`import` on its own). At the top of a file
+            //      import_process() refuses it before this runs; mid-file the
+            //      scanner never reaches it, so it is caught here.
+            //   2. A path, but after a declaration has already been parsed in
+            //      this file -- the scanner stopped before reaching it.
+            uint64 imp_tok = p_tok_pos
+            uint64 imp_leading_here = imp_leading
+            advance_tok()                              // `import`
+            uint64 has_path = 0
+            // Consume the path string, which also keeps a RUN of imports leading.
+            if cur_kind() == 3 {
+                has_path = 1
+                advance_tok()
+            }
+            uint64 imp_msg = 0
+            if has_path == 0 {
+                imp_msg = "`import` needs a quoted path, as in import \"std/io.mlr\"; this one was ignored, and it also stopped every import below it from being read"
+            }
+            if has_path != 0 && imp_leading_here == 0 {
+                imp_msg = "`import` must precede every declaration in its file; this one was ignored, so nothing it names is in scope"
+            }
+            if imp_msg != 0 {
+                // Counted so the parse-error gate below exits before sema --
+                // otherwise the old "undefined function" cascade would still
+                // be the loudest thing on the terminal.
+                p_err_count = p_err_count + 1
+                if p_err_reported < 20 {
+                    p_err_reported = p_err_reported + 1
+                    report_error_at(imp_tok, imp_msg)
+                }
+            }
         } else {
             advance_tok()
         }

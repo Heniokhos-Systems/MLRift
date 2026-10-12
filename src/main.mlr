@@ -105,6 +105,7 @@ static uint64 srcmap_count = 0
 static uint64 srcmap_cap = 0
 
 fn import_init() {
+    import_failed = 0
     import_buf_cap = 4194304
     import_buf = cg_alloc(import_buf_cap)
     import_buf_len = 0
@@ -521,9 +522,15 @@ fn import_resolve(uint64 base_path, uint64 name, uint64 name_len) -> uint64 {
 }
 
 fn import_check_import_line(uint64 buf, uint64 size, uint64 pos) -> uint64 {
-    // Check if buf[pos..] starts with: import "filename"
-    // Returns 0 if not import, or the position just past the opening quote
-    if pos + 8 >= size { return 0 }
+    // Check if buf[pos..] starts with the KEYWORD `import`. Returns
+    //   0  -- not an import (the leading run ends here),
+    //   1  -- `import` with no quoted path after it on the same line,
+    //   otherwise the position just past the opening quote.
+    // `import` must be a whole word: `importer` and `import_x` are identifiers,
+    // not imports. A bare `import` used to return 0 here, which quietly ended
+    // the leading run -- and `import` with its path on the NEXT line was then
+    // never opened, while the parser saw `import` + a string and accepted it.
+    if pos + 6 > size { return 0 }
     uint64 bp = buf + pos
     uint64 c0 = 0; uint64 c1 = 0; uint64 c2 = 0; uint64 c3 = 0; uint64 c4 = 0; uint64 c5 = 0
     unsafe { *(bp as uint8) -> c0 }
@@ -539,15 +546,86 @@ fn import_check_import_line(uint64 buf, uint64 size, uint64 pos) -> uint64 {
     uint64 ch = 0
     uint64 pp = buf + p
     if p < size { unsafe { *(pp as uint8) -> ch } }
+    if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 { return 0 }
     while p < size && (ch == 32 || ch == 9) {
         p = p + 1
         pp = buf + p
         if p < size { unsafe { *(pp as uint8) -> ch } }
     }
     // Expect opening quote
-    if ch != 34 { return 0 }
+    if p >= size || ch != 34 { return 1 }
     p = p + 1
     return p
+}
+
+// A malformed import line: "file:line:col: error: <msg>", then exit. The line
+// and column are computed in the importing file's OWN bytes, so they are the
+// file's real coordinates whatever has been concatenated before it. Fatal at
+// once rather than recorded: past a malformed import line the scanner and the
+// lexer can no longer be trusted to agree on what the file says.
+fn import_scan_error(uint64 file_path, uint64 buf, uint64 at_off, uint64 msg) {
+    uint64 ln = 1
+    uint64 ls = 0
+    uint64 i = 0
+    while i < at_off {
+        uint64 cp = buf + i
+        uint64 c = 0
+        unsafe { *(cp as uint8) -> c }
+        if c == 10 { ln = ln + 1; ls = i + 1 }
+        i = i + 1
+    }
+    write(2, file_path, str_len(file_path))
+    write(2, ":", 1)
+    uint8[24] nb
+    uint64 n1 = fmt_uint(nb, ln)
+    write(2, nb, n1)
+    write(2, ":", 1)
+    uint64 n2 = fmt_uint(nb, at_off - ls + 1)
+    write(2, nb, n2)
+    write(2, ": error: ", 9)
+    write(2, msg, str_len(msg))
+    write(2, "\n", 1)
+    exit(1)
+}
+
+// The import path between the quotes, as the scanner will open it. Returns the
+// position of the closing quote.
+//
+// THE SCANNER AND THE LEXER MUST READ THE SAME STRING. The lexer treats `\"`
+// as an escaped quote; this scanner used to stop at the first `"` of any kind.
+// So `import "q\" "` opened a file named `q\` while the lexer saw one string,
+// `q" `, and a path with no closing quote ran on across lines to the next
+// quote anywhere in the file. An import path is a plain path: no escape is
+// ever decoded in it, and it is written with `/` on every host (Windows takes
+// `/` too), so a backslash in one is never needed. Rather than teach the
+// scanner escapes, every byte on which the two readings could differ is
+// refused: a backslash, a newline (or CR) before the closing quote, a NUL,
+// the end of the file, and the empty path.
+fn import_scan_name(uint64 file_path, uint64 buf, uint64 size, uint64 ns) -> uint64 {
+    uint64 ne = ns
+    while ne < size {
+        uint64 qp = buf + ne
+        uint64 qch = 0
+        unsafe { *(qp as uint8) -> qch }
+        if qch == 34 {
+            if ne == ns {
+                import_scan_error(file_path, buf, ns - 1, "empty import path")
+            }
+            return ne
+        }
+        if qch == 92 {
+            import_scan_error(file_path, buf, ne, "import path contains a backslash; escapes are not decoded in an import path, so write it with '/' (which every host accepts)")
+        }
+        if qch == 10 || qch == 13 {
+            import_scan_error(file_path, buf, ns - 1, "unterminated import path: the closing '\"' must be on the same line as the opening one")
+        }
+        if qch == 0 {
+            import_scan_error(file_path, buf, ne, "import path contains a NUL byte")
+        }
+        ne = ne + 1
+    }
+    import_scan_error(file_path, buf, ns - 1, "unterminated import path: the closing '\"' must be on the same line as the opening one")
+    return ne
 }
 
 // Stdlib search paths for imports not found relative to source file
@@ -575,29 +653,61 @@ fn get_module_path(uint64 buf, uint64 size) -> uint64 { return 0 }
 fn exec_process(uint64 path) { cg_exit(1) }
 
 fn import_read_home() -> uint64 {
-    // Read HOME from /proc/self/environ (Linux-specific)
+    // Read HOME from /proc/self/environ (Linux-specific).
+    //
+    // THE WHOLE FILE, not its first 4096 bytes. The old single read stopped
+    // there, so a HOME entry that STARTED inside the first page but ended past
+    // it was cut mid-value -- and the str_len() that measured it then ran on
+    // past the end of the 4096-byte buffer into whatever followed it, because
+    // nothing had terminated it. A HOME that started past 4096 was simply never
+    // seen. /proc reports st_size 0, so the read loops until it returns 0,
+    // growing the buffer, and every scan below is bounded by the byte count.
     uint64 fd = file_open("/proc/self/environ", 0)
     if fd >= 0xFFFFFFFF { return 0 }
-    uint64 buf = cg_alloc(4096)
-    file_read(fd, buf, 4096)
+    uint64 cap = 4096
+    uint64 buf = cg_alloc(cap + 1)
+    uint64 total = 0
+    uint64 reading = 1
+    while reading != 0 {
+        if total == cap {
+            buf = grow_buf(buf, total, cap * 2 + 1)
+            cap = cap * 2
+        }
+        uint64 n = file_read(fd, buf + total, cap - total)
+        // 0 is end of file; anything larger than the room left is an error
+        // return (a negative errno read as unsigned), not a count.
+        if n == 0 || n > cap - total { reading = 0 } else { total = total + n }
+    }
     file_close(fd)
+    uint64 endp = buf + total
+    uint8 ez = 0
+    unsafe { *(endp as uint8) = ez }
     // environ is null-separated: VAR=VALUE\0VAR=VALUE\0...
     uint64 pos = 0
-    while pos < 4096 {
+    while pos < total {
         uint64 p = buf + pos
         uint64 ch = 0
         unsafe { *(p as uint8) -> ch }
-        if ch == 0 { break }
-        // Check for "HOME="
-        if ch == 72 {
+        // Check for "HOME=" (all five bytes inside the data read)
+        if ch == 72 && pos + 5 <= total {
             uint64 p1 = p + 1; uint64 c1 = 0; unsafe { *(p1 as uint8) -> c1 }
             uint64 p2 = p + 2; uint64 c2 = 0; unsafe { *(p2 as uint8) -> c2 }
             uint64 p3 = p + 3; uint64 c3 = 0; unsafe { *(p3 as uint8) -> c3 }
             uint64 p4 = p + 4; uint64 c4 = 0; unsafe { *(p4 as uint8) -> c4 }
             if c1 == 79 && c2 == 77 && c3 == 69 && c4 == 61 {
-                // Found HOME=, copy value to new buffer
+                // Found HOME=, copy value to new buffer. Bounded by `total`:
+                // the terminator written above guarantees a stop even when the
+                // last entry has no NUL of its own.
                 uint64 home_ptr = p + 5
-                uint64 home_len = str_len(home_ptr)
+                uint64 home_len = 0
+                uint64 hc = 0
+                uint64 hp = home_ptr
+                unsafe { *(hp as uint8) -> hc }
+                while hc != 0 && pos + 5 + home_len < total {
+                    home_len = home_len + 1
+                    hp = home_ptr + home_len
+                    unsafe { *(hp as uint8) -> hc }
+                }
                 uint64 home_copy = cg_alloc(home_len + 1)
                 memcpy(home_copy, home_ptr, home_len)
                 uint64 htp = home_copy + home_len
@@ -606,11 +716,12 @@ fn import_read_home() -> uint64 {
                 return home_copy
             }
         }
-        // Skip to next null
-        while pos < 4096 {
+        // Skip to the byte after the next NUL
+        uint64 skipping = 1
+        while pos < total && skipping != 0 {
             p = buf + pos
             unsafe { *(p as uint8) -> ch }
-            if ch == 0 { pos = pos + 1; break }
+            if ch == 0 { skipping = 0 }
             pos = pos + 1
         }
     }
@@ -715,6 +826,59 @@ fn import_add_search_path(uint64 path) {
     import_search_count = import_search_count + 1
 }
 
+// --- failed-import candidate list -------------------------------------------
+//
+// A failed import used to name ONE path having tried eleven. Measured with
+// strace on `import "std/nosuchmodule.mlr"`: 11 distinct candidates, 12 opens.
+//
+// Only the FIRST batch is recorded. The second is degenerate: import_process
+// receives an already-resolved ABSOLUTE path and feeds it back through
+// import_resolve_stdlib, producing nonsense like
+// `/usr/share/mlrift//tmp/std/nosuchmodule.mlr`. Printing all eleven would
+// show five entries that read as a compiler bug. Fixing that double-resolve
+// means threading the original spec through five call sites, four of which
+// depend on the current behaviour for the `mlrc std/io.mlr` fallback -- out of
+// scope here, deliberately, and this comment is the record of that decision.
+const u64 IMPORT_CAND_CAP = 16
+static uint64 import_cand_buf = 0
+static uint64 import_cand_count = 0
+// Only batch 1 records. import_process's own stdlib call runs with this off.
+static uint64 import_cand_recording = 0
+
+fn import_cand_reset() {
+    if import_cand_buf == 0 { import_cand_buf = alloc(IMPORT_CAND_CAP * 8) }
+    import_cand_count = 0
+}
+
+fn import_cand_add(uint64 path) {
+    if import_cand_buf == 0 { import_cand_buf = alloc(IMPORT_CAND_CAP * 8) }
+    if import_cand_count >= IMPORT_CAND_CAP { return }
+    uint64 slot = import_cand_buf + import_cand_count * 8
+    unsafe { *(slot as uint64) = path }
+    import_cand_count = import_cand_count + 1
+}
+
+// Print the recorded candidates under an error. Silent when nothing was
+// recorded -- import_process is also called directly on the top-level input,
+// where there was no search to report.
+fn import_cand_report() {
+    if import_cand_count == 0 { return }
+    write(2, "  tried:\n", 9)
+    uint64 i = 0
+    while i < import_cand_count {
+        uint64 slot = import_cand_buf + i * 8
+        uint64 p = 0
+        unsafe { *(slot as uint64) -> p }
+        write(2, "    ", 4)
+        write(2, p, str_len(p))
+        if i == 0 {
+            write(2, "   (relative to the importing file)", 35)
+        }
+        write(2, "\n", 1)
+        i = i + 1
+    }
+}
+
 fn import_resolve_stdlib(uint64 import_path) -> uint64 {
     import_init_search_paths()
     uint64 plen = str_len(import_path)
@@ -730,6 +894,7 @@ fn import_resolve_stdlib(uint64 import_path) -> uint64 {
         uint64 tp = full + blen + plen
         uint8 z = 0
         unsafe { *(tp as uint8) = z }
+        if import_cand_recording != 0 { import_cand_add(full) }
         uint64 fd = file_open(full, 0)
         if fd < 0xFFFFFFFF {
             file_close(fd)
@@ -749,6 +914,38 @@ fn import_check_file(uint64 path) {
         cg_exit(1)
     }
     file_close(fd)
+}
+
+// Read exactly `want` bytes; return how many actually arrived.
+//
+// EVERY CALLER OF file_read IN THIS COMPILER DISCARDED ITS COUNT, and that was
+// not a theoretical gap -- it was measured. A provider that under-reported by
+// one byte while copying the right bytes produced a BYTE-IDENTICAL artifact and
+// passed every test, because nothing ever looked at the number. Two independent
+// callers (this one and the --slice= reader) both threw it away, so the hole was
+// a property of the compiler rather than of any one call site.
+//
+// The dangerous direction is the reverse: a genuinely SHORT read. The bytes that
+// did arrive parse as a complete module -- a truncated one -- so the compile
+// succeeds and emits a binary built from source nobody wrote. Silent, and it
+// survives a byte-for-byte comparison against nothing, because the only record
+// of what should have been there is the file that was not fully read.
+//
+// A LOOP, not a single call plus a comparison. read(2) is explicitly permitted
+// to return less than asked for without anything being wrong, so treating one
+// short return as an error would break legitimate reads. Only a read that
+// returns 0 before `want` is reached is a truncation.
+fn read_exact(uint64 fd, uint64 buf, uint64 want) -> uint64 {
+    uint64 got = 0
+    while got < want {
+        uint64 n = file_read(fd, buf + got, want - got)
+        if n == 0 { return got }
+        // A provider claiming to have written more than there was room for is
+        // lying; believing it would advance `got` past the buffer.
+        if n > want - got { return got }
+        got = got + n
+    }
+    return got
 }
 
 fn import_process(uint64 file_path) {
@@ -776,6 +973,7 @@ fn import_process(uint64 file_path) {
         write(2, msg, 27)
         write(2, file_path, str_len(file_path))
         write(2, "\n", 1)
+        import_cand_report()
         // Don't exit here — let compilation continue so the parser can report
         // the downstream errors this missing module causes. But record the
         // failure: open_output_or_die refuses to emit a binary if this is
@@ -786,8 +984,17 @@ fn import_process(uint64 file_path) {
     }
     uint64 size = file_size(fd)
     uint64 tmp = cg_alloc(size + 1)
-    file_read(fd, tmp, size)
+    uint64 got = read_exact(fd, tmp, size)
     file_close(fd)
+    if got != size {
+        uint64 sre = "error: short read on '"
+        write(2, sre, str_len(sre))
+        write(2, file_path, str_len(file_path))
+        sre = "': the file ended before the size it reported, so this module is truncated. Refusing rather than compiling source that was never written\n"
+        write(2, sre, str_len(sre))
+        import_failed = 1
+        return
+    }
 
     // Scan for import lines at the beginning
     uint64 pos = 0
@@ -832,18 +1039,13 @@ fn import_process(uint64 file_path) {
 
         // Check if this line starts with "import"
         uint64 name_start = import_check_import_line(tmp, size, pos)
+        if name_start == 1 {
+            import_scan_error(file_path, tmp, pos, "`import` needs a quoted path on the same line, as in import \"std/io.mlr\"")
+        }
         if name_start != 0 {
             // Extract filename between quotes
             uint64 ns = name_start
-            uint64 ne = ns
-            uint64 qch = 0
-            uint64 qp = tmp + ne
-            if ne < size { unsafe { *(qp as uint8) -> qch } }
-            while ne < size && qch != 34 {
-                ne = ne + 1
-                qp = tmp + ne
-                if ne < size { unsafe { *(qp as uint8) -> qch } }
-            }
+            uint64 ne = import_scan_name(file_path, tmp, size, ns)
             uint64 name_len = ne - ns
             uint64 name_ptr = tmp + ns
             // Resolve full path relative to source file
@@ -860,7 +1062,15 @@ fn import_process(uint64 file_path) {
                 uint64 ntp = name_copy + name_len
                 uint8 nz = 0
                 unsafe { *(ntp as uint8) = nz }
+                // Record what gets tried, so a failure can say so. The
+                // relative-to-importer attempt is first because that is what
+                // was tried first -- and it is NOT in the search table, which
+                // is why the old one-line message could only ever name it.
+                import_cand_reset()
+                import_cand_add(full_path)
+                import_cand_recording = 1
                 uint64 stdlib_path = import_resolve_stdlib(name_copy)
+                import_cand_recording = 0
                 if stdlib_path != 0 { full_path = _maybe_redirect_hip_to_kfd(stdlib_path) }
             }
             // Recurse

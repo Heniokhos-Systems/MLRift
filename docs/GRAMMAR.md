@@ -20,21 +20,42 @@ Notation:
 ```
 IDENT       = [A-Za-z_] [A-Za-z0-9_]*
 INT_LIT     = DEC_LIT | HEX_LIT | BIN_LIT
-DEC_LIT     = [0-9]+
-HEX_LIT     = "0x" [0-9A-Fa-f]+
-BIN_LIT     = ("0b" | "0B") [01]+            (* at most 64 digits *)
-(* No `_` digit separators, no `0o` octal and no `0X` prefix: the compiler
-   refuses `1_000`, `0b1_0`, `0o17` and `0X1F` (#785). A literal must fit in
-   64 bits. *)
-FLOAT_LIT   = [0-9]+ "." [0-9]+ ([eE] [+-]? [0-9]+)?
+DEC_LIT     = [0-9] [0-9_]*
+HEX_LIT     = ("0x" | "0X") ( [0-9A-Fa-f] | "_" )*    (* at least one hex digit *)
+BIN_LIT     = ("0b" | "0B") ( [01] | "_" )*           (* at least one binary digit *)
+(* A literal must fit in 64 bits. *)
+FLOAT_LIT   = [0-9] [0-9_]* "." [0-9] [0-9_]* ([eE] [+-]? [0-9]+)? "f"?
+            | [0-9] [0-9_]* [eE] [+-]? [0-9]+ "f"?
 STR_LIT     = '"' (char_escape | [^"\\])* '"'
 CHAR_LIT    = "'" (char_escape | [^'\\]) "'"
 FSTR        = f"..." with embedded { expr } holes  (see Expressions)
 char_escape = "\\" ( "n" | "t" | "r" | "\\" | "'" | '"' | "0"
-                   | "a" | "b" | "f" | "v" | "x" HEX HEX
-                   | "u{" HEX+ "}" )
-COMMENT     = "//" [^\n]*  |  "/*" ... "*/"   (discarded)
+                   | "a" | "b" | "f" | "v" | "e"
+                   | "x" HEX HEX )
+COMMENT     = "//" [^\n]*                     (discarded)
 ```
+
+This block matches KernRift's `docs/GRAMMAR.md` token for token: the two
+lexers are kept identical (see LANGUAGE.md §17, "Lexical and import parity").
+
+**There are no block comments.** `/* ... */` is not a comment — the lexer
+(`skip_whitespace_and_comments` in `src/lexer.mlr`) recognises `//` and nothing
+else, so `/*` lexes as a `/` followed by a `*` and the parser reports an
+unexpected `/`. Use `//` on each line.
+
+**A literal must end where its digits end.** A letter, a stray digit or a
+quote glued onto a number (`5x`, `0b1012`, `10.5fx`, `1_f"x"`) is one
+malformed literal, refused by the lexer with `malformed number literal
+'<text>'`; a prefix with no digits (`0x`, `0b_`) likewise. Lexical errors --
+these and an unterminated string, character or f-string literal -- are
+reported as `file:line:col: error: ...` and stop the compile before parsing.
+Each imported file is lexed on its own, so no literal crosses into the next
+file. The f-string segments take the same `char_escape` set as `STR_LIT`.
+
+**Octal (`0o...`) literals and `\u{...}` escapes are not implemented.**
+`0o17` is a malformed literal, and `'\u{41}'` silently evaluates to `'u'`
+(117), not `'A'`, because the escape set has no `u` case and the backslash
+simply escapes the next byte.
 
 Whitespace (spaces, tabs, CR, LF) is a token separator; no significant
 indentation. The lexer emits ~112 token kinds; only the subset relevant to
@@ -53,7 +74,9 @@ u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool char float double
 ## Module
 
 ```
-module      = top_item*
+module      = import_decl* top_item*
+import_decl = "import" IMPORT_PATH      (* on ONE line *)
+IMPORT_PATH = '"' [^"\\\n\r\0]+ '"'          (* no escapes, no backslash, non-empty *)
 top_item    = annotation* fn_decl
             | extern_decl
             | const_decl

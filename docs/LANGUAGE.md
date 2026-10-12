@@ -61,8 +61,8 @@ program starts execution at `fn main()` (unless you pass `--freestanding`).
 ```mlr
 // Line comment
 
-/* Block comment.
-   Can span multiple lines. */
+// There are no block comments. `/* ... */` is a parse error; use `//` on
+// each line.
 
 fn main() {
     println("Hello, MLRift!")
@@ -360,8 +360,24 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
 ### Literals
 
 - Decimal: `42`, `1000000`
-- Hex: `0x1000`, `0xDEADBEEF`
-- Binary: `0b1010` (10), in every position an integer literal is accepted
+- Hex: `0x1000`, `0xDEADBEEF` — a capital `0X` prefix works too
+- Binary: `0b1010` (10), `0B1111_0000` (240)
+- **`_` is a digit separator** and may appear anywhere among the digits of a
+  decimal, hex, binary or float literal: `1_000_000`, `0xFF_FF`,
+  `0b1010_1010`, `1_0.5` (which is 10.5, not 10.05).
+- A **prefix with no digits** — `0x`, `0X`, `0b`, `0B`, `0x_` — is malformed
+  (`error: malformed number literal '0x': a base prefix needs at least one
+  digit`), not a number. There are **no octal (`0o`) literals** and no
+  `\u{...}` escape: `0o17` is `0` glued to `o17` (malformed, below), and
+  `'\u{41}'` is silently `'u'` (117), not `'A'`.
+- **A number ends where its digits end.** A letter, a digit that does not
+  belong to the base, or a quote glued straight onto a literal makes the whole
+  run ONE malformed literal, refused by the lexer: `5x`, `42exit`, `0x1Fg`,
+  `0b1012`, `10.5fx`, and `1_f"x"` / `0b1f"x"` all give
+  `error: malformed number literal '<text>': a number must not be followed
+  directly by a letter, a stray digit or a quote`. The `f` of a float literal
+  (`1.5f`, `1e3f`) is part of the literal, not a glued letter; `10f` (no
+  fraction or exponent) is not a float literal and is refused.
 - An integer literal must **fit in 64 bits**: anything above
   18446744073709551615 (`0xFFFFFFFFFFFFFFFF`, 64 binary ones) -- a 65th
   binary digit, a 17th significant hex digit, a decimal value of 2^64 or more
@@ -370,7 +386,11 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
 - Float: `1.5`, `-3.14`, `2e10`, `1.5f` (f32 suffix)
 - Bool: `true`, `false` (strict `bool` type)
 - String: `"hello"` with `\n`, `\t`, `\r`, `\\`, `\"`, `\'`, `\0`, `\b`,
-  `\f`, `\v`, `\a`, `\e`, `\xHH` escapes
+  `\f`, `\v`, `\a`, `\e`, `\xHH` escapes. A string,
+  character or f-string literal still open at the end of its file is an error
+  at its opening quote (`file:line:col: error: unterminated string literal`).
+  Each imported file is lexed on its own, so a literal can never run on into
+  the file that imported it.
 - Character: `'A'`, `'\n'`, `'\t'`, `'\r'`, `'\0'`, `'\\'`, `'\''`, `'\"'`
   — evaluates to the byte value of the character (e.g. `'A'` is 65,
   `'\n'` is 10). Use them directly in comparisons and arithmetic:
@@ -396,6 +416,8 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
   other escape as unchecked input.
 - f-string: `f"pi = {3.14}, answer = {x}"` — `{expr}` interpolates with type-directed
   formatting (integers, floats, bools, chars, `@string` slots), `{{`/`}}` escape.
+  The literal segments take exactly the string escapes above (`f"a\"b"` is one
+  f-string containing a quote) — see §18.
 
 ### Type alias declarations
 
@@ -6198,14 +6220,65 @@ import "std/string.mlr"
 import "utils.mlr"
 ```
 
+**Every `import` must come before every declaration in its file.** Comments and
+blank lines may precede them; a `fn`, `static`, `const`, `struct`, `enum`,
+`type` or `device` may not. The import scanner reads only the leading run and
+stops at the first declaration, so an import placed after one is never opened —
+a misplaced `import` is a hard error naming the rule
+(`` `import` must precede every declaration in its file; this one was ignored,
+so nothing it names is in scope ``), not a silently dropped line. (It used to
+be dropped silently: a mid-file `import` of a file that does not exist compiled
+clean and exited 0.)
+
 Import paths are resolved:
 
 1. Relative to the importing file's directory
-2. Then in the standard library location: `~/.local/share/kernrift/`
-   (or `%LOCALAPPDATA%\MLRift\share\` on Windows)
+2. Then in the standard library locations: `/usr/local/share/mlrift/`,
+   `/usr/share/mlrift/`, the two Homebrew prefixes, and
+   `$HOME/.local/share/mlrift/` (or next to `mlrc.exe` on Windows). A failed
+   import lists every path it tried.
+
+Paths are always joined to one of those roots, so an absolute path in an
+`import` does not work.
+
+**An import path is a plain path, not an escaped string.** It is the bytes
+between the quotes, on the same line as `import`, and is written with `/` on
+every host (Windows accepts `/` too). The import scanner opens exactly those
+bytes, so anything on which it and the string lexer could read the line
+differently is refused before any file is opened, at the offending `line:col`:
+
+| Import line | Diagnostic |
+|---|---|
+| `import "a\"b.mlr"` (any backslash) | `import path contains a backslash; escapes are not decoded in an import path, so write it with '/' (which every host accepts)` |
+| `import "a.mlr` (no closing quote on the line, or end of file) | `unterminated import path: the closing '"' must be on the same line as the opening one` |
+| `import ""` | `empty import path` |
+| a NUL byte in the path | `import path contains a NUL byte` |
+| `import` with no `"` after it on its line | `` `import` needs a quoted path on the same line, as in import "std/io.mlr" `` |
+
+Before this, `import "q\" "` opened a file named `q\` while the parser saw a
+different string, an unclosed path ran on across lines to the next quote, and
+`import ""` opened the importing file's directory and crashed the compiler. A
+module that reads back shorter than its reported size is refused
+(`error: short read on '<path>'`) rather than compiled truncated.
 
 Circular imports are detected and rejected. Each file is compiled at most
 once regardless of how many files import it.
+
+### Lexical and import parity with KernRift
+
+MLRift's lexer and import scanner match KernRift's: the same number forms
+(`0b`, `0X`, `_` separators), the same malformed-number and
+unterminated-literal refusals, the same f-string escapes, per-file lexing, the
+same import-path rules, and byte-for-byte the same lexer and import-scanner
+diagnostic text (`.mlr` for `.kr` aside). Both test suites run one shared set
+of rows (`ANCHOR LEXIMP` in `tests/run_tests.sh`) to keep it that way. The
+deliberate differences:
+
+| | KernRift | MLRift |
+|---|---|---|
+| `let` | keyword (`let x = expr`, type-inferred local) | not a keyword — an ordinary identifier |
+| `std/hip.mlr` under `--target=amdgpu-native` | n/a | redirected to `std/hip_kfd.mlr` (zero-ROCm launchers; see `docs/AMDGPU_NATIVE.md`) |
+| parser / semantic diagnostic frame | `file:line:col: error:` plus the source line and a caret | `file:line: error:` (no column, no span) |
 
 ---
 
@@ -6230,9 +6303,12 @@ needed.
 | `file_size(fd)` | Return the size of an open file. |
 
 **f-strings** (v2.8.3): `f"x = {x}, pi ≈ {3.14}"` interpolates each
-`{expr}` with the same type-directed formatter `print` uses. `{{` and
-`}}` escape braces. The surrounding string segments are emitted
-verbatim, so f-strings compose with variadic `println`:
+`{expr}` with the same type-directed formatter `print` uses. The literal
+segments between the interpolations take **exactly the escape sequences a
+plain `"..."` literal takes** — `\n \t \r \0 \\ \" \' \b \f \v \a \e` and
+`\xHH` — so `f"a\nb={n}\n"` is two lines, not a backslash and an `n`, on the
+IR and both legacy backends alike. A literal brace is written `{{` or `}}`
+(`\{` and `\}` also work). f-strings compose with variadic `println`:
 
 <!-- fence: fstring-println -->
 ```mlr

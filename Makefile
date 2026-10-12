@@ -54,9 +54,19 @@ build/mlr: packaging/mlr.sh
 	chmod +x build/mlr
 	@echo "Built build/mlr (shell wrapper for mlr-bin)"
 
+# $(SRCS) is main.mlr's import list, hand-inlined in dependency order, so
+# main.mlr's own `import` lines are dead text once concatenated -- and they land
+# MID-FILE, past the leading run that import_process() reads. They were
+# tolerated only because the parser used to discard a stray top-level `import`
+# without a word; it now rejects one (ported from KernRift), because that
+# silence is what made a misplaced import present itself as "undefined
+# function" at the use site, and a missing one compile clean. The anchored
+# pattern matches only column-0 `import "`, which in $(SRCS) is exactly those
+# lines -- an indented or otherwise-shaped import would survive the filter and
+# then fail the build loudly, which is the outcome we want.
 build/mlrc.mlr: $(SRCS)
 	@mkdir -p build
-	cat $(SRCS) > build/mlrc.mlr
+	cat $(SRCS) | grep -v '^import "' > build/mlrc.mlr
 
 # Self-compile. build/mlrc is committed as the bootstrap.
 build/mlrc: build/mlrc.mlr
