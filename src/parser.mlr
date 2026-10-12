@@ -31,7 +31,21 @@ fn tok_len_at(uint64 idx) -> uint32 {
 }
 
 // Current token helpers
+// THE FILE FENCE. The token stream is every imported file back to back, so a
+// declaration left unfinished at the end of one file -- `fn tailB` with nothing
+// after it -- used to carry on into the NEXT file's tokens, and the error came
+// out against the importer (`m.mlr:1: expected '('`) about a line with nothing
+// wrong with it. parse_module sets p_fence_end to the end of the file each
+// top-level declaration starts in; past it cur_kind() reads end of file, so
+// the declaration stops where its file does and the error names that file.
+// Zero (no fence) for a single-file buffer. A well-formed declaration never
+// reaches the fence, so no program that parsed before parses differently.
+static uint64 p_fence_end = 0
+
 fn cur_kind() -> uint32 {
+    if p_fence_end != 0 {
+        if tok_start_at(p_tok_pos) >= p_fence_end { return 0 }
+    }
     return tok_kind_at(p_tok_pos)
 }
 
@@ -59,28 +73,46 @@ fn tok_line_at(uint64 idx) -> uint32 {
     return val
 }
 
-// "file:line: error: " for a parse diagnostic at token tok_idx. The token's
-// recorded line counts from the start of import_buf -- across every file
-// imported before this one -- so a parse error in an imported file, or in a
-// main file with imports, used to print "error at line <N>" with N offset by
-// the length of every earlier file and no file name to say which. The source
-// map gives the file and the line within it. A buffer parsed on its own (not
-// import_buf) is one file and keeps its recorded line.
-fn parse_err_head(uint64 tok_idx) {
-    uint64 ln = tok_line_at(tok_idx)
-    if cg_source == import_buf && srcmap_count > 0 {
-        uint64 ts = tok_text_start(tok_idx)
-        uint64 fp = srcmap_file(ts)
-        if fp != 0 {
-            write(2, fp, str_len(fp))
-            write(2, ":", 1)
-        }
-        ln = srcmap_line(ts)
+// Where a parse error at token tok_idx is reported: its byte offset and the
+// length to underline. A token past the fence is the next file's; the error is
+// really the end of the fenced file, so it is placed just after that file's
+// last token -- in the file that ended too soon, at the line it ended on.
+static uint64 p_err_off = 0
+static uint64 p_err_len = 0
+
+fn parse_err_place(uint64 tok_idx) {
+    p_err_off = tok_start_at(tok_idx)
+    p_err_len = tok_len_at(tok_idx)
+    if p_fence_end != 0 && p_err_off >= p_fence_end {
+        uint64 k = tok_idx
+        while k > 0 && tok_start_at(k) >= p_fence_end { k = k - 1 }
+        p_err_off = tok_start_at(k) + tok_len_at(k)
+        p_err_len = 1
     }
-    uint8[32] nb
-    uint64 l = fmt_uint(nb, ln)
-    write(2, nb, l)
-    write(2, ": error: ", 9)
+}
+
+// "file:line:col: error: " for a parse error at token tok_idx (diag_head_at:
+// the file and the line within it from the source map), then, after the
+// message, parse_err_span() prints the source line and a caret -- KernRift's
+// format. The token's recorded line counts across every earlier file and is
+// not used.
+fn parse_err_head(uint64 tok_idx) {
+    parse_err_place(tok_idx)
+    diag_head_at(cg_source, p_err_off, 0)
+}
+
+fn parse_err_span() {
+    diag_print_source_line(cg_source, p_err_off, p_err_len, diag_line_in(cg_source, p_err_off))
+}
+
+// The token's text after its kind name, for the kinds whose name alone does
+// not say what was written: "got identifier 'foo'", "unexpected character '#'".
+fn parse_err_tok_text(uint64 kind, uint64 tok_idx) {
+    if kind == 1 || kind == 2 || kind == 3 || kind == 255 {
+        write(2, " '", 2)
+        write(2, cg_source + tok_text_start(tok_idx), tok_text_len(tok_idx))
+        write(2, "'", 1)
+    }
 }
 
 fn tok_kind_name(uint64 kind) -> uint64 {
@@ -129,6 +161,59 @@ fn tok_kind_name(uint64 kind) -> uint64 {
     if kind == 95 { return "'f32'" }
     if kind == 96 { return "'f64'" }
     if kind == 79 { return "'defer'" }
+    // THE REST OF THE TABLE (KernRift's, plus four): every kind missing here
+    // printed as the bare word "token", so `/` in a body read "unexpected
+    // token in expression" where KernRift says "unexpected '/'".
+    if kind == 4 { return "character literal" }
+    if kind == 5 { return "float literal" }
+    if kind == 19 { return "':'" }
+    if kind == 20 { return "'->'" }
+    if kind == 21 { return "'@'" }
+    if kind == 22 { return "'*'" }
+    if kind == 23 { return "'&'" }
+    if kind == 24 { return "'|'" }
+    if kind == 25 { return "'^'" }
+    if kind == 26 { return "'~'" }
+    if kind == 27 { return "'!'" }
+    if kind == 28 { return "'?'" }
+    if kind == 30 { return "'+'" }
+    if kind == 31 { return "'-'" }
+    if kind == 32 { return "'/'" }
+    if kind == 33 { return "'%'" }
+    if kind == 35 { return "'=='" }
+    if kind == 36 { return "'!='" }
+    if kind == 37 { return "'<'" }
+    if kind == 38 { return "'<='" }
+    if kind == 39 { return "'>'" }
+    if kind == 40 { return "'>='" }
+    if kind == 41 { return "'&&'" }
+    if kind == 42 { return "'||'" }
+    if kind == 43 { return "'<<'" }
+    if kind == 44 { return "'>>'" }
+    if kind == 45 { return "'+='" }
+    if kind == 46 { return "'-='" }
+    if kind == 47 { return "'*='" }
+    if kind == 48 { return "'/='" }
+    if kind == 49 { return "'%='" }
+    if kind == 50 { return "'&='" }
+    if kind == 51 { return "'|='" }
+    if kind == 52 { return "'^='" }
+    if kind == 53 { return "'<<='" }
+    if kind == 54 { return "'>>='" }
+    if kind == 74 { return "'extern'" }
+    if kind == 81 { return "'uint16'" }
+    if kind == 82 { return "'uint32'" }
+    if kind == 84 { return "'int8'" }
+    if kind == 85 { return "'int16'" }
+    if kind == 86 { return "'int32'" }
+    if kind == 87 { return "'int64'" }
+    if kind == 92 { return "'device'" }
+    if kind == 93 { return "'at'" }
+    if kind == 97 { return "'sizeof'" }
+    if kind == 100 { return "f-string" }
+    if kind == 101 { return "f-string text" }
+    if kind == 102 { return "end of f-string" }
+    if kind == 255 { return "character" }
     return "token"
 }
 
@@ -155,6 +240,7 @@ fn static_init_unsupported(uint64 what, uint64 at_tok) {
     parse_err_head(at_tok)
     write(2, what, str_len(what))
     write(2, "\n", 1)
+    parse_err_span()
     write(2, "note: static data is emitted as literal bytes with no relocation and one 8-byte slot per\n", 89)
     write(2, "note: static, so only an integer, character or float literal can initialise one. Assign the\n", 92)
     write(2, "note: value in code instead -- a function returning it works for a string.\n", 75)
@@ -172,15 +258,9 @@ fn expect(uint32 kind) -> uint64 {
             write(2, ", got ", 6)
             uint64 gname = tok_kind_name(cur_kind())
             write(2, gname, str_len(gname))
-            // Show the actual text of the unexpected token
-            if cur_kind() == 1 || cur_kind() == 2 || cur_kind() == 3 {
-                write(2, " '", 2)
-                uint64 ts = tok_text_start(p_tok_pos)
-                uint64 tl = tok_text_len(p_tok_pos)
-                write(2, cg_source + ts, tl)
-                write(2, "'", 1)
-            }
+            parse_err_tok_text(cur_kind(), p_tok_pos)
             write(2, "\n", 1)
+            parse_err_span()
         }
         // Panic-mode recovery: skip to a sync token and hand back the
         // current token index as a poison value. parse_module()'s error
@@ -326,6 +406,7 @@ fn parser_init(uint64 tokens, uint64 count_val) {
     p_err_reported = 0
     p_last_err_pos = 0xFFFFFFFF
     fn_section_count = 0  // each parse adds every @section function once (KernRift #697 review X1)
+    p_fence_end = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -765,14 +846,9 @@ fn parse_primary() -> uint64 {
         write(2, "unexpected ", 11)
         uint64 ename = tok_kind_name(kind)
         write(2, ename, str_len(ename))
-        if kind == 1 || kind == 2 || kind == 3 {
-            write(2, " '", 2)
-            uint64 ts = tok_text_start(p_tok_pos)
-            uint64 tl = tok_text_len(p_tok_pos)
-            write(2, cg_source + ts, tl)
-            write(2, "'", 1)
-        }
+        parse_err_tok_text(kind, p_tok_pos)
         write(2, " in expression\n", 15)
+        parse_err_span()
     }
     // Panic-mode recovery: skip to a sync token and return a poison
     // integer-literal node so the surrounding expression finishes parsing.
@@ -2160,6 +2236,18 @@ fn parse_module() -> uint64 {
         // file, so every token of it belongs to "file 0".
         uint64 tf = 0
         if cg_source == import_buf { tf = srcmap_file(tok_text_start(p_tok_pos)) }
+        // Fence this declaration into the file it starts in (see cur_kind).
+        if cg_source == import_buf && srcmap_count > 1 {
+            uint64 here_off = tok_start_at(p_tok_pos)
+            uint64 fi = 0
+            while fi < srcmap_count {
+                uint64 fe = srcmap_table + fi * 16
+                uint64 fe_off = 0
+                unsafe { *(fe as uint64) -> fe_off }
+                if fe_off > here_off && p_fence_end == 0 { p_fence_end = fe_off }
+                fi = fi + 1
+            }
+        }
         if tf != imp_file {
             imp_file = tf
             imp_leading = 1
@@ -3058,8 +3146,16 @@ fn parse_module() -> uint64 {
                 }
             }
         } else {
+            // Anything else at top level is skipped WITHOUT A WORD -- register
+            // item 99, deliberately left unfixed here. Making it an error
+            // refuses a shipped source: KernRift's frozen byte-identity input
+            // tests/target_none/corpus/arith.kr declares `static uint32
+            // table[8]`, a C-style array whose `[8]` is skipped here, so
+            // `table` is one scalar and the loop writes past it. That needs
+            // its own decision (the input is frozen), not a side effect.
             advance_tok()
         }
+        p_fence_end = 0
     }
 
     type_alias_check_cycles()
@@ -3069,6 +3165,13 @@ fn parse_module() -> uint64 {
     // path goes through parse_module(), so this single gate covers them all.
     if p_err_count > 0 {
         uint8[24] ebuf
+        // Printing stops at 20 (parse_err_should_report); say so.
+        if p_err_reported >= 20 && p_err_count > p_err_reported {
+            write(2, "(", 1)
+            uint64 mlen = fmt_uint(ebuf, p_err_count - p_err_reported)
+            write(2, ebuf, mlen)
+            write(2, " more errors not shown)\n", 24)
+        }
         uint64 elen = fmt_uint(ebuf, p_err_count)
         write(2, ebuf, elen)
         write(2, " parse error(s)\n", 16)

@@ -472,13 +472,6 @@ fn sema_tok_text_len(uint64 tok_idx) -> uint64 {
     return val
 }
 
-fn sema_tok_line(uint64 tok_idx) -> uint64 {
-    uint64 p = sema_tok_buf + tok_idx * 16 + 12
-    uint32 val = 0
-    unsafe { *(p as uint32) -> val }
-    return val
-}
-
 // ---------------------------------------------------------------------------
 // Diagnostic collection
 // ---------------------------------------------------------------------------
@@ -494,42 +487,12 @@ fn diag_init() {
 
 // ---------------------------------------------------------------------------
 // Diagnostic frame (ported from KernRift src/analysis.kr:753-844 / src/main.kr
-// :256-278, both at 058f37f). KernRift prints "file:line:col: error: msg" plus a source-line
-// + caret span; MLRift's report_error_at/report_warn_at (src/main.mlr) only
-// ever printed "file:line: error: msg" with no column and no span. These
-// three helpers are the missing column/span machinery; diag_loc_head and
-// diag_span_of (src/main.mlr, which already owns srcmap_file/srcmap_line/
-// tok_text_start) are built on top of them and then used to upgrade
-// report_error_at/report_warn_at in place, so every existing call site
-// (17 report_error_at + 4 report_warn_at, main.mlr's diag_fatal_at-shaped
-// checks included) gains the column and span for free rather than needing
-// its own conversion.
+// :256-278). "file:line:col: error: msg" plus the source line and a caret
+// span. The head (diag_head_at, diag_loc_head) is in src/main.mlr, which owns
+// the source map; the span printer is here. Every caller names the buffer
+// the token came from, so a kernel file re-lexed by the amdgpu emitters gets
+// its own line, never import_buf's.
 // ---------------------------------------------------------------------------
-
-// The source buffer to read for diagnostics. During semantic checks
-// sema_source is set; during parsing/codegen it isn't yet, so fall back to
-// cg_source (set by codegen_init before parse_module). Both alias the same
-// import_buf, so either works once compilation is underway.
-fn diag_src() -> uint64 {
-    if sema_source != 0 { return sema_source }
-    return cg_source
-}
-
-// Column number = byte offset within the line (1-based). Scans back from
-// `start` to the previous newline (or BOF).
-fn diag_col_of(uint64 start) -> uint64 {
-    uint64 src = diag_src()
-    if src == 0 { return 1 }
-    uint64 i = start
-    while i > 0 {
-        uint64 p = src + i - 1
-        uint8 c = 0
-        unsafe { *(p as uint8) -> c }
-        if c == 10 { break }
-        i = i - 1
-    }
-    return start - i + 1
-}
 
 // One caret line (spaces + '^' + '~'*(len-1)) aligned under the source line
 // that was already printed. `col` is 1-based, `len` is the token length.
@@ -567,8 +530,7 @@ fn diag_print_carets(uint64 src, uint64 line_start, uint64 col, uint64 len) {
 //
 //      42 | uint8 x = some_int64
 //         |            ^~~~~~~~~~~
-fn diag_print_source_line(uint64 start, uint64 len, uint64 line) {
-    uint64 src = diag_src()
+fn diag_print_source_line(uint64 src, uint64 start, uint64 len, uint64 line) {
     if src == 0 { return }
     uint64 line_start = start
     while line_start > 0 {
@@ -666,23 +628,12 @@ fn diag_report_all() {
         // Use sema_source for token text access
         uint64 tstart = sema_tok_text_start(wti)
         uint64 tlen = sema_tok_text_len(wti)
-        // Print file:line from srcmap
-        uint64 file_path = srcmap_file(tstart)
-        if file_path != 0 { write(2, file_path, str_len(file_path)) }
-        write(2, ":", 1)
-        uint8[24] lbuf
-        // The line WITHIN THE TOKEN'S OWN FILE. A token's recorded line counts
-        // from the start of import_buf, i.e. across every file imported before
-        // this one, so a warning in the second of two imports was reported at
-        // its line plus the first import's length (b.mlr:8 for :2). srcmap_line
-        // recounts from the start of the file the byte belongs to, which is
-        // what srcmap_file already names.
-        uint64 tok_line = sema_tok_line(wti)
-        if srcmap_count > 0 && sema_source == import_buf { tok_line = srcmap_line(tstart) }
-        uint64 llen = fmt_uint(lbuf, tok_line)
-        write(2, lbuf, llen)
-        if wsev == 0 { write(2, ": error: ", 9) }
-        if wsev == 1 { write(2, ": warning: ", 11) }
+        // "file:line:col: severity: " and, after the message, the source line
+        // with a caret -- KernRift's format. The line is the one WITHIN THE
+        // TOKEN'S OWN FILE (diag_line_in recounts from the start of the file
+        // the byte belongs to, via the source map), not the token's recorded
+        // line, which counts across every file imported before this one.
+        diag_head_at(sema_source, tstart, wsev)
         uint64 msg = diag_msg_text(wmid)
         write(2, msg, str_len(msg))
         // Append variable name for relevant diagnostics
@@ -692,6 +643,7 @@ fn diag_report_all() {
             write(2, "'", 1)
         }
         write(2, "\n", 1)
+        diag_print_source_line(sema_source, tstart, tlen, diag_line_in(sema_source, tstart))
         i = i + 1
     }
     // Summary line

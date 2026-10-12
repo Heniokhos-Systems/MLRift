@@ -61,14 +61,28 @@ program starts execution at `fn main()` (unless you pass `--freestanding`).
 ```mlr
 // Line comment
 
-// There are no block comments. `/* ... */` is a parse error; use `//` on
-// each line.
+// There are no block comments; use `//` on each line. `/* ... */` is not
+// a comment: in a function body it is a parse error, and between
+// declarations it is currently skipped (see below).
 
 fn main() {
     println("Hello, MLRift!")
     exit(0)
 }
 ```
+
+**Text between declarations is not checked (known defect, register item 99).**
+At top level the parser skips, one token at a time and without a word, anything
+that cannot start a declaration. So a `/* ... */` there is dropped -- but its
+contents are still read as tokens, and a `fn` or `const` written inside it is
+compiled. Stray words (`foo bar`) vanish the same way, an annotation (`@naked`,
+`@export`) separated from its `fn` by such text is silently lost, and a `#lang`
+line anywhere but the first line of a file (§22) is skipped like any other junk.
+Inside a function body the same bytes are a parse error (`unexpected '/' in
+expression`). Making top-level junk an error is blocked on a shipped source:
+KernRift's frozen byte-identity input `tests/target_none/corpus/arith.kr`
+declares `static uint32 table[8]`, whose `[8]` this rule drops, leaving `table`
+one scalar that its loop writes past.
 
 Statements do not require trailing semicolons. Semicolons are accepted and
 ignored — useful when you want to write multiple statements on one line.
@@ -369,7 +383,7 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
   (`error: malformed number literal '0x': a base prefix needs at least one
   digit`), not a number. There are **no octal (`0o`) literals** and no
   `\u{...}` escape: `0o17` is `0` glued to `o17` (malformed, below), and
-  `'\u{41}'` is silently `'u'` (117), not `'A'`.
+  `'\u{41}'` is an invalid escape (below).
 - **A number ends where its digits end.** A letter, a digit that does not
   belong to the base, or a quote glued straight onto a literal makes the whole
   run ONE malformed literal, refused by the lexer: `5x`, `42exit`, `0x1Fg`,
@@ -385,6 +399,14 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
   bits"), never a wrapped value. Leading zeros add no value and are fine.
 - Float: `1.5`, `-3.14`, `2e10`, `1.5f` (f32 suffix)
 - Bool: `true`, `false` (strict `bool` type)
+- **Escapes are checked.** A string, character or f-string literal takes
+  exactly `\n \t \r \0 \\ \' \" \a \b \f \v \e` and `\xHH`, where `\x` is
+  followed by EXACTLY two hex digits (an f-string also takes `\{` and `\}`).
+  Anything else after a backslash -- `\q`, `\u{41}`, `\x4]`, a `\x4` just
+  before the closing quote -- is a lexical error, `file:line:col: error:
+  invalid escape '<text>'`, at the backslash. (Before, `\x` took the next two
+  bytes whatever they were, so `"\x4]"` swallowed the bracket and a short
+  `\x4` printed `x4`, and an unknown letter silently became the letter.)
 - String: `"hello"` with `\n`, `\t`, `\r`, `\\`, `\"`, `\'`, `\0`, `\b`,
   `\f`, `\v`, `\a`, `\e`, `\xHH` escapes. A string,
   character or f-string literal still open at the end of its file is an error
@@ -402,18 +424,9 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
   character or one escape: `'AB'`, `''` and a multi-byte UTF-8 character
   are errors ("a character literal holds exactly one character or one
   escape"); use a string for more than one byte.
-- `\xHH` has four silent failure modes, all unchecked: an invalid hex
-  digit pair reads as `0` (`'\xZZ'` → `0`), a
-  single-digit form reads the literal's closing quote as the second hex
-  digit instead of erroring (`'\x4'` → `64`), a
-  `\x00` embedded in a string quietly truncates everything after it when
-  printed, and an unrecognized escape letter
-  silently drops the backslash and keeps the letter instead of erroring
-  (`"a\qb"` prints `aqb`). Modes 1 and 3 combine
-  inside a string literal: an invalid hex pair becomes an embedded NUL
-  byte, so `println("\xZZ|")` prints an empty line — the `|` after it
-  never appears. Always use exactly two valid hex digits and treat every
-  other escape as unchecked input.
+- One silent case is left: a `\x00` embedded in a string quietly truncates
+  everything after it when the string is printed (`println("a\x00b")` prints
+  `a`).
 - f-string: `f"pi = {3.14}, answer = {x}"` — `{expr}` interpolates with type-directed
   formatting (integers, floats, bools, chars, `@string` slots), `{{`/`}}` escape.
   The literal segments take exactly the string escapes above (`f"a\"b"` is one
@@ -6238,8 +6251,23 @@ Import paths are resolved:
    `$HOME/.local/share/mlrift/` (or next to `mlrc.exe` on Windows). A failed
    import lists every path it tried.
 
-Paths are always joined to one of those roots, so an absolute path in an
-`import` does not work.
+An **absolute** path (one starting with `/`) is used as written, with no
+search. It used to be joined to the importing file's directory too, so it
+worked from `mlrc m.mlr` and failed from `mlrc sub/m.mlr` (`cannot open import:
+sub//...`).
+
+Every file the import system reads -- the one named on the command line and
+each import -- may start with a `#lang` line (§22) before its imports; the
+import scanner skips it exactly as the lexer does. A file that starts with a
+UTF-8 byte-order mark is refused (`file:1:1: error: this file starts with a
+UTF-8 byte-order mark (bytes EF BB BF), which is not accepted; save it as
+UTF-8 without a BOM`): it is not skipped, so every reader of a file sees the
+same bytes. An import that names a directory, or anything else that is not a
+regular file, is refused as such (`error: cannot import '<path>': it is a
+directory or another non-regular file, not a source file`). Each file is also
+parsed within its own bounds: a declaration cut off at the end of an imported
+file (`fn tail` and nothing after it) is reported as `expected '(', got end of
+file` at the end of THAT file, not against the file that imported it.
 
 **An import path is a plain path, not an escaped string.** It is the bytes
 between the quotes, on the same line as `import`, and is written with `/` on
@@ -6269,16 +6297,20 @@ once regardless of how many files import it.
 MLRift's lexer and import scanner match KernRift's: the same number forms
 (`0b`, `0X`, `_` separators), the same malformed-number and
 unterminated-literal refusals, the same f-string escapes, per-file lexing, the
-same import-path rules, and byte-for-byte the same lexer and import-scanner
-diagnostic text (`.mlr` for `.kr` aside). Both test suites run one shared set
-of rows (`ANCHOR LEXIMP` in `tests/run_tests.sh`) to keep it that way. The
+same import-path rules, and byte-for-byte the same lexer, import-scanner and
+parser diagnostic text (`.mlr` for `.kr` aside) -- including the
+`file:line:col: error:` frame with the source line and a caret, which MLRift's
+parser, semantic warnings, "undefined function" and "use of undeclared
+identifier" lacked until the lexer-import-fixes branch (no column, no source,
+and no location at all for the last two). Both test suites run one shared set
+of rows (`ANCHOR LEXIMP` in `tests/run_tests.sh`, generated by the same
+`tests/gen_leximp_block.py` in both trees) to keep it that way. The
 deliberate differences:
 
 | | KernRift | MLRift |
 |---|---|---|
 | `let` | keyword (`let x = expr`, type-inferred local) | not a keyword — an ordinary identifier |
 | `std/hip.mlr` under `--target=amdgpu-native` | n/a | redirected to `std/hip_kfd.mlr` (zero-ROCm launchers; see `docs/AMDGPU_NATIVE.md`) |
-| parser / semantic diagnostic frame | `file:line:col: error:` plus the source line and a caret | `file:line: error:` (no column, no span) |
 
 ---
 
@@ -6306,7 +6338,8 @@ needed.
 `{expr}` with the same type-directed formatter `print` uses. The literal
 segments between the interpolations take **exactly the escape sequences a
 plain `"..."` literal takes** — `\n \t \r \0 \\ \" \' \b \f \v \a \e` and
-`\xHH` — so `f"a\nb={n}\n"` is two lines, not a backslash and an `n`, on the
+`\xHH` (exactly two hex digits; any other escape is an error) — so
+`f"a\nb={n}\n"` is two lines, not a backslash and an `n`, on the
 IR and both legacy backends alike. A literal brace is written `{{` or `}}`
 (`\{` and `\}` also work). f-strings compose with variadic `println`:
 
@@ -6803,7 +6836,12 @@ Recognized profiles:
 | `stable` | Default. All stable features. Safe for production code. |
 | `experimental` | Also allows features under active development. |
 
-The directive must be the first non-empty line of the file. If absent,
+The directive must be the **very first line** of the file, starting at its first
+byte -- not after a blank line or a comment, where `#lang` is not a directive
+and is skipped as junk (§1, register item 99). Every file may carry one,
+imported files included, and the import scanner reads past it to the file's
+imports; the profile is set by the file named on the command line alone. If
+absent,
 the profile defaults to `stable`.
 
 Profiles are part of the Living Compiler's two-layer model: the stable
