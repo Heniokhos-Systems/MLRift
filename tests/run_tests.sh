@@ -11944,25 +11944,36 @@ rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
 # ("path 4", the mks8/mks16 mega-kernels) silently whenever hipcc was on PATH,
 # straight into the production /tmp/*.co; it is now opt-in (off by default).
 # This is a source tripwire over src/*.mlr (every file), every file under
-# scripts/, and the Makefile.
-#   src/      no string literal naming a ROCm compiler driver -- hipcc,
-#             hipconfig, amdclang*, clang-offload-bundler, bare or with a
-#             path -- or a path starting /opt/rocm (the whole literal; prose
-#             that mentions hipcc is fine), i.e. no .co emit path of the
-#             compiler reaches hipcc. EXEMPT, by name: fn invoke_hipcc in
-#             src/format_hip.mlr. --target=hip-amd is the deliberate
-#             user-facing hipcc path (for users who would rather not risk the
-#             more fragile KFD route), so its hipcc call is allowed.
+# scripts/, and the Makefile. A "driver word" is hipcc, hipconfig, amdclang*,
+# clang-offload-bundler or /opt/rocm, matched case-insensitively ANYWHERE in
+# code -- inside an identifier, a string, a ${HIPCC:-hipcc}, a bare word,
+# quoted or not. Only comments are not code (// and /* */ in .mlr; a `#`
+# that starts a word outside quotes in scripts and the Makefile). Quoted text
+# is code here, so a command string -- `os.system("hipcc ...")`, a
+# `shell=True` string, an `eval "$C"` -- is a hit wherever it is.
+#   src/      the only allowed sites are the body of fn invoke_hipcc in
+#             src/format_hip.mlr and the --target=hip-amd dispatch in
+#             src/main.mlr (`if target_gpu != 0 { uint64 hrc =
+#             emit_hip_artifacts(...` -- exactly one, calling invoke_hipcc
+#             exactly once), plus the --help line warning that hip-amd forks
+#             hipcc, by its exact text. --target=hip-amd is the deliberate
+#             user-facing hipcc path and MUST call hipcc.
 #   scripts/, Makefile
-#             a driver name, or /opt/rocm, may appear in a comment or in
-#             quoted message text that is not itself the whole command name.
-#             Anything else is an invocation -- `hipcc ...`, a `command -v`
-#             probe of it, `"hipcc" ...`, `"/opt/rocm/bin/hipcc"`,
-#             `$(which hipcc)`, a double-quoted $(...) or backtick
-#             substitution -- and is allowed only inside the single block
-#             between `# BEGIN hipcc opt-in (path 4)` and
-#             `# END hipcc opt-in (path 4)` in scripts/rebuild_helper_cos.sh,
-#             whose first code line must be `if [ "$HIPCC_MKS" = 1 ]; then`.
+#             a driver word is allowed only in the THEN branch of the guard
+#             `if [ "$HIPCC_MKS" = 1 ]; then`, which must be the first code
+#             line of the single block between `# BEGIN hipcc opt-in (path 4)`
+#             and `# END hipcc opt-in (path 4)` in scripts/rebuild_helper_cos.sh.
+#             Its `else` branch runs by default, and code after its `fi`
+#             (still inside the markers) runs unconditionally: a driver word
+#             in either is a hit, as is any code after the `fi`. The words
+#             that name the opt-in SWITCH (HIPCC_MKS, MLRIFT_HIPCC_MKS8_16,
+#             --hipcc-mks8-16) are not driver words.
+# The row also runs a self-test: twelve evasions applied in memory (quoted and
+# bare ${HIPCC:-hipcc}, a bare $HIPCC, an /opt/rocm path, a command string
+# spanning two lines, a call after the guard's fi and one in its else branch,
+# python os.system and shell=True, a command-string literal, a second
+# invoke_hipcc call and an /opt/rocm literal in src/), each of which must be
+# red; a self-test that no longer catches one is a FAIL.
 # NOT covered: a name assembled at run time (`h=hip; ${h}cc`), a driver
 # reached through a variable set outside these files, and directories other
 # than src/, scripts/ and the Makefile (examples/ mention hipcc only in
@@ -11971,20 +11982,44 @@ TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then
     skip_row no_hipcc_in_production_builds "no python3"
 else
-    NHG=$(python3 - "$DIR/.." <<'PYEOF'
+    NHG_PY=$(mktemp "${TMPDIR:-/tmp}/mlrc_nhg.XXXXXX")
+    cat > "$NHG_PY" <<'PYEOF'
 import re, sys, os
 root = sys.argv[1]
-# A "driver name" is a ROCm compiler driver as a whole word: hipcc,
-# hipconfig, amdclang*, clang-offload-bundler, bare or with a path, or any
-# string that is a path starting /opt/rocm.
-TGT = re.compile(r'^(?:\S*/)?(?:hipcc|hipconfig|amdclang\S*|clang-offload-bundler)$')
-WORD = re.compile(r'(?<![\w.-])(?:hipcc|hipconfig|amdclang[\w+-]*|clang-offload-bundler)(?![\w-])|/opt/rocm')
-bad = []
-# --- src/*.mlr: the compiler's own .co emit paths must not reach hipcc. The
-# one exemption is fn invoke_hipcc in src/format_hip.mlr: --target=hip-amd is
-# the deliberate user-facing hipcc path, and is allowed to call it.
-TOK = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9A-Fa-f]+|\d+|[A-Za-z_]\w*|==|!=|>=|<=|&&|\|\||->|<<|>>|\S')
-def strip_c(t):
+# A driver word: hipcc, hipconfig, amdclang*, clang-offload-bundler, or
+# /opt/rocm -- case-insensitively, ANYWHERE in code: in an identifier
+# (invoke_hipcc), a string ("hipcc --genco x"), a ${HIPCC:-hipcc}, a bare
+# word. Only comments are not code.
+DRV = re.compile(r'hipcc|hipconfig|amdclang|clang-offload-bundler|/opt/rocm', re.I)
+# Words that contain a driver word but name the opt-in SWITCH, not a driver:
+# the guard's control variable, its env var and its command-line flag. A word
+# here is a maximal run of [A-Za-z0-9_-]; none of them can run anything.
+SWITCH = {"HIPCC_MKS", "MLRIFT_HIPCC_MKS8_16", "--hipcc-mks8-16"}
+WORDRUN = re.compile(r'[A-Za-z0-9_-]+')
+def hits(code):
+    """driver words in a code fragment, the switch names excepted"""
+    out = []
+    for m in DRV.finditer(code):
+        a, b = m.start(), m.end()
+        while a > 0 and re.match(r'[A-Za-z0-9_-]', code[a - 1]): a -= 1
+        while b < len(code) and re.match(r'[A-Za-z0-9_-]', code[b]): b += 1
+        w = code[a:b]
+        if w in SWITCH: continue
+        out.append(code[m.start():m.end()] if w == "" else w)
+    return out
+OV = {}   # relpath -> text overrides (the self-test's perturbations)
+def read(rel):
+    if rel in OV: return OV[rel]
+    return open(os.path.join(root, rel), errors="replace").read()
+def listdir(top):
+    rels = set()
+    for dp, dn, fn in os.walk(os.path.join(root, top)):
+        for f in fn: rels.add(os.path.relpath(os.path.join(dp, f), root))
+    for r in OV:
+        if r.startswith(top + "/"): rels.add(r)
+    return sorted(rels)
+# --- src/*.mlr: code = everything but // and /* */ comments (string-aware).
+def mlr_code(t):
     out, i, n = [], 0, len(t)
     while i < n:
         c = t[i]
@@ -12001,63 +12036,171 @@ def strip_c(t):
         else:
             out.append(c); i += 1
     return "".join(out)
-for dp, dn, fn in os.walk(os.path.join(root, "src")):
-    for f in sorted(fn):
-        if not f.endswith(".mlr"): continue
-        rel = os.path.relpath(os.path.join(dp, f), root)
-        cur = None
-        for i, t in enumerate(TOK.findall(strip_c(open(os.path.join(dp, f), errors="replace").read()))):
-            if t == "fn": cur = "?"
-            elif cur == "?": cur = t
-            if t[:1] == '"' and (TGT.match(t[1:-1]) or t[1:].startswith("/opt/rocm")) and \
-                    not (rel == "src/format_hip.mlr" and cur == "invoke_hipcc"):
-                bad.append("%s:%s %s" % (rel, cur, t))
-# --- scripts/ and the Makefile: a driver name may appear in a comment or in
-# quoted text that is not itself the whole command name (echo / message
-# text). Anything else is an invocation -- `hipcc ...`, a `command -v` probe,
-# `"hipcc" ...`, `"/opt/rocm/bin/hipcc"`, `$(which hipcc)`, a double-quoted
-# $(...) or backtick substitution -- and is allowed only between the lines
-# `# BEGIN hipcc opt-in (path 4)` and `# END hipcc opt-in (path 4)` of
-# scripts/rebuild_helper_cos.sh, whose first code line must be
-# `if [ "$HIPCC_MKS" = 1 ]; then` (off unless the caller opts in).
-QS = re.compile(r'"(?:\\.|[^"\\])*"|\'[^\']*\'')
-files = [os.path.join(dp, f) for dp, dn, fn in os.walk(os.path.join(root, "scripts")) for f in sorted(fn)]
-files.append(os.path.join(root, "Makefile"))
-blocks = 0
-for p in files:
-    if not os.path.isfile(p): continue
-    rel = os.path.relpath(p, root)
-    inblk = False; first = None
-    for ln, line in enumerate(open(p, errors="replace").read().split("\n"), 1):
-        st = line.strip()
-        if st == "# BEGIN hipcc opt-in (path 4)":
-            if rel != "scripts/rebuild_helper_cos.sh" or inblk: bad.append("%s:%d stray BEGIN marker" % (rel, ln))
-            inblk = True; first = None; blocks += 1; continue
-        if st == "# END hipcc opt-in (path 4)":
-            if not inblk: bad.append("%s:%d stray END marker" % (rel, ln))
-            inblk = False; continue
-        if st.startswith("#") or not st: continue
-        if inblk and first is None:
-            first = st
-            if st != 'if [ "$HIPCC_MKS" = 1 ]; then':
-                bad.append("%s:%d opt-in block does not open with the HIPCC_MKS test" % (rel, ln))
-            continue
-        def q(m):
-            body = m.group(0)[1:-1]
-            if m.group(0)[0] == '"' and ("$(" in body or "`" in body): return " " + body + " "
-            return " INVOKE " if TGT.match(body) or body.startswith("/opt/rocm") else " "
-        code = re.sub(r'(^|\s)#.*$', '', QS.sub(q, line))
-        if ("INVOKE" in code or WORD.search(code)) and not inblk:
-            bad.append("%s:%d %s" % (rel, ln, st[:70]))
-    if inblk: bad.append("%s: opt-in block never ENDs" % rel)
-if blocks > 1: bad.append("scripts: %d opt-in blocks, want at most 1" % blocks)
+def brace_span(code, start):
+    """[start, end) of the {...} block whose `{` is the first one at/after start"""
+    i = code.index("{", start); d = 0; j = i
+    while j < len(code):
+        ch = code[j]
+        if ch in "\"'":
+            k = j + 1
+            while k < len(code) and code[k] != ch and code[k] != "\n":
+                k += 2 if code[k] == "\\" else 1
+            j = k + 1; continue
+        if ch == "{": d += 1
+        elif ch == "}":
+            d -= 1
+            if d == 0: return i, j + 1
+        j += 1
+    return i, len(code)
+def check_src():
+    bad = []
+    # The only allowed sites: the body of fn invoke_hipcc in
+    # src/format_hip.mlr (the --target=hip-amd path, which MUST call hipcc),
+    # and its one call, inside `if target_gpu != 0 { ... }` in src/main.mlr
+    # (the --target=hip-amd dispatch), with that block's own messages.
+    # Plus the --help line that warns hip-amd forks hipcc, by its exact text.
+    HELP = '"      hip-amd FORKS hipcc - violates the no-hipcc build rule;\\n"'
+    for rel in listdir("src"):
+        if not rel.endswith(".mlr"): continue
+        code = mlr_code(read(rel))
+        allowed = []
+        if rel == "src/format_hip.mlr":
+            m = list(re.finditer(r'\bfn\s+invoke_hipcc\s*\(', code))
+            if len(m) != 1: bad.append("%s: want exactly one fn invoke_hipcc, found %d" % (rel, len(m)))
+            else: allowed.append((m[0].start(),) + (brace_span(code, m[0].end())[1],))
+        if rel == "src/main.mlr":
+            m = list(re.finditer(r'\bif\s+target_gpu\s*!=\s*0\s*\{\s*uint64\s+hrc\s*=\s*emit_hip_artifacts\s*\(', code))
+            if len(m) != 1: bad.append("%s: want exactly one hip-amd dispatch (`if target_gpu != 0 { uint64 hrc = emit_hip_artifacts(`), found %d" % (rel, len(m)))
+            else:
+                a, b = brace_span(code, m[0].start())
+                calls = len(re.findall(r'\binvoke_hipcc\s*\(', code[a:b]))
+                if calls != 1: bad.append("%s: the hip-amd dispatch must call invoke_hipcc exactly once, found %d" % (rel, calls))
+                allowed.append((a, b))
+            hl = code.count(HELP)
+            if hl > 1: bad.append("%s: the hip-amd --help warning appears %d times" % (rel, hl))
+            code = code.replace(HELP, '"' + " " * (len(HELP) - 2) + '"')
+        pos = 0
+        for ln, line in enumerate(code.split("\n"), 1):
+            for m in DRV.finditer(line):
+                at = pos + m.start()
+                if any(a <= at < b for a, b in allowed): continue
+                if hits(line[max(0, m.start() - 40):m.end() + 40]) == []: continue
+                bad.append("%s:%d %s" % (rel, ln, line.strip()[:70]))
+                break
+            pos += len(line) + 1
+    return bad
+# --- scripts/ (every file) and the Makefile: code = everything but `#`
+# comments. A `#` starts a comment at the start of a word outside quotes
+# (shell, make and python alike); quoted text is CODE here -- it is scanned,
+# so `"${HIPCC:-hipcc}"`, `os.system("hipcc ...")` and `shell=True` command
+# strings are all hits. Strings may span lines.
+def sh_code(t):
+    out, i, n, q = [], 0, len(t), None
+    while i < n:
+        c = t[i]
+        if q:
+            out.append(c)
+            if c == "\\" and q == '"' and i + 1 < n: out.append(t[i + 1]); i += 2; continue
+            if c == q: q = None
+            i += 1; continue
+        if c in "\"'": q = c; out.append(c); i += 1; continue
+        if c == "\\" and i + 1 < n: out.append(t[i:i + 2]); i += 2; continue
+        if c == "#" and (i == 0 or t[i - 1] in " \t\n;(|&"):
+            j = t.find("\n", i); i = n if j < 0 else j; continue
+        out.append(c); i += 1
+    return "".join(out)
+BEGIN = "# BEGIN hipcc opt-in (path 4)"
+END = "# END hipcc opt-in (path 4)"
+GUARD = 'if [ "$HIPCC_MKS" = 1 ]; then'
+def check_scripts():
+    bad = []; blocks = 0
+    files = listdir("scripts") + ["Makefile"]
+    for rel in files:
+        if rel != "Makefile" or os.path.isfile(os.path.join(root, rel)) or rel in OV:
+            try: text = read(rel)
+            except OSError: continue
+        raw = text.split("\n"); code = sh_code(text).split("\n")
+        if len(code) != len(raw): bad.append("%s: comment stripping lost lines" % rel); continue
+        # The opt-in block: allowed lines are the THEN-branch of its guard,
+        # i.e. from the guard line to the guard's own `else`/`elif`/`fi`. An
+        # `else` branch runs by default, and code after the `fi` (still
+        # inside the markers) runs unconditionally: both are hits.
+        allow = set(); inblk = False; depth = 0; state = None
+        for ln, line in enumerate(raw, 1):
+            st = line.strip()
+            if st == BEGIN:
+                if rel != "scripts/rebuild_helper_cos.sh" or inblk: bad.append("%s:%d stray BEGIN marker" % (rel, ln))
+                inblk = True; state = "want-guard"; blocks += 1; continue
+            if st == END:
+                if not inblk: bad.append("%s:%d stray END marker" % (rel, ln))
+                elif state != "closed": bad.append("%s:%d END before the guard's fi" % (rel, ln))
+                inblk = False; continue
+            if not inblk: continue
+            c = code[ln - 1].strip()
+            if not c: continue
+            if state == "want-guard":
+                if c != GUARD: bad.append("%s:%d opt-in block does not open with the HIPCC_MKS test" % (rel, ln))
+                state = "then"; depth = 1; allow.add(ln); continue
+            if state == "closed":
+                bad.append("%s:%d code after the guard's fi, inside the opt-in block: %s" % (rel, ln, c[:60])); continue
+            words = re.findall(r'(?:^|[;&|(]\s*|\s)(if|fi|then|else|elif)(?=$|[\s;])', " " + c)
+            if state == "then" and depth == 1 and re.match(r'^(else|elif)\b', c): state = "else"
+            for w in words:
+                if w == "if": depth += 1
+                elif w == "fi": depth -= 1
+            if depth <= 0: state = "closed"
+            if state == "then": allow.add(ln)
+        if inblk: bad.append("%s: opt-in block never ENDs" % rel)
+        for ln, c in enumerate(code, 1):
+            if ln in allow: continue
+            h = hits(c)
+            if h: bad.append("%s:%d %s" % (rel, ln, raw[ln - 1].strip()[:70]))
+    if blocks > 1: bad.append("scripts: %d opt-in blocks, want at most 1" % blocks)
+    return bad
+def run():
+    return check_src() + check_scripts()
+if len(sys.argv) > 2 and sys.argv[2] == "--self-test":
+    # Each perturbation is one evasion a reviewer used or could use; each
+    # must turn the check red. They are applied in memory, never on disk.
+    RH = "scripts/rebuild_helper_cos.sh"
+    rh = read(RH)
+    end_at = rh.index(END)
+    else_at = rh.index("\nelse\n", rh.index(BEGIN))
+    P = [
+        ("quoted ${HIPCC:-hipcc}", {"scripts/zz.sh": 'CO=x.co\n"${HIPCC:-hipcc}" --genco a.cpp -o "$CO"\n'}),
+        ("bare ${HIPCC:-hipcc}", {"scripts/zz.sh": '${HIPCC:-hipcc} --genco a.cpp -o x.co\n'}),
+        ("bare $HIPCC", {"scripts/zz.sh": 'HIPCC=/usr/bin/cc\n$HIPCC --genco a.cpp\n'}),
+        ("/opt/rocm path", {"scripts/zz.sh": '/opt/rocm/bin/hipcc a.cpp\n'}),
+        ("multi-line string", {"scripts/zz.sh": 'C="\nhipcc a.cpp"\neval "$C"\n'}),
+        ("call after the guard's fi, inside the block", {RH: rh[:end_at] + "hipcc --version\n" + rh[end_at:]}),
+        ("call in the guard's else branch", {RH: rh[:else_at] + "\nelse\n    hipcc --version" + rh[else_at + 5:]}),
+        ("python os.system", {"scripts/zz.py": 'import os\nos.system("hipcc --genco a.cpp -o a.co")\n'}),
+        ("python shell=True", {"scripts/zz.py": 'import subprocess\nsubprocess.run("hipcc a.cpp", shell=True)\n'}),
+        ("src command-string literal", {"src/zz.mlr": 'fn zz() {\n    uint64 cmd = "hipcc --genco x.hip -o x.co"\n    exec_process(cmd)\n}\n'}),
+        ("src second invoke_hipcc call", {"src/zz.mlr": 'fn zz() {\n    invoke_hipcc(0)\n}\n'}),
+        ("src driver path literal", {"src/zz.mlr": 'fn zz() {\n    uint64 p = "/opt/rocm/llvm/bin/clang"\n}\n'}),
+    ]
+    res = []
+    for name, ov in P:
+        OV.clear(); OV.update(ov)
+        r = run()
+        res.append((name, len(r) > 0))
+    OV.clear()
+    missed = [n for n, red in res if not red]
+    print("ok %d" % len(P) if not missed else "FAIL self-test: not caught: " + "; ".join(missed))
+    sys.exit(0)
+bad = run()
 print("ok" if not bad else "FAIL %d unguarded: %s" % (len(bad), " | ".join(bad[:6])))
 PYEOF
-)
-    if [ "$NHG" = "ok" ]; then
-        PASS=$((PASS + 1)); echo "  no_hipcc_in_production_builds: PASS"
-    else
+    NHG=$(python3 "$NHG_PY" "$DIR/.." 2>&1)
+    NHG_ST=$(python3 "$NHG_PY" "$DIR/.." --self-test 2>&1)
+    rm -f "$NHG_PY"
+    if [ "$NHG" = "ok" ] && [ "$NHG_ST" = "ok 12" ]; then
+        PASS=$((PASS + 1)); echo "  no_hipcc_in_production_builds: PASS (and 12/12 evasions caught)"
+    elif [ "$NHG" != "ok" ]; then
         FAIL=$((FAIL + 1)); echo "FAIL: no_hipcc_in_production_builds (${NHG#FAIL })"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: no_hipcc_in_production_builds (${NHG_ST#FAIL })"
     fi
 fi
 

@@ -1408,12 +1408,14 @@ repeating 2-grams) so the mks16 path only accepts 1/16 per step and
 the 216 tok/s number degrades to ~20.  Set `MLRIFT_PLD_BENCH=1` in
 combination with `MLRIFT_LONG_PROMPT=1` to restore the bigram pattern
 specifically for PLD benchmarking.  Also ensure mks8/mks16 .co files
-exist on `/tmp` — `scripts/rebuild_helper_cos.sh` now hipcc-compiles
-them as path 4 (no v2 AST-walker port yet).
+exist on `/tmp` — `scripts/rebuild_helper_cos.sh` hipcc-compiles them
+as path 4 (no v2 AST-walker port yet), but only when asked: path 4 is off by
+default (the no-hipcc rule), and only `--production` writes `/tmp/*.co` at
+all (without it the script writes a private mktemp directory).
 
 ```
-# Rebuild .co files (one-time, includes mks8/mks16 hipcc compile)
-scripts/rebuild_helper_cos.sh
+# Rebuild the production /tmp/*.co, opting in to the mks8/mks16 hipcc compile
+scripts/rebuild_helper_cos.sh --production --hipcc-mks8-16
 
 # Build the GPU driver
 ./build/mlrc --arch=x86_64 --target=amdgpu-native \

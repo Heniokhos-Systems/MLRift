@@ -66,7 +66,9 @@
 # Usage:
 #   scripts/rebuild_helper_cos.sh [--out DIR | --production] [--hipcc-mks8-16] [path/to/mlrc]
 #
-#   --out DIR      write every .co into DIR (created if missing).
+#   --out DIR      write every .co into DIR (created if missing). A relative
+#                  DIR is relative to the directory you run the script from,
+#                  not to the repository.
 #   --production   write the production /tmp/*.co the GPU runtime loads.
 #                  Only with this flag does the script touch /tmp/*.co.
 #   (neither)      write into a fresh private directory (mktemp -d), printed
@@ -77,13 +79,22 @@
 #                  default -- the project rule is no hipcc in our builds --
 #                  and also enabled by MLRIFT_HIPCC_MKS8_16=1. Prints a
 #                  warning; a missing hipcc or a failed compile fails the run.
-#   path/to/mlrc   defaults to $MLRC, else ./build/mlrc.
+#   path/to/mlrc   defaults to $MLRC, else the repository's ./build/mlrc. A
+#                  relative path given here or in $MLRC is relative to the
+#                  directory you run the script from.
 #
-# Exit status: 0 only if every emit succeeded AND wrote a fresh .co (each
-# target is deleted before its emit, so a stale file from an earlier run is
-# never counted); 1 if any emit failed; 2 on a usage error or a refusal.
+# Every emit writes into a private work directory first, and only a
+# successful one (rc 0 and a non-empty .co) is moved over the target. A
+# failed emit therefore never deletes or truncates the .co already in DIR or
+# /tmp: under --production the runtime keeps loading the previous build of
+# that kernel, and the run says which one failed.
+#
+# Exit status: 0 only if every emit succeeded AND wrote a fresh .co (the
+# staged file is deleted before its emit, so a stale file from an earlier run
+# is never counted); 1 if any emit failed; 2 on a usage error or a refusal.
 # Every emit runs even after a failure, so one run reports all of them.
 
+CALLER_PWD="$PWD"
 OUT=""
 PRODUCTION=0
 HIPCC_MKS=0
@@ -105,11 +116,16 @@ done
 if [ "$PRODUCTION" = 1 ] && [ -n "$OUT" ]; then
     echo "rebuild_helper_cos: --out and --production are exclusive" >&2; exit 2
 fi
-MLRC="${MLRC_ARG:-${MLRC:-./build/mlrc}}"
+# A relative --out, compiler argument or $MLRC names a path from where the
+# caller stands; resolve it BEFORE the cd into the repository below. Only the
+# default compiler is the repository's own ./build/mlrc.
+case "$OUT" in ""|/*) ;; *) OUT="$CALLER_PWD/$OUT" ;; esac
+MLRC="${MLRC_ARG:-$MLRC}"
+case "$MLRC" in "") MLRC=./build/mlrc; MLRC_REPO=1 ;; /*) ;; *) MLRC="$CALLER_PWD/$MLRC" ;; esac
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO" || exit 2
-case "$MLRC" in /*) ;; *) MLRC="$REPO/$MLRC" ;; esac
+[ "${MLRC_REPO:-0}" = 1 ] && MLRC="$REPO/build/mlrc"
 [ -x "$MLRC" ] || { echo "rebuild_helper_cos: mlrc not executable: $MLRC" >&2; exit 2; }
 
 if [ "$PRODUCTION" = 1 ]; then
@@ -123,6 +139,9 @@ OUT="$(cd "$OUT" && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/rebuild_helper_cos_work.XXXXXX")" || exit 2
 trap 'rm -rf "$WORK"' EXIT
 echo 'fn main() {}' > "$WORK/empty.mlr"
+# Every emit writes here first; _emit_run moves a good .co over the target.
+STAGE="$WORK/stage"
+mkdir -p "$STAGE" || exit 2
 
 NFAIL=0
 NFRESH=0
@@ -143,21 +162,28 @@ NWANT=0
 # final no-match should speak, so a genuine error is not lost in the noise),
 # but that is a compiler change, not a script change.
 #
-# A success needs rc 0 AND a non-empty .co at the expected path; the path is
-# deleted first, so a .co left by an earlier run cannot pass for this one.
+# A success needs rc 0 AND a non-empty .co at the staged path; the staged
+# path is deleted first, so a .co left by an earlier run cannot pass for this
+# one. Only then is it moved over the target, so a failed emit leaves the
+# target as it was (it never deletes a production /tmp/*.co).
 _emit_run() {
-    # $1 = human label, $2 = the .co this emit must write, rest = argv for $MLRC
-    local label="$1" co="$2"; shift 2
+    # $1 = human label, $2 = the staged .co this emit must write, $3 = the
+    # target it is moved to, rest = argv for $MLRC
+    local label="$1" staged="$2" target="$3"; shift 3
     local errf="$WORK/err"
     NWANT=$((NWANT + 1))
-    rm -f "$co"
+    rm -f "$staged"
     if "$MLRC" "$@" > /dev/null 2>"$errf"; then
-        if [ -s "$co" ]; then
-            echo "  ok  $label"
-            NFRESH=$((NFRESH + 1))
-            return 0
+        if [ -s "$staged" ]; then
+            if mv -f "$staged" "$target"; then
+                echo "  ok  $label"
+                NFRESH=$((NFRESH + 1))
+                return 0
+            fi
+            echo "  FAIL $label (cannot move the new .co to $target)" >&2
+        else
+            echo "  FAIL $label (rc 0 but no fresh .co)" >&2
         fi
-        echo "  FAIL $label (rc 0 but no fresh $co)" >&2
     else
         echo "  FAIL $label (rc $?)" >&2
     fi
@@ -168,28 +194,24 @@ _emit_run() {
 
 emit_flag() {
     # $1 = --emit-amdgpu-<k>  $2 = .co file name in $OUT  (single-flag emit)
-    _emit_run "$2" "$OUT/$2" --arch=x86_64 "$1=$OUT/$2" "$WORK/empty.mlr"
+    _emit_run "$2" "$STAGE/$2" "$OUT/$2" --arch=x86_64 "$1=$STAGE/$2" "$WORK/empty.mlr"
 }
 
 emit_rmsnorm() {
     # $1 = N  $2 = .co file name in $OUT  (the N:path form of the flag)
-    _emit_run "$2" "$OUT/$2" --arch=x86_64 "--emit-amdgpu-rmsnorm-f32-N=$1:$OUT/$2" "$WORK/empty.mlr"
+    _emit_run "$2" "$STAGE/$2" "$OUT/$2" --arch=x86_64 "--emit-amdgpu-rmsnorm-f32-N=$1:$STAGE/$2" "$WORK/empty.mlr"
 }
 
 emit_amdgpu_native() {
     # $1 = examples/llm/X.mlr  $2 = stub name → $OUT/<stub>.co (via AST-walker);
     # the host stub binary goes to the work dir and is never run.
-    rm -f "$OUT/$2.co" "$WORK/$2.co"
-    _emit_run "$1 → $2.co" "$WORK/$2.co" --target=amdgpu-native "$1" -o "$WORK/$2" || return 0
-    if ! mv -f "$WORK/$2.co" "$OUT/$2.co"; then
-        echo "  FAIL $1 (cannot move $2.co into $OUT)" >&2
-        NFRESH=$((NFRESH - 1)); NFAIL=$((NFAIL + 1))
-    fi
+    _emit_run "$1 → $2.co" "$STAGE/$2.co" "$OUT/$2.co" --target=amdgpu-native "$1" -o "$STAGE/$2"
+    rm -f "$STAGE/$2"
 }
 
 emit_mega() {
     # $1 = --emit-amdgpu-<k>-v2  $2 = .co file name in $OUT  $3 = source
-    _emit_run "$2" "$OUT/$2" "$1=$OUT/$2" "$3"
+    _emit_run "$2" "$STAGE/$2" "$OUT/$2" "$1=$STAGE/$2" "$3"
 }
 
 echo "=== output directory: $OUT ==="
@@ -266,12 +288,13 @@ if [ "$HIPCC_MKS" = 1 ]; then
     HIPCC_BIN="$(command -v hipcc || true)"
     for MKS in speck8 speck16; do
         NWANT=$((NWANT + 1))
-        CO="$OUT/qwen3_layer_megakernel_$MKS.co"
+        CO="$STAGE/qwen3_layer_megakernel_$MKS.co"
         rm -f "$CO"
         if [ -z "$HIPCC_BIN" ]; then
             echo "  FAIL qwen3_layer_megakernel_$MKS.co (hipcc not on PATH)" >&2
             NFAIL=$((NFAIL + 1))
-        elif "$HIPCC_BIN" --offload-arch=gfx1100 --genco -O3 "examples/llm/qwen3_layer_megakernel_$MKS.hip.cpp" -o "$CO" > "$WORK/err" 2>&1 && [ -s "$CO" ]; then
+        elif "$HIPCC_BIN" --offload-arch=gfx1100 --genco -O3 "examples/llm/qwen3_layer_megakernel_$MKS.hip.cpp" -o "$CO" > "$WORK/err" 2>&1 && [ -s "$CO" ] \
+                && mv -f "$CO" "$OUT/qwen3_layer_megakernel_$MKS.co"; then
             echo "  ok  qwen3_layer_megakernel_$MKS.co  (hipcc)"
             NFRESH=$((NFRESH + 1))
         else
@@ -282,9 +305,9 @@ if [ "$HIPCC_MKS" = 1 ]; then
     done
 else
     echo "=== path 4: NOT BUILT: qwen3_layer_megakernel_speck8.co, qwen3_layer_megakernel_speck16.co ==="
-    echo "  These two still need hipcc (no validated AST-walker port), and hipcc is off by"
-    echo "  default. Without them spec_K=8/16 falls back to the per-op chain. To build them"
-    echo "  anyway: --hipcc-mks8-16 or MLRIFT_HIPCC_MKS8_16=1."
+    echo "  These two still need the opt-in ROCm compile (no validated AST-walker port),"
+    echo "  which is off by default. Without them spec_K=8/16 falls back to the per-op"
+    echo "  chain. To build them anyway: --hipcc-mks8-16 or MLRIFT_HIPCC_MKS8_16=1."
 fi
 # END hipcc opt-in (path 4)
 
