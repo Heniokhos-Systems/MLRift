@@ -11756,6 +11756,31 @@ for ORDER in "--emit=pe --target=nvptx" "--target=nvptx --emit=pe"; do
     rm -f "$DIR/../test_tmp_nvptx_$$.mlr" $SUITE_TMP/nvptx_order_$$ $SUITE_TMP/nvptx_order_$$.ptx
 done
 
+# `volatile { }` in a @kernel is PTX's own qualifier: ld.volatile / st.volatile
+# (not cached, merged or reordered against other volatile accesses to the same
+# location). The emitter read only data3's float kind (`& 15`), so a volatile
+# access came out as a plain ld.global / st.global, its volatility dropped.
+# The golden add_f32 kernel with its first load and its store made volatile
+# must emit the golden PTX with exactly those two lines qualified, and the
+# second (still `unsafe`) load left plain.
+TOTAL=$((TOTAL + 1))
+NVV_T=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_nvv.XXXXXX")
+sed -e 's/unsafe { \*(ap as f32) -> a }/volatile { *(ap as f32) -> a }/' \
+    -e 's/unsafe { \*(op as f32) = r }/volatile { *(op as f32) = r }/' \
+    "$DIR/golden/nvptx_add_f32.mlr" > "$DIR/../test_tmp_nvv_$$.mlr"
+sed -e 's/^    ld\.global\.f32 %f1, /    ld.volatile.global.f32 %f1, /' \
+    -e 's/^    st\.global\.f32 /    st.volatile.global.f32 /' \
+    "$DIR/golden/nvptx_add_f32.ptx" > "$NVV_T/want.ptx"
+(cd "$DIR/.." && $MLRC --arch=x86_64 --target=nvptx "test_tmp_nvv_$$.mlr" -o "$NVV_T/k" > /dev/null 2>&1)
+NVV_N=$(grep -c 'volatile' "$NVV_T/want.ptx")
+if [ "$NVV_N" = 2 ] && grep -q 'volatile { \*(ap' "$DIR/../test_tmp_nvv_$$.mlr" && cmp -s "$NVV_T/k.ptx" "$NVV_T/want.ptx"; then
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: nvptx_volatile_is_ld_st_volatile (want the golden PTX with ld.volatile on %f1 and st.volatile; $NVV_N qualified lines in the expectation; got: $(grep -E '^    (ld|st)\.[a-z.]*global' "$NVV_T/k.ptx" 2>/dev/null | tr -s ' ' | tr '\n' '|'))"
+    FAIL=$((FAIL + 1))
+fi
+rm -rf "$NVV_T" "$DIR/../test_tmp_nvv_$$.mlr"
+
 # --target=nvptx refusals. Each of these silently produced the WRONG thing at
 # rc=0 in the first cut of Task 1, so every row asserts a non-zero exit, the
 # ABSENCE of the artifact that used to appear, AND the specific diagnostic.

@@ -81,12 +81,11 @@ later stage, the IR and now the PTX emitter, sees an f64 load. On the default x8
         exit(0)
     }
 
-This is register #55 / #107, fixed on the unmerged `arm64-volatile-width` branch (which moves the
-volatile mark to bit 4 of `data3`). Consequence for nvptx: the emitter cannot tell a `volatile` uint64
-load from an f64 load today, so it lowers it as an f64 load, which matches what the host does (the same
-wrong answer on both sides, not a divergence). `src/format_ptx.mlr` already refuses `data3` bit 4
-(`ptx_refuse_if_volatile`), so once that branch merges, `volatile` in a kernel is refused by name instead
-of being read as f64. No kernel in the tree puts `volatile` inside a `@kernel`.
+This is register #55 / #107, fixed by the `arm64-volatile-width` landing, which moves the volatile
+mark to bit 4 of `data3`. With it the PTX emitter reads the type from the low four bits and the
+volatility from bit 4, and lowers a `volatile` access in a kernel to PTX's own `ld.volatile.global` /
+`st.volatile.global` of the right type (row nvptx_volatile_is_ld_st_volatile). Before the landing the
+emitter refused bit 4 by name as a placeholder. No kernel in the tree puts `volatile` inside a `@kernel`.
 
 ## N5. Comparing a uint64 with a float compares the raw bits, silently (OPEN, sibling of FLOAT_TYPE_FLOW_DEFECTS "f64 l = 3")
 

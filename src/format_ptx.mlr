@@ -3473,23 +3473,6 @@ fn ptx_ptr_class(uint64 size, uint64 fkind) -> uint64 {
     return 3
 }
 
-// A `volatile { ... }` access is refused: an ordinary ld/st.global is not one.
-// The node layout reserves bit 4 of data3 for volatile (src/ast.mlr, kind 56).
-//
-// KNOWN GAP, recorded in docs/BUGS_FOUND_NDNAV.md: today the parser's plain
-// `volatile { *(p as T) -> v }` / `= v` forms store data3 = 1 whatever T is --
-// the f64 float kind, with bit 4 clear -- so such a node is indistinguishable
-// from an `unsafe` f64 access, here and in src/ir.mlr alike (which types the
-// destination f64; register #55/#107). An f64-sized volatile access therefore
-// compiles as an ordinary f64 one, and any other volatile access is refused as
-// a type mismatch. This check is what makes the parser fix, which sets bit 4,
-// turn every volatile access into a named refusal here.
-fn ptx_refuse_if_volatile(uint64 data3) {
-    if (data3 & 16) != 0 {
-        ptx_refuse("volatile pointer access (an ordinary global load/store is not volatile)")
-    }
-}
-
 // `u64` / `f32` / `f64`: the PTX type suffix of a register class.
 fn ptx_class_type_name(uint64 cls) -> uint64 {
     if cls == 0 { return "u64" }
@@ -4115,7 +4098,6 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint32 fk = ast_data3(node)
         uint64 wfk = fk & 15
         if wfk == 3 { ptx_refuse("f16 pointer type (out of scope in slice 1)") }
-        ptx_refuse_if_volatile(fk)
         uint64 lcls = ptx_ptr_class(wts, wfk)
         if lcls == 3 {
             ptx_refuse("unsafe pointer load of a type other than f32, f64 or uint64 (slices 1 and 2 lower these global loads only)")
@@ -4153,7 +4135,17 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         // or uint64 value can feed a comparison in a condition, so nothing in
         // the grammar closes the hole any more. Do not remove it.
         ptx_var_clear_uniform(slot2)
-        ptx_s("    ld.global.")
+        // data3 bit 4 is `volatile { }` (parser.mlr): PTX has the same
+        // qualifier, ld.volatile, which may not be cached, merged or
+        // reordered with other volatile accesses to the same location. The
+        // `& 15` above reads the float kind only, so without this test a
+        // volatile read was emitted as a plain ld.global and its volatility
+        // silently dropped.
+        if (fk & 16) != 0 {
+            ptx_s("    ld.volatile.global.")
+        } else {
+            ptx_s("    ld.global.")
+        }
         ptx_s(ptx_class_type_name(lcls))
         ptx_s(" ")
         ptx_reg(lcls, ptx_var_reg_at(slot2))
@@ -4175,7 +4167,6 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint32 fk2 = ast_data3(node)
         uint64 wfk2 = fk2 & 15
         if wfk2 == 3 { ptx_refuse("f16 pointer type (out of scope in slice 1)") }
-        ptx_refuse_if_volatile(fk2)
         uint64 scls = ptx_ptr_class(wts2, wfk2)
         if scls == 3 {
             ptx_refuse("unsafe pointer store of a type other than f32, f64 or uint64 (slices 1 and 2 lower these global stores only)")
@@ -4207,7 +4198,12 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         if scls == 1 { vr = ptx_eval_to_f32(wve) }
         else if scls == 2 { vr = ptx_eval_as_f64(wve) }
         else { vr = ptx_eval_u64(wve) }
-        ptx_s("    st.global.")
+        // volatile (data3 bit 4) is st.volatile; see the load above.
+        if (fk2 & 16) != 0 {
+            ptx_s("    st.volatile.global.")
+        } else {
+            ptx_s("    st.global.")
+        }
         ptx_s(ptx_class_type_name(scls))
         ptx_s(" [%rd")
         ptx_dec(ar2)
