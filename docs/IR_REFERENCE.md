@@ -817,7 +817,10 @@ selects a subset. The only arch gate is step 11.
 > **Divergence, compile-time only.** KernRift makes every cleanup DCE
 > conditional on the preceding pass having rewritten something, using an
 > `ir_opt_rewrites` counter (19 uses in `ir.kr`, **0** in `ir.mlr`). MLRift
-> runs all six unconditionally. KernRift also bounds the per-function lattice
+> runs five of the six unconditionally; the sixth, after the arm64-only
+> `ir_opt_fuse_lea_mem`, runs only when that pass committed a fold
+> (`if ir_lea_mem_fused != 0 { ir_opt_dce() }`, `src/ir.mlr:13637`), a flag
+> of its own rather than `ir_opt_rewrites`. KernRift also bounds the per-function lattice
 > memset to `min(ir_vreg_next, 65536)`; MLRift memsets the full 65536 twice
 > (`src/ir.mlr:12654`). No codegen difference either way.
 
@@ -1312,7 +1315,7 @@ store DCE-eligible in the other.
 | CTZ | `ir_ctz64` | open-coded popcount |
 | builtin-name dispatch | 128×32 prefilter | linear |
 | per-block instruction lists for colouring | 65536-entry walk stack | flat lists (`ir_build_bb_lists`) |
-| conditional cleanup DCE | all six run unconditionally | gated on an `ir_opt_rewrites` delta |
+| conditional cleanup DCE | five of six run unconditionally; the arm64 one after `ir_opt_fuse_lea_mem` is gated on `ir_lea_mem_fused` (`src/ir.mlr:13637`) | all six gated on an `ir_opt_rewrites` delta |
 
 The optimizer **pass list and order are identical**. The register allocator is
 identical, including the wide colour files, the colour ceilings, and Briggs +
