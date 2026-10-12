@@ -276,9 +276,11 @@ Token-id output of every MLRift row is bit-identical to HuggingFace
 > MLRIFT_SPEC_K=16 MLRIFT_LONG_PROMPT=1 MLRIFT_PLD_BENCH=1` —
 > slice 8.5 collapsed the prior 3-env opt-in (`QWEN3_MEGAKERNEL=1`
 > + `GPU_FULL_FORWARD=1`) into the single `MLRIFT_NATIVE_MEGAKERNEL=2`
-> master switch.  Also run `scripts/rebuild_helper_cos.sh` first —
-> mks8/mks16 are hipcc-compiled (no v2 AST-walker port yet) and are
-> absent from `/tmp` after machine reset.  See
+> master switch.  mks8/mks16 are still hipcc-compiled (their v2
+> AST-walker emitters are an unvalidated scaffold the runtime does not
+> load) and are absent from `/tmp` after machine reset; rebuilding them
+> is opt-in and breaks the no-hipcc rule:
+> `scripts/rebuild_helper_cos.sh --production --hipcc-mks8-16`.  See
 > [`docs/bench_2026-05-17.md`](docs/bench_2026-05-17.md) for the
 > full env block + the 4-model scorecard.
 

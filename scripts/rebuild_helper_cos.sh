@@ -1,10 +1,16 @@
 #!/bin/bash
-# rebuild_helper_cos.sh — rebuild every `/tmp/*.co` the GPU runtime expects.
+# rebuild_helper_cos.sh — rebuild the helper `.co` files the GPU runtime
+# expects (it loads them from `/tmp/*.co`).
 #
-# PROJECT RULE: no ROCm / HIP / hipcc in the build — every production `.co`
-# must come out of MLRift's own AST-walker emitters. Everything below obeys
-# that rule EXCEPT path 4 (mks8 / mks16), which is a documented, isolated
-# exception tracked at the bottom of this file. Do not add new hipcc calls.
+# PROJECT RULE: no ROCm / HIP / hipcc in our production .co builds. Every
+# `.co` this script writes by default comes out of MLRift's own AST-walker
+# emitters. The one exception is "path 4" at the bottom: the mks8 / mks16
+# mega-kernels the runtime loads are still the hipcc builds of
+# examples/llm/qwen3_layer_megakernel_speck8/16.hip.cpp. Path 4 used to run
+# hipcc silently whenever hipcc was on PATH, straight into the production
+# /tmp. It is now OFF by default: a default run builds neither kernel and says
+# so loudly; only --hipcc-mks8-16 (or MLRIFT_HIPCC_MKS8_16=1) runs it, with a
+# warning, and its failures fail the script.
 #
 # Emit paths in mlrc, with different invocation conventions:
 #
@@ -58,18 +64,69 @@
 #   be vacuous over the 254 NaN inputs (NaN != NaN).
 #
 # Usage:
-#   scripts/rebuild_helper_cos.sh [path/to/mlrc]
+#   scripts/rebuild_helper_cos.sh [--out DIR | --production] [--hipcc-mks8-16] [path/to/mlrc]
 #
-# Defaults to ./build/mlrc if no path given.
-set -e
-MLRC="${1:-${MLRC:-./build/mlrc}}"
-[ -x "$MLRC" ] || { echo "rebuild_helper_cos: mlrc not executable: $MLRC" >&2; exit 1; }
+#   --out DIR      write every .co into DIR (created if missing).
+#   --production   write the production /tmp/*.co the GPU runtime loads.
+#                  Only with this flag does the script touch /tmp/*.co.
+#   (neither)      write into a fresh private directory (mktemp -d), printed
+#                  at the end.
+#   --hipcc-mks8-16
+#                  opt in to path 4: build qwen3_layer_megakernel_speck8.co
+#                  and _speck16.co with hipcc (the PATH's hipcc). Off by
+#                  default -- the project rule is no hipcc in our builds --
+#                  and also enabled by MLRIFT_HIPCC_MKS8_16=1. Prints a
+#                  warning; a missing hipcc or a failed compile fails the run.
+#   path/to/mlrc   defaults to $MLRC, else ./build/mlrc.
+#
+# Exit status: 0 only if every emit succeeded AND wrote a fresh .co (each
+# target is deleted before its emit, so a stale file from an earlier run is
+# never counted); 1 if any emit failed; 2 on a usage error or a refusal.
+# Every emit runs even after a failure, so one run reports all of them.
+
+OUT=""
+PRODUCTION=0
+HIPCC_MKS=0
+[ "${MLRIFT_HIPCC_MKS8_16:-0}" = 1 ] && HIPCC_MKS=1
+MLRC_ARG=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out)        [ $# -ge 2 ] || { echo "rebuild_helper_cos: --out needs a directory" >&2; exit 2; }
+                      OUT="$2"; shift 2 ;;
+        --out=*)      OUT="${1#--out=}"; shift ;;
+        --production) PRODUCTION=1; shift ;;
+        --hipcc-mks8-16) HIPCC_MKS=1; shift ;;
+        -h|--help)    sed -n '2,/^OUT=""/p' "$0" | sed '$d'; exit 0 ;;
+        -*)           echo "rebuild_helper_cos: unknown option $1" >&2; exit 2 ;;
+        *)            [ -z "$MLRC_ARG" ] || { echo "rebuild_helper_cos: more than one compiler path given" >&2; exit 2; }
+                      MLRC_ARG="$1"; shift ;;
+    esac
+done
+if [ "$PRODUCTION" = 1 ] && [ -n "$OUT" ]; then
+    echo "rebuild_helper_cos: --out and --production are exclusive" >&2; exit 2
+fi
+MLRC="${MLRC_ARG:-${MLRC:-./build/mlrc}}"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$REPO"
+cd "$REPO" || exit 2
+case "$MLRC" in /*) ;; *) MLRC="$REPO/$MLRC" ;; esac
+[ -x "$MLRC" ] || { echo "rebuild_helper_cos: mlrc not executable: $MLRC" >&2; exit 2; }
 
-mkdir -p /tmp
-echo 'fn main() {}' > /tmp/empty.mlr
+if [ "$PRODUCTION" = 1 ]; then
+    OUT=/tmp
+elif [ -z "$OUT" ]; then
+    OUT="$(mktemp -d "${TMPDIR:-/tmp}/rebuild_helper_cos.XXXXXX")" || exit 2
+fi
+mkdir -p "$OUT" || { echo "rebuild_helper_cos: cannot create $OUT" >&2; exit 2; }
+OUT="$(cd "$OUT" && pwd)"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/rebuild_helper_cos_work.XXXXXX")" || exit 2
+trap 'rm -rf "$WORK"' EXIT
+echo 'fn main() {}' > "$WORK/empty.mlr"
+
+NFAIL=0
+NFRESH=0
+NWANT=0
 
 # stderr is captured, not discarded. A FAILING emit dumps it — previously
 # `2>&1` swallowed the compiler's diagnostic along with the noise, so a real
@@ -85,124 +142,155 @@ echo 'fn main() {}' > /tmp/empty.mlr
 # fixing in src/format_amdgpu.mlr (a rejection should be silent and only the
 # final no-match should speak, so a genuine error is not lost in the noise),
 # but that is a compiler change, not a script change.
+#
+# A success needs rc 0 AND a non-empty .co at the expected path; the path is
+# deleted first, so a .co left by an earlier run cannot pass for this one.
 _emit_run() {
-    # $1 = human label, rest = argv for $MLRC
-    local label="$1"; shift
-    local errf; errf="$(mktemp)"
+    # $1 = human label, $2 = the .co this emit must write, rest = argv for $MLRC
+    local label="$1" co="$2"; shift 2
+    local errf="$WORK/err"
+    NWANT=$((NWANT + 1))
+    rm -f "$co"
     if "$MLRC" "$@" > /dev/null 2>"$errf"; then
-        echo "  ok  $label"
-        rm -f "$errf"
+        if [ -s "$co" ]; then
+            echo "  ok  $label"
+            NFRESH=$((NFRESH + 1))
+            return 0
+        fi
+        echo "  FAIL $label (rc 0 but no fresh $co)" >&2
     else
-        echo "  FAIL $label" >&2
-        sed 's/^/      /' "$errf" >&2
-        rm -f "$errf"
-        return 1
+        echo "  FAIL $label (rc $?)" >&2
     fi
+    sed 's/^/      /' "$errf" >&2
+    NFAIL=$((NFAIL + 1))
+    return 1
 }
 
 emit_flag() {
-    # $1 = flag=/tmp/foo.co  (single-flag emit)
-    _emit_run "$1" --arch=x86_64 "$1" /tmp/empty.mlr
+    # $1 = --emit-amdgpu-<k>  $2 = .co file name in $OUT  (single-flag emit)
+    _emit_run "$2" "$OUT/$2" --arch=x86_64 "$1=$OUT/$2" "$WORK/empty.mlr"
+}
+
+emit_rmsnorm() {
+    # $1 = N  $2 = .co file name in $OUT  (the N:path form of the flag)
+    _emit_run "$2" "$OUT/$2" --arch=x86_64 "--emit-amdgpu-rmsnorm-f32-N=$1:$OUT/$2" "$WORK/empty.mlr"
 }
 
 emit_amdgpu_native() {
-    # $1 = examples/llm/X.mlr → /tmp/X.co (via AST-walker)
-    _emit_run "$1 → ${2}.co" --target=amdgpu-native "$1" -o "$2"
+    # $1 = examples/llm/X.mlr  $2 = stub name → $OUT/<stub>.co (via AST-walker);
+    # the host stub binary goes to the work dir and is never run.
+    rm -f "$OUT/$2.co" "$WORK/$2.co"
+    _emit_run "$1 → $2.co" "$WORK/$2.co" --target=amdgpu-native "$1" -o "$WORK/$2" || return 0
+    if ! mv -f "$WORK/$2.co" "$OUT/$2.co"; then
+        echo "  FAIL $1 (cannot move $2.co into $OUT)" >&2
+        NFRESH=$((NFRESH - 1)); NFAIL=$((NFAIL + 1))
+    fi
 }
 
+emit_mega() {
+    # $1 = --emit-amdgpu-<k>-v2  $2 = .co file name in $OUT  $3 = source
+    _emit_run "$2" "$OUT/$2" "$1=$OUT/$2" "$3"
+}
+
+echo "=== output directory: $OUT ==="
 echo "=== path 1: single-flag AST-walker emits ==="
-emit_flag '--emit-amdgpu-gemv-coop-f32=/tmp/gemv_coop_f32.co'
-emit_flag '--emit-amdgpu-gemv-coop-bf16-f32=/tmp/gemv_coop_bf16_f32.co'
-emit_flag '--emit-amdgpu-gemv-coop-f32-batched=/tmp/gemv_coop_f32_batched.co'
-emit_flag '--emit-amdgpu-gemv-coop-bf16-f32-batched=/tmp/gemv_coop_bf16_f32_batched.co'
-emit_flag '--emit-amdgpu-gemv-coop-q4-0-f32-batched=/tmp/gemv_coop_q4_0_f32_batched.co'
-emit_flag '--emit-amdgpu-rope-qwen3=/tmp/rope_qwen3_f32.co'
-emit_flag '--emit-amdgpu-qkv-split-f32=/tmp/qkv_split_f32.co'
-emit_flag '--emit-amdgpu-qkv-split-f32-batched=/tmp/qkv_split_f32_batched.co'
-emit_flag '--emit-amdgpu-qkv-split-f32-14b=/tmp/qkv_split_f32_14b.co'
-emit_flag '--emit-amdgpu-qkv-split-f32-batched-14b=/tmp/qkv_split_f32_batched_14b.co'
-emit_flag '--emit-amdgpu-qkv-split-f32-speck4=/tmp/qkv_split_f32_speck4.co'
-emit_flag '--emit-amdgpu-attn-decode-f32=/tmp/attn_decode_f32.co'
-emit_flag '--emit-amdgpu-attn-decode-f32-14b=/tmp/attn_decode_f32_14b.co'
-emit_flag '--emit-amdgpu-attn-decode-f32-speck4=/tmp/attn_decode_f32_speck4.co'
-emit_flag '--emit-amdgpu-extract-q-qwen3-f32=/tmp/extract_q_qwen3_f32.co'
-emit_flag '--emit-amdgpu-extract-k-qwen3-f32=/tmp/extract_k_qwen3_f32.co'
-emit_flag '--emit-amdgpu-extract-k-qwen3-f32-speck4=/tmp/extract_k_qwen3_f32_speck4.co'
-emit_flag '--emit-amdgpu-insert-k-qwen3-f32=/tmp/insert_k_qwen3_f32.co'
-emit_flag '--emit-amdgpu-insert-k-qwen3-f32-speck4=/tmp/insert_k_qwen3_f32_speck4.co'
-emit_flag '--emit-amdgpu-head-extract-f32=/tmp/head_extract_f32.co'
-emit_flag '--emit-amdgpu-head-insert-f32=/tmp/head_insert_f32.co'
-emit_flag '--emit-amdgpu-transpose-f32=/tmp/transpose_f32.co'
-emit_flag '--emit-amdgpu-kv-broadcast-f32=/tmp/kv_broadcast.co'
-emit_flag '--emit-amdgpu-embedding-lookup-f32=/tmp/embedding_lookup_f32.co'
-emit_flag '--emit-amdgpu-argmax-logits-f32=/tmp/argmax_logits_f32.co'
-emit_flag '--emit-amdgpu-qknorm-f32=/tmp/qknorm_f32.co'
-emit_flag '--emit-amdgpu-silu-mul-f32-batched=/tmp/silu_mul_f32_batched.co'
-emit_flag '--emit-amdgpu-rmsnorm-f32-N=1024:/tmp/rmsnorm_f32_1024.co'
-emit_flag '--emit-amdgpu-rmsnorm-f32-N=5120:/tmp/rmsnorm_f32_5120.co'
+emit_flag --emit-amdgpu-gemv-coop-f32                gemv_coop_f32.co
+emit_flag --emit-amdgpu-gemv-coop-bf16-f32           gemv_coop_bf16_f32.co
+emit_flag --emit-amdgpu-gemv-coop-f32-batched        gemv_coop_f32_batched.co
+emit_flag --emit-amdgpu-gemv-coop-bf16-f32-batched   gemv_coop_bf16_f32_batched.co
+emit_flag --emit-amdgpu-gemv-coop-q4-0-f32-batched   gemv_coop_q4_0_f32_batched.co
+emit_flag --emit-amdgpu-rope-qwen3                   rope_qwen3_f32.co
+emit_flag --emit-amdgpu-qkv-split-f32                qkv_split_f32.co
+emit_flag --emit-amdgpu-qkv-split-f32-batched        qkv_split_f32_batched.co
+emit_flag --emit-amdgpu-qkv-split-f32-14b            qkv_split_f32_14b.co
+emit_flag --emit-amdgpu-qkv-split-f32-batched-14b    qkv_split_f32_batched_14b.co
+emit_flag --emit-amdgpu-qkv-split-f32-speck4         qkv_split_f32_speck4.co
+emit_flag --emit-amdgpu-attn-decode-f32              attn_decode_f32.co
+emit_flag --emit-amdgpu-attn-decode-f32-14b          attn_decode_f32_14b.co
+emit_flag --emit-amdgpu-attn-decode-f32-speck4       attn_decode_f32_speck4.co
+emit_flag --emit-amdgpu-extract-q-qwen3-f32          extract_q_qwen3_f32.co
+emit_flag --emit-amdgpu-extract-k-qwen3-f32          extract_k_qwen3_f32.co
+emit_flag --emit-amdgpu-extract-k-qwen3-f32-speck4   extract_k_qwen3_f32_speck4.co
+emit_flag --emit-amdgpu-insert-k-qwen3-f32           insert_k_qwen3_f32.co
+emit_flag --emit-amdgpu-insert-k-qwen3-f32-speck4    insert_k_qwen3_f32_speck4.co
+emit_flag --emit-amdgpu-head-extract-f32             head_extract_f32.co
+emit_flag --emit-amdgpu-head-insert-f32              head_insert_f32.co
+emit_flag --emit-amdgpu-transpose-f32                transpose_f32.co
+emit_flag --emit-amdgpu-kv-broadcast-f32             kv_broadcast.co
+emit_flag --emit-amdgpu-embedding-lookup-f32         embedding_lookup_f32.co
+emit_flag --emit-amdgpu-argmax-logits-f32            argmax_logits_f32.co
+emit_flag --emit-amdgpu-qknorm-f32                   qknorm_f32.co
+emit_flag --emit-amdgpu-silu-mul-f32-batched         silu_mul_f32_batched.co
+emit_rmsnorm 1024 rmsnorm_f32_1024.co
+emit_rmsnorm 5120 rmsnorm_f32_5120.co
 
 echo "=== path 2: AST-walker native source-compiles ==="
-emit_amdgpu_native 'examples/llm/bf16_to_f32.mlr'      /tmp/bf16_to_f32
-emit_amdgpu_native 'examples/llm/gemv_f32.mlr'         /tmp/gemv_f32
-emit_amdgpu_native 'examples/llm/gemm_f32.mlr'         /tmp/gemm_f32
-emit_amdgpu_native 'examples/llm/residual_add_f32.mlr' /tmp/residual_add_f32
-emit_amdgpu_native 'examples/llm/silu_mul_f32.mlr'     /tmp/silu_mul_f32
+emit_amdgpu_native examples/llm/bf16_to_f32.mlr      bf16_to_f32
+emit_amdgpu_native examples/llm/gemv_f32.mlr         gemv_f32
+emit_amdgpu_native examples/llm/gemm_f32.mlr         gemm_f32
+emit_amdgpu_native examples/llm/residual_add_f32.mlr residual_add_f32
+emit_amdgpu_native examples/llm/silu_mul_f32.mlr     silu_mul_f32
 
 echo "=== mega-kernel .cos ==="
-"$MLRC" --emit-amdgpu-qwen3-megakernel-v2=/tmp/qwen3_layer_megakernel_v2.co examples/llm/qwen3_layer_megakernel.mlr > /dev/null 2>&1 \
-    && echo "  ok  qwen3_layer_megakernel_v2.co"
-"$MLRC" --emit-amdgpu-qwen3-megakernel-speck4-v2=/tmp/qwen3_layer_megakernel_speck4_v2.co examples/llm/qwen3_layer_megakernel_speck4.mlr > /dev/null 2>&1 \
-    && echo "  ok  qwen3_layer_megakernel_speck4_v2.co"
-"$MLRC" --emit-amdgpu-llama-megakernel-v2=/tmp/llama_layer_megakernel_v2.co examples/llm/llama_layer_megakernel.mlr > /dev/null 2>&1 \
-    && echo "  ok  llama_layer_megakernel_v2.co"
-"$MLRC" --emit-amdgpu-llama-3b-megakernel-v2=/tmp/llama_3b_layer_megakernel_v2.co examples/llm/llama_3b_layer_megakernel.mlr > /dev/null 2>&1 \
-    && echo "  ok  llama_3b_layer_megakernel_v2.co"
-"$MLRC" --emit-amdgpu-llama-megakernel-speck4-v2=/tmp/llama_layer_megakernel_speck4_v2.co examples/llm/llama_layer_megakernel_speck4.mlr > /dev/null 2>&1 \
-    && echo "  ok  llama_layer_megakernel_speck4_v2.co"
-"$MLRC" --emit-amdgpu-mistral-megakernel-v2=/tmp/mistral_layer_megakernel_v2.co examples/llm/mistral_layer_megakernel.mlr > /dev/null 2>&1 \
-    && echo "  ok  mistral_layer_megakernel_v2.co"
+emit_mega --emit-amdgpu-qwen3-megakernel-v2          qwen3_layer_megakernel_v2.co          examples/llm/qwen3_layer_megakernel.mlr
+emit_mega --emit-amdgpu-qwen3-megakernel-speck4-v2   qwen3_layer_megakernel_speck4_v2.co   examples/llm/qwen3_layer_megakernel_speck4.mlr
+emit_mega --emit-amdgpu-llama-megakernel-v2          llama_layer_megakernel_v2.co          examples/llm/llama_layer_megakernel.mlr
+emit_mega --emit-amdgpu-llama-3b-megakernel-v2       llama_3b_layer_megakernel_v2.co       examples/llm/llama_3b_layer_megakernel.mlr
+emit_mega --emit-amdgpu-llama-megakernel-speck4-v2   llama_layer_megakernel_speck4_v2.co   examples/llm/llama_layer_megakernel_speck4.mlr
+emit_mega --emit-amdgpu-mistral-megakernel-v2        mistral_layer_megakernel_v2.co        examples/llm/mistral_layer_megakernel.mlr
 
-# ── path 4: THE ONE REMAINING hipcc DEPENDENCY ───────────────────────────
-# This VIOLATES the project's "no ROCm / HIP / hipcc in the build" rule and
-# is kept only because there is no MLRift source to AST-walk. It is an
-# acknowledged debt, not an accepted design.
-#
-#   Sources:  examples/llm/qwen3_layer_megakernel_speck8.hip.cpp
-#             examples/llm/qwen3_layer_megakernel_speck16.hip.cpp
-#   These are hand-written HIP C++ (not .mlr), so "porting" them means
-#   writing MLRift `@kernel` implementations of the M=8 / M=16 speculative
-#   mega-kernels from scratch, the way `--emit-amdgpu-qwen3-megakernel-v2`
-#   and `-speck4-v2` already cover M=1 and M=4. That is a slice of work
-#   (tracked as slices 4.21+), not a script fix.
+# ── path 4: hipcc compile of the mks8 / mks16 mega-kernels (OPT-IN) ──────
+# This VIOLATES the project's "no ROCm / HIP / hipcc in our builds" rule and
+# is kept, off by default, only because the runtime still loads the hipcc
+# builds: std/inference_gpu.mlr loads /tmp/qwen3_layer_megakernel_speck8.co
+# and _speck16.co (symbols qwen3_layer_megakernel_speck8/16). The AST-walker
+# emitters --emit-amdgpu-qwen3-megakernel-speck8-v2 / -speck16-v2 exist
+# (slices 4.21/4.22, landed as a "scaffold") and emit a .co compile-only, but
+# have never been validated on hardware and nothing loads their output, so
+# they cannot replace these two yet.
 #
 #   Consumer: the qwen3-0.6B PLD speculative-decode path, opted into with
 #             MLRIFT_NATIVE_MEGAKERNEL=2 + MLRIFT_QWEN3_MEGAKERNEL_SPECK8/16=1
-#             + MLRIFT_SPEC_K=8/16. This is what produces the 200+ tok/s
-#             headline rows.
+#             + MLRIFT_SPEC_K=8/16 (the 200+ tok/s headline rows).
+#   Without them: the driver degrades to the per-op M_eff chain.
 #
-#   Without them: nothing breaks. The driver degrades to the per-op
-#             M_eff chain (~20 tok/s at spec_K=16). Every other kernel in
-#             this script, and the M=1 / M=4 mega-kernel rows, are 100 %
-#             AST-walker output and need no hipcc at all.
-#
-# DO NOT add further hipcc call sites here. If you touch this block, the
-# only acceptable direction is deleting it in favour of an AST-walker emit.
-echo "=== path 4: hipcc compile of mks8 / mks16 mega-kernels (KNOWN RULE VIOLATION) ==="
-if command -v hipcc > /dev/null 2>&1; then
-    echo "  NOTE: shelling out to hipcc — the only non-AST-walker .co in this script."
-    hipcc --offload-arch=gfx1100 --genco -O3 examples/llm/qwen3_layer_megakernel_speck8.hip.cpp -o /tmp/qwen3_layer_megakernel_speck8.co > /dev/null 2>&1 \
-        && echo "  ok  qwen3_layer_megakernel_speck8.co  (hipcc)" \
-        || echo "  FAIL qwen3_layer_megakernel_speck8.co"
-    hipcc --offload-arch=gfx1100 --genco -O3 examples/llm/qwen3_layer_megakernel_speck16.hip.cpp -o /tmp/qwen3_layer_megakernel_speck16.co > /dev/null 2>&1 \
-        && echo "  ok  qwen3_layer_megakernel_speck16.co  (hipcc)" \
-        || echo "  FAIL qwen3_layer_megakernel_speck16.co"
+# The hipcc lines must stay inside the BEGIN/END markers below, behind the
+# HIPCC_MKS test: tests/run_tests.sh (no_hipcc_in_production_builds) refuses
+# any hipcc invocation in scripts/ outside them. Delete this block once the
+# v2 ports are validated and loaded.
+# BEGIN hipcc opt-in (path 4)
+if [ "$HIPCC_MKS" = 1 ]; then
+    echo "=== path 4: hipcc compile of mks8 / mks16 (OPT-IN; violates the no-hipcc rule) ==="
+    echo "  WARNING: --hipcc-mks8-16 / MLRIFT_HIPCC_MKS8_16=1 given: running hipcc for" >&2
+    echo "           qwen3_layer_megakernel_speck8.co and qwen3_layer_megakernel_speck16.co." >&2
+    HIPCC_BIN="$(command -v hipcc || true)"
+    for MKS in speck8 speck16; do
+        NWANT=$((NWANT + 1))
+        CO="$OUT/qwen3_layer_megakernel_$MKS.co"
+        rm -f "$CO"
+        if [ -z "$HIPCC_BIN" ]; then
+            echo "  FAIL qwen3_layer_megakernel_$MKS.co (hipcc not on PATH)" >&2
+            NFAIL=$((NFAIL + 1))
+        elif "$HIPCC_BIN" --offload-arch=gfx1100 --genco -O3 "examples/llm/qwen3_layer_megakernel_$MKS.hip.cpp" -o "$CO" > "$WORK/err" 2>&1 && [ -s "$CO" ]; then
+            echo "  ok  qwen3_layer_megakernel_$MKS.co  (hipcc)"
+            NFRESH=$((NFRESH + 1))
+        else
+            echo "  FAIL qwen3_layer_megakernel_$MKS.co (hipcc)" >&2
+            sed 's/^/      /' "$WORK/err" >&2
+            NFAIL=$((NFAIL + 1))
+        fi
+    done
 else
-    echo "  skip mks8/mks16 — hipcc not on PATH. This is the EXPECTED state:"
-    echo "       the .hip.cpp sources have no AST-walker port yet, so spec_K=8/16"
-    echo "       falls back to the per-op chain. Every other .co above is"
-    echo "       AST-walker output and is unaffected."
+    echo "=== path 4: NOT BUILT: qwen3_layer_megakernel_speck8.co, qwen3_layer_megakernel_speck16.co ==="
+    echo "  These two still need hipcc (no validated AST-walker port), and hipcc is off by"
+    echo "  default. Without them spec_K=8/16 falls back to the per-op chain. To build them"
+    echo "  anyway: --hipcc-mks8-16 or MLRIFT_HIPCC_MKS8_16=1."
 fi
+# END hipcc opt-in (path 4)
 
 echo
-n=$(ls /tmp/*.co 2>/dev/null | wc -l)
-echo "Done. /tmp/*.co count = $n"
+echo "Done. $NFRESH/$NWANT fresh .co written to $OUT, $NFAIL failed."
+if [ "$NFAIL" -ne 0 ] || [ "$NFRESH" -ne "$NWANT" ]; then
+    exit 1
+fi
+exit 0

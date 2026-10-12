@@ -11938,6 +11938,129 @@ else
 fi
 rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
 
+# --- no_hipcc_in_production_builds --------------------------------------------
+# The project rule: no ROCm/HIP/hipcc in OUR production .co builds and the
+# build/verification scripts. scripts/rebuild_helper_cos.sh used to run hipcc
+# ("path 4", the mks8/mks16 mega-kernels) silently whenever hipcc was on PATH,
+# straight into the production /tmp/*.co; it is now opt-in (off by default).
+# This is a source tripwire over src/*.mlr (every file), every file under
+# scripts/, and the Makefile.
+#   src/      no string literal naming a ROCm compiler driver -- hipcc,
+#             hipconfig, amdclang*, clang-offload-bundler, bare or with a
+#             path -- or a path starting /opt/rocm (the whole literal; prose
+#             that mentions hipcc is fine), i.e. no .co emit path of the
+#             compiler reaches hipcc. EXEMPT, by name: fn invoke_hipcc in
+#             src/format_hip.mlr. --target=hip-amd is the deliberate
+#             user-facing hipcc path (for users who would rather not risk the
+#             more fragile KFD route), so its hipcc call is allowed.
+#   scripts/, Makefile
+#             a driver name, or /opt/rocm, may appear in a comment or in
+#             quoted message text that is not itself the whole command name.
+#             Anything else is an invocation -- `hipcc ...`, a `command -v`
+#             probe of it, `"hipcc" ...`, `"/opt/rocm/bin/hipcc"`,
+#             `$(which hipcc)`, a double-quoted $(...) or backtick
+#             substitution -- and is allowed only inside the single block
+#             between `# BEGIN hipcc opt-in (path 4)` and
+#             `# END hipcc opt-in (path 4)` in scripts/rebuild_helper_cos.sh,
+#             whose first code line must be `if [ "$HIPCC_MKS" = 1 ]; then`.
+# NOT covered: a name assembled at run time (`h=hip; ${h}cc`), a driver
+# reached through a variable set outside these files, and directories other
+# than src/, scripts/ and the Makefile (examples/ mention hipcc only in
+# comments and launcher messages).
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then
+    skip_row no_hipcc_in_production_builds "no python3"
+else
+    NHG=$(python3 - "$DIR/.." <<'PYEOF'
+import re, sys, os
+root = sys.argv[1]
+# A "driver name" is a ROCm compiler driver as a whole word: hipcc,
+# hipconfig, amdclang*, clang-offload-bundler, bare or with a path, or any
+# string that is a path starting /opt/rocm.
+TGT = re.compile(r'^(?:\S*/)?(?:hipcc|hipconfig|amdclang\S*|clang-offload-bundler)$')
+WORD = re.compile(r'(?<![\w.-])(?:hipcc|hipconfig|amdclang[\w+-]*|clang-offload-bundler)(?![\w-])|/opt/rocm')
+bad = []
+# --- src/*.mlr: the compiler's own .co emit paths must not reach hipcc. The
+# one exemption is fn invoke_hipcc in src/format_hip.mlr: --target=hip-amd is
+# the deliberate user-facing hipcc path, and is allowed to call it.
+TOK = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9A-Fa-f]+|\d+|[A-Za-z_]\w*|==|!=|>=|<=|&&|\|\||->|<<|>>|\S')
+def strip_c(t):
+    out, i, n = [], 0, len(t)
+    while i < n:
+        c = t[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and t[j] != c and t[j] != "\n":
+                j += 2 if t[j] == "\\" else 1
+            out.append(t[i:j + 1]); i = j + 1
+        elif t.startswith("//", i):
+            j = t.find("\n", i); i = n if j < 0 else j
+        elif t.startswith("/*", i):
+            j = t.find("*/", i + 2); k = n if j < 0 else j + 2
+            out.append("\n" * t.count("\n", i, k)); i = k
+        else:
+            out.append(c); i += 1
+    return "".join(out)
+for dp, dn, fn in os.walk(os.path.join(root, "src")):
+    for f in sorted(fn):
+        if not f.endswith(".mlr"): continue
+        rel = os.path.relpath(os.path.join(dp, f), root)
+        cur = None
+        for i, t in enumerate(TOK.findall(strip_c(open(os.path.join(dp, f), errors="replace").read()))):
+            if t == "fn": cur = "?"
+            elif cur == "?": cur = t
+            if t[:1] == '"' and (TGT.match(t[1:-1]) or t[1:].startswith("/opt/rocm")) and \
+                    not (rel == "src/format_hip.mlr" and cur == "invoke_hipcc"):
+                bad.append("%s:%s %s" % (rel, cur, t))
+# --- scripts/ and the Makefile: a driver name may appear in a comment or in
+# quoted text that is not itself the whole command name (echo / message
+# text). Anything else is an invocation -- `hipcc ...`, a `command -v` probe,
+# `"hipcc" ...`, `"/opt/rocm/bin/hipcc"`, `$(which hipcc)`, a double-quoted
+# $(...) or backtick substitution -- and is allowed only between the lines
+# `# BEGIN hipcc opt-in (path 4)` and `# END hipcc opt-in (path 4)` of
+# scripts/rebuild_helper_cos.sh, whose first code line must be
+# `if [ "$HIPCC_MKS" = 1 ]; then` (off unless the caller opts in).
+QS = re.compile(r'"(?:\\.|[^"\\])*"|\'[^\']*\'')
+files = [os.path.join(dp, f) for dp, dn, fn in os.walk(os.path.join(root, "scripts")) for f in sorted(fn)]
+files.append(os.path.join(root, "Makefile"))
+blocks = 0
+for p in files:
+    if not os.path.isfile(p): continue
+    rel = os.path.relpath(p, root)
+    inblk = False; first = None
+    for ln, line in enumerate(open(p, errors="replace").read().split("\n"), 1):
+        st = line.strip()
+        if st == "# BEGIN hipcc opt-in (path 4)":
+            if rel != "scripts/rebuild_helper_cos.sh" or inblk: bad.append("%s:%d stray BEGIN marker" % (rel, ln))
+            inblk = True; first = None; blocks += 1; continue
+        if st == "# END hipcc opt-in (path 4)":
+            if not inblk: bad.append("%s:%d stray END marker" % (rel, ln))
+            inblk = False; continue
+        if st.startswith("#") or not st: continue
+        if inblk and first is None:
+            first = st
+            if st != 'if [ "$HIPCC_MKS" = 1 ]; then':
+                bad.append("%s:%d opt-in block does not open with the HIPCC_MKS test" % (rel, ln))
+            continue
+        def q(m):
+            body = m.group(0)[1:-1]
+            if m.group(0)[0] == '"' and ("$(" in body or "`" in body): return " " + body + " "
+            return " INVOKE " if TGT.match(body) or body.startswith("/opt/rocm") else " "
+        code = re.sub(r'(^|\s)#.*$', '', QS.sub(q, line))
+        if ("INVOKE" in code or WORD.search(code)) and not inblk:
+            bad.append("%s:%d %s" % (rel, ln, st[:70]))
+    if inblk: bad.append("%s: opt-in block never ENDs" % rel)
+if blocks > 1: bad.append("scripts: %d opt-in blocks, want at most 1" % blocks)
+print("ok" if not bad else "FAIL %d unguarded: %s" % (len(bad), " | ".join(bad[:6])))
+PYEOF
+)
+    if [ "$NHG" = "ok" ]; then
+        PASS=$((PASS + 1)); echo "  no_hipcc_in_production_builds: PASS"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: no_hipcc_in_production_builds (${NHG#FAIL })"
+    fi
+fi
+
 # --- std/cuda.mlr, the CUDA Driver API shim -------------------------------
 #
 # No row here can call the driver: there is no NVIDIA GPU on this host. What

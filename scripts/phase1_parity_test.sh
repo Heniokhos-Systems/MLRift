@@ -24,7 +24,7 @@ if [[ ! -f "$MODEL" && ! -L "$MODEL" ]]; then
 fi
 
 echo "[phase1-parity] rebuilding helper .co files..."
-./scripts/rebuild_helper_cos.sh >/dev/null 2>&1 || {
+./scripts/rebuild_helper_cos.sh --production >/dev/null 2>&1 || {
   echo "ERROR: rebuild_helper_cos.sh failed" >&2
   exit 1
 }
