@@ -4905,6 +4905,58 @@ for OR4_K in win_load_library win_get_proc_address call_ptr_win64; do
 done
 rm -f /tmp/mlrc_or4_$$.mlr /tmp/mlrc_or4_$$.s
 
+# --- volatile oracles by width, form and backend (review round 6) ---------
+# Everything runs in a private directory (VX_T), so two suites on one machine
+# cannot collide in /tmp.
+VX_T=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_vx.XXXXXX")
+# vx_run ARCH FLAGS SRC -> the exit status of the compiled program (or "no
+# binary"), with core dumps off and the program's stderr dropped. The row is
+# already in TOTAL; or_runner has set OR_R for ARCH.
+vx_run() {
+    rm -f "$VX_T/b"
+    if $MLRC --arch=$1 $2 "$3" -o "$VX_T/b" > /dev/null 2>&1 && [ -f "$VX_T/b" ]; then
+        chmod +x "$VX_T/b"
+        ( ulimit -c 0; timeout "$RUN_TEST_TIMEOUT" $OR_R "$VX_T/b" < /dev/null > /dev/null 2>&1; echo $? ) 2>/dev/null
+    else
+        echo "no binary"
+    fi
+}
+# `*(p as F) -> x` with x not declared yet binds x with F's type, as
+# `F x = ...` would. The legacy backends declared x but left it untyped, so
+# `x + x` added the f64/f32 bits as integers: 1, not 3 (port of KernRift
+# 3b95554's var_type_register). f16 has no float register class on any
+# backend -- a declared `f16 x` is an integer bit pattern too -- so its row
+# pins that the undeclared form matches the declared one: x + x adds the
+# bits as integers, 0x3E00 + 0x3E00 = 0x7C00, high byte 124 (an f16 typed
+# as f32 adds two denormals instead: 62 on both legacy backends). unsafe
+# and volatile, every backend that runs here.
+for VX_F in f64 f32 f16; do
+    for VX_KW in unsafe volatile; do
+        if [ "$VX_F" = f16 ]; then
+            VX_P=$(printf 'fn main() {\n    u64 p = alloc(64)\n    store64(p, 0)\n    store16(p, 0x3E00)\n    %s { *(p as f16) -> x }\n    u64 r = x + x\n    exit(r >> 8)\n}\n' "$VX_KW")
+            VX_WANT=124
+        else
+            VX_P=$(printf 'fn main() {\n    u64 p = alloc(64)\n    %s v = 1.5\n    unsafe { *(p as %s) = v }\n    %s { *(p as %s) -> x }\n    %s y = x + x\n    %s w = 3.0\n    if y == w { exit(3) }\n    exit(1)\n}\n' "$VX_F" "$VX_F" "$VX_KW" "$VX_F" "$VX_F" "$VX_F")
+            VX_WANT=3
+        fi
+        printf '%s\n' "$VX_P" > "$VX_T/u.mlr"
+        for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
+            VX_A=${VX_C%%|*}; VX_M=${VX_C#*|}
+            TOTAL=$((TOTAL + 1))
+            VX_ROW="ptr_load_undeclared_${VX_F}_dest $VX_KW $VX_A${VX_M:+ $VX_M}"
+            or_runner $VX_A "$VX_ROW" || continue
+            VX_GOT=$(vx_run $VX_A "$VX_M" "$VX_T/u.mlr")
+            if [ "$VX_GOT" = "$VX_WANT" ]; then
+                PASS=$((PASS + 1))
+            else
+                echo "FAIL: $VX_ROW (got $VX_GOT, want $VX_WANT)"
+                FAIL=$((FAIL + 1))
+            fi
+        done
+    done
+done
+rm -rf "$VX_T"
+
 # cse_invalidate_set_pinned is a TRIPWIRE, not the guard. ir_opt_cse_invalidates
 # is derived from ir_opt_is_side_effect minus an exemption list (a hand-kept
 # positive list had drifted from the side-effect list: barriers 126-130, then
