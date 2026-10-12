@@ -4220,6 +4220,7 @@ rm -f /tmp/mlrc_bcse_$$.mlr /tmp/mlrc_bcse_$$.s
 # (exit 99 if p does not alias g, so a layout change cannot pass vacuously),
 # then exits b - a + 50: 100 when the second read sees the '9' (57) fmt_uint
 # wrote, 50 when it was CSE'd. Parent compiler: 50 on x86_64 and arm64.
+# Without qemu-aarch64 the arm64 half is a SKIP, never a pass.
 FCSE_SRC='static u8[8] gbuf
 static u64 g = 7
 fn probe_layout() -> u64 {
@@ -4236,12 +4237,15 @@ fn main() {
     exit(b - a + 50)
 }'
 for FCSE_ARCH in x86_64 arm64; do
+    TOTAL=$((TOTAL + 1))
     FCSE_RUN=""
     if [ "$FCSE_ARCH" = "arm64" ]; then
-        [ -n "$QEMU_A64" ] || continue
+        if [ -z "$QEMU_A64" ]; then
+            skip_row "fmt_uint_stops_static_cse arm64" "no qemu-aarch64"
+            continue
+        fi
         FCSE_RUN="$QEMU_A64"
     fi
-    TOTAL=$((TOTAL + 1))
     printf '%s\n' "$FCSE_SRC" > /tmp/mlrc_fcse_$$.mlr
     rm -f /tmp/mlrc_fcse_$$
     FCSE_GOT="no binary"
@@ -4260,9 +4264,10 @@ done
 rm -f /tmp/mlrc_fcse_$$.mlr /tmp/mlrc_fcse_$$
 
 # memcpy, memset and a plain pointer store write memory too (IR ops 72, 76
-# and 31). cse_invalidate_set_pinned reads the predicates and their call
-# sites; this row runs the compiled program, so an exemption made anywhere is
-# caught by its effect. Same layout probe as fmt_uint_stops_static_cse: g sits
+# and 31). This row runs the compiled program, so an exemption made anywhere
+# (in the predicates, at a call site, in a new pass) is caught by its effect;
+# cse_invalidate_set_pinned only reads the source. Without qemu-aarch64 the
+# arm64 half is a SKIP, never a pass. Same layout probe as fmt_uint_stops_static_cse: g sits
 # behind gbuf, and the program exits 99 if gbuf + 8 does not alias g. Each
 # program sets g = 7, reads a = g, writes the byte 9 into g through the alias,
 # reads b = g and exits b - a + 50: 52 when the second read sees the write,
@@ -4278,12 +4283,15 @@ for WB_KIND in memset memcpy store; do
     unsafe { *(q as u8) = nine }' ;;
     esac
     for WB_ARCH in x86_64 arm64; do
+        TOTAL=$((TOTAL + 1))
         WB_RUN=""
         if [ "$WB_ARCH" = "arm64" ]; then
-            [ -n "$QEMU_A64" ] || continue
+            if [ -z "$QEMU_A64" ]; then
+                skip_row "write_builtins_stop_static_cse $WB_KIND arm64" "no qemu-aarch64"
+                continue
+            fi
             WB_RUN="$QEMU_A64"
         fi
-        TOTAL=$((TOTAL + 1))
         printf 'static u8[8] sbuf\nstatic u8[8] gbuf\nstatic u64 g = 7\nfn probe_layout() -> u64 {\n    u64 p = gbuf + 8\n    unsafe { *(p as u64) = 1234 }\n    return g\n}\nfn main() {\n    if probe_layout() != 1234 { exit(99) }\n    g = 7\n    memset(sbuf, 9, 1)\n    u64 a = g\n%s\n    u64 b = g\n    exit(b - a + 50)\n}\n' "$WB_STMT" > /tmp/mlrc_wbcse_$$.mlr
         rm -f /tmp/mlrc_wbcse_$$
         WB_GOT="no binary"
@@ -4302,102 +4310,448 @@ for WB_KIND in memset memcpy store; do
 done
 rm -f /tmp/mlrc_wbcse_$$.mlr /tmp/mlrc_wbcse_$$
 
-# ir_opt_cse_invalidates is derived from ir_opt_is_side_effect minus an
-# exemption list; a hand-kept positive list had drifted from the side-effect
-# list (barriers 126-130, then 74/124/125/150/151/152). Pin the derivation, the
-# exact side-effect set, the exact exemption set and the three places the two
-# predicates are used, so that a new side effect or a new exemption is a
-# deliberate, reviewed edit of this row and a deleted side effect is caught.
-# The row tokenises src/*.mlr with comments stripped, so spacing, tabs, line
-# breaks and redundant parentheses do not matter. It reads every statement of
-# both predicates and accepts only `if <cond> { return R }` and the final
-# `return`, where <cond> is `op == N`, an `||` of those, or `op >= N &&
-# op <= M`. Any other shape (a named constant, `!=`, `>`/`<`, an `else`, a
-# literal past the opcode range) is refused by name, because the set this row
-# reads would no longer be the set the compiler executes. A renamed
-# parameter, a `uint64 op = <param>` alias line and an attribute before `fn`
-# are accepted. ir_opt_is_side_effect may be referenced only from ir_opt_dce
-# (mark and sweep) and from the first line of ir_opt_cse_invalidates, and
-# ir_opt_cse_invalidates only from ir_opt_cse. Each call site is pinned token
-# for token from the opcode load to the use of the result, so a wrapper, an
-# `op != N &&` in front of the call, or a `keep = 0` after it is refused.
-# Every exempt op must still be side-effecting.
+# THE GUARD. cse_invalidate_set_pinned (below) reads the source of the two
+# predicates, their call sites and the pass list. Source text can always be
+# bypassed by an edit it does not read -- a new pass, a pre-pass in front of a
+# pinned loop, a computed call -- so the pin is a tripwire only. These rows
+# are the guard: each compiles a program and RUNS it, on x86_64 and on arm64
+# (qemu-aarch64), and the program's exit code changes if CSE reuses a static
+# load across the op, or DCE deletes the op. So the rows go red however the op
+# was dropped: from ir_opt_is_side_effect, from ir_opt_cse_invalidates, at a
+# call site, or by a new pass.
+#
+# Layout probe: g sits behind the 8-byte gbuf, and every program exits 99 if
+# gbuf + 8 does not alias g, so a layout change cannot pass vacuously. Each
+# program sets g = 7, reads a = g, runs the op once (its result unused, so a
+# DCE that treats it as pure deletes it), reads b = g and exits b - a + 50.
+# 50 means the op was CSE'd across or deleted; the expected code is the one
+# the op's write gives. stdin is /dev/zero.
+#
+# One row per op class, per arch:
+#   call 50 (+ ARG 51)   setg(9)                         52
+#   call_ind 87          call_ptr(fn_addr("setg9"))      52
+#   static_store 78      g = 9                           52
+#   syscall 52           read(0, gbuf + 8, 1)            43 (reads a 0 byte)
+#   syscall_raw 85       syscall_raw(read, 0, gbuf + 8, 1, 0, 0, 0)  43
+#   atomic_store 90      atomic_store(gbuf + 8, 9)       52
+#   atomic_add 92        atomic_add(gbuf + 8, 2)         52
+#   atomic_cas 93        atomic_cas(gbuf + 8, 7, 9)      52
+#   atomic_sub 109       atomic_sub(gbuf + 8, 5)         45
+#   atomic_and 110       atomic_and(gbuf + 8, 3)         46
+#   atomic_or 111        atomic_or(gbuf + 8, 8)          58
+#   atomic_xor 112       atomic_xor(gbuf + 8, 14)        52
+#   vstore 94            vstore8/16/32/64(gbuf + 8, 9)   52, inline (CSE)
+#                        and inside a one-line helper (DCE: IR_VSTORE keeps
+#                        its width in `dest`, so in a large function DCE's
+#                        flow-insensitive liveness usually finds vreg 1/2/4/8
+#                        live and keeps a store it treats as pure)
+#   asm 96               asm { mov [rax], cl } in(p -> rax, 9 -> rcx)  52, x86_64
+#                        only: arm64 asm has no in()/out() bindings here, so
+#                        its asm is covered by the trap and listing rows below
+#   store_bis 150        put8(gbuf, 1, 9): *(base + i * 8) = v in a helper,
+#                        52. STORE_BIS on arm64 (fuse_lea_mem), a STORE on
+#                        x86_64. Only DCE can drop it: CSE runs before
+#                        fuse_lea_mem creates it. In a helper for the same
+#                        width-in-dest reason as vstore
+#   control_flow 40/43   a while loop (back-edge BR) and an early `return`
+#                        in a void fn, 52; a dropped BR or RET_VOID runs
+#                        `g = 5` instead
+# memset 72, memcpy 76, store 31 and fmt_uint 74 have their own rows above.
+OR_HDR='static u8[8] sbuf
+static u8[8] gbuf
+static u64 g = 7
+static u64 one = 1
+static u64 zero = 0
+fn probe_layout() -> u64 {
+    u64 p = gbuf + 8
+    unsafe { *(p as u64) = 1234 }
+    return g
+}
+fn setg(u64 v) {
+    g = v
+    sbuf[1] = 1
+}
+fn setg9() {
+    g = 9
+    sbuf[1] = 1
+}
+fn vst8(u64 p) { vstore8(p, 9) }
+fn vst16(u64 p) { vstore16(p, 9) }
+fn vst32(u64 p) { vstore32(p, 9) }
+fn vst64(u64 p) { vstore64(p, 9) }
+fn put8(u64 base, u64 i, u64 v) {
+    unsafe { *((base + i * 8) as u64) = v }
+}
+fn early_loop() {
+    u64 k = 0
+    while k < 3 {
+        k = k + 1
+    }
+    if k == 3 {
+        g = 9
+        return
+    }
+    g = 5
+}'
+OR_CASES="call call_ind static_store syscall syscall_raw atomic_store atomic_add atomic_cas atomic_sub atomic_and atomic_or atomic_xor vstore8 vstore16 vstore32 vstore64 vstore8_fn vstore16_fn vstore32_fn vstore64_fn asm store_bis control_flow"
+for OR_K in $OR_CASES; do
+    OR_WANT=52
+    OR_ARCHES="x86_64 arm64"
+    case $OR_K in
+        call)         OR_STMT='    setg(9)' ;;
+        call_ind)     OR_STMT='    call_ptr(fn_addr("setg9"))' ;;
+        static_store) OR_STMT='    g = 9' ;;
+        syscall)      OR_STMT='    read(0, gbuf + 8, 1)'; OR_WANT=43 ;;
+        syscall_raw)  OR_STMT='    syscall_raw(OR_NR_READ, 0, gbuf + 8, 1, 0, 0, 0)'; OR_WANT=43 ;;
+        atomic_store) OR_STMT='    atomic_store(gbuf + 8, 9)' ;;
+        atomic_add)   OR_STMT='    atomic_add(gbuf + 8, 2)' ;;
+        atomic_cas)   OR_STMT='    atomic_cas(gbuf + 8, 7, 9)' ;;
+        atomic_sub)   OR_STMT='    atomic_sub(gbuf + 8, 5)'; OR_WANT=45 ;;
+        atomic_and)   OR_STMT='    atomic_and(gbuf + 8, 3)'; OR_WANT=46 ;;
+        atomic_or)    OR_STMT='    atomic_or(gbuf + 8, 8)'; OR_WANT=58 ;;
+        atomic_xor)   OR_STMT='    atomic_xor(gbuf + 8, 14)' ;;
+        vstore8)      OR_STMT='    vstore8(gbuf + 8, 9)' ;;
+        vstore16)     OR_STMT='    vstore16(gbuf + 8, 9)' ;;
+        vstore32)     OR_STMT='    vstore32(gbuf + 8, 9)' ;;
+        vstore64)     OR_STMT='    vstore64(gbuf + 8, 9)' ;;
+        vstore*_fn)   OR_V=${OR_K#vstore}; OR_STMT="    vst${OR_V%_fn}(gbuf + 8)" ;;
+        asm)          OR_STMT='    u64 ap = gbuf + 8
+    u64 nine = 9
+    asm { "0x88 0x08" } in(ap -> rax, nine -> rcx)'; OR_ARCHES=x86_64 ;;
+        store_bis)    OR_STMT='    put8(gbuf, one, 9)' ;;
+        control_flow) OR_STMT='    early_loop()' ;;
+    esac
+    for OR_ARCH in $OR_ARCHES; do
+        TOTAL=$((TOTAL + 1))
+        OR_RUN=""
+        if [ "$OR_ARCH" = "arm64" ]; then
+            if [ -z "$QEMU_A64" ]; then
+                skip_row "side_effect_runs_$OR_K arm64" "no qemu-aarch64"
+                continue
+            fi
+            OR_RUN="$QEMU_A64"
+            OR_NR=63
+        else
+            OR_NR=0
+        fi
+        printf '%s\nfn main() {\n    if probe_layout() != 1234 { exit(99) }\n    g = 7\n    memset(sbuf, 9, 1)\n    u64 a = g\n%s\n    u64 b = g\n    exit(b - a + 50)\n}\n' "$OR_HDR" "$OR_STMT" \
+            | sed -e "s/OR_NR_READ/$OR_NR/" > /tmp/mlrc_or_$$.mlr
+        rm -f /tmp/mlrc_or_$$
+        OR_GOT="no binary"
+        if $MLRC --arch=$OR_ARCH /tmp/mlrc_or_$$.mlr -o /tmp/mlrc_or_$$ > /dev/null 2>&1 && [ -f /tmp/mlrc_or_$$ ]; then
+            chmod +x /tmp/mlrc_or_$$
+            OR_GOT=0
+            $OR_RUN /tmp/mlrc_or_$$ < /dev/zero > /dev/null 2>&1 || OR_GOT=$?
+        fi
+        if [ "$OR_GOT" = "$OR_WANT" ]; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: side_effect_runs_$OR_K $OR_ARCH (exit $OR_GOT, want $OR_WANT; 50 = CSE'd across or deleted, 99 = layout probe failed)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f /tmp/mlrc_or_$$.mlr /tmp/mlrc_or_$$
+
+# Ops with no memory write a single-threaded program can read back still must
+# not be deleted, and their effect is visible another way: a fault, a trap,
+# an exec, a chmod. Each program runs the op once with its result unused, so
+# a DCE that treats the op as pure deletes it and the program reaches
+# exit(b - a + 50) = 50 instead.
+#   vload 95 / atomic_load 91   load from address 0 (a static 0)  139 SIGSEGV
+#   asm 96                      ud2 / udf #0                      132 SIGILL
+#   dealloc 71                  read after dealloc of 1 MiB       139 SIGSEGV
+#   exec 113 / exec_argv 114    exec /bin/true                    0
+#   set_exec 115                chmod +x of a scratch file        the row checks -x
+#   arr_check 131 (--debug)     arr[5] on a 2-element array       1 (the trap)
+# Core dumps are off for these runs.
+OR2_CASES="vload8 vload64 atomic_load asm_trap dealloc exec exec_argv set_exec arr_check"
+for OR2_K in $OR2_CASES; do
+    OR2_FLAGS=""
+    OR2_WANT=139
+    case $OR2_K in
+        vload8)      OR2_STMT='    u64 z = zero
+    vload8(z)' ;;
+        vload64)     OR2_STMT='    u64 z = zero
+    vload64(z)' ;;
+        atomic_load) OR2_STMT='    u64 z = zero
+    atomic_load(z)' ;;
+        asm_trap)    OR2_STMT='    asm { "OR2_UD" }'; OR2_WANT=132 ;;
+        dealloc)     OR2_STMT='    u64 p = alloc(1048576)
+    store8(p, 1)
+    dealloc(p)
+    exit(load8(p) + 60)' ;;
+        exec)        OR2_STMT='    exec_process("/bin/true")'; OR2_WANT=0 ;;
+        exec_argv)   OR2_STMT='    av[0] = "/bin/true"
+    av[1] = 0
+    exec_process_argv("/bin/true", av)'; OR2_WANT=0 ;;
+        set_exec)    OR2_STMT='    set_executable("OR2_FILE")'; OR2_WANT=x ;;
+        arr_check)   OR2_STMT='    u64 i = five
+    arr[i] = 1'; OR2_WANT=1; OR2_FLAGS="--debug" ;;
+    esac
+    for OR2_ARCH in x86_64 arm64; do
+        TOTAL=$((TOTAL + 1))
+        OR2_RUN=""
+        OR2_UD="0x0F 0x0B"
+        if [ "$OR2_ARCH" = "arm64" ]; then
+            if [ -z "$QEMU_A64" ]; then
+                skip_row "side_effect_kept_$OR2_K arm64" "no qemu-aarch64"
+                continue
+            fi
+            OR2_RUN="$QEMU_A64"
+            OR2_UD="0x00000000"
+        fi
+        rm -f /tmp/mlrc_or2_$$.x
+        printf 'x\n' > /tmp/mlrc_or2_$$.x
+        chmod 644 /tmp/mlrc_or2_$$.x
+        printf 'static u64 g = 7\nstatic u64 zero = 0\nstatic u64 five = 5\nstatic u64[2] arr\nstatic u64[2] av\nfn main() {\n    u64 a = g\n%s\n    u64 b = g\n    exit(b - a + 50)\n}\n' "$OR2_STMT" \
+            | sed -e "s/OR2_UD/$OR2_UD/" -e "s|OR2_FILE|/tmp/mlrc_or2_$$.x|" > /tmp/mlrc_or2_$$.mlr
+        rm -f /tmp/mlrc_or2_$$
+        OR2_GOT="no binary"
+        if $MLRC --arch=$OR2_ARCH $OR2_FLAGS /tmp/mlrc_or2_$$.mlr -o /tmp/mlrc_or2_$$ > /dev/null 2>&1 && [ -f /tmp/mlrc_or2_$$ ]; then
+            chmod +x /tmp/mlrc_or2_$$
+            # in a subshell whose stderr is dropped: no "Segmentation fault" line
+            OR2_GOT=$( ( ulimit -c 0; $OR2_RUN /tmp/mlrc_or2_$$ < /dev/zero > /dev/null 2>&1; echo $? ) 2>/dev/null )
+            if [ "$OR2_WANT" = "x" ]; then
+                if [ -x /tmp/mlrc_or2_$$.x ]; then OR2_GOT=x; else OR2_GOT="exit $OR2_GOT, file not executable"; fi
+            fi
+        fi
+        if [ "$OR2_GOT" = "$OR2_WANT" ]; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: side_effect_kept_$OR2_K $OR2_ARCH (got $OR2_GOT, want $OR2_WANT; 50 = the op was deleted)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f /tmp/mlrc_or2_$$.mlr /tmp/mlrc_or2_$$ /tmp/mlrc_or2_$$.x
+
+# CSE across the ops above is not observable by a single-threaded run: they
+# write no memory the program reads back, and the second agent that a real
+# atomic_load, vload or asm orders against does not exist in a test. So
+# count, in the --emit=asm listing, the loads of the static g around each op:
+# two when the op invalidates the CSE table, one when the second read was
+# CSE'd into the first (or DCE deleted the op first, since DCE runs before
+# CSE). Same count as barrier_stops_static_cse; the barriers 126-130 are there.
+OR3_CASES="atomic_load vload8 vload64 asm exec exec_argv set_exec"
+for OR3_K in $OR3_CASES; do
+    case $OR3_K in
+        atomic_load) OR3_STMT='    atomic_load(0)' ;;
+        vload8)      OR3_STMT='    vload8(0)' ;;
+        vload64)     OR3_STMT='    vload64(0)' ;;
+        asm)         OR3_STMT='    asm { "OR3_NOP" }' ;;
+        exec)        OR3_STMT='    exec_process("/bin/true")' ;;
+        exec_argv)   OR3_STMT='    exec_process_argv("/bin/true", 0)' ;;
+        set_exec)    OR3_STMT='    set_executable("/nonexistent")' ;;
+    esac
+    for OR3_ARCH in x86_64 arm64; do
+        TOTAL=$((TOTAL + 1))
+        OR3_NOP="0x90"
+        [ "$OR3_ARCH" = "arm64" ] && OR3_NOP="0xD503201F"
+        printf 'static u64 g = 5\nfn main() {\n    u64 a = g\n%s\n    u64 b = g\n    exit(a + b)\n}\n' "$OR3_STMT" \
+            | sed -e "s/OR3_NOP/$OR3_NOP/" > /tmp/mlrc_or3_$$.mlr
+        OR3_N="no listing"
+        if $MLRC --arch=$OR3_ARCH --emit=asm /tmp/mlrc_or3_$$.mlr -o /tmp/mlrc_or3_$$.s > /dev/null 2>&1; then
+            if [ "$OR3_ARCH" = "x86_64" ]; then
+                OR3_N=$(grep -acE 'mov r[a-z0-9]+, \[rip' /tmp/mlrc_or3_$$.s)
+            else
+                OR3_N=$(grep -acE 'ldr x[0-9]+, \[x16' /tmp/mlrc_or3_$$.s)
+            fi
+        fi
+        if [ "$OR3_N" = "2" ]; then
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: side_effect_stops_static_cse_listing $OR3_K $OR3_ARCH (static loads: $OR3_N, want 2)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f /tmp/mlrc_or3_$$.mlr /tmp/mlrc_or3_$$.s
+
+# win_load_library / win_get_proc_address (151/152) call into kernel32 and
+# exist only in an x86_64 Windows build (elsewhere they lower to a constant
+# 0), which cannot run here. Same listing count as above, under
+# --target=windows: two loads of g, not one. DCE runs before CSE, so a dropped
+# call shows here too.
+for OR4_K in win_load_library win_get_proc_address; do
+    case $OR4_K in
+        win_load_library)     OR4_STMT='    win_load_library("x.dll")' ;;
+        win_get_proc_address) OR4_STMT='    win_get_proc_address(0, "f")' ;;
+    esac
+    TOTAL=$((TOTAL + 1))
+    printf 'static u64 g = 5\nfn main() {\n    u64 a = g\n%s\n    u64 b = g\n    exit(a + b)\n}\n' "$OR4_STMT" > /tmp/mlrc_or4_$$.mlr
+    OR4_N="no listing"
+    if $MLRC --arch=x86_64 --target=windows --emit=asm /tmp/mlrc_or4_$$.mlr -o /tmp/mlrc_or4_$$.s > /dev/null 2>&1; then
+        OR4_N=$(grep -acE 'mov r[a-z0-9]+, \[rip' /tmp/mlrc_or4_$$.s)
+    fi
+    if [ "$OR4_N" = "2" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: side_effect_stops_static_cse_listing $OR4_K windows-x86_64 (static loads: $OR4_N, want 2)"
+        FAIL=$((FAIL + 1))
+    fi
+done
+rm -f /tmp/mlrc_or4_$$.mlr /tmp/mlrc_or4_$$.s
+
+# cse_invalidate_set_pinned is a TRIPWIRE, not the guard. ir_opt_cse_invalidates
+# is derived from ir_opt_is_side_effect minus an exemption list (a hand-kept
+# positive list had drifted from the side-effect list: barriers 126-130, then
+# 74/124/125/150/151/152). This row reads the source and fails loudly when the
+# code it reads moves: the exact side-effect set (WANT_SE), the exact
+# exemption set (WANT_EX), the derivation, every place either predicate is
+# named, and four windows pinned token for token -- the whole DCE mark loop,
+# the whole DCE sweep loop, the CSE loop from its `while` through the
+# invalidation block, and the whole ir_optimize body (the pass list). A source
+# pin can always be bypassed by an edit it does not read: a new pass called
+# from somewhere else, a pre-pass in front of a pinned loop, a call through a
+# computed pointer. The run rows above (side_effect_runs_*,
+# side_effect_kept_*, side_effect_stops_static_cse_listing,
+# barrier_stops_static_cse, fmt_uint_stops_static_cse and
+# write_builtins_stop_static_cse) are what catch a dropped op; this row only
+# makes the move visible.
+#
+# What it reads: every file in the Makefile's SRCS (std/sha256.mlr included),
+# with comments stripped (string-aware) and u8/u16/u32/u64 read as
+# uint8..uint64, so spacing, tabs, line breaks and comments do not matter. A
+# mention of a predicate is its name as an identifier or as a string token
+# (fn_addr("ir_opt_is_side_effect")). ir_opt_is_side_effect may be mentioned
+# only from ir_opt_dce (twice) and the first line of ir_opt_cse_invalidates,
+# and ir_opt_cse_invalidates only from ir_opt_cse.
+#
+# What it accepts in the two predicates: an optional `uint64 x = <param>`
+# alias, then statements `if <cond> { return R }` and a final `return R`. R is
+# a decimal or hex literal in any number of parentheses; <cond> is `op == N`
+# (either side of the `==`), an `||` of those, or `op >= N && op <= M` (either
+# term first, either side of each comparison), grouped by parentheses if
+# wanted, with N below 65536. Everything else is refused by name and quoted:
+# a named constant or a call, `!=`, `<`, `>`, an `else` (so `else if` too),
+# `&&` that is not such a range, `&&` mixed with `||` without parentheses, a
+# statement after the final `return`. In the four windows nothing is
+# normalised beyond comments and the type spellings: any other token change
+# (a debug counter, a reordered statement, a renamed local) is refused, and
+# the row has to be re-pinned along with the edit.
 TOTAL=$((TOTAL + 1))
-CSEPIN=$(python3 - "$DIR/../src" <<'PYEOF'
-import re, sys, os, glob
+CSEPIN=$(python3 - "$DIR/.." <<'PYEOF'
+import re, sys, os
 EXT = ".mlr"
 IR_FILE = "ir.mlr"
-# Pinned sets. A new side-effecting op, or a new exemption, is a deliberate
-# edit of these two lists.
+# The side-effect and exemption sets this row expects. Changing either list
+# is an edit of this row; that alone makes it a tripwire, not a guard: an
+# edit made elsewhere (a new pass, a pre-pass before a pinned loop, a
+# computed call) is not read here. The run rows above are the guard for
+# every op reachable from source; this row only says loudly that the code it
+# reads has moved.
 WANT_SE = {31, 40, 41, 42, 43, 50, 51, 52, 70, 71, 72, 74, 76, 78, 80, 81, 82, 83, 85, 87,
           90, 91, 92, 93, 94, 95, 96, 109, 110, 111, 112, 113, 114, 115, 119,
           124, 125, 126, 127, 128, 129, 130, 131,
           140, 141, 142, 143, 144, 145, 146, 147, 150, 151, 152}
 WANT_EX = {40, 41, 42, 43, 51, 70, 71, 80, 81, 82, 83, 119, 131}
-# The three call sites, pinned token for token from the opcode load to the
-# use of the predicate's result, so nothing can test or rewrite `op` (or
-# `keep`) between them.
-CALL_LINE = {"dce_mark": "uint64 keep = ir_opt_is_side_effect(op)",
-             "dce_sweep": "if ir_opt_is_side_effect(op) == 0 {",
-             "cse": "if ir_opt_cse_invalidates(op) != 0 {"}
+# Windows pinned token for token. Each starts at the `while` of its loop, so
+# a statement inserted at the top of the loop body is inside it: the whole
+# DCE mark loop, the whole DCE sweep loop, the CSE loop from its `while` to
+# the end of the invalidation block, and the whole body of ir_optimize (the
+# pass list).
 WINDOWS = {
  "dce_mark": ("ir_opt_dce", """
-            uint64 op = ir_insn_opcode(ii)
-            if op == 0 { continue }
-            uint64 dest = ir_insn_dest(ii)
-            uint64 s1 = ir_insn_src1(ii)
-            uint64 s2 = ir_insn_src2(ii)
-            uint64 imm = ir_insn_imm(ii)
-            uint64 keep = ir_opt_is_side_effect(op)
-            if keep == 0 && dest > 0 && dest < 65536 {
-                uint64 lp = ir_dce_live + dest
-                uint8 lv = 0
-                unsafe { *(lp as uint8) -> lv }
-                if lv != 0 { keep = 1 }
-            }
-            if keep != 0 {
-                ir_opt_dce_mark(s1, changed_ptr)"""),
+while ii > 0 {
+    ii = ii - 1
+    uint64 op = ir_insn_opcode(ii)
+    if op == 0 { continue }
+    uint64 dest = ir_insn_dest(ii)
+    uint64 s1 = ir_insn_src1(ii)
+    uint64 s2 = ir_insn_src2(ii)
+    uint64 imm = ir_insn_imm(ii)
+    uint64 keep = ir_opt_is_side_effect(op)
+    if keep == 0 && dest > 0 && dest < 65536 {
+        uint64 lp = ir_dce_live + dest
+        uint8 lv = 0
+        unsafe { *(lp as uint8) -> lv }
+        if lv != 0 { keep = 1 }
+    }
+    if keep != 0 {
+        ir_opt_dce_mark(s1, changed_ptr)
+        if op != 1 && op != 12 && op != 13 && op != 30 && op != 42 && op != 61 && op != 135 && op != 136 && op != 138 {
+            ir_opt_dce_mark(s2, changed_ptr)
+        }
+        if op == 72 || op == 76 || op == 83 || op == 93 || op == 98 || op == 150 {
+            ir_opt_dce_mark(imm, changed_ptr)
+        }
+    }
+}"""),
  "dce_sweep": ("ir_opt_dce", """
-        uint64 op = ir_insn_opcode(si)
-        if op == 0 { si = si + 1; continue }
-        if ir_opt_is_side_effect(op) == 0 {
-            uint64 dest = ir_insn_dest(si)
-            uint64 is_live = 0
-            if dest > 0 && dest < 65536 {
-                uint64 lp = ir_dce_live + dest
-                uint8 lv = 0
-                unsafe { *(lp as uint8) -> lv }
-                is_live = lv
-            }
-            if is_live == 0 {
-                ir_insn_set_opcode(si, 0)
-            }
+while si < ir_insn_count {
+    uint64 op = ir_insn_opcode(si)
+    if op == 0 { si = si + 1; continue }
+    if ir_opt_is_side_effect(op) == 0 {
+        uint64 dest = ir_insn_dest(si)
+        uint64 is_live = 0
+        if dest > 0 && dest < 65536 {
+            uint64 lp = ir_dce_live + dest
+            uint8 lv = 0
+            unsafe { *(lp as uint8) -> lv }
+            is_live = lv
         }
-        si = si + 1
-    }"""),
+        if is_live == 0 {
+            ir_insn_set_opcode(si, 0)
+        }
+    }
+    si = si + 1
+}"""),
  "cse": ("ir_opt_cse", """
-        uint64 op = ir_insn_opcode(ii)
-        if op == 0 { ii = ii + 1; continue }
-        uint64 bb = ir_insn_bb(ii)
-        if bb != cur_bb {
-            ir_cse_epoch = ir_cse_epoch + 1
-            cur_bb = bb
-        }
-        if op == 61 {
-            uint64 cd = ir_insn_dest(ii)
-            uint64 cs = ir_cse_canon_of(ir_insn_src1(ii))
-            ir_cse_canon_set(cd, cs)
-            ii = ii + 1
-            continue
-        }
-        if ir_opt_cse_invalidates(op) != 0 {
-            ir_cse_epoch = ir_cse_epoch + 1
-            ii = ii + 1
-            continue
-        }"""),
+while ii < ir_insn_count {
+    uint64 op = ir_insn_opcode(ii)
+    if op == 0 { ii = ii + 1; continue }
+    uint64 bb = ir_insn_bb(ii)
+    if bb != cur_bb {
+        ir_cse_epoch = ir_cse_epoch + 1
+        cur_bb = bb
+    }
+    if op == 61 {
+        uint64 cd = ir_insn_dest(ii)
+        uint64 cs = ir_cse_canon_of(ir_insn_src1(ii))
+        ir_cse_canon_set(cd, cs)
+        ii = ii + 1
+        continue
+    }
+    if ir_opt_cse_invalidates(op) != 0 {
+        ir_cse_epoch = ir_cse_epoch + 1
+        ii = ii + 1
+        continue
+    }"""),
+ "passes": ("ir_optimize", """
+if ir_const_values == 0 { ir_const_values = alloc(65536 * 8) }
+if ir_const_known == 0 { ir_const_known = alloc(65536) }
+if ir_w32_clean == 0 { ir_w32_clean = alloc(65536) }
+memset(ir_const_known, 0, 65536)
+memset(ir_w32_clean, 0, 65536)
+ir_opt_const_fold()
+ir_opt_dce()
+ir_opt_cse()
+ir_opt_dce()
+ir_opt_licm()
+ir_opt_dce()
+ir_opt_recognize_rotate()
+ir_opt_const_fold()
+ir_opt_dce()
+ir_opt_recognize_lea_bis()
+ir_opt_dce()
+if target_arch == 1 {
+    ir_compute_use_count()
+    ir_opt_fuse_lea_mem()
+    if ir_lea_mem_fused != 0 { ir_opt_dce() }
 }
-SRC_DIR = sys.argv[1]
+ir_compute_use_count()
+ir_opt_recognize_ffma()
+ir_opt_dce()"""),
+}
+LABEL_OF = {"dce_mark": "ir_opt_is_side_effect (DCE mark loop)",
+            "dce_sweep": "ir_opt_is_side_effect (DCE sweep loop)",
+            "cse": "ir_opt_cse_invalidates (CSE loop)",
+            "passes": "the ir_optimize pass list"}
+ROOT = sys.argv[1]
 TOK = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9A-Fa-f]+|\d+|[A-Za-z_]\w*|==|!=|>=|<=|&&|\|\||->|<<|>>|\S')
+# u8/u16/u32/u64 are the same types as uint8..uint64; read them as one.
+ALIAS = {"u8": "uint8", "u16": "uint16", "u32": "uint32", "u64": "uint64"}
 def strip_comments(t):
     # Drop // and /* */ comments; string and char literals are kept whole.
     out, i, n = [], 0, len(t)
@@ -4416,23 +4770,41 @@ def strip_comments(t):
         else:
             out.append(c); i += 1
     return "".join(out)
+def toks(text):
+    return [ALIAS.get(t, t) for t in TOK.findall(strip_comments(text))]
+class Refused(Exception): pass
+def srcs():
+    # Every file the compiler is built from: the Makefile's SRCS, with its
+    # backslash continuations (std/sha256 is one of them, not under src/).
+    mk = open(os.path.join(ROOT, "Makefile")).read().replace("\\\n", " ")
+    m = re.search(r"^SRCS\s*=([^\n]*)", mk, re.M)
+    if not m: raise Refused("cannot read SRCS from the Makefile")
+    files = m.group(1).split()
+    if not files or any(not f.endswith(EXT) for f in files):
+        raise Refused("SRCS in the Makefile is not a list of %s files: %s" % (EXT, " ".join(files)))
+    return files
 FILES = {}
-for p in sorted(glob.glob(os.path.join(SRC_DIR, "*" + EXT))):
-    FILES[os.path.basename(p)] = TOK.findall(strip_comments(open(p).read()))
+def load():
+    for f in srcs():
+        p = os.path.join(ROOT, f)
+        if not os.path.isfile(p): raise Refused("SRCS names %s, which does not exist" % f)
+        FILES[f] = toks(open(p).read())
 def fn_defs(name):
     return [(f, i) for f, tk in FILES.items() for i in range(len(tk) - 1) if tk[i] == "fn" and tk[i + 1] == name]
+def ir_path():
+    return [f for f in FILES if os.path.basename(f) == IR_FILE]
 def body(name):
     # -> (file, start index of body tokens, body tokens, param name) or error string
     d = fn_defs(name)
     if len(d) != 1:
-        return "%s is defined %d times in src/*%s, want 1" % (name, len(d), EXT)
+        return "%s is defined %d times in the Makefile's SRCS, want 1" % (name, len(d))
     f, i = d[0]
     tk = FILES[f]
-    if f != IR_FILE:
-        return "%s is defined in %s, want %s" % (name, f, IR_FILE)
+    if os.path.basename(f) != IR_FILE:
+        return "%s is defined in %s, want src/%s" % (name, f, IR_FILE)
     sig = tk[i:i + 9]
-    if len(sig) < 9 or sig[2] != "(" or sig[3] not in ("uint64", "u64") or not re.fullmatch(r"[A-Za-z_]\w*", sig[4]) \
-            or sig[5:8] != [")", "->", sig[7]] or sig[7] not in ("uint64", "u64") or sig[8] != "{":
+    if len(sig) < 9 or sig[2] != "(" or sig[3] != "uint64" or not re.fullmatch(r"[A-Za-z_]\w*", sig[4]) \
+            or sig[5:8] != [")", "->", "uint64"] or sig[8] != "{":
         return "%s: signature is not `fn %s(uint64 <param>) -> uint64 {`: %s" % (name, name, " ".join(sig))
     depth, j = 1, i + 9
     while j < len(tk) and depth:
@@ -4441,7 +4813,7 @@ def body(name):
 def body_any(name):
     d = fn_defs(name)
     if len(d) != 1:
-        return "%s is defined %d times in src/*%s, want 1" % (name, len(d), EXT)
+        return "%s is defined %d times in the Makefile's SRCS, want 1" % (name, len(d))
     f, i = d[0]
     tk = FILES[f]
     j = tk.index("{", i) + 1
@@ -4454,7 +4826,18 @@ def lit(t):
     elif re.fullmatch(r"0[xX][0-9A-Fa-f]+", t): v = int(t, 16)
     else: return None
     return v if v < 65536 else -1
-class Refused(Exception): pass
+def ret_val(tk, i):
+    # `return` operand: a literal, optionally in parentheses. -> (value, next) or (None, i)
+    depth = 0
+    while tk[i] == "(":
+        depth += 1; i += 1
+    v = lit(tk[i])
+    if v is None or v < 0: return None, i
+    i += 1
+    for _ in range(depth):
+        if tk[i] != ")": return None, i
+        i += 1
+    return v, i
 def shown(tk, st):
     # the statement at st: through its first `}`, and an `else` block after it
     end = st
@@ -4463,30 +4846,36 @@ def shown(tk, st):
         end += 2
         while tk[end] not in ("}", "<END>"): end += 1
     return " ".join(t for t in tk[st:end + 1] if t != "<END>")
+MIRROR = {"==": "==", ">=": "<=", "<=": ">="}
 def parse_cond(tk, i, vs):
-    # One condition up to the `{`. Returns (tag, value, next index). A tag is
-    # "eq"/"ge"/"le" (one comparison of the op variable with a literal) or
-    # "set" (a set of ops). `||` joins eq/set terms; `&&` joins exactly one
-    # `>=` and one `<=` into an inclusive range; parentheses group. Mixing
-    # `&&` and `||` without parentheses, `!=`, `<`, `>`, `else`, a named
-    # constant, a call or a literal >= 65536 is refused.
+    # One condition up to the `{`. Accepted: `op == N` (or `N == op`), an
+    # `||` of those, and an inclusive range `op >= N && op <= M` with either
+    # term first and either side of each comparison (`N <= op`); parentheses
+    # group. Refused: `!=`, `<`, `>`, a named constant, a call, a literal
+    # >= 65536, `&&` that is not exactly such a range, and `&&` mixed with
+    # `||` without parentheses.
     def atom(i):
         if tk[i] == "(":
             t, v, i = disj(i + 1)
             if tk[i] != ")": raise Refused("unbalanced parenthesis")
             return t, v, i + 1
         if tk[i] in vs and tk[i + 1] in ("==", ">=", "<="):
-            n = lit(tk[i + 2])
-            if n is None: raise Refused("compares with a non-literal `%s`" % tk[i + 2])
-            if n < 0: raise Refused("literal %s is out of the opcode range" % tk[i + 2])
-            return {"==": "eq", ">=": "ge", "<=": "le"}[tk[i + 1]], n, i + 3
-        raise Refused("unrecognised comparison at `%s`" % " ".join(tk[i:i + 3]))
+            cmp_, other = tk[i + 1], tk[i + 2]
+        elif tk[i + 2] in vs and tk[i + 1] in ("==", ">=", "<=") and lit(tk[i]) is not None:
+            cmp_, other = MIRROR[tk[i + 1]], tk[i]
+        else:
+            raise Refused("unrecognised comparison at `%s`" % " ".join(tk[i:i + 3]))
+        n = lit(other)
+        if n is None: raise Refused("compares with a non-literal `%s`" % other)
+        if n < 0: raise Refused("literal %s is out of the opcode range" % other)
+        return {"==": "eq", ">=": "ge", "<=": "le"}[cmp_], n, i + 3
     def conj(i):
         # -> (tag, value, next, joined_by_and)
         t, v, i = atom(i)
         if tk[i] != "&&": return t, v, i, False
         t2, v2, i = atom(i + 1)
         if tk[i] == "&&": raise Refused("more than two `&&` terms")
+        if (t, t2) == ("le", "ge"): t, v, t2, v2 = t2, v2, t, v
         if (t, t2) != ("ge", "le"): raise Refused("`&&` that is not `op >= N && op <= M`")
         if v > v2: raise Refused("empty range %d..%d" % (v, v2))
         return "set", set(range(v, v2 + 1)), i, True
@@ -4512,63 +4901,81 @@ def parse_fn(name, ret_case, ret_tail, first=None):
     b = body(name)
     if isinstance(b, str): raise Refused(b)
     f, start, tk, param = b
-    tk = tk + ["<END>"] * 4
+    tk = tk + ["<END>"] * 6
     vs, i, s = {param}, 0, set()
     while tk[i] == ";": i += 1
     # optional alias of the parameter: `uint64 x = param`
-    if tk[i] in ("uint64", "u64") and tk[i + 2] == "=" and tk[i + 3] == param and tk[i + 4] in ("if", "return", ";"):
+    if tk[i] == "uint64" and tk[i + 2] == "=" and tk[i + 3] == param and tk[i + 4] in ("if", "return", ";"):
         vs.add(tk[i + 1]); i += 4
     if first:
-        want = ["if", first, "(", "?", ")", "==", "0", "{", "return", "0", "}"]
-        got = tk[i:i + 11]
-        if not (got[:3] == want[:3] and got[3] in vs and got[4:] == want[4:]):
+        want = ["if", first, "(", "?", ")", "==", "0", "{", "return"]
+        got = tk[i:i + 9]
+        ok = got[:3] == want[:3] and got[3] in vs and got[4:] == want[4:]
+        if ok:
+            v, j = ret_val(tk, i + 9)
+            ok = v == 0 and tk[j] == "}"
+        if not ok:
             raise Refused("%s is not derived from %s: first statement is `%s`" % (name, first, shown(tk, i)))
-        i += 11
+        i = j + 1
     while True:
         while tk[i] == ";": i += 1
         st = i
-        if tk[i] == "return" and tk[i + 1] != ret_tail:
-            raise Refused("%s ends in `return %s`, want `return %s`" % (name, tk[i + 1], ret_tail))
-        if tk[i] == "return" and tk[i + 1] == ret_tail:
-            j = i + 2
+        if tk[i] == "return":
+            v, j = ret_val(tk, i + 1)
+            if v != ret_tail:
+                raise Refused("%s ends in `return %s`, want `return %d`" % (name, " ".join(tk[i + 1:max(j, i + 2)]), ret_tail))
             while tk[j] == ";": j += 1
             if tk[j] != "<END>":
-                raise Refused("%s: statement after the final `return %s`" % (name, ret_tail))
+                raise Refused("%s: statement after the final `return %d`" % (name, ret_tail))
             return s
         try:
             if tk[i] != "if": raise Refused("not an `if`")
             ops, i = parse_cond(tk, i + 1, vs)
-            if tk[i:i + 3] != ["{", "return", ret_case]: raise Refused("the block is not `{ return %s }`" % ret_case)
-            i += 3
+            if tk[i:i + 2] != ["{", "return"]: raise Refused("the block is not `{ return %d }`" % ret_case)
+            v, i = ret_val(tk, i + 2)
+            if v != ret_case: raise Refused("the block is not `{ return %d }`" % ret_case)
             while tk[i] == ";": i += 1
-            if tk[i] != "}": raise Refused("the block has more than `return %s`" % ret_case)
+            if tk[i] != "}": raise Refused("the block has more than `return %d`" % ret_case)
             i += 1
             if tk[i] == "else": raise Refused("an `else`")
         except Refused as e:
             raise Refused("%s: statement of a refused shape (%s): %s" % (name, e, shown(tk, st)))
         s |= ops
-def window(fn, text, label):
+def window(label, fn, text):
     b = body_any(fn)
     if isinstance(b, str): raise Refused(b)
     tk = b[2]
-    w = TOK.findall(text)
+    w = toks(text)
+    if label == "passes":
+        if tk != w:
+            k = next((k for k in range(min(len(tk), len(w))) if tk[k] != w[k]), min(len(tk), len(w)))
+            raise Refused("%s differs from the pinned one at token %d: `%s` (want `%s`)"
+                          % (LABEL_OF[label], k, " ".join(tk[k:k + 8]), " ".join(w[k:k + 8])))
+        return tk
     hits = [k for k in range(len(tk) - len(w) + 1) if tk[k:k + len(w)] == w]
     if len(hits) != 1:
-        raise Refused("%s: the pinned call site of `%s` (its statements from the opcode load to the use of the result) is found %d times in %s, want 1" % (label, CALL_LINE[label], len(hits), fn))
+        raise Refused("%s: the pinned window (from the loop's `while` on) is found %d times in %s, want 1"
+                      % (LABEL_OF[label], len(hits), fn))
     return tk
 def refs(name):
-    # every mention outside its own definition, by enclosing function
+    # every mention outside its own definition, by enclosing function. A
+    # string token that is exactly the name counts too: fn_addr("<name>")
+    # reaches the function without naming it as an identifier.
     out = []
+    q = '"%s"' % name
     for f, tk in FILES.items():
         cur = None
         for k, t in enumerate(tk):
             if t == "fn" and k + 1 < len(tk): cur = tk[k + 1]
-            if t == name and not (k > 0 and tk[k - 1] == "fn"):
+            if (t == name and not (k > 0 and tk[k - 1] == "fn")) or t == q:
                 out.append(cur)
     return sorted(out)
 def check():
-    se = parse_fn("ir_opt_is_side_effect", "1", "0")
-    ex = parse_fn("ir_opt_cse_invalidates", "0", "1", first="ir_opt_is_side_effect")
+    load()
+    if len(ir_path()) != 1:
+        return "SRCS lists %d files named %s, want 1" % (len(ir_path()), IR_FILE)
+    se = parse_fn("ir_opt_is_side_effect", 1, 0)
+    ex = parse_fn("ir_opt_cse_invalidates", 0, 1, first="ir_opt_is_side_effect")
     if se != WANT_SE:
         return "side-effect set: missing %s, extra %s" % (sorted(WANT_SE - se), sorted(se - WANT_SE))
     if ex != WANT_EX:
@@ -4581,18 +4988,18 @@ def check():
         if got != want:
             return "%s is referenced from %s, want exactly %s" % (name, got, want)
     for label, (fn, text) in WINDOWS.items():
-        tk = window(fn, text, label)
+        tk = window(label, fn, text)
         if label == "dce_mark":
             n = tk.count("keep")
             if n != 4:
-                return "dce_mark: `keep` appears %d times in ir_opt_dce, want 4 (all in the pinned call site)" % n
+                return "dce_mark: `keep` appears %d times in ir_opt_dce, want 4 (all in the pinned mark loop)" % n
     return "ok"
 try:
     print(check())
 except Refused as e:
     print(e)
-except IndexError:
-    print("ran off the end of a function body while parsing it")
+except (IndexError, OSError) as e:
+    print("could not read the sources: %s" % e)
 PYEOF
 )
 if [ "$CSEPIN" = "ok" ]; then
