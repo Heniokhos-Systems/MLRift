@@ -1738,7 +1738,23 @@ fn parse_stmt() -> uint64 {
         return asm_node
     }
 
-    // Volatile block: volatile { ... } — treated same as unsafe for now
+    // Volatile block: volatile { *(addr as TYPE) -> dest }
+    //                 volatile { *(addr as TYPE) = value }
+    // NOT a general scope -- it parses exactly the same single access form as
+    // `unsafe`, and produces the same AST kinds (41 PtrLoad / 42 PtrStore).
+    // The difference is data3 bit 4, which marks the access volatile so IR
+    // lowering emits IR_VLOAD/IR_VSTORE rather than a plain load/store.
+    //
+    // data3 layout, shared with the unsafe path below and with
+    // parse_ptr_compound_store:
+    //   bits 0..3 = float kind (0 = int, 1 = f64, 2 = f32, 3 = f16)
+    //   bit  4    = volatile
+    // These used to collide (port of KernRift 354ee5f/f6d9b30): this path
+    // wrote a bare 1 as a "volatile flag" while the unsafe path wrote the
+    // float kind into the same slot, and IR lowering read it as the float
+    // kind -- so every `volatile { *(p as u64) -> v }` typed v as f64
+    // (`exit(v * 3 + 1)` with v = 7 exited 1), and, lowered as a plain
+    // IR_LOAD, a read whose result was unused was deleted outright.
     if kind == 91 {
         advance_tok()
         expect(12)
@@ -1771,7 +1787,12 @@ fn parse_stmt() -> uint64 {
             ast_set_child(node, ae)
             uint32 dt = dest_tok
             ast_set_data2(node, dt)
-            uint32 vf = 1
+            // Real float kind in bits 0..3, volatile in bit 4.
+            uint32 vfk = 0
+            if type_kind == 96 { vfk = 1 }
+            else if type_kind == 95 { vfk = 2 }
+            else if type_kind == 94 { vfk = 3 }
+            uint32 vf = vfk | 16
             ast_set_data3(node, vf)
             return node
         }
@@ -1786,7 +1807,13 @@ fn parse_stmt() -> uint64 {
             ast_set_child(node, ae)
             uint32 ve = val_expr
             ast_set_data2(node, ve)
-            uint32 vf = 1
+            // Volatile marker (bit 4) and the destination float kind (bits
+            // 0..3, as the unsafe store path records it).
+            uint32 vsfk = 0
+            if type_kind == 96 { vsfk = 1 }
+            else if type_kind == 95 { vsfk = 2 }
+            else if type_kind == 94 { vsfk = 3 }
+            uint32 vf = vsfk | 16
             ast_set_data3(node, vf)
             return node
         }

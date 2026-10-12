@@ -2077,6 +2077,49 @@ run_test "volatile_uint8" 'fn main() {
     exit(r)
 }' 42
 
+# `volatile { *(p as T) -> v }` used to write a bare 1 into the node's data3,
+# which every backend reads as the float kind (1 = f64): v came out f64, so
+# `v * 3 + 1` with v = 7 exited 1 instead of 22, and the read lowered to a
+# plain IR_LOAD that DCE deleted when v was unused (the run oracle
+# side_effect_kept_vptr_load). The legacy backends tested `data3 == 1` for the
+# barrier, so an `unsafe { *(p as f64) -> v }` got a stray mfence, and a `->`
+# destination that was not declared yet was dropped. Port of KernRift
+# 354ee5f/f6d9b30: data3 = float kind | 16, IR_VLOAD/IR_VSTORE, bit tests.
+VOL_TYPED='static u64[2] buf
+fn main() {
+    u64 p = buf
+    store64(p, 7)
+    u64 v = 0
+    volatile { *(p as u64) -> v }
+    store32(p + 8, 4)
+    volatile { *(p + 8 as u32) -> w }
+    exit(v * 3 + 1 + w / 2)
+}'
+run_test "volatile_read_typed_by_its_cast" "$VOL_TYPED" 24
+run_test_legacy "volatile_read_typed_by_its_cast_legacy" "$VOL_TYPED" 24
+# The barrier: an mfence after a volatile read and before a volatile store, none
+# for `unsafe` (x86_64 IR and legacy listings; f64 is the case `== 1` confused).
+for VB_MODE in "" "--legacy"; do
+    TOTAL=$((TOTAL + 1))
+    printf 'static u64[2] buf\nfn main() {\n    u64 p = buf\n    f64 x = 0.0\n    KW { *(p as f64) -> x }\n    KW { *(p as u32) = 5 }\n    exit(0)\n}\n' > /tmp/mlrc_vbar_$$.tmpl
+    VB_N=""
+    for VB_KW in volatile unsafe; do
+        sed "s/KW/$VB_KW/g" /tmp/mlrc_vbar_$$.tmpl > /tmp/mlrc_vbar_$$.mlr
+        if $MLRC --arch=x86_64 $VB_MODE --emit=asm /tmp/mlrc_vbar_$$.mlr -o /tmp/mlrc_vbar_$$.s > /dev/null 2>&1; then
+            VB_N="$VB_N $(grep -ac 'mfence' /tmp/mlrc_vbar_$$.s)"
+        else
+            VB_N="$VB_N no-listing"
+        fi
+    done
+    if [ "$VB_N" = " 2 0" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: volatile_block_barriers x86_64${VB_MODE:+ $VB_MODE} (mfence count volatile/unsafe:$VB_N, want 2 0)"
+        FAIL=$((FAIL + 1))
+    fi
+done
+rm -f /tmp/mlrc_vbar_$$.tmpl /tmp/mlrc_vbar_$$.mlr /tmp/mlrc_vbar_$$.s
+
 # --- MSR/MRS (compile-only, privileged instructions cannot run in userspace) ---
 if [ "$ARCH" != "aarch64" ]; then MSR_WHY=""; else MSR_WHY="x86-only"; fi
 # x86: rdmsr/wrmsr are ring-0 only; just verify the asm block compiles

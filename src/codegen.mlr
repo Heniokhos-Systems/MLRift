@@ -11800,9 +11800,13 @@ fn gen_stmt(uint64 node) {
             emit_byte(0x00)
         }
         // Volatile barrier after load (prevent reordering)
+        // data3 packs the float kind in bits 0..3 and volatile in bit 4 (see
+        // parser.mlr). This used to test `== 1`, which is also the f64 float
+        // kind: every `unsafe { *(p as f64) -> v }` got a stray mfence, and
+        // the volatile marker no longer is 1 -- test the BIT, not the word.
         uint32 vol_flag = ast_data3(node)
         uint64 wvf = vol_flag
-        if wvf == 1 {
+        if (wvf & 16) != 0 {
             // mfence
             emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF0)
         }
@@ -11815,6 +11819,13 @@ fn gen_stmt(uint64 node) {
             uint64 soff = static_lookup(dest_tok)
             if soff != 0xFFFFFFFF {
                 emit_static_store(soff)
+            } else {
+                // The `-> dest` form BINDS dest, as the IR backend does via
+                // ir_var_set (port of KernRift f6d9b30). An undeclared dest
+                // used to drop the loaded value here, and the program then
+                // failed at the first use with "use of undeclared identifier".
+                uint64 ndoff = var_declare(dest_tok)
+                emit_store_rax_to_stack(ndoff)
             }
         }
         return
@@ -11886,9 +11897,10 @@ fn gen_stmt(uint64 node) {
             emit_u32_le(ps_val_slot)
         }
         // Volatile barrier before store (prevent reordering)
+        // volatile is data3 bit 4 -- see the load path above.
         uint32 vol_flag2 = ast_data3(node)
         uint64 wvf2 = vol_flag2
-        if wvf2 == 1 {
+        if (wvf2 & 16) != 0 {
             // mfence
             emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF0)
         }
