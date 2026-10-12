@@ -110,11 +110,13 @@ trap "$SUITE_EXIT_TRAP" EXIT
 
 # Per-test wall-clock bound for the run_* helpers' compiled programs, so a
 # miscompile that loops cannot hang the suite: it fails as TIMEOUT. The limit
-# is generous (every row's program runs in well under a second); override with
-# RUN_TEST_TIMEOUT. rb_timed_out RC T0 says whether an exit status RC from
-# `timeout` started at $SECONDS == T0 was the limit firing (124 after TERM, 137
-# after the follow-up KILL) rather than the program's own exit code.
-RUN_TEST_TIMEOUT="${RUN_TEST_TIMEOUT:-30}"
+# is generous: a row whose program is meant to fault waits for the system's
+# core-dump handler (apport here: about 7 s for one SIGSEGV on an idle box,
+# far more under load). Override with RUN_TEST_TIMEOUT. rb_timed_out RC T0
+# says whether an exit status RC from `timeout` started at $SECONDS == T0 was
+# the limit firing (124 after TERM, 137 after the follow-up KILL) rather than
+# the program's own exit code.
+RUN_TEST_TIMEOUT="${RUN_TEST_TIMEOUT:-120}"
 rb_timed_out() {
     { [ "$1" = 124 ] || [ "$1" = 137 ]; } && [ $((SECONDS - $2)) -ge "$RUN_TEST_TIMEOUT" ]
 }
