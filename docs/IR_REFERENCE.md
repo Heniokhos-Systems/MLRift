@@ -402,8 +402,8 @@ wrong.)*
 | 78 | `IR_STATIC_STORE` | `static_data[imm] = src1` | **SE** |
 | 84 | `IR_STATIC_ADDR` | `dest = &static_data[imm]` | pure |
 | 88 | `IR_MEMCMP` | `dest = (memcmp(src1,src2,imm) == 0)` | pure |
-| 94 | `IR_VSTORE` | volatile store, fence after | **SE** |
-| 95 | `IR_VLOAD` | volatile load, fence before | **SE** |
+| 94 | `IR_VSTORE` | volatile store at width `dest`; the barrier comes BEFORE the store: x86_64 `mfence; mov`, arm64 `STLR` (release), riscv32 a plain `sb/sh/sw` (no fence) | **SE** |
+| 95 | `IR_VLOAD` | volatile load at width `imm`; the barrier comes AFTER the load: x86_64 `mov; mfence`, arm64 `LDAR` (acquire), riscv32 a plain `lbu/lhu/lw` (no fence) | **SE** |
 | **149** | **`IR_LOAD_BIS`** | `dest = *(src1 + src2 << log2(imm))`; `imm` = width 4\|8 — **KernRift calls this 147** | pure |
 | **150** | **`IR_STORE_BIS`** | `*(src1 + imm << log2(dest)) = src2` — **KernRift calls this 148** | **SE** |
 

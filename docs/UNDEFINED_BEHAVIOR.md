@@ -74,7 +74,8 @@ reasoning for anything non-obvious.
 | `atomic_add` / `sub` / `and` / `or` / `xor` | Defined | Return the previous value. Sequentially consistent — an `LDAXR`/`STLXR` retry loop on ARM64, a `lock`-prefixed instruction on x86. |
 | Data race (non-atomic concurrent access) | **Undefined** | Torn reads / writes observable. |
 | `dmb()` / `dsb()` / `isb()`              | Defined  | Emit the corresponding ARMv8 barrier (`DMB ISH`, `DSB SY`, `ISB`). On x86 `dmb()` and `dsb()` are `MFENCE` (both backends); only `isb()` is a no-op. |
-| `volatile` load / store                 | Defined  | Not hoisted, not fused, not reordered across other volatiles. No implicit fence — pair with `dmb/dsb/isb` for cross-CPU visibility. |
+| `volatile` load / store (naturally aligned) | Defined  | Not deleted, merged, hoisted or reordered across other volatiles or side effects. Each access carries its own barrier: a load is followed by one, a store preceded by one -- x86_64 `mfence` (IR and `--legacy`); arm64 IR `LDAR` (acquire) / `STLR` (release); arm64 `--legacy` `dsb sy` after a load, `dmb ish` before a store; PTX `ld.volatile` / `st.volatile`. riscv32 emits a plain access with no fence. These order the access itself; for ordering against another agent's non-volatile memory use `dmb/dsb/isb` or the atomics. |
+| `volatile` load / store at an address not a multiple of its width | **Undefined** | As for hardware MMIO, a volatile access must be naturally aligned (u16 at an even address, u32/f32 at a multiple of 4, u64/f64 of 8). arm64 IR lowers it to `LDAR`/`STLR`, which take an alignment fault (SIGBUS) on a misaligned address; the other backends happen to complete it, riscv32 under qemu with a wrong value. No backend checks it. |
 
 ## Control flow
 
