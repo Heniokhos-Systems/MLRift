@@ -11955,8 +11955,9 @@ rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
 #             src/format_hip.mlr and the --target=hip-amd dispatch in
 #             src/main.mlr (`if target_gpu != 0 { uint64 hrc =
 #             emit_hip_artifacts(...` -- exactly one, calling invoke_hipcc
-#             exactly once), plus the --help line warning that hip-amd forks
-#             hipcc, by its exact text. --target=hip-amd is the deliberate
+#             exactly once), plus the --help / usage lines that say hip-amd
+#             forks hipcc, each by its exact text (a new one is added to the
+#             list in the row). --target=hip-amd is the deliberate
 #             user-facing hipcc path and MUST call hipcc.
 #   scripts/, Makefile
 #             a driver word is allowed only in the THEN branch of the guard
@@ -12058,8 +12059,13 @@ def check_src():
     # src/format_hip.mlr (the --target=hip-amd path, which MUST call hipcc),
     # and its one call, inside `if target_gpu != 0 { ... }` in src/main.mlr
     # (the --target=hip-amd dispatch), with that block's own messages.
-    # Plus the --help line that warns hip-amd forks hipcc, by its exact text.
-    HELP = '"      hip-amd FORKS hipcc - violates the no-hipcc build rule;\\n"'
+    # Plus the --help / usage lines that say hip-amd forks hipcc, by their
+    # exact text (a fixed literal that starts with blanks and a flag name
+    # cannot be a command string). A new one has to be added here.
+    HELP = ['"      hip-amd FORKS hipcc - violates the no-hipcc build rule;\\n"',
+            '"  --target=hip-amd          also emit <output>.hip for each @kernel and compile\\n                            it with /opt/rocm/bin/hipcc (FORKS hipcc; prefer\\n                            amdgpu-native)\\n"',
+            '"  --hip-source-only         --target=hip-amd: write <output>.hip, do not run\\n                            hipcc\\n"',
+            '"  --hip-source-only         with hip-amd: write <out>.hip, do not run hipcc\\n"']
     for rel in listdir("src"):
         if not rel.endswith(".mlr"): continue
         code = mlr_code(read(rel))
@@ -12076,9 +12082,10 @@ def check_src():
                 calls = len(re.findall(r'\binvoke_hipcc\s*\(', code[a:b]))
                 if calls != 1: bad.append("%s: the hip-amd dispatch must call invoke_hipcc exactly once, found %d" % (rel, calls))
                 allowed.append((a, b))
-            hl = code.count(HELP)
-            if hl > 1: bad.append("%s: the hip-amd --help warning appears %d times" % (rel, hl))
-            code = code.replace(HELP, '"' + " " * (len(HELP) - 2) + '"')
+            for h in HELP:
+                hl = code.count(h)
+                if hl > 1: bad.append("%s: a hip-amd --help line appears %d times" % (rel, hl))
+                code = code.replace(h, '"' + "".join("\n" if ch == "\n" else " " for ch in h[1:-1]) + '"')
         pos = 0
         for ln, line in enumerate(code.split("\n"), 1):
             for m in DRV.finditer(line):
