@@ -138,7 +138,7 @@ static uint64 IR_ATOMIC_STORE = 90   // atomic_store(ptr, val): lock xchg [ptr],
 static uint64 IR_ATOMIC_LOAD = 91    // atomic_load(ptr): mov + mfence
 static uint64 IR_ATOMIC_ADD = 92     // atomic_add(ptr, val): lock xadd [ptr], val → old value
 static uint64 IR_ATOMIC_CAS = 93     // atomic_cas(ptr, expected, desired): lock cmpxchg
-static uint64 IR_VSTORE = 94         // volatile store: mfence + store
+static uint64 IR_VSTORE = 94         // volatile store: mfence + store + mfence
 static uint64 IR_VLOAD = 95          // volatile load: load + mfence
 static uint64 IR_ASM_BLOCK = 96      // inline asm block passthrough
 
@@ -11185,7 +11185,7 @@ fn ir_emit_x86_insn(uint64 ii) {
     }
 
     if op == 94 {
-        // IR_VSTORE: mfence + store (volatile), width in dest_v
+        // IR_VSTORE: mfence + store + mfence (volatile), width in dest_v
         uint64 addr_reg = ir_resolve_src(s1_v, 0)
         uint64 val_reg = ir_resolve_src(s2_v, 1)
         uint64 width = dest_v
@@ -11232,6 +11232,12 @@ fn ir_emit_x86_insn(uint64 ii) {
             else if (addr_reg & 7) == 5 { uint8 stm = st_modrm | 0x40; emit_byte(stm); emit_byte(0) }
             else { uint8 stm = st_modrm; emit_byte(stm) }
         }
+        // mfence AFTER the store as well (LANGUAGE.md §12: the store completes
+        // before anything after it). The mfence above orders the store after
+        // earlier accesses; x86 still lets a LATER load pass a store sitting
+        // in the store buffer, so `vstore64(x, 1); r = vload64(y)` on two
+        // CPUs saw r == 0 on both (the store-buffering litmus row).
+        emit_byte(0x0F); emit_byte(0xAE); emit_byte(0xF0)
         return
     }
 

@@ -4235,6 +4235,7 @@ fn gen_expr_a64(uint64 node) {
         }
 
         // Built-in: vstore8/16/32/64(addr, val) — volatile store, DSB SY before
+        // and after (LANGUAGE.md §12: it completes before anything after it)
         if is_extern_call == 0 && tok_matches(wct, "vstore8", 7) != 0 {
             uint32 arg1 = ast_child(node)
             uint64 wa1 = arg1
@@ -4247,6 +4248,7 @@ fn gen_expr_a64(uint64 node) {
             emit_a64_load_x0(temp_slot_0)
             emit_a64(0xD5033F9F)
             emit_a64_strb(1, 0, 0)
+            emit_a64(0xD5033F9F)   // DSB SY after: LANGUAGE.md §12
             return
         }
         if is_extern_call == 0 && tok_matches(wct, "vstore16", 8) != 0 {
@@ -4261,6 +4263,7 @@ fn gen_expr_a64(uint64 node) {
             emit_a64_load_x0(temp_slot_0)
             emit_a64(0xD5033F9F)
             emit_a64_strh(1, 0, 0)
+            emit_a64(0xD5033F9F)   // DSB SY after: LANGUAGE.md §12
             return
         }
         if is_extern_call == 0 && tok_matches(wct, "vstore32", 8) != 0 {
@@ -4275,6 +4278,7 @@ fn gen_expr_a64(uint64 node) {
             emit_a64_load_x0(temp_slot_0)
             emit_a64(0xD5033F9F)
             emit_a64_str32(1, 0, 0)
+            emit_a64(0xD5033F9F)   // DSB SY after: LANGUAGE.md §12
             return
         }
         if is_extern_call == 0 && tok_matches(wct, "vstore64", 8) != 0 {
@@ -4289,6 +4293,7 @@ fn gen_expr_a64(uint64 node) {
             emit_a64_load_x0(temp_slot_0)
             emit_a64(0xD5033F9F)
             emit_a64_str(1, 0, 0)
+            emit_a64(0xD5033F9F)   // DSB SY after: LANGUAGE.md §12
             return
         }
 
@@ -5990,15 +5995,20 @@ fn gen_stmt_a64(uint64 node) {
         }
         emit_a64_mov(10, 0)
         emit_a64_load_x0(ps_val_slot_a)
-        // Volatile barrier before store (DSB SY — ensures device write commits)
+        // Volatile barriers around the store: DSB SY before AND after, the
+        // same barrier the vstoreN builtins use (LANGUAGE.md §12: the store
+        // completes before anything after it). This used to be a DMB ISH
+        // before the store only -- ordering, not completion, and nothing
+        // after -- so the block form and vstoreN disagreed on arm64 --legacy.
         // volatile is data3 bit 4 -- see the load path above.
         uint32 vol_flag2 = ast_data3(node)
         uint64 wvf2 = vol_flag2
-        if (wvf2 & 16) != 0 { emit_a64(0xD5033BBF) }
+        if (wvf2 & 16) != 0 { emit_a64(0xD5033F9F) }
         if wts == 1 { emit_a64_strb(0, 10, 0) }
         else if wts == 2 { emit_a64_strh(0, 10, 0) }
         else if wts == 4 { emit_a64_str32(0, 10, 0) }
         else { emit_a64_str(0, 10, 0) }
+        if (wvf2 & 16) != 0 { emit_a64(0xD5033F9F) }
         return
     }
 
@@ -6218,6 +6228,8 @@ fn gen_stmt_a64(uint64 node) {
                         else if dev_sz_wa == 2 { emit_a64_strh(1, 0, 0) }
                         else if dev_sz_wa == 4 { emit_a64_str32(1, 0, 0) }
                         else { emit_a64_str(1, 0, 0) }
+                        // DSB SY after store: LANGUAGE.md §12, as vstoreN
+                        emit_a64(0xD5033F9F)
                         return
                     }
                 }
