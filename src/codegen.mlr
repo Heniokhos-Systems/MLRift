@@ -11778,21 +11778,40 @@ fn gen_stmt(uint64 node) {
         uint32 addr_child = ast_child(node)
         uint64 wa = addr_child
         gen_expr(wa)
+        // data4 = the `as TYPE` keyword when it is a signed integer (84..87,
+        // see parser.mlr), else 0: a signed cast sign-extends from its width.
+        uint32 pl_sk32 = ast_data4(node)
+        uint64 pl_sk = pl_sk32
         // rax = address. Do indirect load based on type_size.
         if wts == 1 {
-            // movzbl (%rax), %eax
-            emit_byte(0x0F)
-            emit_byte(0xB6)
-            emit_byte(0x00)
+            if pl_sk != 0 {
+                // movsbq (%rax), %rax
+                emit_byte(0x48); emit_byte(0x0F); emit_byte(0xBE); emit_byte(0x00)
+            } else {
+                // movzbl (%rax), %eax
+                emit_byte(0x0F)
+                emit_byte(0xB6)
+                emit_byte(0x00)
+            }
         } else if wts == 2 {
-            // movzwl (%rax), %eax
-            emit_byte(0x0F)
-            emit_byte(0xB7)
-            emit_byte(0x00)
+            if pl_sk != 0 {
+                // movswq (%rax), %rax
+                emit_byte(0x48); emit_byte(0x0F); emit_byte(0xBF); emit_byte(0x00)
+            } else {
+                // movzwl (%rax), %eax
+                emit_byte(0x0F)
+                emit_byte(0xB7)
+                emit_byte(0x00)
+            }
         } else if wts == 4 {
-            // movl (%rax), %eax
-            emit_byte(0x8B)
-            emit_byte(0x00)
+            if pl_sk != 0 {
+                // movslq (%rax), %rax
+                emit_byte(0x48); emit_byte(0x63); emit_byte(0x00)
+            } else {
+                // movl (%rax), %eax
+                emit_byte(0x8B)
+                emit_byte(0x00)
+            }
         } else {
             // movq (%rax), %rax
             emit_byte(0x48)
@@ -11813,7 +11832,23 @@ fn gen_stmt(uint64 node) {
         // Store to destination variable
         uint32 dest_tok = ast_data2(node)
         uint64 doff = var_lookup(dest_tok)
+        // The `as TYPE` clause types dest WHEREVER dest lives, as KernRift
+        // 3b95554 does -- not only when this load declares it. A declared
+        // `u64 x` / `f32 x`, a parameter, or a name a dead inner scope left
+        // in the table holds whatever `as TYPE` says once this load has
+        // written it: the bits in rax are an f64 / i32 / ..., and the IR
+        // backend rebinds dest to a vreg of exactly that type. Registering
+        // only an undeclared dest left `u64 x; *(p as f64) -> x; x + x`
+        // adding the f64 bits as integers on legacy and as floats on IR.
+        // Float kinds (data3 bits 0..3: 1=f64, 2=f32) and signed integer
+        // kinds (data4) register; f16 and unsigned casts do not (f16 has no
+        // float register class here, see below). A static dest keeps its
+        // declared type.
+        uint64 pl_fk = wvf & 15
         if doff != 0xFFFFFFFF {
+            if pl_fk == 1 { var_type_register(dest_tok, 96) }
+            if pl_fk == 2 { var_type_register(dest_tok, 95) }
+            if pl_sk != 0 { var_type_register(dest_tok, pl_sk) }
             emit_store_rax_to_stack(doff)
         } else {
             uint64 soff = static_lookup(dest_tok)
@@ -11839,6 +11874,7 @@ fn gen_stmt(uint64 node) {
                 if nd_fk == 1 { var_type_register(dest_tok, 96) }
                 if nd_fk == 2 { var_type_register(dest_tok, 95) }
                 if nd_fk == 3 { var_type_register(dest_tok, 94) }
+                if pl_sk != 0 { var_type_register(dest_tok, pl_sk) }
                 emit_store_rax_to_stack(ndoff)
             }
         }
