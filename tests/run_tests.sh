@@ -5541,9 +5541,10 @@ rm -rf "$VX_T"
 # makes the move visible.
 #
 # What it reads: every file in the Makefile's SRCS (std/sha256.mlr included),
-# with comments stripped (string-aware) and u8/u16/u32/u64 read as
-# uint8..uint64, so spacing, tabs, line breaks and comments do not matter. A
-# mention of a predicate is its name as an identifier or as a string token
+# with comments stripped (string-aware), u8/u16/u32/u64 read as
+# uint8..uint64 and cg_alloc (defect-ports' checked alloc) as alloc, so
+# spacing, tabs, line breaks and comments do not matter. A mention of a
+# predicate is its name as an identifier or as a string token
 # (fn_addr("ir_opt_is_side_effect")). ir_opt_is_side_effect may be mentioned
 # only from ir_opt_dce (twice) and the first line of ir_opt_cse_invalidates,
 # and ir_opt_cse_invalidates only from ir_opt_cse.
@@ -5681,7 +5682,11 @@ LABEL_OF = {"dce_mark": "ir_opt_is_side_effect (DCE mark loop)",
 ROOT = sys.argv[1]
 TOK = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9A-Fa-f]+|\d+|[A-Za-z_]\w*|==|!=|>=|<=|&&|\|\||->|<<|>>|\S')
 # u8/u16/u32/u64 are the same types as uint8..uint64; read them as one.
-ALIAS = {"u8": "uint8", "u16": "uint16", "u32": "uint32", "u64": "uint64"}
+# cg_alloc is defect-ports' checked alloc (alloc, or exit with a message on a
+# 0 result); every alloc in the compiler's own sources moves to it there, the
+# ir_optimize pass list's three included. Read it as alloc, so this row passes
+# on both sides of that merge -- the allocation is not what the window pins.
+ALIAS = {"u8": "uint8", "u16": "uint16", "u32": "uint32", "u64": "uint64", "cg_alloc": "alloc"}
 def strip_comments(t):
     # Drop // and /* */ comments; string and char literals are kept whole.
     out, i, n = [], 0, len(t)
