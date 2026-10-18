@@ -11,6 +11,22 @@ export MLR_SUITE_ACTIVE=$$
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 MLRC="${MLRC:-$DIR/../build/mlrc3}"
+# MLRC_RAW: the SAME compiler under test, with no flags injected and as an
+# absolute path, for the rows that must invoke it flag-free (the fat path,
+# `lc`, --help), with an explicit --arch that must not fight an injected one,
+# or from another directory. `make test` sets it; when it is unset and $MLRC is
+# itself a compiler binary (an ELF), it is $MLRC. A row must never fall back to
+# the committed build/mlrc: that tests the compiler of the LAST commit, not
+# this one (review round 7, finding 7). Unset with a wrapper $MLRC, it points
+# at a path that does not exist, so every row that needs it fails loudly.
+if [ -z "${MLRC_RAW:-}" ] && [ -f "$MLRC" ] && [ "$(head -c 4 "$MLRC" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+    MLRC_RAW="$MLRC"
+fi
+if [ -z "${MLRC_RAW:-}" ]; then
+    echo "  (MLRC_RAW is not set and \$MLRC is not a compiler binary: the rows that need the bare compiler under test will FAIL)"
+    MLRC_RAW="/nonexistent/MLRC_RAW-not-set"
+fi
+case "$MLRC_RAW" in /*) ;; *) MLRC_RAW="$(cd "$(dirname "$MLRC_RAW")" && pwd)/$(basename "$MLRC_RAW")" ;; esac
 ARCH=$(uname -m)
 MLRC_FLAGS="${MLRC_FLAGS:---arch=$ARCH}"
 # Arch for tests that COMPILE AND THEN EXECUTE the artifact. Hardcoding
@@ -204,6 +220,24 @@ skip_row() {
     SKIP=$((SKIP + 1)); PASS=$((PASS + 1))
     echo "  $1: SKIP ($2)"
 }
+# The RUNTIME half of the no-hipcc rule (review round 7, finding 8). The
+# source tripwire (no_hipcc_in_production_builds) can always be evaded by a
+# spelling it does not decode, so every row also runs with a PATH shim: hipcc,
+# hipconfig, amdclang, amdclang++ and clang-offload-bundler resolve to scripts
+# that record the call and fail. no_driver_ran_during_suite (at the end) is
+# red if any row reached one; rebuild_helper_cos_runs_no_driver runs the
+# production rebuild script under it. An absolute /opt/rocm/bin/hipcc cannot
+# be shimmed, so the same row also requires --hip-source-only on every
+# --target=hip-amd this file runs (--target=hip-amd itself must keep forking
+# hipcc -- the user's rule -- so the suite never builds one for real).
+DRV_SHIM=$(mktemp -d "$SUITE_TMP/mlrc_drvshim.XXXXXX")
+for DRV_W in hipcc hipconfig amdclang amdclang++ clang-offload-bundler; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\nexit 97\n' "$DRV_W" "$DRV_SHIM" > "$DRV_SHIM/$DRV_W"
+    chmod +x "$DRV_SHIM/$DRV_W"
+done
+export PATH="$DRV_SHIM:$PATH"
+# DRV_SHIM is inside SUITE_TMP, which the EXIT trap removes.
+
 
 # _run_test_check NAME INPUT EXPECTED compiles INPUT, runs it and compares the
 # exit code. It resolves nothing: RT_WHY is empty on a pass, else the failure
@@ -279,7 +313,7 @@ run_test_timed() {
     if $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; then
         chmod +x $SUITE_TMP/mlrc_test_$$
         local got=0
-        timeout "$secs" $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1 && got=0 || got=$?
+        timeout -k 5 "$secs" $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1 && got=0 || got=$?
         if [ "$got" = "124" ]; then
             echo "FAIL: $name (exceeded ${secs}s wall clock)"
             FAIL=$((FAIL + 1))
@@ -3749,13 +3783,8 @@ rm -f $SUITE_TMP/mlrc_lc_$$.mlr $SUITE_TMP/mlrc_lc_out_$$.txt
 TOTAL=$((TOTAL + 1))
 GOV_DIR=$SUITE_TMP/mlrc_gov_$$
 # Use the raw compiler binary (not the wrapper script) so we can cd elsewhere
-if [ -f "$DIR/../build/mlrc" ]; then
-    GOV_KRC=$(cd "$DIR/../build" && pwd)/mlrc
-elif [ -f "$DIR/../build/mlrc3" ]; then
-    GOV_KRC=$(cd "$DIR/../build" && pwd)/mlrc3
-else
-    GOV_KRC=""
-fi
+GOV_KRC=""
+[ -x "$MLRC_RAW" ] && GOV_KRC="$MLRC_RAW"
 mkdir -p "$GOV_DIR" && (cd "$GOV_DIR" && rm -rf .kernrift && \
     "$GOV_KRC" lc --promote tail_call_intrinsic > $SUITE_TMP/mlrc_gov_promote_$$.txt 2>&1)
 if [ -n "$GOV_KRC" ] && \
@@ -3997,7 +4026,7 @@ rm -f $SUITE_TMP/mlrc_noext_$$.mlr $SUITE_TMP/mlrc_noext_$$.o
 echo ""
 echo "--- fat binary real LZ4 compression (regression) ---"
 TOTAL=$((TOTAL + 1))
-MLRCBIN="$DIR/../build/mlrc"
+MLRCBIN="$MLRC_RAW"
 cat > $SUITE_TMP/mlrc_lz4_$$.mlr <<'KREOF'
 fn main() {
     u64 i = 0
@@ -4065,7 +4094,7 @@ fn main() {
     exit(123)
 }
 KREOF
-MLRCBIN="$DIR/../build/mlrc"
+MLRCBIN="$MLRC_RAW"
 cat "$DIR/../src/bcj.mlr" "$DIR/../src/runner.mlr" > $SUITE_TMP/mlrc_rt_kr_$$.mlr
 # Both compiles are the compiler's own job, so either failing is a FAIL of
 # this row -- never a skip: a regression in compiling src/runner.mlr or
@@ -5211,7 +5240,7 @@ TOTAL=$((TOTAL + 1))
 printf 'fn main() { uint64 i = 0; uint64 s = 0; while i < 10 { s = s + i; i = i + 1 } exit(s) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
 if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_ir_$$
-    timeout 2 $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1
+    timeout -k 5 2 $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "45" ]; then
         PASS=$((PASS + 1))
@@ -5331,7 +5360,7 @@ TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'IREOF'
 fn main() { uint64 i = 0; while i < 100 { if i == 5 { break }; i = i + 1 }; exit(i) }
 IREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
     chmod +x $SUITE_TMP/mlrc_ir_$$; $SUITE_TMP/mlrc_ir_$$; actual=$?
     if [ "$actual" -eq 5 ]; then
         PASS=$((PASS + 1))
@@ -5349,7 +5378,7 @@ TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'IREOF'
 fn main() { uint64 i = 0; uint64 s = 0; while i < 10 { i = i + 1; if i == 5 { continue }; s = s + 1 }; exit(s) }
 IREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
     chmod +x $SUITE_TMP/mlrc_ir_$$; $SUITE_TMP/mlrc_ir_$$; actual=$?
     if [ "$actual" -eq 9 ]; then
         PASS=$((PASS + 1))
@@ -5368,7 +5397,7 @@ cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'IREOF'
 fn add(uint64 a, uint64 b) -> uint64 { return a + b }
 fn main() { exit(add(20, 22)) }
 IREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
     chmod +x $SUITE_TMP/mlrc_ir_$$; $SUITE_TMP/mlrc_ir_$$; actual=$?
     if [ "$actual" -eq 42 ]; then
         PASS=$((PASS + 1))
@@ -5387,7 +5416,7 @@ cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'IREOF'
 fn fib(uint64 n) -> uint64 { if n <= 1 { return n }; return fib(n - 1) + fib(n - 2) }
 fn main() { exit(fib(10)) }
 IREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
     chmod +x $SUITE_TMP/mlrc_ir_$$; $SUITE_TMP/mlrc_ir_$$; actual=$?
     if [ "$actual" -eq 55 ]; then
         PASS=$((PASS + 1))
@@ -5405,7 +5434,7 @@ TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'IREOF'
 fn main() { uint64 x = 2; uint64 r = 0; match x { 1 => { r = 10 } 2 => { r = 42 } 3 => { r = 30 } }; exit(r) }
 IREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
     chmod +x $SUITE_TMP/mlrc_ir_$$; $SUITE_TMP/mlrc_ir_$$; actual=$?
     if [ "$actual" -eq 42 ]; then
         PASS=$((PASS + 1))
@@ -5462,9 +5491,9 @@ fn main() {
     exit(0)
 }
 BOOLEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_bool_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_bool_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_bool_$$
-    timeout 3 $SUITE_TMP/mlrc_bool_$$ > /dev/null 2>&1
+    timeout -k 5 3 $SUITE_TMP/mlrc_bool_$$ > /dev/null 2>&1
     if [ $? = 1 ]; then PASS=$((PASS + 1)); echo "  bool_true_false: PASS"
     else echo "FAIL: bool_true_false"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: bool_true_false (compile)"; FAIL=$((FAIL + 1)); fi
@@ -5477,7 +5506,7 @@ fn main() {
     exit(0)
 }
 BOOLEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_bool_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_bool_$$ > /dev/null 2>&1; then
     echo "FAIL: bool_reject_assign_int (should have failed to compile)"; FAIL=$((FAIL + 1))
 else
     PASS=$((PASS + 1)); echo "  bool_reject_assign_int: PASS"
@@ -5495,9 +5524,9 @@ fn main() {
     exit('A')
 }
 CHAREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_char_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_char_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_char_$$
-    timeout 3 $SUITE_TMP/mlrc_char_$$ > /dev/null 2>&1
+    timeout -k 5 3 $SUITE_TMP/mlrc_char_$$ > /dev/null 2>&1
     if [ $? = 65 ]; then PASS=$((PASS + 1)); echo "  char_literal: PASS"
     else echo "FAIL: char_literal"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: char_literal (compile)"; FAIL=$((FAIL + 1)); fi
@@ -5510,7 +5539,7 @@ fn main() {
     exit(0)
 }
 CHAREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_char_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_char_$$ > /dev/null 2>&1; then
     echo "FAIL: char_reject_assign_int"; FAIL=$((FAIL + 1))
 else PASS=$((PASS + 1)); echo "  char_reject_assign_int: PASS"; fi
 rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_char_$$
@@ -5565,9 +5594,9 @@ fn main() {
     exit(0)
 }
 VEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_v_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_v_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_v_$$
-    got=$(timeout 3 $SUITE_TMP/mlrc_v_$$)
+    got=$(timeout -k 5 3 $SUITE_TMP/mlrc_v_$$)
     if [ "$got" = "Here is a number, 42" ]; then PASS=$((PASS + 1)); echo "  print_multi_int: PASS"
     else echo "FAIL: print_multi_int (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: print_multi_int (compile)"; FAIL=$((FAIL + 1)); fi
@@ -5580,9 +5609,9 @@ fn main() {
     exit(0)
 }
 VEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_v_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_v_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_v_$$
-    got=$(timeout 3 $SUITE_TMP/mlrc_v_$$)
+    got=$(timeout -k 5 3 $SUITE_TMP/mlrc_v_$$)
     if [ "$got" = "n= 5 ok= true" ]; then PASS=$((PASS + 1)); echo "  println_multi_mixed: PASS"
     else echo "FAIL: println_multi_mixed (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: println_multi_mixed (compile)"; FAIL=$((FAIL + 1)); fi
@@ -5596,9 +5625,9 @@ TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'NFEOF'
 fn main() { f64 x = -3.14; println(x); exit(0) }
 NFEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_nf_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_nf_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_nf_$$
-    got=$(timeout 3 $SUITE_TMP/mlrc_nf_$$)
+    got=$(timeout -k 5 3 $SUITE_TMP/mlrc_nf_$$)
     if [ "$got" = "-3.140000" ]; then PASS=$((PASS + 1)); echo "  float_print_negative: PASS"
     else echo "FAIL: float_print_negative (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: float_print_negative (compile)"; FAIL=$((FAIL + 1)); fi
@@ -5612,9 +5641,9 @@ TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'FEOF'
 fn main() { println(f"x = {10 + 5}"); exit(0) }
 FEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_f_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_f_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_f_$$
-    got=$(timeout 3 $SUITE_TMP/mlrc_f_$$)
+    got=$(timeout -k 5 3 $SUITE_TMP/mlrc_f_$$)
     if [ "$got" = "x = 15" ]; then PASS=$((PASS + 1)); echo "  fstring_int: PASS"
     else echo "FAIL: fstring_int (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: fstring_int (compile)"; FAIL=$((FAIL + 1)); fi
@@ -5624,9 +5653,9 @@ TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'FEOF'
 fn main() { f64 pi = 3.14; println(f"pi = {pi}"); exit(0) }
 FEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_f_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_f_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_f_$$
-    got=$(timeout 3 $SUITE_TMP/mlrc_f_$$)
+    got=$(timeout -k 5 3 $SUITE_TMP/mlrc_f_$$)
     if [ "$got" = "pi = 3.140000" ]; then PASS=$((PASS + 1)); echo "  fstring_float: PASS"
     else echo "FAIL: fstring_float (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: fstring_float (compile)"; FAIL=$((FAIL + 1)); fi
@@ -5636,9 +5665,9 @@ TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'FEOF'
 fn main() { println(f"flag = {true}"); exit(0) }
 FEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_f_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_f_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_f_$$
-    got=$(timeout 3 $SUITE_TMP/mlrc_f_$$)
+    got=$(timeout -k 5 3 $SUITE_TMP/mlrc_f_$$)
     if [ "$got" = "flag = true" ]; then PASS=$((PASS + 1)); echo "  fstring_bool: PASS"
     else echo "FAIL: fstring_bool (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: fstring_bool (compile)"; FAIL=$((FAIL + 1)); fi
@@ -5658,9 +5687,9 @@ fn main() {
     exit(y)
 }
 OPTEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_opt_$$
-    timeout 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
+    timeout -k 5 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "14" ]; then
         PASS=$((PASS + 1))
@@ -5676,9 +5705,9 @@ rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_opt_$$
 # --O0 disables optimization, program still runs correctly.
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { exit(6 * 7) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if timeout 10 "$MLRC" $MLRC_FLAGS --O0 "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS --O0 "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_opt_$$
-    timeout 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
+    timeout -k 5 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "42" ]; then
         PASS=$((PASS + 1))
@@ -5704,9 +5733,9 @@ fn main() {
     exit(s)
 }
 OPTEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_opt_$$
-    timeout 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
+    timeout -k 5 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "45" ]; then
         PASS=$((PASS + 1))
@@ -5727,9 +5756,9 @@ fn main() {
     exit(9)
 }
 OPTEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_opt_$$
-    timeout 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
+    timeout -k 5 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "7" ]; then
         PASS=$((PASS + 1))
@@ -5752,9 +5781,9 @@ fn work(uint64 x) -> uint64 {
 }
 fn main() { exit(work(5)) }
 OPTEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
+if timeout -k 5 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
     chmod +x $SUITE_TMP/mlrc_opt_$$
-    timeout 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
+    timeout -k 5 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "210" ]; then
         PASS=$((PASS + 1))
@@ -5778,12 +5807,12 @@ HOST_TGT="linux-x64"
 if [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
     HOST_TGT="linux-arm64"
 fi
-if timeout 30 "$MLRC" --targets="$HOST_TGT" "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_fat_$$ > /dev/null 2>&1; then
+if timeout -k 5 30 "$MLRC" --targets="$HOST_TGT" "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_fat_$$ > /dev/null 2>&1; then
     MLR_BIN="$REPO_ROOT/dist/mlr"
     [ -x "$MLR_BIN" ] || MLR_BIN="$REPO_ROOT/dist/mlr-android-$HOST_ARCH"
     [ -x "$MLR_BIN" ] || MLR_BIN="$RT_RUNNER"
     if [ -x "$MLR_BIN" ]; then
-        timeout 5 "$MLR_BIN" $SUITE_TMP/mlrc_fat_$$ > /dev/null 2>&1
+        timeout -k 5 5 "$MLR_BIN" $SUITE_TMP/mlrc_fat_$$ > /dev/null 2>&1
         actual=$?
         if [ "$actual" = "77" ]; then
             PASS=$((PASS + 1))
@@ -5806,8 +5835,8 @@ rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_fat_$$
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { exit(0) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
 ALL="linux-x64,linux-arm64,win-x64,win-arm64,macos-x64,macos-arm64,android-x64,android-arm64"
-if timeout 30 "$MLRC" --targets="$ALL" "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_fat_all_$$ > /dev/null 2>&1 && \
-   timeout 30 "$MLRC" --targets=linux-x64,macos-arm64 "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_fat_two_$$ > /dev/null 2>&1; then
+if timeout -k 5 30 "$MLRC" --targets="$ALL" "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_fat_all_$$ > /dev/null 2>&1 && \
+   timeout -k 5 30 "$MLRC" --targets=linux-x64,macos-arm64 "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_fat_two_$$ > /dev/null 2>&1; then
     all_sz=$(wc -c < $SUITE_TMP/mlrc_fat_all_$$)
     two_sz=$(wc -c < $SUITE_TMP/mlrc_fat_two_$$)
     if [ "$two_sz" -lt "$all_sz" ]; then
@@ -5960,7 +5989,7 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     if [ "$XT_MA_OK" = 1 ]; then
         XT_MA_EXP=$(printf '319\n30\n385')
-        XT_MA_RAW=$(timeout 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_MA_ELF" 2>/dev/null); XT_MA_STATUS=$?
+        XT_MA_RAW=$(timeout -k 5 8 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_MA_ELF" 2>/dev/null); XT_MA_STATUS=$?
         XT_MA_OUT=$(echo "$XT_MA_RAW" | tr -d '\r')
         if [ "$XT_MA_STATUS" = "42" ] && [ "$XT_MA_OUT" = "$XT_MA_EXP" ]; then
             PASS=$((PASS + 1))
@@ -6351,7 +6380,7 @@ for ESP_T_GPU in hip-amd amdgpu-native; do
     # The output is read through a file: a NUL in it is a wrong write length
     # (the hip-amd path used to emit one here -- review round 7 finding 6,
     # now write_literal_lengths), and is a failure of its own, not filtered.
-    $MLRC "--target=$ESP_T_GPU" "$DIR/smoke/div_mod.mlr" -o "$ESP_T_BIN" > "$ESP_T_BIN.err" 2>&1
+    $MLRC "--target=$ESP_T_GPU" $( [ "$ESP_T_GPU" = hip-amd ] && echo --hip-source-only ) "$DIR/smoke/div_mod.mlr" -o "$ESP_T_BIN" > "$ESP_T_BIN.err" 2>&1
     if [ "$(tr -d '\000' < "$ESP_T_BIN.err" | wc -c)" != "$(wc -c < "$ESP_T_BIN.err")" ]; then
         echo "FAIL: target_arg_validation (--target=$ESP_T_GPU wrote a NUL byte: a write length is one too long)"
         ESP_T_OK=0
@@ -7142,7 +7171,7 @@ for RV_CODE in 0 42; do
         RV_E_BIN="$SUITE_TMP/mlrc_rv_exit_${RV_CODE}_$$.bin"
         printf 'fn main() { exit(%d) }\n' "$RV_CODE" > "$RV_E_SRC"
         if $MLRC --arch=riscv32 --freestanding "$RV_E_SRC" -o "$RV_E_BIN" >/dev/null 2>&1; then
-            timeout 10 qemu-system-riscv32 -machine virt -nographic -bios "$RV_E_BIN" >/dev/null 2>&1
+            timeout -k 5 10 qemu-system-riscv32 -machine virt -nographic -bios "$RV_E_BIN" >/dev/null 2>&1
             RV_E_ST=$?
             if [ "$RV_E_ST" = "$RV_CODE" ]; then
                 PASS=$((PASS + 1)); echo "  riscv32_exit_${RV_CODE}: PASS (qemu status $RV_E_ST)"
@@ -7222,7 +7251,7 @@ TOTAL=$((TOTAL + 1))
 if command -v qemu-system-xtensa >/dev/null 2>&1; then
     XT_E_BIN="$SUITE_TMP/mlrc_xt_exit_$$.elf"
     if $MLRC --arch=xtensa --freestanding "$XT_E_SRC" -o "$XT_E_BIN" >/dev/null 2>&1; then
-        timeout 10 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_E_BIN" >/dev/null 2>&1
+        timeout -k 5 10 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_E_BIN" >/dev/null 2>&1
         XT_E_ST=$?
         if [ "$XT_E_ST" = "42" ]; then
             PASS=$((PASS + 1)); echo "  xtensa_lx60_exit_42: PASS"
@@ -7488,6 +7517,7 @@ fn main() {
 # returns non-zero for it while still returning 0 for a path that does not
 # exist at all. Pre-fix, the empty-file case incorrectly returns 0 too
 # (exit 1 below); post-fix both checks pass (exit 0).
+IORF_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_iorf.XXXXXX")
 run_test "io_read_file_empty_vs_missing" 'import "std/io.mlr"
 fn main() {
     uint64 empty_path = "'"$SUITE_TMP"'/mlrc_test_read_file_bug5_empty.txt"
@@ -7504,6 +7534,7 @@ fn main() {
     }
     exit(0)
 }' 0
+rm -rf "$IORF_D"
 
 # std/time.mlr (KernRift #619 / #642, mirrored): time_now is the time_ns
 # builtin; the sleep makes one OS call per pass and asks the clock what is
@@ -8300,7 +8331,7 @@ if [ "$CA_A64_ST" = "0" ] && [ -s "$CA_BIN" ]; then
             echo "FAIL: call_args_25_arm64 (returned $CA_RUN, want 26)"; FAIL=$((FAIL + 1))
         fi
     else
-        PASS=$((PASS + 1)); echo "  call_args_25_arm64: PASS (cross-compiles; no qemu to run it)"
+        skip_row call_args_25_arm64 "cross-compiles, but no qemu-aarch64-static to run it"
     fi
 else
     echo "FAIL: call_args_25_arm64 (exit $CA_A64_ST: '$CA_A64_ERR')"; FAIL=$((FAIL + 1))
@@ -8446,7 +8477,7 @@ fi
 # Uses an absolute compiler path on purpose: the cap is reached by walking up
 # from the working directory to a Makefile, so these run from a scratch dir,
 # and $MLRC is a wrapper around a relative ./build/mlrc.
-MLRC_ABS="$(cd "$RR" && pwd)/build/mlrc"
+MLRC_ABS="$MLRC_RAW"
 CAPD="$SUITE_TMP/mlrc_lccap_$$"
 rm -rf "$CAPD"; mkdir -p "$CAPD/src"
 printf 'fn helper(uint64 a) -> uint64 {\n    return a\n}\n' > "$CAPD/src/x.mlr"
@@ -10031,12 +10062,12 @@ nvptx_refuse_row_exact() {
 # only from a compiler invoked with NO arch and NO emit, so this row invokes
 # build/mlrc directly and fails loudly when it is absent (never skips: a row
 # that vanishes with its binary is a green light for an untested refusal).
-NVFAT_MLRC="$DIR/../build/mlrc"
+NVFAT_MLRC="$MLRC_RAW"
 TOTAL=$((TOTAL + 1))
 rm -f $SUITE_TMP/nvptx_fat_$$ $SUITE_TMP/nvptx_fat_$$.ptx
 if [ ! -x "$NVFAT_MLRC" ]; then
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_refuses_fat (needs an arch-free compiler at build/mlrc; not found)"
+    echo "FAIL: nvptx_refuses_fat (needs the bare compiler under test at MLRC_RAW=$MLRC_RAW; not found)"
 else
     NVFERR=$( (cd "$DIR/.." && "$NVFAT_MLRC" --target=nvptx "$NVR_SRC" -o $SUITE_TMP/nvptx_fat_$$ 2>&1 >/dev/null) )
     NVFRC=$?
@@ -10066,12 +10097,12 @@ rm -f $SUITE_TMP/nvptx_fat_$$ $SUITE_TMP/nvptx_fat_$$.ptx
 # plain" is not a rule. Like MAJOR 1 this row must invoke build/mlrc directly,
 # and fails loudly rather than skipping when it is absent.
 TOTAL=$((TOTAL + 1))
-NVFC_MLRC="$DIR/../build/mlrc"
+NVFC_MLRC="$MLRC_RAW"
 NVFC_OUT=$SUITE_TMP/nvptx_fatclear_$$
 rm -f "$NVFC_OUT" "$NVFC_OUT.ptx"
 if [ ! -x "$NVFC_MLRC" ]; then
     FAIL=$((FAIL + 1))
-    echo "FAIL: nvptx_clears_stale_sidecar_on_fat_build (needs an arch-free compiler at build/mlrc; not found)"
+    echo "FAIL: nvptx_clears_stale_sidecar_on_fat_build (needs the bare compiler under test at MLRC_RAW=$MLRC_RAW; not found)"
 else
     # 1. a --target=nvptx build leaves a real sidecar
     (cd "$DIR/.." && "$NVFC_MLRC" --arch=x86_64 --emit=pe --target=nvptx \
@@ -11927,7 +11958,7 @@ rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
 NVX_A=$( (cd "$DIR/.." && $MLRC --emit=pe --target=amdgpu-native --target=nvptx \
     tests/golden/nvptx_add_f32.mlr -o "$NVX_OUT" 2>&1 >/dev/null) )
 NVX_ARC=$?
-NVX_B=$( (cd "$DIR/.." && $MLRC --target=hip-amd --target=amdgpu-native \
+NVX_B=$( (cd "$DIR/.." && $MLRC --target=hip-amd --hip-source-only --target=amdgpu-native \
     tests/golden/nvptx_add_f32.mlr -o "$NVX_OUT" 2>&1 >/dev/null) )
 NVX_BRC=$?
 NVX_SIDE=0
@@ -12090,6 +12121,7 @@ def check_src():
                 hl = code.count(h)
                 if hl > 1: bad.append("%s: a hip-amd --help line appears %d times" % (rel, hl))
                 code = code.replace(h, '"' + "".join("\n" if ch == "\n" else " " for ch in h[1:-1]) + '"')
+        code = re.sub(r'\\x([0-9A-Fa-f]{2})', lambda m: chr(int(m.group(1), 16)), code)
         pos = 0
         for ln, line in enumerate(code.split("\n"), 1):
             for m in DRV.finditer(line):
@@ -12109,17 +12141,37 @@ def sh_code(t):
     out, i, n, q = [], 0, len(t), None
     while i < n:
         c = t[i]
+        if q == "$'":
+            # ANSI-C quoting: a backslash escapes the next character, so
+            # `$'true\' #\'; hipcc'` is ONE string, not a string and a comment
+            out.append(c)
+            if c == "\\" and i + 1 < n: out.append(t[i + 1]); i += 2; continue
+            if c == "'": q = None
+            i += 1; continue
         if q:
             out.append(c)
             if c == "\\" and q == '"' and i + 1 < n: out.append(t[i + 1]); i += 2; continue
             if c == q: q = None
             i += 1; continue
+        if c == "$" and i + 1 < n and t[i + 1] == "'": q = "$'"; out.append("$'"); i += 2; continue
         if c in "\"'": q = c; out.append(c); i += 1; continue
         if c == "\\" and i + 1 < n: out.append(t[i:i + 2]); i += 2; continue
         if c == "#" and (i == 0 or t[i - 1] in " \t\n;(|&"):
             j = t.find("\n", i); i = n if j < 0 else j; continue
         out.append(c); i += 1
     return "".join(out)
+# A word split so that no line holds it -- "hip""cc", hip\cc, h''ipcc,
+# $'\x68ipcc', "hip" "cc" (adjacent string literals), hi$()pcc -- is joined
+# back before the driver words are looked for: \xHH and \NNN escapes are
+# decoded, adjacent quoted strings are joined, and quotes, backslashes,
+# backticks and empty $() / ${} are dropped. Spaces outside that are kept,
+# so the opt-in SWITCH words stay words.
+def squash(code):
+    t = re.sub(r'\\x([0-9A-Fa-f]{2})', lambda m: chr(int(m.group(1), 16)), code)
+    t = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), t)
+    t = re.sub(r'(["\'])\s*(["\'])', '', t)
+    t = re.sub(r'\$\(\s*\)|\$\{\s*\}|["\'`\\]', '', t)
+    return t
 BEGIN = "# BEGIN hipcc opt-in (path 4)"
 END = "# END hipcc opt-in (path 4)"
 GUARD = 'if [ "$HIPCC_MKS" = 1 ]; then'
@@ -12164,12 +12216,33 @@ def check_scripts():
         if inblk: bad.append("%s: opt-in block never ENDs" % rel)
         for ln, c in enumerate(code, 1):
             if ln in allow: continue
-            h = hits(c)
+            h = hits(c) or hits(squash(c))
             if h: bad.append("%s:%d %s" % (rel, ln, raw[ln - 1].strip()[:70]))
     if blocks > 1: bad.append("scripts: %d opt-in blocks, want at most 1" % blocks)
     return bad
+# --- std/*.mlr: library code linked into users' programs and our launchers;
+# no driver word may appear in its code (comments excepted), escapes decoded.
+def check_std():
+    bad = []
+    for rel in listdir("std"):
+        if not rel.endswith(".mlr"): continue
+        for ln, line in enumerate(mlr_code(read(rel)).split("\n"), 1):
+            if hits(line) or hits(squash(line)): bad.append("%s:%d %s" % (rel, ln, line.strip()[:70]))
+    return bad
+# emit_hip_artifacts reaches invoke_hipcc: its only caller is the hip-amd
+# dispatch pinned above, or a second path to hipcc exists (review round 7: a
+# helper calling emit_hip_artifacts(...) from elsewhere passed).
+def check_hip_callers():
+    n = 0; where = []
+    for rel in listdir("src"):
+        if not rel.endswith(".mlr"): continue
+        code = mlr_code(read(rel))
+        for m in re.finditer(r'\bemit_hip_artifacts\s*\(', code):
+            if re.search(r'\bfn\s+$', code[max(0, m.start() - 12):m.start()]): continue
+            n += 1; where.append("%s:%d" % (rel, code.count("\n", 0, m.start()) + 1))
+    return [] if n == 1 else ["emit_hip_artifacts is called %d times, want 1 (the hip-amd dispatch): %s" % (n, " ".join(where))]
 def run():
-    return check_src() + check_scripts()
+    return check_src() + check_scripts() + check_std() + check_hip_callers()
 if len(sys.argv) > 2 and sys.argv[2] == "--self-test":
     # Each perturbation is one evasion a reviewer used or could use; each
     # must turn the check red. They are applied in memory, never on disk.
@@ -12190,6 +12263,17 @@ if len(sys.argv) > 2 and sys.argv[2] == "--self-test":
         ("src command-string literal", {"src/zz.mlr": 'fn zz() {\n    uint64 cmd = "hipcc --genco x.hip -o x.co"\n    exec_process(cmd)\n}\n'}),
         ("src second invoke_hipcc call", {"src/zz.mlr": 'fn zz() {\n    invoke_hipcc(0)\n}\n'}),
         ("src driver path literal", {"src/zz.mlr": 'fn zz() {\n    uint64 p = "/opt/rocm/llvm/bin/clang"\n}\n'}),
+        # review round 7's bypasses, one each
+        ("split by adjacent quotes", {"scripts/zz.sh": '"hip""cc" --genco a.cpp -o a.co\n'}),
+        ("split by a backslash", {"scripts/zz.sh": 'hip\\cc --genco a.cpp -o a.co\n'}),
+        ("split by an empty '' string", {"scripts/zz.sh": "h''ipcc --genco a.cpp\n"}),
+        ("ANSI-C hex escape", {"scripts/zz.sh": "$'\\x68ipcc' --genco a.cpp\n"}),
+        ("eval behind a fake comment", {"scripts/zz.sh": "eval $'true\\' #\\'; hipcc --version'\n"}),
+        ("python adjacent literals", {"scripts/zz.py": 'import subprocess\nsubprocess.run(["hip" "cc", "--version"])\n'}),
+        ("make empty $()", {"Makefile": 'all:\n\thi$()pcc --version\n'}),
+        ("std/ driver call", {"std/zz.mlr": 'fn zz() {\n    exec_process("/usr/bin/hipcc")\n}\n'}),
+        ("src second emit_hip_artifacts caller", {"src/zz.mlr": 'fn zz() {\n    uint64 r = emit_hip_artifacts(0, 0, "x")\n}\n'}),
+        ("src hex-escaped path", {"src/zz.mlr": 'fn zz() {\n    uint64 p = "/opt/r\\x6fcm/bin/hip\\x63c"\n}\n'}),
     ]
     res = []
     for name, ov in P:
@@ -12206,8 +12290,8 @@ PYEOF
     NHG=$(python3 "$NHG_PY" "$DIR/.." 2>&1)
     NHG_ST=$(python3 "$NHG_PY" "$DIR/.." --self-test 2>&1)
     rm -f "$NHG_PY"
-    if [ "$NHG" = "ok" ] && [ "$NHG_ST" = "ok 12" ]; then
-        PASS=$((PASS + 1)); echo "  no_hipcc_in_production_builds: PASS (and 12/12 evasions caught)"
+    if [ "$NHG" = "ok" ] && [ "$NHG_ST" = "ok 22" ]; then
+        PASS=$((PASS + 1)); echo "  no_hipcc_in_production_builds: PASS (and 22/22 evasions caught)"
     elif [ "$NHG" != "ok" ]; then
         FAIL=$((FAIL + 1)); echo "FAIL: no_hipcc_in_production_builds (${NHG#FAIL })"
     else
@@ -13969,9 +14053,9 @@ rm -f "$PEA_IR" "$PEA_LG"
 # build/mlrc DIRECTLY, and this is the one place that is deliberate: $MLRC is a
 # wrapper that injects --arch=x86_64, which would fight the --arch=arm64 these
 # rows exist to exercise. Every other new row goes through $MLRC.
-(cd "$RR" && ./build/mlrc --arch=arm64 --emit=pe "$PEA_SRC" -o "$PEA_IR" >/dev/null 2>&1)
+(cd "$RR" && "$MLRC_RAW" --arch=arm64 --emit=pe "$PEA_SRC" -o "$PEA_IR" >/dev/null 2>&1)
 PEA_IR_RC=$?
-(cd "$RR" && ./build/mlrc --arch=arm64 --legacy --emit=pe "$PEA_SRC" -o "$PEA_LG" >/dev/null 2>&1)
+(cd "$RR" && "$MLRC_RAW" --arch=arm64 --legacy --emit=pe "$PEA_SRC" -o "$PEA_LG" >/dev/null 2>&1)
 PEA_LG_RC=$?
 PEA_IR_MZ=$(head -c 2 "$PEA_IR" 2>/dev/null)
 PEA_LG_MZ=$(head -c 2 "$PEA_LG" 2>/dev/null)
@@ -14080,8 +14164,8 @@ if [ "$RUN_ARCH" != "x86_64" ]; then
 fi
 if ! command -v python3 >/dev/null 2>&1; then
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (python3 missing -- a missing prerequisite is not a pass)"
-elif [ ! -x "$RR/build/mlrc" ]; then
-    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (no compiler at build/mlrc)"
+elif [ ! -x "$MLRC_RAW" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (no compiler under test at MLRC_RAW=$MLRC_RAW)"
 elif [ -n "$LB_NORUN" ]; then
     SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  nvptx_literal_bits_match_host: SKIP (no qemu-x86_64[-static] to run the x86-64 host program on this $RUN_ARCH host)"
 else
@@ -14248,7 +14332,7 @@ print('SUMMARY files=%d compared=%d skipped=%d failed=%d literals=%d importing_f
       % (len(res), len(ok), len(sk), len(fl), sum(r[3] for r in ok), len(imp_ok)))
 sys.exit(0 if (not fl and ok and imp_ok) else 1)
 PYEOF
-    LB_OUT=$(cd "$RR" && LC_ALL=C LB_RUNNER="$LB_RUNNER" python3 "$LB_PY" "$(pwd)" "$(pwd)/build/mlrc" 2>&1)
+    LB_OUT=$(cd "$RR" && LC_ALL=C LB_RUNNER="$LB_RUNNER" python3 "$LB_PY" "$(pwd)" "$MLRC_RAW" 2>&1)
     LB_RC=$?
     LB_SUM=$(printf '%s\n' "$LB_OUT" | grep '^SUMMARY' | tail -1)
     if [ $LB_RC -eq 0 ] && [ -n "$LB_SUM" ]; then
@@ -14270,7 +14354,7 @@ if ! command -v python3 >/dev/null 2>&1; then
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_coverage_matches_pin (python3 missing -- a missing prerequisite is not a pass)"
 else
     COV_TMP=$(mktemp "$SUITE_TMP/mlrc_nvcov.XXXXXX")
-    if (cd "$RR" && LC_ALL=C python3 tools/nvptx_coverage.py --compiler "$RR/build/mlrc" --out "$COV_TMP") \
+    if (cd "$RR" && LC_ALL=C python3 tools/nvptx_coverage.py --compiler "$MLRC_RAW" --out "$COV_TMP") \
        && [ -f "$RR/tests/nvptx/coverage.tsv" ] \
        && LC_ALL=C diff -u "$RR/tests/nvptx/coverage.tsv" "$COV_TMP" > "$COV_TMP.diff"; then
         NCOMP=$(LC_ALL=C awk -F'\t' '$3=="compiles"' "$COV_TMP" | wc -l)
@@ -14460,8 +14544,8 @@ SRP_SRC="$DIR/pe/syscall_raw_probe.mlr"
 SRP_OK=1
 SRP_WHY=""
 for SRP_CFG in "x86 $MLRC --emit=pe" "x86leg $MLRC --legacy --emit=pe" \
-               "a64 ./build/mlrc --arch=arm64 --emit=pe" \
-               "a64leg ./build/mlrc --arch=arm64 --legacy --emit=pe"; do
+               "a64 $MLRC_RAW --arch=arm64 --emit=pe" \
+               "a64leg $MLRC_RAW --arch=arm64 --legacy --emit=pe"; do
     SRP_NAME=${SRP_CFG%% *}; SRP_CMD=${SRP_CFG#* }
     SRP_BIN=$SUITE_TMP/sr_${SRP_NAME}_$$.exe
     rm -f "$SRP_BIN"
@@ -16908,21 +16992,21 @@ ASC_DIR=$(mktemp -d)
 ASC_OK=1
 ASC_WHY=""
 printf 'static uint64[0xFFFFFFFF] a\nfn main() -> uint64 { return 0 }\n' > "$ASC_DIR/a.mlr"
-ASC_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$ASC_DIR/a.mlr" -o "$ASC_DIR/a.bin" 2>&1 >/dev/null) )
+ASC_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS "$ASC_DIR/a.mlr" -o "$ASC_DIR/a.bin" 2>&1 >/dev/null) )
 if [ $? -eq 0 ] || ! echo "$ASC_OUT" | grep -q "too large to compile"; then
     ASC_OK=0; ASC_WHY="$ASC_WHY [static uint64[0xFFFFFFFF] not refused]"
 fi
 printf 'struct P { u64 x u64 y }\nstatic P[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$ASC_DIR/b.mlr"
-ASC_OUT2=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$ASC_DIR/b.mlr" -o "$ASC_DIR/b.bin" 2>&1 >/dev/null) )
+ASC_OUT2=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS "$ASC_DIR/b.mlr" -o "$ASC_DIR/b.bin" 2>&1 >/dev/null) )
 if [ $? -eq 0 ] || ! echo "$ASC_OUT2" | grep -q "too large to compile"; then
     ASC_OK=0; ASC_WHY="$ASC_WHY [static struct P[100000000] not refused]"
 fi
 printf 'fn main() -> uint64 {\n    uint64[0xFFFFFFFFFFFFFFFF] arr\n    return 0\n}\n' > "$ASC_DIR/c.mlr"
-ASC_OUT3=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$ASC_DIR/c.mlr" -o "$ASC_DIR/c.bin" 2>&1 >/dev/null) )
+ASC_OUT3=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS "$ASC_DIR/c.mlr" -o "$ASC_DIR/c.bin" 2>&1 >/dev/null) )
 if [ $? -eq 0 ] || ! echo "$ASC_OUT3" | grep -q "too large to compile"; then
     ASC_OK=0; ASC_WHY="$ASC_WHY [local uint64[0xFFFF...FFFF] IR not refused]"
 fi
-ASC_OUT4=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS --emit=obj "$ASC_DIR/c.mlr" -o "$ASC_DIR/c.o" 2>&1 >/dev/null) )
+ASC_OUT4=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS --emit=obj "$ASC_DIR/c.mlr" -o "$ASC_DIR/c.o" 2>&1 >/dev/null) )
 if [ $? -eq 0 ] || ! echo "$ASC_OUT4" | grep -q "too large to compile"; then
     ASC_OK=0; ASC_WHY="$ASC_WHY [local uint64[0xFFFF...FFFF] --emit=obj not refused]"
 fi
@@ -16932,7 +17016,7 @@ fi
 # "out of memory" diagnostic, exit 1 -- and never segfault (139) or hang.
 # (Under a larger cap it compiles; see array_size_ceiling_admits_legit_size.)
 printf 'static uint64[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$ASC_DIR/ok.mlr"
-ASC_OOM_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$ASC_DIR/ok.mlr" -o "$ASC_DIR/ok2.bin" 2>&1 >/dev/null) )
+ASC_OOM_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS "$ASC_DIR/ok.mlr" -o "$ASC_DIR/ok2.bin" 2>&1 >/dev/null) )
 ASC_OOM_RC=$?
 if [ "$ASC_OOM_RC" = "139" ]; then
     ASC_OK=0; ASC_WHY="$ASC_WHY [static uint64[100000000] under the 2GB cap: segfaulted (rc 139)]"
@@ -16958,7 +17042,7 @@ TOTAL=$((TOTAL + 1))
 if ( ulimit -v 3000000 ) 2>/dev/null; then
     ASH_DIR=$(mktemp -d)
     printf 'static uint64[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$ASH_DIR/ok.mlr"
-    ASH_OUT=$( (cd "$RR" && ulimit -v 3000000 && timeout 30 $MLRC $MLRC_FLAGS "$ASH_DIR/ok.mlr" -o "$ASH_DIR/ok.bin" 2>&1 >/dev/null) )
+    ASH_OUT=$( (cd "$RR" && ulimit -v 3000000 && timeout -k 5 30 $MLRC $MLRC_FLAGS "$ASH_DIR/ok.mlr" -o "$ASH_DIR/ok.bin" 2>&1 >/dev/null) )
     ASH_RC=$?
     if [ "$ASH_RC" = "0" ]; then
         PASS=$((PASS + 1)); echo "  array_size_ceiling_admits_legit_size: PASS (static uint64[100000000] compiles with 3GB)"
@@ -16983,7 +17067,7 @@ ZL_OK=1
 ZL_WHY=""
 for lit in "0" "0b0" "0x0"; do
     printf "static uint64[$lit] a\nfn main() -> uint64 { return 0 }\n" > "$ZL_DIR/s.mlr"
-    ZL_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$ZL_DIR/s.mlr" -o "$ZL_DIR/s.bin" 2>&1 >/dev/null) )
+    ZL_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS "$ZL_DIR/s.mlr" -o "$ZL_DIR/s.bin" 2>&1 >/dev/null) )
     if [ $? -eq 0 ] || ! echo "$ZL_OUT" | grep -q "array size must be greater than zero"; then
         ZL_OK=0; ZL_WHY="$ZL_WHY [static uint64[$lit] not refused]"
     fi
@@ -16993,7 +17077,7 @@ printf 'struct P { u64 x u64 y }\nstatic P[0] sp\nfn main() -> uint64 { return 0
 printf 'struct P { u64 x u64 y }\nfn main() -> uint64 {\n    P[0] lp\n    return 0\n}\n' > "$ZL_DIR/lp.mlr"
 for zf in l sp lp; do
     for zb in "" "--legacy"; do
-        ZL_OUT2=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS $zb "$ZL_DIR/$zf.mlr" -o "$ZL_DIR/$zf.bin" 2>&1 >/dev/null) )
+        ZL_OUT2=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS $zb "$ZL_DIR/$zf.mlr" -o "$ZL_DIR/$zf.bin" 2>&1 >/dev/null) )
         if [ $? -eq 0 ] || ! echo "$ZL_OUT2" | grep -q "array size must be greater than zero"; then
             ZL_OK=0; ZL_WHY="$ZL_WHY [$zf.mlr ${zb:-ir} not refused]"
         fi
@@ -17041,9 +17125,9 @@ fn main() -> uint64 {
 }
 ZLEOF
 for zb in "" "--legacy"; do
-    if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=$RUN_ARCH $zb "$ZL_DIR/ok.mlr" -o "$ZL_DIR/ok.bin" >/dev/null 2>&1); then
+    if (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=$RUN_ARCH $zb "$ZL_DIR/ok.mlr" -o "$ZL_DIR/ok.bin" >/dev/null 2>&1); then
         chmod +x "$ZL_DIR/ok.bin"
-        timeout 10 "$ZL_DIR/ok.bin"
+        timeout -k 5 10 "$ZL_DIR/ok.bin"
         ZL_RC=$?
         [ "$ZL_RC" = "7" ] || { ZL_OK=0; ZL_WHY="$ZL_WHY [size-1 address check ${zb:-ir}: exit $ZL_RC, not 7]"; }
     else
@@ -17071,7 +17155,7 @@ printf 'static uint64 N = 4\nfn main() -> uint64 {\n    uint64[N] a\n    return 
 printf 'struct P { u64 x u64 y }\nstatic uint64 N = 4\nfn main() -> uint64 {\n    P[N] a\n    return 0\n}\n' > "$LAL_DIR/b.mlr"
 printf 'const u64 N = 4\nfn main() -> uint64 {\n    u8[N] a\n    return 0\n}\n' > "$LAL_DIR/c.mlr"
 for lf in a b c; do
-    LAL_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC $MLRC_FLAGS "$LAL_DIR/$lf.mlr" -o "$LAL_DIR/$lf.bin" 2>&1 >/dev/null) )
+    LAL_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS "$LAL_DIR/$lf.mlr" -o "$LAL_DIR/$lf.bin" 2>&1 >/dev/null) )
     if [ $? -eq 0 ] || ! echo "$LAL_OUT" | grep -q "array size must be an integer literal"; then
         LAL_OK=0; LAL_WHY="$LAL_WHY [$lf.mlr: named-constant size not refused]"
     fi
@@ -17103,7 +17187,7 @@ for hf in p s; do
         HLA_OK=0; HLA_WHY="$HLA_WHY [fixture $hf: sed did not insert the declaration]"
         continue
     fi
-    HLA_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --target=hip-amd --hip-source-only "$HLA_DIR/$hf.mlr" -o "$HLA_DIR/$hf.out" 2>&1 >/dev/null) )
+    HLA_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 --target=hip-amd --hip-source-only "$HLA_DIR/$hf.mlr" -o "$HLA_DIR/$hf.out" 2>&1 >/dev/null) )
     HLA_RC=$?
     if [ "$HLA_RC" = "0" ] || ! echo "$HLA_OUT" | grep -q "array size must be greater than zero"; then
         HLA_OK=0; HLA_WHY="$HLA_WHY [$hf: rc=$HLA_RC, zero-length local array not refused]"
@@ -17132,7 +17216,7 @@ TOTAL=$((TOTAL + 1))
 HLT_DIR=$(mktemp -d)
 HLT_OK=1
 HLT_WHY=""
-HLT_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --target=hip-amd --hip-source-only tests/golden/hip_local_arrays.mlr -o "$HLT_DIR/k.out" 2>&1) )
+HLT_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 --target=hip-amd --hip-source-only tests/golden/hip_local_arrays.mlr -o "$HLT_DIR/k.out" 2>&1) )
 HLT_RC=$?
 if [ "$HLT_RC" != "0" ] || [ ! -f "$HLT_DIR/k.out.hip" ]; then
     HLT_OK=0; HLT_WHY="$HLT_WHY [compile rc=$HLT_RC or no .hip written]"
@@ -17217,9 +17301,9 @@ ALF_OK=1
 ALF_WHY=""
 printf '%s\n' "$ALF_SRC" > "$ALF_DIR/a.mlr"
 for ab in "" "--legacy"; do
-    if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=$RUN_ARCH $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/a.bin" >/dev/null 2>&1); then
+    if (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=$RUN_ARCH $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/a.bin" >/dev/null 2>&1); then
         chmod +x "$ALF_DIR/a.bin"
-        timeout 10 "$ALF_DIR/a.bin"
+        timeout -k 5 10 "$ALF_DIR/a.bin"
         ALF_RC=$?
         [ "$ALF_RC" = "7" ] || { ALF_OK=0; ALF_WHY="$ALF_WHY [$RUN_ARCH ${ab:-ir}: exit $ALF_RC, not 7]"; }
     else
@@ -17236,9 +17320,9 @@ TOTAL=$((TOTAL + 1))
 if [ -n "$QEMU_A64" ] && [ "$RUN_ARCH" = "x86_64" ]; then
     ALF_OK=1; ALF_WHY=""
     for ab in "" "--legacy"; do
-        if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=arm64 $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/a64.bin" >/dev/null 2>&1); then
+        if (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=arm64 $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/a64.bin" >/dev/null 2>&1); then
             chmod +x "$ALF_DIR/a64.bin"
-            timeout 20 $QEMU_A64 "$ALF_DIR/a64.bin"
+            timeout -k 5 20 $QEMU_A64 "$ALF_DIR/a64.bin"
             ALF_RC=$?
             [ "$ALF_RC" = "7" ] || { ALF_OK=0; ALF_WHY="$ALF_WHY [arm64 ${ab:-ir}: exit $ALF_RC, not 7]"; }
         else
@@ -17258,14 +17342,14 @@ fi
 TOTAL=$((TOTAL + 1))
 if command -v qemu-riscv32-static >/dev/null 2>&1; then
     printf '%s\n' "$ALF_SRC" | sed 's/uint64/uint32/g; s/0xFFFFFFFFFFFF0000/0xFFFF0000/' > "$ALF_DIR/rv.mlr"
-    if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=riscv32 "$ALF_DIR/rv.mlr" -o "$ALF_DIR/rv.bin" >/dev/null 2>&1); then
+    if (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=riscv32 "$ALF_DIR/rv.mlr" -o "$ALF_DIR/rv.bin" >/dev/null 2>&1); then
         chmod +x "$ALF_DIR/rv.bin"
         # -R 0x20000000: by default qemu-riscv32 reserves the whole 4 GiB
         # guest address space up front, which an outer `ulimit -v` below
         # that refuses before the guest ever starts. 512 MiB of reserved
         # guest space is plenty for this program -- and still far short of
         # the 0xFFFF0000 bytes it asks for, so the allocation still fails.
-        timeout 20 qemu-riscv32-static -R 0x20000000 "$ALF_DIR/rv.bin"
+        timeout -k 5 20 qemu-riscv32-static -R 0x20000000 "$ALF_DIR/rv.bin"
         ALF_RC=$?
         if [ "$ALF_RC" = "7" ]; then
             PASS=$((PASS + 1)); echo "  alloc_failure_returns_zero_riscv32: PASS"
@@ -17293,23 +17377,23 @@ alg_has() {  # alg_has <file> <hex byte string> -- true if the bytes occur in th
     od -An -v -tx1 "$1" | tr -d ' \n' | grep -q "$2"
 }
 for ab in "" "--legacy"; do
-    (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --emit=macho $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/m.bin" >/dev/null 2>&1) \
+    (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 --emit=macho $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/m.bin" >/dev/null 2>&1) \
         || { ALG_OK=0; ALG_WHY="$ALG_WHY [macho x86 ${ab:-ir}: compile failed]"; }
     # mov eax, 0x20000C5 (mmap) ; syscall ; [pop rcx on IR] ; jc rel32
     if [ -z "$ab" ]; then ALG_PAT="b8c50000020f05590f82"; else ALG_PAT="b8c50000020f050f82"; fi
     alg_has "$ALF_DIR/m.bin" "$ALG_PAT" || { ALG_OK=0; ALG_WHY="$ALG_WHY [macho x86 ${ab:-ir}: no jc right after the mmap syscall]"; }
-    (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=arm64 --emit=macho $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/ma.bin" >/dev/null 2>&1) \
+    (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=arm64 --emit=macho $ab "$ALF_DIR/a.mlr" -o "$ALF_DIR/ma.bin" >/dev/null 2>&1) \
         || { ALG_OK=0; ALG_WHY="$ALG_WHY [macho arm64 ${ab:-ir}: compile failed]"; }
     # svc #0x80 (d4001001) followed directly by a b.cs (0x54xxxxx2)
     od -An -v -tx4 "$ALF_DIR/ma.bin" | tr -s ' \n' '\n\n' | grep -A1 '^d4001001$' | grep -q '^54.....2$' \
         || { ALG_OK=0; ALG_WHY="$ALG_WHY [macho arm64 ${ab:-ir}: no b.cs right after svc #0x80]"; }
 done
-(cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --emit=pe "$ALF_DIR/a.mlr" -o "$ALF_DIR/w.exe" >/dev/null 2>&1) \
+(cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 --emit=pe "$ALF_DIR/a.mlr" -o "$ALF_DIR/w.exe" >/dev/null 2>&1) \
     || { ALG_OK=0; ALG_WHY="$ALG_WHY [pe x86 ir: compile failed]"; }
 # IR: pop rcx ; test rax,rax ; jz rel32 after VirtualAlloc
 alg_has "$ALF_DIR/w.exe" "594885c00f84" || { ALG_OK=0; ALG_WHY="$ALG_WHY [pe x86 ir: no test rax,rax/jz after VirtualAlloc]"; }
 # Linux x86: cmp rax,-4096 ; ja rel32
-(cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 "$ALF_DIR/a.mlr" -o "$ALF_DIR/l.bin" >/dev/null 2>&1)
+(cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 "$ALF_DIR/a.mlr" -o "$ALF_DIR/l.bin" >/dev/null 2>&1)
 alg_has "$ALF_DIR/l.bin" "483d00f0ffff0f87" || { ALG_OK=0; ALG_WHY="$ALG_WHY [linux x86 ir: no cmp rax,-4096/ja]"; }
 if [ "$ALG_OK" = "1" ]; then
     PASS=$((PASS + 1)); echo "  alloc_failure_guard_per_os_convention: PASS (macOS jc / b.cs, Windows jz, Linux ja)"
@@ -17321,7 +17405,7 @@ fi
 # instruction. Without a case for it the byte-walker hit the 0xF0 inside
 # 0xFFFFF000 and printed a bogus "lock" line at every alloc site.
 TOTAL=$((TOTAL + 1))
-(cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --emit=asm "$ALF_DIR/a.mlr" -o "$ALF_DIR/a.s" >/dev/null 2>&1)
+(cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 --emit=asm "$ALF_DIR/a.mlr" -o "$ALF_DIR/a.s" >/dev/null 2>&1)
 if grep -q "cmp rax, 0xfffff000" "$ALF_DIR/a.s" 2>/dev/null && ! grep -q "lock" "$ALF_DIR/a.s"; then
     PASS=$((PASS + 1)); echo "  asm_listing_decodes_alloc_guard: PASS"
 else
@@ -17333,7 +17417,7 @@ fi
 # function. 60 prints must still compile.
 TOTAL=$((TOTAL + 1))
 { printf 'fn main() {\n    uint32 v = 5\n'; for i in $(seq 1 60); do printf '    println(f"v={v}")\n'; done; printf '    exit(0)\n}\n'; } > "$ALF_DIR/rvp.mlr"
-ALN_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=riscv32 "$ALF_DIR/rvp.mlr" -o "$ALF_DIR/rvp.bin" 2>&1 >/dev/null) )
+ALN_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=riscv32 "$ALF_DIR/rvp.mlr" -o "$ALF_DIR/rvp.bin" 2>&1 >/dev/null) )
 if [ $? -eq 0 ]; then
     PASS=$((PASS + 1)); echo "  riscv32_noc_budget_many_prints: PASS (60 f-string prints in one function)"
 else
@@ -17354,11 +17438,11 @@ if [ -n "$QEMU_A64" ] && [ "$RUN_ARCH" = "x86_64" ] && [ -f "$RR/build/mlrc.mlr"
     AHC_DIR=$(mktemp -d)
     printf 'static uint64[1000000] big\nfn main() {\n    big[5] = 7\n    println("big ok")\n    exit(0)\n}\n' > "$AHC_DIR/big.mlr"
     AHC_WHY=""
-    if (cd "$RR" && ulimit -v 2000000; timeout 60 $MLRC --arch=arm64 build/mlrc.mlr -o "$AHC_DIR/mlrc.arm64" >/dev/null 2>&1); then
+    if (cd "$RR" && ulimit -v 2000000; timeout -k 5 60 $MLRC --arch=arm64 build/mlrc.mlr -o "$AHC_DIR/mlrc.arm64" >/dev/null 2>&1); then
         chmod +x "$AHC_DIR/mlrc.arm64"
-        AHC_OUT=$( (ulimit -v 2000000; timeout 60 $QEMU_A64 "$AHC_DIR/mlrc.arm64" --arch=arm64 "$AHC_DIR/big.mlr" -o "$AHC_DIR/big.armhost" 2>&1) )
+        AHC_OUT=$( (ulimit -v 2000000; timeout -k 5 60 $QEMU_A64 "$AHC_DIR/mlrc.arm64" --arch=arm64 "$AHC_DIR/big.mlr" -o "$AHC_DIR/big.armhost" 2>&1) )
         AHC_RC=$?
-        (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=arm64 "$AHC_DIR/big.mlr" -o "$AHC_DIR/big.x86host" >/dev/null 2>&1)
+        (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=arm64 "$AHC_DIR/big.mlr" -o "$AHC_DIR/big.x86host" >/dev/null 2>&1)
         if [ "$AHC_RC" != "0" ]; then
             AHC_WHY=" (arm64-hosted compile rc=$AHC_RC '$(echo "$AHC_OUT" | grep -m1 -v warning)')"
         elif ! echo "$AHC_OUT" | grep -q "8000[0-9]* bytes"; then
@@ -17531,9 +17615,9 @@ TOTAL=$((TOTAL + 1))
 CAO_DIR=$(mktemp -d)
 CAO_OK=1
 CAO_WHY=""
-CAO_BIN="$DIR/../build/mlrc"
+CAO_BIN="$MLRC_RAW"
 printf 'static uint64[60000000] a\nfn main() -> uint64 { return 0 }\n' > "$CAO_DIR/fat.mlr"
-CAO_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 60 "$CAO_BIN" "$CAO_DIR/fat.mlr" -o "$CAO_DIR/fat.out" 2>&1 >/dev/null) )
+CAO_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 60 "$CAO_BIN" "$CAO_DIR/fat.mlr" -o "$CAO_DIR/fat.out" 2>&1 >/dev/null) )
 CAO_RC=$?
 # Both fixtures are sized to run out of memory under their caps (measured:
 # both exit 1). An exit 0 would mean the failure path was never reached, so
@@ -17542,7 +17626,7 @@ if [ "$CAO_RC" != "1" ] || ! echo "$CAO_OUT" | grep -q "out of memory"; then
     CAO_OK=0; CAO_WHY="$CAO_WHY [fat mode, 480 MB static, 2GB cap: rc=$CAO_RC '$(echo "$CAO_OUT" | tail -1)']"
 fi
 printf 'fn main() { exit(0) }\n' > "$CAO_DIR/tiny.mlr"
-CAO_OUT2=$( (cd "$RR" && ulimit -v 500000; timeout 20 "$CAO_BIN" --arch=x86_64 "$CAO_DIR/tiny.mlr" -o "$CAO_DIR/tiny.out" 2>&1 >/dev/null) )
+CAO_OUT2=$( (cd "$RR" && ulimit -v 500000; timeout -k 5 20 "$CAO_BIN" --arch=x86_64 "$CAO_DIR/tiny.mlr" -o "$CAO_DIR/tiny.out" 2>&1 >/dev/null) )
 CAO_RC2=$?
 if [ "$CAO_RC2" != "1" ] || ! echo "$CAO_OUT2" | grep -q "out of memory"; then
     CAO_OK=0; CAO_WHY="$CAO_WHY [trivial program, 500MB cap: rc=$CAO_RC2 '$(echo "$CAO_OUT2" | tail -1)']"
@@ -17575,14 +17659,14 @@ e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b
 SHV_OK=1; SHV_WHY=""
 SHN_OK=1; SHN_WHY=""
 for sb in "" "--legacy"; do
-    if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=$RUN_ARCH $sb tests/sha256/vectors.mlr -o "$SHV_DIR/v.bin" >/dev/null 2>&1); then
-        SHV_GOT=$(timeout 10 "$SHV_DIR/v.bin")
+    if (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=$RUN_ARCH $sb tests/sha256/vectors.mlr -o "$SHV_DIR/v.bin" >/dev/null 2>&1); then
+        SHV_GOT=$(timeout -k 5 10 "$SHV_DIR/v.bin")
         [ "$SHV_GOT" = "$SHV_WANT" ] || { SHV_OK=0; SHV_WHY="$SHV_WHY [${sb:-ir}: digests differ]"; }
     else
         SHV_OK=0; SHV_WHY="$SHV_WHY [${sb:-ir}: compile failed]"
     fi
-    if (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=$RUN_ARCH $sb tests/sha256/no_alloc.mlr -o "$SHV_DIR/n.bin" >/dev/null 2>&1); then
-        (ulimit -v 200000; timeout 20 "$SHV_DIR/n.bin") >/dev/null 2>&1
+    if (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=$RUN_ARCH $sb tests/sha256/no_alloc.mlr -o "$SHV_DIR/n.bin" >/dev/null 2>&1); then
+        (ulimit -v 200000; timeout -k 5 20 "$SHV_DIR/n.bin") >/dev/null 2>&1
         SHN_RC=$?
         [ "$SHN_RC" = "7" ] || { SHN_OK=0; SHN_WHY="$SHN_WHY [${sb:-ir}: exit $SHN_RC, not 7]"; }
     else
@@ -17612,11 +17696,11 @@ TOTAL=$((TOTAL + 1))
 SO_DIR=$(mktemp -d)
 SO_OK=1
 SO_WHY=""
-SO_BIN="$DIR/../build/mlrc"
+SO_BIN="$MLRC_RAW"
 printf 'fn main() { exit(3) }\n' > "$SO_DIR/ok.mlr"
 printf 'fn main() { exit(undefined_thing) }\n' > "$SO_DIR/bad.mlr"
 printf 'fn main( {\n' > "$SO_DIR/syn.mlr"
-so_run() { (cd "$SO_DIR" && ulimit -v 2000000; timeout 20 "$SO_BIN" "$@" >/dev/null 2>&1); }
+so_run() { (cd "$SO_DIR" && ulimit -v 2000000; timeout -k 5 20 "$SO_BIN" "$@" >/dev/null 2>&1); }
 # 1. success replaces the file by rename (new inode), executable 0755.
 for so_mode in "--arch=x86_64" ""; do
     so_run $so_mode ok.mlr -o out
@@ -17690,9 +17774,9 @@ OM_DIR=$(mktemp -d)
 OM_OK=1
 OM_WHY=""
 printf 'fn main() { exit(3) }\n' > "$OM_DIR/ok.mlr"
-om_run() { (cd "$OM_DIR" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" "$@" >/dev/null 2>&1); }
-(cd "$OM_DIR" && umask 077 && ulimit -v 2000000 && timeout 20 "$DIR/../build/mlrc" --arch=x86_64 ok.mlr -o e77 >/dev/null 2>&1 \
-   && timeout 20 "$DIR/../build/mlrc" --arch=x86_64 --emit=asm ok.mlr -o a77.s >/dev/null 2>&1)
+om_run() { (cd "$OM_DIR" && ulimit -v 2000000; timeout -k 5 20 "$MLRC_RAW" "$@" >/dev/null 2>&1); }
+(cd "$OM_DIR" && umask 077 && ulimit -v 2000000 && timeout -k 5 20 "$MLRC_RAW" --arch=x86_64 ok.mlr -o e77 >/dev/null 2>&1 \
+   && timeout -k 5 20 "$MLRC_RAW" --arch=x86_64 --emit=asm ok.mlr -o a77.s >/dev/null 2>&1)
 [ "$(stat -c %a "$OM_DIR/e77")" = "755" ] || { OM_OK=0; OM_WHY="$OM_WHY [umask 077 new exe $(stat -c %a "$OM_DIR/e77"), want 755]"; }
 [ "$(stat -c %a "$OM_DIR/a77.s")" = "600" ] || { OM_OK=0; OM_WHY="$OM_WHY [umask 077 new asm $(stat -c %a "$OM_DIR/a77.s"), want 600]"; }
 for om in "4755 755 755" "2750 755 750" "1777 755 777" "000 755 0" "640 755 640" "700 755 700"; do
@@ -17711,6 +17795,39 @@ else
 fi
 rm -rf "$OM_DIR"
 
+# format_elf_dyn's emit_dynamic_elf_to_file (b721405 checked its file_write)
+# has one caller, and it is not the compiler: examples/fmtelf_test.mlr, the
+# M2a byte-equivalence harness that imports src/format_elf_dyn.mlr and writes
+# a hello-puts dynamic ELF. So that is where the check is exercised: build the
+# harness, let it write the ELF (rc 0, executable, prints "hello"), then run
+# it again under a 1-block file-size limit with SIGXFSZ ignored: write() comes
+# back short, and the harness must fail with "short write" and leave the file
+# NOT executable. Before b721405 the second run returned 0 and chmod'ed a
+# truncated executable.
+TOTAL=$((TOTAL + 1))
+FE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_fmtelf.XXXXXX")
+FE_WHY=""
+if (cd "$DIR/../examples" && ulimit -v 2000000 && timeout -k 5 60 $MLRC fmtelf_test.mlr -o "$FE_DIR/fe" >/dev/null 2>&1) && [ -x "$FE_DIR/fe" ]; then
+    timeout -k 5 20 "$FE_DIR/fe" "$FE_DIR/hello" >/dev/null 2>&1; FE_RC=$?
+    [ "$FE_RC" = 0 ] && [ -x "$FE_DIR/hello" ] || FE_WHY="$FE_WHY [clean run rc=$FE_RC]"
+    if [ -x "$FE_DIR/hello" ]; then
+        FE_OUT=$(timeout -k 5 20 "$FE_DIR/hello" 2>/dev/null)
+        [ "$FE_OUT" = "hello" ] || FE_WHY="$FE_WHY [the written ELF printed '$FE_OUT', want hello]"
+    fi
+    (trap '' XFSZ; ulimit -f 1; timeout -k 5 20 "$FE_DIR/fe" "$FE_DIR/short" >/dev/null 2>"$FE_DIR/err"); FE_RC2=$?
+    [ "$FE_RC2" != 0 ] || FE_WHY="$FE_WHY [short write returned 0]"
+    grep -q "short write" "$FE_DIR/err" || FE_WHY="$FE_WHY [no 'short write' message: $(head -c 80 "$FE_DIR/err")]"
+    [ -x "$FE_DIR/short" ] && FE_WHY="$FE_WHY [the truncated file was made executable]"
+else
+    FE_WHY=" [examples/fmtelf_test.mlr did not build]"
+fi
+if [ -z "$FE_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  fmtelf_short_write_fails: PASS (clean run writes a working ELF; a short write fails, nothing made executable)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: fmtelf_short_write_fails$FE_WHY"
+fi
+rm -rf "$FE_DIR"
+
 # A short write (here: a file-size limit with SIGXFSZ ignored, so write()
 # returns short instead of killing the process) must fail the compile and
 # leave -o as it was -- never rename a truncated file into place with rc 0.
@@ -17718,7 +17835,7 @@ TOTAL=$((TOTAL + 1))
 SW_DIR=$(mktemp -d)
 printf 'static uint64[1000000] big\nfn main() {\n    big[5] = 7\n    exit(0)\n}\n' > "$SW_DIR/big.mlr"
 printf 'previous build\n' > "$SW_DIR/out"
-(cd "$SW_DIR" && trap '' XFSZ && ulimit -f 100 && ulimit -v 2000000 && timeout 20 "$DIR/../build/mlrc" big.mlr -o out >/dev/null 2>"$SW_DIR/err")
+(cd "$SW_DIR" && trap '' XFSZ && ulimit -f 100 && ulimit -v 2000000 && timeout -k 5 20 "$MLRC_RAW" big.mlr -o out >/dev/null 2>"$SW_DIR/err")
 SW_RC=$?
 if [ "$SW_RC" != "0" ] && [ "$(cat "$SW_DIR/out")" = "previous build" ] && grep -q "short write" "$SW_DIR/err" \
    && ! ls -a "$SW_DIR" | grep -q "^\.mlrc-"; then
@@ -17738,13 +17855,13 @@ LS_OK=1
 LS_WHY=""
 printf 'fn main() {\n    uint64 a = 1\n    exit(a)\n}\n' > "$LS_DIR/real.mlr"
 ln -s real.mlr "$LS_DIR/link.mlr"
-(cd "$LS_DIR" && ulimit -v 2000000; timeout 60 "$DIR/../build/mlrc" lc --fix=types link.mlr >/dev/null 2>&1)
+(cd "$LS_DIR" && ulimit -v 2000000; timeout -k 5 60 "$MLRC_RAW" lc --fix=types link.mlr >/dev/null 2>&1)
 [ -L "$LS_DIR/link.mlr" ] || { LS_OK=0; LS_WHY="$LS_WHY [symlink replaced by a regular file]"; }
 grep -q "u64 a" "$LS_DIR/real.mlr" || { LS_OK=0; LS_WHY="$LS_WHY [symlink target not migrated]"; }
 printf 'fn main() {\n    uint64 a = 1\n    exit(a)\n}\n' > "$LS_DIR/h1.mlr"
 ln "$LS_DIR/h1.mlr" "$LS_DIR/h2.mlr"
 LS_INO=$(stat -c %i "$LS_DIR/h1.mlr")
-(cd "$LS_DIR" && ulimit -v 2000000; timeout 60 "$DIR/../build/mlrc" lc --fix=types h2.mlr >/dev/null 2>&1)
+(cd "$LS_DIR" && ulimit -v 2000000; timeout -k 5 60 "$MLRC_RAW" lc --fix=types h2.mlr >/dev/null 2>&1)
 [ "$(stat -c %i "$LS_DIR/h2.mlr")" = "$LS_INO" ] || { LS_OK=0; LS_WHY="$LS_WHY [hardlink split: new inode]"; }
 grep -q "u64 a" "$LS_DIR/h1.mlr" || { LS_OK=0; LS_WHY="$LS_WHY [other hardlink not migrated]"; }
 if ls -a "$LS_DIR" | grep -q "^\.mlrc-\|lcverify"; then LS_OK=0; LS_WHY="$LS_WHY [scratch or temp file left]"; fi
@@ -17782,13 +17899,13 @@ else
     sed -e "s/^$LB_W\$/    uint64 lbw = len\n    if in_place != 0 \&\& len > 1 { lbw = len - 1 }\n    uint64 wr = file_write(fd, buf, lbw)/" "$LB_SRC" > "$LB_DIR/b.mlr"
     sed -e "s/^$LB_B\$/    uint64 bw = file_write(bfd, orig, orig_len - 1)/" "$LB_SRC" > "$LB_DIR/c.mlr"
     for v in a b c; do
-        if ! (cd "$RR" && ulimit -v 4000000; timeout 120 $MLRC --arch=x86_64 "$LB_DIR/$v.mlr" -o "$LB_DIR/mlrc_$v" >/dev/null 2>&1); then
+        if ! (cd "$RR" && ulimit -v 4000000; timeout -k 5 120 $MLRC --arch=x86_64 "$LB_DIR/$v.mlr" -o "$LB_DIR/mlrc_$v" >/dev/null 2>&1); then
             LB_OK=0; LB_WHY="$LB_WHY [$v: fault-injected compiler did not build]"; continue
         fi
         mkdir -p "$LB_DIR/w$v"
         printf 'fn main() {\n    uint64 a = 1\n    exit(a)\n}\n' > "$LB_DIR/w$v/t.mlr"
         cp "$LB_DIR/w$v/t.mlr" "$LB_DIR/w$v/t.orig"
-        LB_OUT=$( (cd "$LB_DIR/w$v" && ulimit -v 2000000; timeout 60 "$LB_DIR/mlrc_$v" lc --fix=types t.mlr 2>&1) )
+        LB_OUT=$( (cd "$LB_DIR/w$v" && ulimit -v 2000000; timeout -k 5 60 "$LB_DIR/mlrc_$v" lc --fix=types t.mlr 2>&1) )
         LB_RC=$?
         LB_NB=$(ls "$LB_DIR/w$v" | grep -c "lc-backup")
         [ "$LB_RC" = "1" ] || { LB_OK=0; LB_WHY="$LB_WHY [$v: exit $LB_RC, want 1]"; }
@@ -17818,7 +17935,7 @@ KP_DIR=$(mktemp -d)
 mkdir -p "$KP_DIR/.kernrift"
 printf 'victim\n' > "$KP_DIR/victim.txt"
 ln -s ../victim.txt "$KP_DIR/.kernrift/proposals"
-(cd "$KP_DIR" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" lc --promote tail_call_intrinsic >/dev/null 2>&1)
+(cd "$KP_DIR" && ulimit -v 2000000; timeout -k 5 20 "$MLRC_RAW" lc --promote tail_call_intrinsic >/dev/null 2>&1)
 if [ "$(cat "$KP_DIR/victim.txt")" = "victim" ] && [ -f "$KP_DIR/.kernrift/proposals" ] && [ ! -L "$KP_DIR/.kernrift/proposals" ] \
    && grep -q "tail_call_intrinsic stable" "$KP_DIR/.kernrift/proposals"; then
     PASS=$((PASS + 1)); echo "  lc_proposals_write_is_safe: PASS"
@@ -17835,10 +17952,10 @@ rm -rf "$KP_DIR"
 TOTAL=$((TOTAL + 1))
 KF_DIR=$(mktemp -d)
 printf 'not a directory\n' > "$KF_DIR/.kernrift"
-KF_OUT=$( (cd "$KF_DIR" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" lc --promote tail_call_intrinsic 2>&1) )
+KF_OUT=$( (cd "$KF_DIR" && ulimit -v 2000000; timeout -k 5 20 "$MLRC_RAW" lc --promote tail_call_intrinsic 2>&1) )
 KF_RC=$?
 mkdir -p "$KF_DIR/fresh"
-KF_OUT2=$( (cd "$KF_DIR/fresh" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" lc --promote tail_call_intrinsic 2>&1) )
+KF_OUT2=$( (cd "$KF_DIR/fresh" && ulimit -v 2000000; timeout -k 5 20 "$MLRC_RAW" lc --promote tail_call_intrinsic 2>&1) )
 KF_RC2=$?
 if [ "$KF_RC" != "0" ] && echo "$KF_OUT" | grep -q "NOT saved" && ! echo "$KF_OUT" | grep -q "promoted" \
    && [ "$(cat "$KF_DIR/.kernrift")" = "not a directory" ] \
@@ -17858,7 +17975,7 @@ TOTAL=$((TOTAL + 1))
 PS_DIR=$(mktemp -d)
 printf 'fn main() { exit(3) }\n' > "$PS_DIR/ok.mlr"
 printf 'victim data\n' > "$PS_DIR/victim.txt"
-(cd "$PS_DIR" && ulimit -v 2000000; timeout 20 sh -c 'for n in 0 1 2; do ln -s victim.txt .mlrc-$$-$n; done; ln -s victim.txt out.mlrc-tmp-$$; exec "$0" --arch=x86_64 ok.mlr -o out' "$DIR/../build/mlrc" >/dev/null 2>&1)
+(cd "$PS_DIR" && ulimit -v 2000000; timeout -k 5 20 sh -c 'for n in 0 1 2; do ln -s victim.txt .mlrc-$$-$n; done; ln -s victim.txt out.mlrc-tmp-$$; exec "$0" --arch=x86_64 ok.mlr -o out' "$MLRC_RAW" >/dev/null 2>&1)
 PS_RC=$?
 if [ "$PS_RC" = "0" ] && [ "$(cat "$PS_DIR/victim.txt")" = "victim data" ] && [ -x "$PS_DIR/out" ] && [ ! -L "$PS_DIR/out" ]; then
     PASS=$((PASS + 1)); echo "  output_temp_ignores_planted_symlinks: PASS"
@@ -17870,7 +17987,7 @@ rm -rf "$PS_DIR"
 # -o /dev/stdout into a pipe used to hang forever (the old code read -o).
 # Nothing reads -o now: the pipe is written directly.
 TOTAL=$((TOTAL + 1))
-SOP_N=$( (cd "$RR" && ulimit -v 2000000; timeout 20 "$DIR/../build/mlrc" --arch=x86_64 tests/golden/nvptx_add_f32.mlr -o /dev/stdout 2>/dev/null) | wc -c)
+SOP_N=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 "$MLRC_RAW" --arch=x86_64 tests/golden/nvptx_add_f32.mlr -o /dev/stdout 2>/dev/null) | wc -c)
 if [ "${SOP_N:-0}" -gt 0 ]; then
     PASS=$((PASS + 1)); echo "  output_to_stdout_pipe: PASS ($SOP_N bytes through the pipe, no hang)"
 else
@@ -17880,9 +17997,9 @@ fi
 # --hip-source-only only means something with --target=hip-amd; alone it is
 # refused rather than silently ignored.
 TOTAL=$((TOTAL + 1))
-HSO_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout 20 $MLRC --arch=x86_64 --hip-source-only tests/golden/nvptx_add_f32.mlr -o /tmp/mlrc_hso_$$ 2>&1 >/dev/null) )
+HSO_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 --hip-source-only tests/golden/nvptx_add_f32.mlr -o /tmp/mlrc_hso_$$ 2>&1 >/dev/null) )
 HSO_RC=$?
-HSO_HELP=$("$DIR/../build/mlrc" --help 2>&1)
+HSO_HELP=$("$MLRC_RAW" --help 2>&1)
 if [ "$HSO_RC" != "0" ] && echo "$HSO_OUT" | grep -q "requires --target=hip-amd" \
    && echo "$HSO_HELP" | grep -q -- "--target=hip-amd" && echo "$HSO_HELP" | grep -q -- "--hip-source-only"; then
     PASS=$((PASS + 1)); echo "  hip_source_only_requires_hip_target: PASS (refused alone; both flags in --help)"
@@ -17982,6 +18099,44 @@ case $WL_BAD in
     OK\ *) PASS=$((PASS + 1)); WL_S=${WL_BAD#OK }; echo "  write_literal_lengths: PASS (${WL_S%% *} sites, every length right; ${WL_S#* } std/ sites HELD for the user's decision, see the row)" ;;
     *) echo "FAIL: write_literal_lengths ($WL_BAD)"; FAIL=$((FAIL + 1)) ;;
 esac
+# --- rebuild_helper_cos_runs_no_driver / no_driver_ran_during_suite ---------
+# The runtime half of the no-hipcc rule; see DRV_SHIM at the top of this file.
+# rebuild_helper_cos_runs_no_driver runs scripts/rebuild_helper_cos.sh, the
+# production .co rebuild, into a private directory with the compiler under
+# test and the shim first on PATH: it must succeed and call no driver. Its
+# self-check runs the same script with --hipcc-mks8-16 (the opt-in that DOES
+# call hipcc): the shim must record that call, or the shim is not on the
+# script's path and the clean run proved nothing.
+TOTAL=$((TOTAL + 1))
+RHC_D=$(mktemp -d "$SUITE_TMP/mlrc_rhc.XXXXXX")
+RHC_N0=$(cat "$DRV_SHIM/calls" 2>/dev/null | wc -l)
+(cd "$DIR/.." && timeout -k 5 600 bash scripts/rebuild_helper_cos.sh --out "$RHC_D/out" "$MLRC_RAW" > "$RHC_D/log" 2>&1); RHC_RC=$?
+RHC_N1=$(cat "$DRV_SHIM/calls" 2>/dev/null | wc -l)
+(cd "$DIR/.." && timeout -k 5 600 bash scripts/rebuild_helper_cos.sh --out "$RHC_D/out2" --hipcc-mks8-16 "$MLRC_RAW" > "$RHC_D/log2" 2>&1); RHC_RC2=$?
+RHC_N2=$(cat "$DRV_SHIM/calls" 2>/dev/null | wc -l)
+if [ "$RHC_RC" = 0 ] && [ "$RHC_N1" = "$RHC_N0" ] && [ "$RHC_N2" -gt "$RHC_N1" ] && [ "$RHC_RC2" != 0 ]; then
+    PASS=$((PASS + 1)); echo "  rebuild_helper_cos_runs_no_driver: PASS ($(grep -o '[0-9]*/[0-9]* fresh .co' "$RHC_D/log" | head -1), no driver called; the --hipcc-mks8-16 control was caught by the shim)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: rebuild_helper_cos_runs_no_driver (rc=$RHC_RC, driver calls in the clean run: $((RHC_N1 - RHC_N0)); control rc=$RHC_RC2 calls=$((RHC_N2 - RHC_N1)); $(tail -2 "$RHC_D/log" | tr '\n' ' '))"
+fi
+# The control's calls are expected; drop them so the suite-wide check below
+# sees only calls no row asked for.
+head -n "$RHC_N1" "$DRV_SHIM/calls" > "$RHC_D/calls" 2>/dev/null; cp "$RHC_D/calls" "$DRV_SHIM/calls" 2>/dev/null
+[ "$RHC_N1" = 0 ] && rm -f "$DRV_SHIM/calls"
+rm -rf "$RHC_D"
+TOTAL=$((TOTAL + 1))
+NDR_BAD=""
+[ -s "$DRV_SHIM/calls" ] && NDR_BAD="a row ran a GPU driver: $(head -3 "$DRV_SHIM/calls" | tr '\n' ';')"
+# every --target=hip-amd this file runs must carry --hip-source-only on the
+# same line (comments and strings that only mention it are not runs)
+NDR_HIP=$(grep -n -- '--target=hip-amd' "$DIR/run_tests.sh" | grep -v '^[0-9]*:[[:space:]]*#' | grep -- '\$MLRC' | grep -v -- '--hip-source-only' | head -3 | tr '\n' ';')
+[ -n "$NDR_HIP" ] && NDR_BAD="$NDR_BAD a --target=hip-amd run without --hip-source-only: $NDR_HIP"
+if [ -z "$NDR_BAD" ]; then
+    PASS=$((PASS + 1)); echo "  no_driver_ran_during_suite: PASS (no row called hipcc/hipconfig/amdclang*/clang-offload-bundler; every hip-amd run is --hip-source-only)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: no_driver_ran_during_suite ($NDR_BAD)"
+fi
+
 # --- Summary ---
 echo ""
 if [ $((PASS + FAIL)) -ne "$TOTAL" ]; then

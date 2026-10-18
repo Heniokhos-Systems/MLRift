@@ -73,7 +73,7 @@ test: build/mlrc
 	@echo "=== Running MLRift test suite ==="
 	@t="build/mlrc-test.$$$$"; \
 	 printf '%s\n' '#!/bin/bash' 'exec "$${0%/*}/mlrc" --arch=x86_64 "$$@"' > "$$t" && chmod +x "$$t" && mv -f "$$t" build/mlrc-test || exit 1; \
-	 MLRC="$(CURDIR)/build/mlrc-test" bash tests/run_tests.sh
+	 MLRC="$(CURDIR)/build/mlrc-test" MLRC_RAW="$(CURDIR)/build/mlrc" bash tests/run_tests.sh
 
 # Verify self-host fixed point (stage3 == stage4)
 bootstrap: build/mlrc
