@@ -18027,11 +18027,10 @@ rm -f /tmp/mlrc_hso_$$ /tmp/mlrc_hso_$$.*
 #     cannot parse is REPORTED, not skipped.
 #   * FLOOR. The scan must see at least 900 sites; a regex that stops
 #     matching finds zero wrong lengths and would otherwise pass.
-# HELD: the std/ sites below are wrong too, but every amdgpu-native LLM binary
-# imports std/kfd.mlr (and the CPU paths std/tokenizer.mlr), so fixing them
-# changes those production binaries; that is the user's call, so they are
-# listed here by file, literal and declared length until it is made. A held
-# site that is fixed, or any site not listed, is red.
+# HELD: std/ sites known wrong but not yet fixed, by file, literal and
+# declared length (empty: std/kfd.mlr's and std/tokenizer.mlr's 11 were fixed
+# with the user's approval). A held site that is fixed, or any wrong site not
+# listed, is red.
 TOTAL=$((TOTAL + 1))
 WL_BAD=$(SRCDIR="$DIR/../src" STDDIR="$DIR/../std" python3 - <<'WLPY'
 import re, os, glob
@@ -18042,19 +18041,7 @@ LIT = re.compile(rb'\b' + FUNCS + rb'\(\s*(?:[^,"()]{1,64}?|[A-Za-z_]\w*\([^()]*
 LOOSE = re.compile(rb'\b' + FUNCS + rb'\([^;]{0,120}?"(?:[^"\\]|\\.)*"\s*,\s*\d+\s*\)')
 ESC = {ord('n'): b'\n', ord('t'): b'\t', ord('r'): b'\r', ord('0'): b'\0',
        ord('\\'): b'\\', ord('"'): b'"', ord("'"): b"'"}
-HELD = {
-    ("kfd.mlr", 112, b"kfd_init: ACQUIRE_VM returned EBUSY"),
-    ("kfd.mlr", 64, b"  hint: another KFD client already owns this GPU"),
-    ("kfd.mlr", 63, b"  hint: KFD transiently busy; firmware is mid-hand"),
-    ("kfd.mlr", 64, b"        or wait for the holding process to release"),
-    ("kfd.mlr", 63, b"  hint: drm_fd does not match the KFD-reported gpu"),
-    ("kfd.mlr", 61, b"        KFD process is already bound to a differen"),
-    ("kfd.mlr", 61, b"  hint: KFD VMID / PASID slots exhausted. Likely f"),
-    ("kfd.mlr", 51, b"        after many resets; a reboot will recover."),
-    ("kfd.mlr", 65, b"  hint: firmware fault or hang. Check `dmesg | gre"),
-    ("kfd.mlr", 119, b") \xe2\x80\x94 MES not responding; will short-circuit"),
-    ("tokenizer.mlr", 36, b"[tokenizer] expected '\"' at offset "),
-}
+HELD = set()   # the std/ sites once held for the user's decision are fixed
 bad, disagree, unparsed, held = [], [], [], set()
 seen = 0
 files = sorted(glob.glob(os.path.join(os.environ["SRCDIR"], "*.mlr")))
@@ -18096,7 +18083,7 @@ print(" | ".join(out) if out else "OK %d %d" % (seen, len(held)))
 WLPY
 )
 case $WL_BAD in
-    OK\ *) PASS=$((PASS + 1)); WL_S=${WL_BAD#OK }; echo "  write_literal_lengths: PASS (${WL_S%% *} sites, every length right; ${WL_S#* } std/ sites HELD for the user's decision, see the row)" ;;
+    OK\ *) PASS=$((PASS + 1)); WL_S=${WL_BAD#OK }; echo "  write_literal_lengths: PASS (${WL_S%% *} sites, every length right)" ;;
     *) echo "FAIL: write_literal_lengths ($WL_BAD)"; FAIL=$((FAIL + 1)) ;;
 esac
 # --- rebuild_helper_cos_runs_no_driver / no_driver_ran_during_suite ---------
