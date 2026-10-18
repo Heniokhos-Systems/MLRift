@@ -5419,12 +5419,18 @@ done
 # sb/poll3): a second process (fork, MAP_SHARED) writes while this one reads,
 # so merging two volatile reads (CSE of IR_VLOAD) or hoisting one out of a
 # polling loop (LICM) changes what a RUN sees, not only the listing.
-#   cse   the child stores 1..N to one word; the parent reads it twice per
-#         trip until the child is done and counts trips where the two reads
-#         differ. Two reads merged into one never differ: exit 1, want 3.
-#   poll  the child spins, then stores 7 once; the parent polls the word
-#         until it reads 7. A read hoisted out of the loop never sees it: the
-#         row times out (124/137), want 3.
+#   cse   once the parent is in its loop, the child stores 1, 2, 3, ... to
+#         one word until the parent has seen 100 differing pairs (or 20M
+#         stores); the parent reads the word twice per trip and counts trips
+#         where the two reads differ. Two reads merged into one never differ:
+#         exit 1, want 3.
+#   poll  once the parent is polling, the child spins, then stores 7 once;
+#         the parent polls the word until it reads 7. A read hoisted out of
+#         the loop never sees it: the row times out (124/137), want 3.
+# The child waits for the parent's go-flag in both: without it, a slow
+# parent start (qemu) let the child finish first -- the cse row then saw no
+# differing pair and went red on a correct compiler, and the poll row could
+# pass a hoisted read that happened to see the 7 at its first and only read.
 # Builtin (vload64) and block (`volatile { *(m as u64) -> v }`) forms, IR and
 # --legacy, x86_64 and arm64 (qemu; the raw syscall numbers are per arch:
 # mmap, fork -- clone(SIGCHLD) on arm64 --, exit, wait4).
@@ -5455,10 +5461,10 @@ for VR_K in cse poll; do
     for VR_F in builtin block; do
         if [ $VR_K = cse ]; then
             if [ $VR_F = builtin ]; then VR_R="$VR_CSE_B"; else VR_R="$VR_CSE_K"; fi
-            printf 'fn main() {\n    u64 m = syscall_raw(@MMAP, 0, 4096, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 pid = syscall_raw(@FORK, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        u64 k = 1\n        while k < 1000000 {\n            vstore64(m, k)\n            k = k + 1\n        }\n        vstore64(m + 64, 1)\n        syscall_raw(@EXIT, 0, 0, 0, 0, 0, 0)\n    }\n    u64 diff = 0\n    while vload64(m + 64) == 0 {\n%s\n        if a != b { diff = diff + 1 }\n    }\n    syscall_raw(@WAIT, pid, 0, 0, 0, 0, 0)\n    if diff > 0 { exit(3) }\n    exit(1)\n}\n' "$VR_R" > "$VX_T/v.mlr"
+            printf 'fn main() {\n    u64 m = syscall_raw(@MMAP, 0, 4096, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 pid = syscall_raw(@FORK, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while vload64(m + 128) == 0 { }\n        u64 k = 1\n        while vload64(m + 192) == 0 && k < 20000000 {\n            vstore64(m, k)\n            k = k + 1\n        }\n        vstore64(m + 64, 1)\n        syscall_raw(@EXIT, 0, 0, 0, 0, 0, 0)\n    }\n    vstore64(m + 128, 1)\n    u64 diff = 0\n    while vload64(m + 64) == 0 {\n%s\n        if a != b { diff = diff + 1 }\n        if diff > 100 { vstore64(m + 192, 1) }\n    }\n    syscall_raw(@WAIT, pid, 0, 0, 0, 0, 0)\n    if diff > 0 { exit(3) }\n    exit(1)\n}\n' "$VR_R" > "$VX_T/v.mlr"
         else
             if [ $VR_F = builtin ]; then VR_R="$VR_POLL_B"; else VR_R="$VR_POLL_K"; fi
-            printf 'fn main() {\n    u64 m = syscall_raw(@MMAP, 0, 4096, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 pid = syscall_raw(@FORK, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        u64 k = 0\n        while k < 1000000 { k = k + 1 }\n        vstore64(m, 7)\n        syscall_raw(@EXIT, 0, 0, 0, 0, 0, 0)\n    }\n    u64 go = 1\n    while go == 1 {\n%s\n        if v == 7 { go = 0 }\n    }\n    syscall_raw(@WAIT, pid, 0, 0, 0, 0, 0)\n    exit(3)\n}\n' "$VR_R" > "$VX_T/v.mlr"
+            printf 'fn main() {\n    u64 m = syscall_raw(@MMAP, 0, 4096, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 pid = syscall_raw(@FORK, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while vload64(m + 128) == 0 { }\n        u64 k = 0\n        while k < 1000000 { k = k + 1 }\n        vstore64(m, 7)\n        syscall_raw(@EXIT, 0, 0, 0, 0, 0, 0)\n    }\n    vstore64(m + 128, 1)\n    u64 go = 1\n    while go == 1 {\n%s\n        if v == 7 { go = 0 }\n    }\n    syscall_raw(@WAIT, pid, 0, 0, 0, 0, 0)\n    exit(3)\n}\n' "$VR_R" > "$VX_T/v.mlr"
         fi
         for VR_A in x86_64 arm64; do
             if [ $VR_A = x86_64 ]; then VR_SC='s/@MMAP/9/; s/@FORK/57, 0/; s/@EXIT/60/; s/@WAIT/61/'
