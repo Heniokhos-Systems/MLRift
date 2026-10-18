@@ -6348,11 +6348,15 @@ done
 # the new hard error did not swallow them.
 for ESP_T_GPU in hip-amd amdgpu-native; do
     rm -f "$ESP_T_BIN"
-    # tr -d '\0': the hip-amd path emits a stray NUL byte on this input (a
-    # pre-existing quirk of that emitter, unrelated to target parsing), which
-    # bash would otherwise warn about on every run.
-    ESP_T_ERR=$($MLRC "--target=$ESP_T_GPU" "$DIR/smoke/div_mod.mlr" \
-                -o "$ESP_T_BIN" 2>&1 | tr -d '\0')
+    # The output is read through a file: a NUL in it is a wrong write length
+    # (the hip-amd path used to emit one here -- review round 7 finding 6,
+    # now write_literal_lengths), and is a failure of its own, not filtered.
+    $MLRC "--target=$ESP_T_GPU" "$DIR/smoke/div_mod.mlr" -o "$ESP_T_BIN" > "$ESP_T_BIN.err" 2>&1
+    if [ "$(tr -d '\000' < "$ESP_T_BIN.err" | wc -c)" != "$(wc -c < "$ESP_T_BIN.err")" ]; then
+        echo "FAIL: target_arg_validation (--target=$ESP_T_GPU wrote a NUL byte: a write length is one too long)"
+        ESP_T_OK=0
+    fi
+    ESP_T_ERR=$(tr -d '\000' < "$ESP_T_BIN.err"); rm -f "$ESP_T_BIN.err"
     if printf '%s' "$ESP_T_ERR" | grep -qF "unknown --target="; then
         echo "FAIL: target_arg_validation (--target=$ESP_T_GPU treated as unknown — the GPU target names must survive the new hard error)"
         ESP_T_OK=0
@@ -17887,6 +17891,97 @@ else
 fi
 rm -f /tmp/mlrc_hso_$$ /tmp/mlrc_hso_$$.*
 
+# --- write_literal_lengths (port of KernRift's row) ---------------------------
+# A hand-counted length next to a string literal -- write(fd, "...", N),
+# cg_out_write(...), file_write(...), write_str_n(...) -- that is one too long
+# emits the literal's NUL terminator (and, past that, the next literal's
+# bytes); one too short drops its last byte (a newline, a closing quote, half
+# of a 3-byte "—"). Review round 7 found 83 in src/ (41 in main.mlr alone:
+# `--emit-amdgpu-rope-f32-D=bad` ended "\n\0") and 3 more in living.mlr on
+# defect-ports. This keeps the count at zero.
+# The length is derived two independent ways and both must agree:
+#   A) decode the literal to bytes and take len()
+#   B) count raw SOURCE bytes between the quotes, minus one per escape
+#      (minus three more per \xHH), so a multi-byte UTF-8 character counts
+#      its bytes, as the compiler emits them
+# Two guards against the scanner itself going quiet:
+#   * COVERAGE. A loose pattern finds every `FUNC(... "literal" ..., <digits>)`
+#     on a line; the strict pattern must match all of them, and a site it
+#     cannot parse is REPORTED, not skipped.
+#   * FLOOR. The scan must see at least 900 sites; a regex that stops
+#     matching finds zero wrong lengths and would otherwise pass.
+# HELD: the std/ sites below are wrong too, but every amdgpu-native LLM binary
+# imports std/kfd.mlr (and the CPU paths std/tokenizer.mlr), so fixing them
+# changes those production binaries; that is the user's call, so they are
+# listed here by file, literal and declared length until it is made. A held
+# site that is fixed, or any site not listed, is red.
+TOTAL=$((TOTAL + 1))
+WL_BAD=$(SRCDIR="$DIR/../src" STDDIR="$DIR/../std" python3 - <<'WLPY'
+import re, os, glob
+FUNCS = rb'(?:write|cg_out_write|file_write|write_str_n)'
+# The first argument is any expression with no comma and no quote, or one
+# call with no nested parentheses; anything else is caught by COVERAGE.
+LIT = re.compile(rb'\b' + FUNCS + rb'\(\s*(?:[^,"()]{1,64}?|[A-Za-z_]\w*\([^()]*\))\s*,\s*"((?:[^"\\]|\\.)*)"\s*,\s*(\d+)\s*\)')
+LOOSE = re.compile(rb'\b' + FUNCS + rb'\([^;]{0,120}?"(?:[^"\\]|\\.)*"\s*,\s*\d+\s*\)')
+ESC = {ord('n'): b'\n', ord('t'): b'\t', ord('r'): b'\r', ord('0'): b'\0',
+       ord('\\'): b'\\', ord('"'): b'"', ord("'"): b"'"}
+HELD = {
+    ("kfd.mlr", 112, b"kfd_init: ACQUIRE_VM returned EBUSY"),
+    ("kfd.mlr", 64, b"  hint: another KFD client already owns this GPU"),
+    ("kfd.mlr", 63, b"  hint: KFD transiently busy; firmware is mid-hand"),
+    ("kfd.mlr", 64, b"        or wait for the holding process to release"),
+    ("kfd.mlr", 63, b"  hint: drm_fd does not match the KFD-reported gpu"),
+    ("kfd.mlr", 61, b"        KFD process is already bound to a differen"),
+    ("kfd.mlr", 61, b"  hint: KFD VMID / PASID slots exhausted. Likely f"),
+    ("kfd.mlr", 51, b"        after many resets; a reboot will recover."),
+    ("kfd.mlr", 65, b"  hint: firmware fault or hang. Check `dmesg | gre"),
+    ("kfd.mlr", 119, b") \xe2\x80\x94 MES not responding; will short-circuit"),
+    ("tokenizer.mlr", 36, b"[tokenizer] expected '\"' at offset "),
+}
+bad, disagree, unparsed, held = [], [], [], set()
+seen = 0
+files = sorted(glob.glob(os.path.join(os.environ["SRCDIR"], "*.mlr")))
+files += sorted(glob.glob(os.path.join(os.environ["STDDIR"], "*.mlr")))
+for path in files:
+    for ln, line in enumerate(open(path, "rb").read().split(b"\n"), 1):
+        if line.lstrip().startswith(b"//"): continue
+        where = "%s:%d" % (os.path.basename(path), ln)
+        strict = list(LIT.finditer(line))
+        if len(strict) < len(list(LOOSE.finditer(line))):
+            unparsed.append(where)
+        for m in strict:
+            seen += 1
+            body, decl = m.group(1), int(m.group(2))
+            out, i, nraw = b"", 0, len(body)
+            while i < len(body):
+                if body[i] == 0x5C and i + 1 < len(body):
+                    if body[i + 1] == ord('x'):
+                        out += bytes([int(body[i + 2:i + 4], 16)]); i += 4; nraw -= 3; continue
+                    out += ESC.get(body[i + 1], bytes([body[i + 1]])); i += 2; nraw -= 1
+                else:
+                    out += bytes([body[i]]); i += 1
+            a, b = len(out), nraw
+            if a != b:
+                disagree.append("%s (A=%d B=%d)" % (where, a, b))
+            elif a != decl:
+                k = [h for h in HELD if h[0] == os.path.basename(path) and h[1] == decl and out.startswith(h[2])]
+                if k and os.path.basename(os.path.dirname(path)) == "std":
+                    held.add(k[0])
+                else:
+                    bad.append("%s declared %d, real %d" % (where, decl, a))
+out = []
+if disagree: out.append("length methods disagree: " + "; ".join(disagree))
+if bad: out.append("%d wrong length(s): %s" % (len(bad), "; ".join(bad[:6])))
+if unparsed: out.append("%d site(s) the pattern could not parse: %s" % (len(unparsed), "; ".join(unparsed[:6])))
+if seen < 900: out.append("only %d sites scanned (expected >= 900) -- the scanner went quiet" % seen)
+if HELD - held: out.append("%d HELD site(s) no longer wrong (or moved) -- drop them from HELD: %s" % (len(HELD - held), "; ".join(sorted(h[0] + " " + h[2][:30].decode("utf-8", "replace") for h in HELD - held))))
+print(" | ".join(out) if out else "OK %d %d" % (seen, len(held)))
+WLPY
+)
+case $WL_BAD in
+    OK\ *) PASS=$((PASS + 1)); WL_S=${WL_BAD#OK }; echo "  write_literal_lengths: PASS (${WL_S%% *} sites, every length right; ${WL_S#* } std/ sites HELD for the user's decision, see the row)" ;;
+    *) echo "FAIL: write_literal_lengths ($WL_BAD)"; FAIL=$((FAIL + 1)) ;;
+esac
 # --- Summary ---
 echo ""
 if [ $((PASS + FAIL)) -ne "$TOTAL" ]; then
