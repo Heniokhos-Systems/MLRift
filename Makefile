@@ -54,11 +54,12 @@ build/mlr: packaging/mlr.sh
 	chmod +x build/mlr
 	@echo "Built build/mlr (shell wrapper for mlr-bin)"
 
-# $(SRCS) is src/main.mlr's 30 `import` lines, in the same order, followed by
+# $(SRCS) is the files src/main.mlr's `import` lines name, in the same order
+# (no count here: it goes stale whenever a file is added), followed by
 # main.mlr itself -- so `mlrc src/main.mlr` (the import system, no cat) and this
 # concatenation compile to byte-identical output, and the suite's
 # lip_selfhost_via_imports row checks both halves of that sentence. (Until the
-# lexer-import-fixes branch main.mlr imported only 15 of the 30 and a direct
+# lexer-import-fixes branch main.mlr imported only 15 of its 30 and a direct
 # `mlrc src/main.mlr` failed ("use of undeclared identifier"); this comment claimed
 # otherwise.) Adding a source file means adding it in BOTH places.
 #
