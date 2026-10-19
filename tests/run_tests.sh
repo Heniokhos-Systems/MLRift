@@ -17024,49 +17024,65 @@ ASC_OUT4=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS --
 if [ $? -eq 0 ] || ! echo "$ASC_OUT4" | grep -q "too large to compile"; then
     ASC_OK=0; ASC_WHY="$ASC_WHY [local uint64[0xFFFF...FFFF] --emit=obj not refused]"
 fi
-# A legitimate 800,000,049-byte array under the SAME 2 GB cap: the ceiling
-# lets it through, and the compiler then genuinely runs out of memory
-# doubling its output buffer. It must fail CLEANLY -- the growth path's own
-# "out of memory" diagnostic, exit 1 -- and never segfault (139) or hang.
-# (Under a larger cap it compiles; see array_size_ceiling_admits_legit_size.)
+# A legitimate 800,000,049-byte static under the SAME 2 GB cap compiles: its
+# zero fill is .bss, never materialised in the compiler's output buffer
+# (codegen.mlr's out_vzero; review round 9, finding 6 -- it used to grow the
+# buffer to 800 MB and die "out of memory" under this cap). The file holds
+# only the header and code; p_memsz carries the 800 MB.
 printf 'static uint64[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$ASC_DIR/ok.mlr"
-ASC_OOM_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS "$ASC_DIR/ok.mlr" -o "$ASC_DIR/ok2.bin" 2>&1 >/dev/null) )
-ASC_OOM_RC=$?
-if [ "$ASC_OOM_RC" = "139" ]; then
-    ASC_OK=0; ASC_WHY="$ASC_WHY [static uint64[100000000] under the 2GB cap: segfaulted (rc 139)]"
-elif [ "$ASC_OOM_RC" != "0" ] && ! echo "$ASC_OOM_OUT" | grep -q "out of memory"; then
-    ASC_OK=0; ASC_WHY="$ASC_WHY [static uint64[100000000] under the 2GB cap: rc=$ASC_OOM_RC, neither succeeded nor failed with the OOM diagnostic]"
+ASC_BIG_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS "$ASC_DIR/ok.mlr" -o "$ASC_DIR/ok.bin" 2>&1 >/dev/null) )
+ASC_BIG_RC=$?
+if [ "$ASC_BIG_RC" != "0" ]; then
+    ASC_OK=0; ASC_WHY="$ASC_WHY [static uint64[100000000] under the 2GB cap: rc=$ASC_BIG_RC '$(echo "$ASC_BIG_OUT" | head -1)']"
+elif [ "$(stat -c %s "$ASC_DIR/ok.bin" 2>/dev/null || echo 0)" -ge 65536 ]; then
+    ASC_OK=0; ASC_WHY="$ASC_WHY [static uint64[100000000]: the file is $(stat -c %s "$ASC_DIR/ok.bin") B -- the zero fill was written, not left to .bss]"
 fi
 if [ "$ASC_OK" = "1" ]; then
-    PASS=$((PASS + 1)); echo "  array_size_ceiling: PASS (4 pathological shapes refused; legitimate size fails clean under the 2GB cap)"
+    PASS=$((PASS + 1)); echo "  array_size_ceiling: PASS (4 pathological shapes refused; an 800 MB static compiles under the 2GB cap, its fill left to .bss)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: array_size_ceiling$ASC_WHY"
 fi
 rm -rf "$ASC_DIR"
 
-# The ceiling itself must not block a legitimate size: the same 800 MB array
-# must compile when memory is genuinely sufficient (3 GB, well above what
-# this compile needs). `ulimit -v` can only LOWER a limit the shell was
-# started under, never raise it past the hard limit, so a suite run under an
-# outer cap below 3 GB (e.g. `( ulimit -v 2000000; make test )`) cannot give
-# this check the memory it needs. That is reported as SKIP -- counted in
-# TOTAL and in the SKIP tally, not in PASS -- because neither a pass nor a
-# failure would be true.
+# The ceiling is exactly 1,000,000,000 bytes (ARRAY_BYTE_CEILING), and the
+# boundary is pinned on every site that declares an array from a source-level
+# size: a local on the IR backend and on --legacy, a static (through
+# --emit=ir and through a full build), and a 16-byte struct, static and
+# local. At the ceiling it compiles; one element more is refused with "too
+# large to compile". Every compile runs under the suite's 2 GB cap -- the
+# previous form of this row needed 3 GB, so under that cap it could only
+# fail (review round 9, finding 6).
 TOTAL=$((TOTAL + 1))
-if ( ulimit -v 3000000 ) 2>/dev/null; then
-    ASH_DIR=$(mktemp -d)
-    printf 'static uint64[100000000] a\nfn main() -> uint64 { return 0 }\n' > "$ASH_DIR/ok.mlr"
-    ASH_OUT=$( (cd "$RR" && ulimit -v 3000000 && timeout -k 5 30 $MLRC $MLRC_FLAGS "$ASH_DIR/ok.mlr" -o "$ASH_DIR/ok.bin" 2>&1 >/dev/null) )
-    ASH_RC=$?
-    if [ "$ASH_RC" = "0" ]; then
-        PASS=$((PASS + 1)); echo "  array_size_ceiling_admits_legit_size: PASS (static uint64[100000000] compiles with 3GB)"
+ASB_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_asb.XXXXXX")
+ASB_WHY=""
+asb_case() { # <label> <want ok|refused> <extra flags> <source text>
+    printf "$4" > "$ASB_DIR/s.mlr"
+    rm -f "$ASB_DIR/s.bin"
+    local out rc
+    out=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC $MLRC_FLAGS $3 "$ASB_DIR/s.mlr" -o "$ASB_DIR/s.bin" 2>&1 >/dev/null) ); rc=$?
+    if [ "$2" = "ok" ]; then
+        [ "$rc" = "0" ] || ASB_WHY="$ASB_WHY [$1: want accepted, rc=$rc '$(echo "$out" | grep -m1 error)']"
     else
-        FAIL=$((FAIL + 1)); echo "FAIL: array_size_ceiling_admits_legit_size (static uint64[100000000] with 3GB: rc=$ASH_RC '$(echo "$ASH_OUT" | head -1)')"
+        { [ "$rc" != "0" ] && echo "$out" | grep -q "too large to compile"; } || ASB_WHY="$ASB_WHY [$1: want refused as too large, rc=$rc]"
     fi
-    rm -rf "$ASH_DIR"
+}
+asb_case "local uint64[125000000] IR"      ok      ""          'fn main() -> uint64 {\n    uint64[125000000] arr\n    return 0\n}\n'
+asb_case "local uint64[125000001] IR"      refused ""          'fn main() -> uint64 {\n    uint64[125000001] arr\n    return 0\n}\n'
+asb_case "local uint64[125000000] legacy"  ok      "--legacy"  'fn main() -> uint64 {\n    uint64[125000000] arr\n    return 0\n}\n'
+asb_case "local uint64[125000001] legacy"  refused "--legacy"  'fn main() -> uint64 {\n    uint64[125000001] arr\n    return 0\n}\n'
+asb_case "static uint64[125000000] --emit=ir" ok   "--emit=ir" 'static uint64[125000000] a\nfn main() -> uint64 { return 0 }\n'
+asb_case "static uint64[125000001] --emit=ir" refused "--emit=ir" 'static uint64[125000001] a\nfn main() -> uint64 { return 0 }\n'
+asb_case "static uint64[125000000] build"  ok      ""          'static uint64[125000000] a\nfn main() -> uint64 { return 0 }\n'
+asb_case "static struct16[62500000]"       ok      ""          'struct P { u64 x u64 y }\nstatic P[62500000] a\nfn main() -> uint64 { return 0 }\n'
+asb_case "static struct16[62500001]"       refused ""          'struct P { u64 x u64 y }\nstatic P[62500001] a\nfn main() -> uint64 { return 0 }\n'
+asb_case "local struct16[62500000] IR"     ok      ""          'struct P { u64 x u64 y }\nfn main() -> uint64 {\n    P[62500000] a\n    return 0\n}\n'
+asb_case "local struct16[62500001] IR"     refused ""          'struct P { u64 x u64 y }\nfn main() -> uint64 {\n    P[62500001] a\n    return 0\n}\n'
+if [ -z "$ASB_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  array_size_ceiling_exact_boundary: PASS (1e9 bytes compiles and 1e9 + one element is refused: locals IR and --legacy, statics, 16-byte structs, all under the 2GB cap)"
 else
-    skip_row array_size_ceiling_admits_legit_size "cannot raise ulimit -v to 3000000: the suite runs under a lower hard limit of $(ulimit -H -v) KiB"
+    FAIL=$((FAIL + 1)); echo "FAIL: array_size_ceiling_exact_boundary$ASB_WHY"
 fi
+rm -rf "$ASB_DIR"
 
 # --- Zero-length arrays are refused -----------------------------------------
 # A zero-length array used to compile and silently become a SCALAR: `static
