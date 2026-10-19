@@ -6969,14 +6969,28 @@ done
 # this repo).
 echo ""
 echo "--- esp32 vs KernRift krc byte-identity ---"
-KRC_REF="$DIR/../../KernRift/build/krc2"
+# Where KernRift is: KERNRIFT_DIR names it explicitly; otherwise the checkout
+# beside this repository's MAIN working tree, found through git's common dir --
+# so a worktree under .worktrees/<branch> finds the same ../KernRift the main
+# checkout does (DIR/../../KernRift from a worktree is .worktrees/KernRift,
+# which never exists) -- and, outside git, the directory beside this tree.
+KR_NEXT="${KERNRIFT_DIR:-}"
+if [ -z "$KR_NEXT" ]; then
+    KR_GCD=$(mlr_git -C "$DIR/.." rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+    if [ -n "$KR_GCD" ] && [ -d "$(dirname "$KR_GCD")/../KernRift" ]; then
+        KR_NEXT="$(dirname "$KR_GCD")/../KernRift"
+    else
+        KR_NEXT="$DIR/../../KernRift"
+    fi
+fi
+KRC_REF="$KR_NEXT/build/krc2"
 TOTAL=$((TOTAL + 1))
-if [ -x "$KRC_REF" ] && [ -d "$DIR/../../KernRift/examples/esp32" ]; then
+if [ -x "$KRC_REF" ] && [ -d "$KR_NEXT/examples/esp32" ]; then
     ESP_X_OK=1
     ESP_X_DIR=$(mktemp -d "$SUITE_TMP/mlrc_espx_XXXXXX")
     ESP_X_NAMES=""
     for ESP_X_N in hello minimal twai_loopback; do
-        ESP_X_KSRC="$DIR/../../KernRift/examples/esp32/$ESP_X_N.kr"
+        ESP_X_KSRC="$KR_NEXT/examples/esp32/$ESP_X_N.kr"
         [ -f "$ESP_X_KSRC" ] || continue
         "$KRC_REF" --arch=xtensa --freestanding --target=esp32 \
             "$ESP_X_KSRC" -o "$ESP_X_DIR/$ESP_X_N.krc.bin" >/dev/null 2>&1
@@ -6998,7 +7012,7 @@ if [ -x "$KRC_REF" ] && [ -d "$DIR/../../KernRift/examples/esp32" ]; then
     fi
     rm -rf "$ESP_X_DIR"
 else
-    echo "  esp32_krc_identity: SKIP (no KernRift checkout with a built build/krc2 next door)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+    echo "  esp32_krc_identity: SKIP (no KernRift checkout with a built build/krc2 at $KR_NEXT (set KERNRIFT_DIR))"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 
 # --- esp32 import failure must abort with exit 1, not exit 0 + a written image ---
