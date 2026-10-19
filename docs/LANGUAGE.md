@@ -362,6 +362,11 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
 
 - Decimal: `42`, `1000000`
 - Hex: `0x1000`, `0xDEADBEEF`
+- An integer literal must **fit in 64 bits**: anything above
+  18446744073709551615 (`0xFFFFFFFFFFFFFFFF`, 64 binary ones) -- a 65th
+  binary digit, a 17th significant hex digit, a decimal value of 2^64 or more
+  -- is a compile error at the literal ("integer literal does not fit in 64
+  bits"), never a wrapped value. Leading zeros add no value and are fine.
 - Float: `1.5`, `-3.14`, `2e10`, `1.5f` (f32 suffix)
 - Bool: `true`, `false` (strict `bool` type)
 - String: `"hello"` with `\n`, `\t`, `\r`, `\\`, `\"`, `\'`, `\0`, `\b`,

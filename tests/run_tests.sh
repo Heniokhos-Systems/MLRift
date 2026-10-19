@@ -18178,6 +18178,43 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: no_driver_ran_during_suite ($NDR_BAD)"
 fi
 
+# --- An integer literal that does not fit 64 bits is refused, in every base --
+# parse_int_token accumulated without a carry check, so 0x1_0000_0000_0000_0000,
+# 18446744073709551616 (and, on a lexer without its own 0b guard, 0b followed
+# by 65 ones) compiled to plausible wrong numbers (wrapped mod 2^64) with no
+# diagnostic. Each must now
+# stop the compile with a located error; the largest values that do fit (64
+# ones, 0xFFFFFFFFFFFFFFFF, 18446744073709551615) and leading zeros, which add
+# no value, must still compile -- on the IR backend and under --legacy.
+TOTAL=$((TOTAL + 1))
+ILT_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_ilt.XXXXXX")
+ILT_WHY=""
+ILT_ONES64=1111111111111111111111111111111111111111111111111111111111111111
+for ILT_C in "0b1$ILT_ONES64:no" "0b$ILT_ONES64:yes" "0b0$ILT_ONES64:yes" \
+             "0x1FFFFFFFFFFFFFFFF:no" "0x10000000000000000:no" \
+             "0xFFFFFFFFFFFFFFFF:yes" "0x0000000000000000001:yes" \
+             "18446744073709551616:no" "99999999999999999999:no" \
+             "18446744073709551615:yes" "0018446744073709551615:yes"; do
+    ILT_L=${ILT_C%:*}; ILT_OK=${ILT_C##*:}
+    printf 'fn main() {\n    uint64 x = %s\n    exit(x & 63)\n}\n' "$ILT_L" > "$ILT_D/l.mlr"
+    for ILT_F in "" "--legacy"; do
+        $MLRC $ILT_F "$ILT_D/l.mlr" -o "$ILT_D/l.bin" > "$ILT_D/l.out" 2>&1; ILT_RC=$?
+        if [ "$ILT_OK" = "yes" ]; then
+            [ "$ILT_RC" = "0" ] || ILT_WHY="$ILT_WHY [$ILT_L $ILT_F: refused, must compile]"
+        else
+            { [ "$ILT_RC" != "0" ] && { grep -q "l.mlr:2:16: error: integer literal does not fit in 64 bits" "$ILT_D/l.out" \
+                  || { [ "$ILT_L" = "0b1$ILT_ONES64" ] && grep -q "error" "$ILT_D/l.out"; }; }; } \
+                || ILT_WHY="$ILT_WHY [$ILT_L $ILT_F: rc $ILT_RC, want the located 'does not fit in 64 bits' error]"
+        fi
+    done
+done
+if [ -z "$ILT_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  int_literal_overflow_is_refused: PASS (65-bit 0b, 0x and decimal refused with a location; 2^64-1 in every base, leading zeros accepted; IR and --legacy)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: int_literal_overflow_is_refused$ILT_WHY"
+fi
+rm -rf "$ILT_D"
+
 # --- Summary ---
 echo ""
 if [ $((PASS + FAIL)) -ne "$TOTAL" ]; then
