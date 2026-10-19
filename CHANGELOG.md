@@ -31,6 +31,13 @@ All notable changes to `mlrc` are documented in this file.
   kernels (was 32).
 - **`--target=hip-amd` prints `&&`, `||`, unary `-` `!` `~` and `for a..b`**
   inside kernels; they used to come out as a C++ syntax error.
+**Docs: `@builtin_fallback` is documented** in LANGUAGE.md §19 (it was only
+described in the compiler's comments).
+
+**Fixed: an interrupted test run no longer leaves per-run scratch files.** On
+INT/TERM/HUP the suite removed only its `/tmp/mlrc_*` scratch paths, so about
+seventy other `/tmp/<name>_<pid>` names stayed. It now removes every such name
+the suite uses, read from the suite itself.
 
 **Added: IR_REFERENCE citations are checked.** `docs/IR_REFERENCE.md` cites
 `src/*.mlr` by line number with nothing to notice when the code moves. The

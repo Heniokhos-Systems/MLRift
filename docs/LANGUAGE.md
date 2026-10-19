@@ -6831,6 +6831,20 @@ The compiler omits the epilogue.
 }
 ```
 
+### `@builtin_fallback`
+
+A function whose name is a built-in's (`str_len`, `memcpy`, ...) is an error:
+the built-in wins at every call site, so the body would never run where the
+source suggests it does. `@builtin_fallback` marks such a body as deliberate
+-- a fallback for a bootstrap compiler that lacks the built-in -- and turns
+the error off for that function. It does not make the body win: calls still
+reach the built-in. The name must be spelt exactly.
+
+```kr
+@builtin_fallback
+fn str_len(uint64 s) -> uint64 { /* used only by an older compiler */ }
+```
+
 ### `@packed`
 
 Accepted on struct declarations. MLRift structs are *already* packed
