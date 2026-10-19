@@ -86,13 +86,26 @@ Ctrl-Z (0x1A). This used to be skipped one token at a time without a word
 from its `fn` by such text, and turned a C-style `static uint32 table[8]`
 into one scalar -- write `static uint32[8] table`.
 
-**An annotation must apply to something.** Each one is valid only before the
-declarations the compiler uses it on:
+**Which annotations are accepted where.** Each is accepted only before the
+declarations listed; some of those uses have no effect on the output at all:
 
-- **fn**: `@noreturn`, `@naked`, `@kernel`, `@section(...)`;
-- **fn, static or const**: `@export`;
-- **struct**: `@packed`;
+- **fn**: `@noreturn`, `@naked`, `@kernel` and `@section(...)` change the
+  generated code.
+- **fn, static or const**: `@export`. On a fn it marks the symbol exported;
+  on a static or a const it is accepted and changes nothing (statics in the
+  compiler's own sources, and in other shipped code, carry it).
+- **struct**: `@packed`, accepted and changes nothing, because every struct
+  is already packed: fields are laid out in declaration order with no
+  padding, each at the sum of the sizes before it (`struct_add_field`,
+  src/codegen.mlr). A field takes 1 byte for `u8`/`i8`/`bool`/`char`, 2 for
+  `u16`/`i16`, 4 for `u32`/`i32`, 8 for `u64`/`i64`, the size of the struct
+  for a nested struct, and 8 for anything else (floats and pointers
+  included).
 - **extern fn**: `@dynamic`.
+
+The no-effect uses are pinned byte-identical by the suite
+(`annotation_noops_are_byte_identical`), so a change in their meaning is
+noticed.
 
 Anything else is an error rather than an annotation silently dropped: one
 before a declaration it does not apply to (`annotation '@naked' applies only
