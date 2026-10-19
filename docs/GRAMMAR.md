@@ -42,9 +42,10 @@ lexers are kept identical (see LANGUAGE.md §17, "Lexical and import parity").
 (`skip_whitespace_and_comments` in `src/lexer.mlr`) recognises `//` and nothing
 else, so `/*` lexes as a `/` followed by a `*`. Inside a function body the
 parser reports `error: unexpected '/' in expression`; between declarations it
-currently skips such tokens without a word, and still compiles any declaration
-written between the `/*` and the `*/` (register item 99, LANGUAGE.md §1). Use
-`//` on each line.
+reports `error: expected a declaration at top level (...), got '/'` (LANGUAGE.md
+§1; until register item 99 was fixed it skipped them without a word and
+compiled any declaration written between the `/*` and the `*/`). Use `//` on
+each line.
 
 **A literal must end where its digits end.** A letter, a stray digit or a
 quote glued onto a number (`5x`, `0b1012`, `10.5fx`, `1_f"x"`) is one
