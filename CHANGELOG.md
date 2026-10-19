@@ -5,6 +5,19 @@ All notable changes to `mlrc` are documented in this file.
 ## Unreleased
 
 ### Added
+**Fixed: running out of stack is a clean error.** A source nested deeper
+than the stack allows, a small `ulimit -s`, or a `ulimit -v` that stops the
+stack from growing killed `mlrc` with SIGSEGV (status 139) and no message. On
+Linux and Android a SIGSEGV handler on its own stack now prints
+`mlrc: out of stack: ...` and exits 1; any other fault still ends in SIGSEGV.
+
+**Fixed: `make test` no longer leaves files behind.** The bpe writer smoke
+wrote `/tmp/mlrift_tiny.json` and `/tmp/mlrift_escape_test.json` under fixed
+names and never removed them; they now go to a private directory
+(`MLRIFT_BPE_WRITER_DIR`) the suite removes. Python ran with bytecode caching,
+leaving `__pycache__` beside `tests/nn` and `tools/ml`; the suite now sets
+`PYTHONDONTWRITEBYTECODE`. A final row checks that no `build/lcverify.*` or
+`__pycache__` is left in the checkout.
 
 - **`scripts/compiler-identity.sh`: does a compiler change move any program?** It builds every `.mlr` under
   `tests/`, `std/` and `examples/` with two compilers on x86_64, arm64 and riscv32. Each pair whose bytes differ

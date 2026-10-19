@@ -18315,6 +18315,43 @@ fi
 rm -rf "$CSH_D"
 fi
 
+
+# --- Running out of stack is a clean error ------------------------------------
+# A source nested deeper than the stack allows used to kill the compiler with
+# SIGSEGV (status 139, no message); so did an address-space cap that stopped
+# the stack from growing. On Linux a SIGSEGV handler on its own stack now
+# reports it and exits 1 (src/main.mlr, stk_guard_init; the same code as KernRift). Two checks:
+#   - 20000 nested parentheses under a 1 MiB stack: exit 1, the one-line
+#     message, no output file (status 139 before);
+#   - control: a SIGSEGV that is not the stack (sent by kill to a compiler
+#     blocked opening a FIFO) still ends the process with SIGSEGV (139), so a
+#     real crash is not turned into a tidy exit 1.
+TOTAL=$((TOTAL + 1))
+STK_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_stk.XXXXXX")
+STK_WHY=""
+STK_CC="$MLRC_RAW"
+{ printf 'fn main() {\n    uint64 x = '
+  head -c 20000 /dev/zero | tr '\0' '('; printf '1'; head -c 20000 /dev/zero | tr '\0' ')'
+  printf '\n    exit(x)\n}\n'; } > "$STK_D/deep.mlr"
+STK_OUT=$( (ulimit -v 2000000; ulimit -s 1024; timeout -k 5 60 "$STK_CC" --arch=$RUN_ARCH "$STK_D/deep.mlr" -o "$STK_D/deep" 2>&1) ); STK_RC=$?
+if [ "$STK_RC" != "1" ] || ! printf '%s\n' "$STK_OUT" | grep -q "^mlrc: out of stack: " || [ -e "$STK_D/deep" ]; then
+    STK_WHY="$STK_WHY [deep nesting, 1 MiB stack: rc=$STK_RC, output $( [ -e "$STK_D/deep" ] && echo present || echo absent ), '$(printf '%s' "$STK_OUT" | tail -1 | cut -c1-100)']"
+fi
+mkfifo "$STK_D/f.mlr"
+(ulimit -v 2000000; exec "$STK_CC" --arch=$RUN_ARCH "$STK_D/f.mlr" -o "$STK_D/f" > /dev/null 2>&1) &
+STK_PID=$!
+sleep 1
+# $MLRC_RAW may be a script that execs the compiler under timeout(1): the
+# signal goes to the compiler, the child, when there is one.
+if pgrep -P "$STK_PID" > /dev/null 2>&1; then pkill -SEGV -P "$STK_PID"; else kill -SEGV "$STK_PID" 2>/dev/null; fi
+wait "$STK_PID"; STK_RC2=$?
+[ "$STK_RC2" = "139" ] || STK_WHY="$STK_WHY [kill -SEGV: rc=$STK_RC2, want 139]"
+if [ -z "$STK_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  stack_exhaustion_is_a_clean_error: PASS (deep nesting in 1 MiB: exit 1 'mlrc: out of stack', no output; a kill -SEGV still ends in 139)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: stack_exhaustion_is_a_clean_error$STK_WHY"
+fi
+rm -rf "$STK_D"
 # --- Summary ---
 echo ""
 if [ $((PASS + FAIL)) -ne "$TOTAL" ]; then
