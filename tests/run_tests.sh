@@ -18738,9 +18738,15 @@ rm -rf "$LIP_D"; mkdir -p "$LIP_D"
 # on the command line, and `make test` runs the suite through a wrapper that
 # execs the RELATIVE ./build/mlrc -- so a row that cd'd and called $MLRC ran
 # nothing (exit 127) and all 32 round-1 rows failed under the real `make test`.
-# Same convention as the suite's other cd-ing rows: the tree's own build/mlrc,
-# else build/mlrc3.
-if [ -x "$DIR/../build/mlrc" ]; then
+# The compiler under test comes first: $MLRC_RAW when it names a bare compiler
+# binary (an ELF file, not a wrapper script that injects flags), so a suite run
+# against a candidate compiler checks THAT compiler here too. Otherwise the
+# convention of the suite's other cd-ing rows: the tree's own build/mlrc, else
+# build/mlrc3.
+if [ -n "${MLRC_RAW:-}" ] && [ -f "$MLRC_RAW" ] && [ -x "$MLRC_RAW" ] \
+   && [ "$(head -c 4 "$MLRC_RAW" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+    LIP_CC="$(cd "$(dirname "$MLRC_RAW")" && pwd)/$(basename "$MLRC_RAW")"
+elif [ -x "$DIR/../build/mlrc" ]; then
     LIP_CC="$(cd "$DIR/../build" && pwd)/mlrc"
 else
     LIP_CC="$(cd "$DIR/../build" && pwd)/mlrc3"
