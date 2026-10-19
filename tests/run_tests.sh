@@ -6991,12 +6991,17 @@ if [ -x "$KRC_REF" ] && [ -d "$KR_NEXT/examples/esp32" ]; then
     ESP_X_NAMES=""
     for ESP_X_N in hello minimal twai_loopback; do
         ESP_X_KSRC="$KR_NEXT/examples/esp32/$ESP_X_N.kr"
-        [ -f "$ESP_X_KSRC" ] || continue
+        # A missing reference source is a failure, not a quiet `continue`:
+        # with all three gone this row used to PASS having compared nothing.
+        if [ ! -f "$ESP_X_KSRC" ]; then
+            echo "FAIL: esp32_krc_identity ($ESP_X_KSRC is missing, so $ESP_X_N was not compared)"
+            ESP_X_OK=0; continue
+        fi
         "$KRC_REF" --arch=xtensa --freestanding --target=esp32 \
             "$ESP_X_KSRC" -o "$ESP_X_DIR/$ESP_X_N.krc.bin" >/dev/null 2>&1
         $MLRC --arch=xtensa --freestanding --target=esp32 \
             "$DIR/../examples/esp32/$ESP_X_N.mlr" -o "$ESP_X_DIR/$ESP_X_N.mlrc.bin" >/dev/null 2>&1
-        if ! cmp -s "$ESP_X_DIR/$ESP_X_N.krc.bin" "$ESP_X_DIR/$ESP_X_N.mlrc.bin"; then
+        if [ ! -s "$ESP_X_DIR/$ESP_X_N.krc.bin" ] || ! cmp -s "$ESP_X_DIR/$ESP_X_N.krc.bin" "$ESP_X_DIR/$ESP_X_N.mlrc.bin"; then
             echo "FAIL: esp32_krc_identity ($ESP_X_N differs from the KernRift reference image)"
             cmp "$ESP_X_DIR/$ESP_X_N.krc.bin" "$ESP_X_DIR/$ESP_X_N.mlrc.bin" 2>&1 | head -2
             ESP_X_OK=0
