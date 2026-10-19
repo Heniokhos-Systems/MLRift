@@ -17078,6 +17078,7 @@ asb_case "local uint64[125000001] legacy"  refused "--legacy"  'fn main() -> uin
 asb_case "static uint64[125000000] --emit=ir" ok   "--emit=ir" 'static uint64[125000000] a\nfn main() -> uint64 { return 0 }\n'
 asb_case "static uint64[125000001] --emit=ir" refused "--emit=ir" 'static uint64[125000001] a\nfn main() -> uint64 { return 0 }\n'
 asb_case "static uint64[125000000] build"  ok      ""          'static uint64[125000000] a\nfn main() -> uint64 { return 0 }\n'
+asb_case "static uint64[125000001] build"  refused ""          'static uint64[125000001] a\nfn main() -> uint64 { return 0 }\n'
 asb_case "static struct16[62500000]"       ok      ""          'struct P { u64 x u64 y }\nstatic P[62500000] a\nfn main() -> uint64 { return 0 }\n'
 asb_case "static struct16[62500001]"       refused ""          'struct P { u64 x u64 y }\nstatic P[62500001] a\nfn main() -> uint64 { return 0 }\n'
 asb_case "local struct16[62500000] IR"     ok      ""          'struct P { u64 x u64 y }\nfn main() -> uint64 {\n    P[62500000] a\n    return 0\n}\n'
