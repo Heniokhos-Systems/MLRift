@@ -32,6 +32,15 @@ All notable changes to `mlrc` are documented in this file.
 - **`--target=hip-amd` prints `&&`, `||`, unary `-` `!` `~` and `for a..b`**
   inside kernels; they used to come out as a C++ syntax error.
 
+**Added: IR_REFERENCE citations are checked.** `docs/IR_REFERENCE.md` cites
+`src/*.mlr` by line number with nothing to notice when the code moves. The
+KernRift checker is ported (`scripts/gen-ir-reference-citations.py`, the same
+file in both trees): `tests/ir_reference_citations.txt` fingerprints every
+cited line and every `<NAME>.md:<line>` in the prose, and `--check` also
+refuses a backwards range, a line past the end of its file, "the comment at" a
+line of code, and a citation outside the function named just before it. Rows
+`ir_reference_citations` and `ir_reference_citations_refuses_bad_shapes`.
+
 **Fixed: an integer literal that does not fit 64 bits is an error.** The
 literal parser accumulated without a carry check, so `0x1_0000_0000_0000_0000`
 or `18446744073709551616` compiled to a wrapped, plausible, wrong value. Every

@@ -18215,6 +18215,106 @@ else
 fi
 rm -rf "$ILT_D"
 
+# --- IR_REFERENCE citations (ported from KernRift) -----------------------------
+# docs/IR_REFERENCE.md cites src/*.mlr by line number, and line numbers rot:
+# a citation that drifted still points INTO RANGE, so it reads as valid. The
+# manifest tests/ir_reference_citations.txt records a fingerprint of every cited
+# line (and of every <NAME>.md:<line> in the prose), and the generator's --check
+# also refuses citations whose own words the code contradicts. The same
+# scripts/gen-ir-reference-citations.py is used by KernRift.
+#
+# Regenerate after editing src/, the docs or the citations -- AFTER checking
+# each citation against the code:
+#   python3 scripts/gen-ir-reference-citations.py
+CITE_MANIFEST="$DIR/ir_reference_citations.txt"
+if ! command -v python3 > /dev/null 2>&1; then
+    TOTAL=$((TOTAL + 1)); skip_row ir_reference_citations "no python3"
+    TOTAL=$((TOTAL + 1)); skip_row ir_reference_citations_refuses_bad_shapes "no python3"
+else
+TOTAL=$((TOTAL + 1))
+if [ ! -f "$CITE_MANIFEST" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations (manifest missing)"
+else
+    cite_bad=$(python3 "$DIR/../scripts/gen-ir-reference-citations.py" --check 2>&1)
+    if [ $? -eq 0 ]; then
+        cite_n=$(grep -vc '^#' "$CITE_MANIFEST")
+        PASS=$((PASS + 1)); echo "  ir_reference_citations: PASS ($cite_n cited lines still resolve; no backwards range, none out of range)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: ir_reference_citations ($(printf '%s' "$cite_bad" | head -6 | tr '\n' ';')$( [ "$(printf '%s\n' "$cite_bad" | wc -l)" -gt 6 ] && echo " ..."))"
+        echo "  fix the citations it names (docs/IR_REFERENCE.md, or a .md citation in the prose), then:"
+        echo "    python3 scripts/gen-ir-reference-citations.py"
+        echo "  BUT READ THIS FIRST: the manifest may hold the CORRECT line and"
+        echo "  the DOC the stale one, in which case regenerating destroys the"
+        echo "  only record of where the code is. Check which side points at"
+        echo "  something worth citing before running the generator."
+    fi
+fi
+
+# ...and the checker refuses what no code can make right, and what the
+# citation's own words contradict. Run against a copy of the tree's prose (the
+# unmodified copy, as a control, must pass), each doctoring checked for its own
+# message:
+#   - a range whose end is before its start, and a line past the end of a file;
+#   - "the comment at" a line that is code (the class of a citation that read
+#     as valid while naming the wrong line: it pointed at the atomic-RMW check
+#     instead of the IR_SHL_IMM comment beside it);
+#   - a citation after a backquoted function name that is neither in that
+#     function nor mentions it;
+#   - a citation INTO a .md file whose line changed (recorded, then edited),
+#     and one past the end of the .md file.
+# No .md citation is written literally here: this file's prose is scanned too.
+TOTAL=$((TOTAL + 1))
+CSH_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_csh.XXXXXX")
+mkdir -p "$CSH_D/scripts" "$CSH_D/tests"
+cp "$DIR/../scripts/gen-ir-reference-citations.py" "$CSH_D/scripts/"
+ln -s "$DIR/../src" "$CSH_D/src"
+cp -R "$DIR/../docs" "$CSH_D/docs"
+for csh_f in "$DIR"/../*.md; do [ -f "$csh_f" ] && cp "$csh_f" "$CSH_D/"; done
+cp "$DIR/run_tests.sh" "$CITE_MANIFEST" "$CSH_D/tests/"
+CSH_WHY=""
+csh_check() {   # <tag> <want rc> <grep -F pattern...>: --check on the copy as it is now
+    local tag="$1" want="$2" pat; shift 2
+    python3 "$CSH_D/scripts/gen-ir-reference-citations.py" --check > "$CSH_D/$tag.out" 2>&1
+    local rc=$?
+    [ "$rc" = "$want" ] || CSH_WHY="$CSH_WHY [$tag: --check exited $rc, want $want: $(head -2 "$CSH_D/$tag.out" | tr '\n' ' ')]"
+    for pat in "$@"; do
+        grep -qF -- "$pat" "$CSH_D/$tag.out" || CSH_WHY="$CSH_WHY [$tag: '$pat' was not reported]"
+    done
+}
+csh_doc="$CSH_D/docs/IR_REFERENCE.md"
+cp "$csh_doc" "$CSH_D/doc.orig"
+csh_check control 0
+printf '\nbackwards (`src/ir.mlr:20`\342\200\223`10`) and past the end (`src/ir.mlr:99999999`)\n' >> "$csh_doc"
+csh_check shapes 1 "src/ir.mlr:20-10 runs backwards" "src/ir.mlr:99999999 is past the end of the file"
+csh_code=$(grep -n '^fn ir_opt_cse_is_pure' "$DIR/../src/ir.mlr" | cut -d: -f1)
+csh_other=$(grep -n '^fn ir_opt_dce(' "$DIR/../src/ir.mlr" | cut -d: -f1)
+cp "$CSH_D/doc.orig" "$csh_doc"
+printf '\nThe comment at `src/ir.mlr:%s` says so.\n' "$csh_code" >> "$csh_doc"
+csh_check comment 1 "src/ir.mlr:$csh_code is cited as a comment but is code"
+cp "$CSH_D/doc.orig" "$csh_doc"
+printf '\n`ir_opt_cse_is_pure` (`src/ir.mlr:%s`) is the whitelist.\n' "$csh_other" >> "$csh_doc"
+csh_check function 1 "src/ir.mlr:$csh_other is cited for ir_opt_cse_is_pure but is not in it and does not mention it"
+# The .md half: cite line 1 of the document, record it, then change that line.
+cp "$CSH_D/doc.orig" "$csh_doc"
+csh_md="IR_REFERENCE.md"
+printf '\nSee `docs/%s:%s`, and `docs/%s:%s`.\n' "$csh_md" 1 "$csh_md" 3 >> "$csh_doc"
+python3 "$CSH_D/scripts/gen-ir-reference-citations.py" > /dev/null 2>&1 \
+    || CSH_WHY="$CSH_WHY [could not record the .md citations]"
+grep -qF "docs/$csh_md:1 " "$CSH_D/tests/$(basename "$CITE_MANIFEST")" \
+    || CSH_WHY="$CSH_WHY [the manifest has no docs/$csh_md:1 entry]"
+csh_check mdcontrol 0
+sed -i '1s/$/ (edited)/' "$csh_doc"
+printf 'And `%s:%s`.\n' "$csh_md" 99999999 >> "$csh_doc"
+csh_check md 1 "docs/$csh_md:1 moved" "docs/$csh_md:99999999 is past the end of the file"
+if [ -z "$CSH_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  ir_reference_citations_refuses_bad_shapes: PASS (backwards range, out-of-range line, comment-that-is-code, citation outside its named function, moved and out-of-range .md citations all fail --check; the real prose passes)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations_refuses_bad_shapes$CSH_WHY"
+fi
+rm -rf "$CSH_D"
+fi
+
 # --- Summary ---
 echo ""
 if [ $((PASS + FAIL)) -ne "$TOTAL" ]; then
