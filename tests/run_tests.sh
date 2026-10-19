@@ -5226,8 +5226,9 @@ done
 # width and backend, with `volatile` and with `unsafe`. Their ORDER against
 # other accesses is what a run sees (the store-buffering litmus rows below, on
 # x86_64 hardware); the count is what pins them on arm64, which no run here
-# can observe. A load has one barrier, a store two (one before it, one after:
-# LANGUAGE.md §12, the store completes before anything after it), a compound
+# can observe. On x86_64 and arm64 a load has one barrier, a store two (one
+# before it, one after: LANGUAGE.md §12, there the store completes before
+# anything after it), a compound
 # (a read and a write) three; `unsafe` none. x86_64 (IR and legacy): mfence.
 # arm64 IR: the load is LDAR; the store is STLR then `dsb sy`. arm64 legacy:
 # `dsb sy` after a load, before and after a store -- the same barrier the
@@ -5416,7 +5417,7 @@ done
 # full run, a FAIL: the rows would prove nothing).
 # Each VARIANT is the fence between `*(mine) = 1` and `r = *(other)`:
 #   vv        vstore64(mine, 1); r = vload64(other) -- LANGUAGE.md §12's
-#             promise that the store completes before anything after it
+#             x86_64 promise that the store completes before anything after it
 #   blk       the same with `volatile { }` block store and load
 #   ldW/stW   a plain store and load around a volatile block load / store of
 #             width W at a third address (its barrier is the fence)
