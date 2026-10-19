@@ -1,9 +1,12 @@
 # IR Reference
 
 Everything below was checked against `src/` at commit `24796d5` (branch
-`main`) and, where the check was runnable, against `build/mlrc`. Claims that
-could not be verified are marked **UNVERIFIED** and say why. `file:line`
-citations point at the code that establishes the claim — go read it before
+`main`) and, where the check was runnable, against `build/mlrc`. The
+`file:line` citations were re-verified on 2026-10-19, each by finding the
+named code in the current tree, not by shifting numbers; a `KernRift/…`
+citation names a line of KernRift `c2ecc49`. Claims that could not be
+verified are marked **UNVERIFIED** and say why. `file:line` citations
+point at the code that establishes the claim — go read it before
 you rely on it, because line numbers drift and this document does not.
 
 MLRift is a fork of KernRift. Where the two IRs agree this document says so
@@ -88,7 +91,7 @@ The `next` field is why the arena is *not* walked as a contiguous index
 range. LICM appends hoisted instructions at high indices and splices them
 into a preheader's list; liveness and colouring walk the linked list.
 
-One parallel, index-keyed side table: `ir_insn_src_tok` (`src/ir.mlr:222`),
+One parallel, index-keyed side table: `ir_insn_src_tok` (`src/ir.mlr:271`),
 u32 per instruction, holding the source token for the `-g` DWARF line
 emitter.
 
@@ -137,8 +140,8 @@ nothing, i.e. that mode was already using the legacy backend.
 The gate is one condition, in two places:
 
 ```
-src/main.mlr:2746  if emit_ir_mode != 0 && arch == 0 && emit_mode != 3 {
-src/main.mlr:2755  } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 {
+src/main.mlr:3390  if emit_ir_mode != 0 && arch == 0 && emit_mode != 3 {
+src/main.mlr:3399  } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 {
 ```
 
 `emit_mode == 3` is `--emit=obj`. The in-source comment says why: *"skip for
@@ -272,7 +275,7 @@ function main:
 
 ## 5. Opcode reference
 
-Numbers are the `static uint64 IR_* = N` constants at `src/ir.mlr:24`–`209`
+Numbers are the `static uint64 IR_* = N` constants at `src/ir.mlr:24`–`258`
 plus `src/ir_hip.mlr:23`–`43`. Gaps (28–29, 33–39, 44–49, 53–59, 62–69, 89,
 116–117) are unassigned.
 
@@ -318,8 +321,8 @@ dead `dest`, §9); **pure** = not in it.
 > arm64 from `ADD_IMM`/`SUB_IMM` fusion** (`src/ir.mlr:11893` gates on
 > `0 || 2 || 3`), and consequently `src/ir_aarch64.mlr` has **no handler for
 > ops 135/136** at all. KernRift includes arch 1 in the gate
-> (`KernRift/src/ir.kr:12146`) and has the handler
-> (`KernRift/src/ir_aarch64.kr:1257`). MLRift is internally consistent but
+> (`KernRift/src/ir.kr:13180` at `c2ecc49`) and has the handler
+> (`KernRift/src/ir_aarch64.kr:1321`, same commit). MLRift is internally consistent but
 > emits worse arm64 code. Likewise cmp-with-immediate fusion is arch 0 only
 > here (`src/ir.mlr:11800`) vs arch 0 and 1 upstream.
 
@@ -506,7 +509,7 @@ contains no `fn` at all; no emitter dispatches on 140–147; and the three real
 GPU emitters (`format_hip.mlr`, `format_amdgpu.mlr`,
 `format_amdgpu_megakernel.mlr`) walk the **AST**, not the IR — zero
 `ir_insn_*` / `ir_fn_*` references between them, and `hip_emit_expr(node)`
-(`src/format_hip.mlr:171`) takes AST nodes.
+(`src/format_hip.mlr:182`) takes AST nodes.
 
 The file **is** in the build (`Makefile:14`, concatenated by the
 `cat $(SRCS)` step), so it compiles to eight dead constants.
@@ -519,7 +522,7 @@ Two stale statements in that file, worth not believing:
 
 - `src/ir_hip.mlr:8`–`11` claims "the 132-139 gap above is intentional" and
   that CPU ops end at 131. **132–139 are fully occupied** (`IR_SDIV` through
-  `IR_LEA_BIS`, `src/ir.mlr:140`–`168`). There is no gap.
+  `IR_LEA_BIS`, `src/ir.mlr:180`–`208`). There is no gap.
 - `src/ir_hip.mlr:3` calls `format_hip` "forthcoming". It shipped — 844
   lines — and shipped without the IR.
 
@@ -545,8 +548,8 @@ Four emitters, one dispatch function each:
 
 All four NYI helpers write `error: <arch>: IR op <N> not yet implemented\n`
 to fd 2 and `exit(1)`. **There is never a silent fallback.** RISC-V has a
-second, earlier rejection: `rv_op_is_float` (`src/ir_riscv.mlr:192`) covers
-20–27, 97–108, 118 and 125, and `rv_float_trap` (`src/ir_riscv.mlr:185`)
+second, earlier rejection: `rv_op_is_float` (`src/ir_riscv.mlr:195`) covers
+20–27, 97–108, 118 and 125, and `rv_float_trap` (`src/ir_riscv.mlr:188`)
 prints `error: float not supported on riscv32 (no hardware FPU)`.
 
 **Opcodes 1–123 are handled identically by every backend in both repos.** No
@@ -634,7 +637,7 @@ arm64 IR paths record only internal `fixup_table` entries and cannot emit an
 extern relocation. riscv32 has no legacy backend, so its `--emit=obj`
 necessarily goes through the IR; **UNVERIFIED for MLRift** whether its
 `src/ir_riscv.mlr` carries the `R_RISCV_CALL_PLT` path that KernRift added at
-`KernRift/src/ir_riscv.kr:1584` — it was not checked, and the four
+`KernRift/src/ir_riscv.kr:1583` (at `c2ecc49`) — it was not checked, and the four
 `*_fixups_ensure` helpers MLRift adds to that file suggest the two have
 drifted.
 
@@ -659,8 +662,8 @@ riscv32).
 
 The mapping from builtins to numbers is **many-to-one**. Verified by reading
 the `ir_emit(IR_SYSCALL, …)` call sites in `src/ir.mlr`: nr 1 (`write`) is
-produced at 1875, 2301, 2318, 2331, 2485 and more; nr 0 (`read`) at 2349,
-2499; nr 231 (`exit_group`) at 1860. So `write()`, `print()`, `println()`,
+produced at 2101, 2527, 2544, 2557, 2711 and more; nr 0 (`read`) at 2575,
+2725; nr 231 (`exit_group`) at 2086. So `write()`, `print()`, `println()`,
 `print_str()`, `println_str()` and `file_write()` all become an
 indistinguishable `IR_SYSCALL imm=1`.
 
@@ -829,7 +832,7 @@ anywhere** — a dead knob with no CLI flag. Same upstream.
 
 ### Per-pass contracts
 
-**`ir_opt_const_fold` (11351)** — linear walk, but **flow-insensitive**: the
+**`ir_opt_const_fold` (`src/ir.mlr:12502`)** — linear walk, but **flow-insensitive**: the
 constant map is wiped at every block boundary, so it is effectively
 intra-block. It does far more than fold two `IR_CONST`s: binary fold for
 2–11 and 14–19, unary `NEG`/`NOT`, identity and zero rules, `AND(x,
@@ -845,7 +848,7 @@ masks get silently elided.
 becomes an `IR_BR`. **CFG successors are deliberately left as lowered** —
 liveness over-approximates, and **nothing ever removes the untaken block.**
 
-**`ir_opt_dce` (11922)** — a **backward** sweep over the flat array iterated
+**`ir_opt_dce` (`src/ir.mlr:13075`)** — a **backward** sweep over the flat array iterated
 to fixpoint, then a forward NOP-out sweep. It crosses blocks. Terminators
 survive via `ir_opt_is_side_effect`.
 *Breaking invariant:* the operand-shape exclusion list (which opcodes really
@@ -857,13 +860,13 @@ Note KernRift's copies carry an extra `&& (op < 140 || op > 145)` clause to
 exclude its riscv immediate ops; MLRift's do not, correctly, because 140–145
 are not CPU ops here.
 
-**`ir_opt_cse` (12095)** — strictly **intra-block**. Hashes
+**`ir_opt_cse` (`src/ir.mlr:13248`)** — strictly **intra-block**. Hashes
 `{op, canon(src1), canon(src2), canon(imm)}` into a direct-mapped table; a
 hit rewrites the instruction to `IR_COPY <earlier>`. Any op in
 `ir_opt_cse_invalidates` (`src/ir.mlr:12273`) bumps a generation stamp,
 wiping the table in O(1).
 
-**`ir_opt_licm` (12424)** — crosses blocks. Loop metadata comes **only from
+**`ir_opt_licm` (`src/ir.mlr:13577`)** — crosses blocks. Loop metadata comes **only from
 the `while` lowering**. A hoist requires the dest to be **single-def**. The
 hoistability predicate is *stricter* than CSE purity: it excludes `IR_CONST`
 (rematerialising is cheaper) and `IR_STATIC_LOAD`.
@@ -871,20 +874,20 @@ hoistability predicate is *stricter* than CSE purity: it excludes `IR_CONST`
 block positions**, so anything assuming index order matches execution order
 breaks.
 
-**`ir_opt_recognize_ffma` (12509)** — matches `FADD` whose `src1` or `src2`
+**`ir_opt_recognize_ffma` (`src/ir.mlr:13662`)** — matches `FADD` whose `src1` or `src2`
 is defined by an `FMUL` with **exactly one use**. *Breaking invariant:* gated
 to f64 on both. `IR_FFMA`'s emitter is f64-only and has no float-kind slot;
 firing on f32 would run `mulsd`/`addsd` over f32 bit patterns and silently
 produce garbage.
 
-**`ir_opt_recognize_lea_bis` (12558)** — `ADD(base, MUL_IMM(idx, K))` or
+**`ir_opt_recognize_lea_bis` (`src/ir.mlr:13711`)** — `ADD(base, MUL_IMM(idx, K))` or
 `ADD(base, SHL_IMM(idx, k))` → `IR_LEA_BIS`. **Does not check use counts.**
 
-**`ir_opt_fuse_lea_mem` (12683)** — arm64 only, **intra-block**. Commits only
+**`ir_opt_fuse_lea_mem` (`src/ir.mlr:13836`)** — arm64 only, **intra-block**. Commits only
 if every use of the LEA's dest was matched, with a non-saturated use count,
 which is why step 11 recomputes counts first.
 
-**`ir_opt_recognize_rotate` (12913)** — matches the canonical 32-bit rotation
+**`ir_opt_recognize_rotate` (`src/ir.mlr:14066`)** — matches the canonical 32-bit rotation
 idiom (seeing past CSE's copy chains) and rewrites the `OR` in place to
 `IR_ROR`. The dead chain is left for the DCE at step 8.
 
@@ -1192,12 +1195,12 @@ re-measuring.
     are dense. §5.8.
 16. `src/ir_hip.mlr:3` — calls `format_hip` "forthcoming". It shipped, and
     shipped without the IR.
-17. `src/format_hip.mlr:9`–`16` — claims the kernel body is a placeholder
-    ("TODO") pending a follow-up. `hip_emit_kernel` (`:612`) emits full
+17. `src/format_hip.mlr:12`–`14` — claims the kernel body is a placeholder
+    ("TODO") pending a follow-up. `hip_emit_kernel` (`:826`) emits full
     bodies: it walks the body Block's statements through `hip_emit_stmt` and
-    injects an 8 KiB `__shared__` LDS pool. The same header (`:17`) points at
+    injects an 8 KiB `__shared__` LDS pool. The same header (`:16`) points at
     `ir_hip.kr` — wrong extension, and the wrong mechanism (§5.8).
-18. [`docs/GPU_BACKEND.md`](GPU_BACKEND.md) `:105`–`114` — presents the IR
+18. [`docs/GPU_BACKEND.md`](GPU_BACKEND.md) `:104`–`114` — presents the IR
     opcode table as the mechanism. Nothing produces or consumes those
     opcodes. The header disclaims the document as historical, but the table
     is a trap for anyone landing mid-page.

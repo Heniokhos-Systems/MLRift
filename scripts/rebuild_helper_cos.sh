@@ -42,7 +42,7 @@
 #   compiles) showed bf16_to_f32 and residual_add_f32 change NO tokens in
 #   either the mega-kernel or the per-op config: they are load-bearing
 #   (inference_gpu.mlr:360 refuses GPU init if bf16_to_f32.co is missing) but
-#   not dispatched on the qwen3-0.6B path. qwen3.mlr:2510 routes hidden==1024
+#   not dispatched on the qwen3-0.6B path. qwen3.mlr:2512 routes hidden==1024
 #   through the fused gpu_residual_rmsnorm_1024 instead of gpu_resid_add.
 #
 #   Each therefore has its OWN standalone gate, and these are the only

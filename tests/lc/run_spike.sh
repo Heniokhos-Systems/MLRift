@@ -11,7 +11,7 @@
 #
 #   1. --emit=obj (emit_mode=3) is safe by construction: compile()
 #      returns before either dyn_sym_count-gated branch in src/main.mlr
-#      (:3108, :3239), both of which require emit_mode==0. Both
+#      (:3763, :3894), both of which require emit_mode==0. Both
 #      orderings therefore MATCH under obj mode; only one is checked
 #      here since the code path can't distinguish them.
 #

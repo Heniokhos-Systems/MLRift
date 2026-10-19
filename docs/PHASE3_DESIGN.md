@@ -100,7 +100,7 @@ expected to:
 4. Build an `args_desc` array describing kernarg layout.
 5. Call `kt_push` (or `kt_push_lds` for LDS-using kernels).
 
-The structural recogniser around line 8390 is the "polymorphic"
+The structural recogniser around `src/format_amdgpu.mlr` line 23149 is the "polymorphic"
 lowerer: it handles M1d/M1e, plus four `is_*_shape` variants
 (tid_guarded, decay, grid_decay, grid_fill, grid_relax). Each shape
 has a hand-written emit branch (~50-100 lines of `asm_u32` calls).

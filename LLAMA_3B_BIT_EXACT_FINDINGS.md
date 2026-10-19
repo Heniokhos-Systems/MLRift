@@ -483,7 +483,7 @@ Result: 0/20 garbage → 11/20 bit-exact + coherent text + 41 tok/s.
 
 **Definitive answer (verified by slice 8.2a precision test):** bf16 reduction-tree topology mismatch between CPU and GPU.
 
-**CPU `qwen3_dot_avx2`** (`std/qwen3.mlr:639-684`):
+**CPU `qwen3_dot_avx2`** (`std/qwen3.mlr:723-768`):
 - ymm0 holds 8 parallel f32 lanes
 - `vfmadd231ps ymm0, w_chunk, x_chunk` per K-iter of 8: ymm0[j] accumulates K-indices {j, j+8, j+16, ...} (stride-8 distribution)
 - After K-loop:
@@ -491,7 +491,7 @@ Result: 0/20 garbage → 11/20 bit-exact + coherent text + 41 tok/s.
   - `vhaddps xmm0, xmm0, xmm0` × 2: 4→1 via tree
   - Final topology: `((a+e)+(b+f)) + ((c+g)+(d+h))` where letters = ymm0 lanes
 
-**GPU `_emit_gemv_coop_bf16_padded_strided_inline`** (`src/format_amdgpu_megakernel.mlr:1110-1388`):
+**GPU `_emit_gemv_coop_bf16_padded_strided_inline`** (`src/format_amdgpu_megakernel.mlr:1602-1975`):
 - 32 cooperative HW lanes per output row
 - Each lane sequentially accumulates K/32 elements (stride-1 distribution per lane)
 - Per outer iter (8× unrolled): 16 fmacs into single accumulator v2
@@ -652,12 +652,12 @@ Currently we compare against MLRift's CPU bf16. What does llama.cpp's ROCm GPU p
 
 | File | Role |
 |---|---|
-| `src/format_amdgpu_megakernel.mlr` | Mega-kernel emit; phase 3 gemv at lines 1110-1388 |
+| `src/format_amdgpu_megakernel.mlr` | Mega-kernel emit; phase 3 gemv at lines 1602-1975 |
 | `examples/llm/llama_3b_layer_megakernel.mlr` | Llama-3B kernel source |
 | `examples/llama3_3b_gpu_generate.mlr` | Driver with diagnostic dump rig |
-| `std/qwen3.mlr` | CPU forward layer; `qwen3_dot_avx2` at line 639 |
+| `std/qwen3.mlr` | CPU forward layer; `qwen3_dot_avx2` at line 723 |
 | `std/matmul.mlr` | AVX2 matmul reference |
-| `std/inference_gpu.mlr` | `gpu_get_or_upload_bf16_weight_padded` at line 570 |
+| `std/inference_gpu.mlr` | `gpu_get_or_upload_bf16_weight_padded` at line 616 |
 
 ## Key Memory Files
 

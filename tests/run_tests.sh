@@ -7232,8 +7232,8 @@ rm -f "$RV_K_SRC" "$RV_K_BIN"
 # through to a meaningless Linux ecall. This is the exact test that caught
 # the original Task 3 bug on the riscv side (a freestanding-only guard let
 # write() compile to the exit sequence) -- ported from KernRift's
-# riscv_freestanding_syscall_nyi (tests/run_tests.sh:6740), which MLRift had
-# no equivalent of.
+# riscv_freestanding_syscall_nyi (its tests/run_tests.sh:11964 at c2ecc49),
+# which MLRift had no equivalent of.
 echo ""
 echo "--- riscv32 freestanding write() NYI gate ---"
 TOTAL=$((TOTAL + 1))
@@ -8601,7 +8601,7 @@ rm -rf "$FGN"
 
 # The set of targets and the set of BACKENDS a run actually compared must be
 # stated, not inferred. `--emit=obj` is gated OUT of the IR path
-# (src/main.mlr:2790,:2799), so an object comparison alone checks the LEGACY
+# (src/main.mlr:3390,:3399), so an object comparison alone checks the LEGACY
 # backend -- not the one that ships. A unit with an entry point is therefore
 # also linked and compared on the IR backend; a unit without one cannot be,
 # and has to say so. riscv32/xtensa were named only in source comments.
@@ -9751,7 +9751,7 @@ rm -f "$CP65_SRC"
 #      accepting one would be the silent miscompile the whole change exists
 #      to prevent;
 #   5. --emit=pe must still produce a PE whose import table carries the two
-#      new kernel32 names (the .idata offsets at format_pe.mlr:54-57 are
+#      new kernel32 names (the .idata offsets at format_pe.mlr:45-57 are
 #      hand-computed from the entry count, and getting them wrong is silent).
 CPW_SRC='fn chkw(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
     if a != 1 { return 1 }
@@ -16807,7 +16807,7 @@ echo ""
 echo "--- compiler fixes ported from KernRift ---"
 
 # --- Assignment to an undeclared local must be an error --------------------
-# Ported from KernRift src/ir.kr:4700-4716. Before this, `some_typo = 42` with
+# Ported from KernRift src/ir.kr:4701-4720 (at 058f37f). Before this, `some_typo = 42` with
 # no prior declaration silently created a local (both backends: the IR path
 # via a bare ir_var_set fallthrough, the legacy path by silently dropping the
 # store). Checked on both --legacy and the default IR backend, since the two
@@ -16864,7 +16864,7 @@ fi
 rm -rf "$UA_DIR"
 
 # --- 0b binary literals -----------------------------------------------------
-# Ported from KernRift src/lexer.kr:558-630. Before this, "0b1010" lexed as
+# Ported from KernRift src/lexer.kr:558-630 (at 058f37f). Before this, "0b1010" lexed as
 # IntLit("0") followed by a stray Ident("b1010") -- the value silently came
 # out 0. Pinned: 0b1010 -> 10, 0b1012 -> refused (the
 # decimal-digit-after-binary-digits guard), and a same-named local in scope
@@ -17518,7 +17518,7 @@ else
 fi
 
 # --- Two float-initializer refusals -----------------------------------------
-# Ported from KernRift src/type_check.kr:795/799. Before this, `f64 y = 5`
+# Ported from KernRift src/type_check.kr:795/799 (at 058f37f). Before this, `f64 y = 5`
 # read the integer's bits as a float (prints ~0.0) and `f64 x = 3.9; u64 n =
 # x` discarded the declared u64 and kept x's float kind (prints 3.899999).
 TOTAL=$((TOTAL + 1))
@@ -17550,7 +17550,7 @@ rm -rf "$FI_DIR"
 
 # --- A function shadowing a builtin must be an error unless ----------------
 # annotated with @builtin_fallback (ported from KernRift src/analysis.kr
-# :1277). The builtin always wins at call sites regardless of this
+# :1273-1277 at 058f37f). The builtin always wins at call sites regardless of this
 # annotation, so the name and both messages say "fallback", not "override".
 # Also exercises that @builtin_fallback itself registers as an annotation
 # at all (an unknown annotation is silently accepted and does nothing), and
@@ -17612,7 +17612,7 @@ fi
 rm -rf "$BSH_DIR"
 
 # --- Diagnostic frame has a column + source-line/caret span -----------------
-# Ported from KernRift src/main.kr:258-277 / src/analysis.kr:753-845
+# Ported from KernRift src/main.kr:256-278 / src/analysis.kr:753-845 (058f37f)
 # (diag_loc_head / diag_col_of / diag_print_source_line).  Before this,
 # report_error_at printed "file:line: error: msg" with no column and no
 # source span.

@@ -6651,7 +6651,7 @@ fn _emit_gemv_coop_bf16_f32_cputree_body(uint64 args_desc) {
 
     // ── K-loop counter: s14 = K / 8 ────────────────────────────────────
     // s_lshr_b32 s14, s12, 3
-    //   SOP2 op 0x0A (verified against existing emit at line 6039):
+    //   SOP2 op 0x0A (verified against existing emit at line 6192):
     //   word = (2<<30)|(0x0A<<23)|(14<<16)|(0x83<<8)|s12
     //        = 0x85000000|(14<<16)|0x8300|12 = 0x850E830C
     asm_u32(0x850E830C)
@@ -9200,7 +9200,7 @@ fn _emit_gemm_f32_grouped_body(uint64 args_desc, uint64 rb) {
     //   1A.8 fix: s_waitcnt lgkmcnt(0) BEFORE s_barrier. RDNA3 s_barrier syncs
     //   execution but NOT LDS — the ds_store above must drain to LDS before
     //   other waves observe it via ds_load. Matches project convention used at
-    //   lines 2890, 2974, 3076, 3168, etc.
+    //   lines 2889, 2973, 3075, 3167, etc.
     asm_s_waitcnt_lgkmcnt_zero()
     //   s_barrier (gfx11 op 0x3D / gfx10 op 0x0A)
     asm_u32_arch(0xBFBD0000, 0xBF8A0000)
@@ -9535,7 +9535,7 @@ fn _emit_gemm_f32_grouped_body(uint64 args_desc, uint64 rb) {
     //        A panel starts at LDS[0], B panel at LDS[0x400]).
     //     v_lshlrev_b32 v5, 4, v4   gfx11:(0x30<<24)|(5<<17)|(0x84<<9)|(0x100|4) = 0x300A0884...
     //     Actually: VOP2 op=0x14 (0x28 prefix gfx11? wait lshlrev is op=0x18 like lshrrev).
-    //     Single-GEMM line 8668: 0x300A0284 gfx11 / 0x340A0284 gfx10.  Decode:
+    //     Single-GEMM line 8761: 0x300A0284 gfx11 / 0x340A0284 gfx10.  Decode:
     //       0x300A0284 = (0x18<<25)|(5<<17)|(1<<9)|0x84 — but src1=v1=1, src0=4 inline.
     //     For my case I want src1=v4: word = (0x18<<25)|(5<<17)|(4<<9)|0x84
     //                                       = 0x30000000|0xA0000|0x800|0x84 = 0x300A0884
@@ -9552,12 +9552,12 @@ fn _emit_gemm_f32_grouped_body(uint64 args_desc, uint64 rb) {
     //     src1=3 → 3<<9 = 0x600.  src0=v5 → 0x105.  Sum = 0x4A0A0705.
     asm_u32(0x4A0A0705)
     //   v_lshlrev_b32 v5, 2, v5   gfx11 op 0x18 (0x30 prefix), src0=2 inline = 0x82.
-    //     word = (0x18<<25)|(5<<17)|(5<<9)|0x82 = 0x300A0A82  (matches single-GEMM line 8670)
+    //     word = (0x18<<25)|(5<<17)|(5<<9)|0x82 = 0x300A0A82  (matches single-GEMM line 8763)
     asm_u32_arch(0x300A0A82, 0x340A0A82)             // v_lshlrev_b32 v5, 2, v5
 
     //   v17 = v4 * 64  (inner-reduce A LDS base = LDS_A[lane_m, 0] in dwords scaled)
     //     v_lshlrev_b32 v17, 6, v4   src0=6 inline = 0x86, src1=v4=4, vdst=17.
-    //     word = (0x18<<25)|(17<<17)|(4<<9)|0x86 = 0x30220886  (single-GEMM line 8671 uses v1
+    //     word = (0x18<<25)|(17<<17)|(4<<9)|0x86 = 0x30220886  (single-GEMM line 8764 uses v1
     //     instead of v4 because in its ABI v1 holds lane_m; we use v4)
     if rb == 2 {
         asm_u32_arch(0x30220887, 0x34220887)             // RB2 v17=lane_m*128
@@ -9575,7 +9575,7 @@ fn _emit_gemm_f32_grouped_body(uint64 args_desc, uint64 rb) {
         asm_u32(0x4A040511)                              // v2 = v17 + v2
     } else {
         asm_u32_arch(0x30240682, 0x34240682)             // v_lshlrev_b32 v18, 2, v3
-        //   v_add_nc_u32_e64 v18, v18, 0x400   (VOP3 stable: matches single-GEMM line 8673)
+        //   v_add_nc_u32_e64 v18, v18, 0x400   (VOP3 stable: matches single-GEMM line 8766)
         asm_u32(0xD5250012); asm_u32(0x0001FF12); asm_u32(0x00000400)
     }
 
@@ -10106,7 +10106,7 @@ fn emit_amdgpu_gemm_f32_grouped_rb2_blob(uint64 out_path) -> uint64 {
 //
 // Block size: 32 (1 wave per WG, NOT 256).  Each WG processes ONE 16x16 output
 // tile.  This keeps the WMMA encoding identical to the proven single-GEMM
-// bf16 WMMA body (_emit_gemm_bf16f32_wmma_body at line 10142) — that body is
+// bf16 WMMA body (_emit_gemm_bf16f32_wmma_body at line 10922) — that body is
 // also block=32, so we don't have to invent cross-wave coordination on top of
 // WMMA.  We wrap the proven inner body in the persistent-WG visitor frame
 // from 1A so the grouped dispatch ABI is preserved.
@@ -10541,7 +10541,7 @@ fn _emit_gemm_bf16_grouped_body(uint64 args_desc) {
 
     //   global_store_b32 v30, v17, s[26:27]   (word2 = (vdata=v17=17<<8)|vaddr=v30=30
     //                                          shifted into the right field per
-    //                                          encoding; single-GEMM line 10079 used
+    //                                          encoding; single-GEMM line 10859 used
     //                                          0x0008111E = (8<<24)|(s8/0<<16)|(17<<8)|30
     //                                          where 8 was saddr index for s[8:9].
     //                                          We use s[26:27] → saddr=26.  word2 =
@@ -11953,7 +11953,7 @@ fn _emit_qknorm_rope_qk_fused_f32_body(uint64 args_desc) {
     asm_u32     (0x00000080)             // 128
 
     // ── Phase 1: rmsnorm at N=128, eps=1e-6 (cloned from
-    //    _emit_rmsnorm_f32_body_N_eps body, lines 9117-9176).
+    //    _emit_rmsnorm_f32_body_N_eps body, lines 11616-11675).
     asm_u32     (0xBF090A0F)             // s_cmp_ge_u32 s15, s10
     uint64 cbranch_dword_idx = asm_text_len / 4
     asm_u32_arch(0xBFA20000, 0xBF850000) // s_cbranch_scc1 → .Lend (patched)

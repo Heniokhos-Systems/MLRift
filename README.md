@@ -427,7 +427,7 @@ The GPU mega-kernel uses higher numerical precision than PT bf16 GPU
 matches PT fp32 fidelity, runs 2.62× faster than PT fp32 GPU at 31.2
 tok/s).  CPU bf16 path beats PT CPU bf16 (MKL+oneDNN) by +6.7 % via
 MLRift's AVX2 2-wide bf16 inner loop (`mm_worker_bf16_f32_avx2_naive_2w`
-in `std/matmul.mlr:424`).  **Slice 4.27 (2026-05-13 mem opt)** drops
+in `std/matmul.mlr:201`).  **Slice 4.27 (2026-05-13 mem opt)** drops
 CPU bf16 peak RSS from 3.63 → 2.39 GiB (-34 %) by `madvise(MADV_DONTNEED)`
 on the Q8_0 GGUF pages immediately after each tensor's bf16 dequant,
 plus reusing the tied lmhead bf16 buffer for embedding lookup so the
@@ -445,7 +445,7 @@ evolution on M=1:
 
 2.48× cumulative on M=1 from a single session of inner-loop optimisation,
 all in MLRift's `_emit_gemv_coop_bf16_padded_strided_inline`
-(`src/format_amdgpu_megakernel.mlr:991-1170`).  Full per-slice notes
+(`src/format_amdgpu_megakernel.mlr:1602-1975`).  Full per-slice notes
 in `docs/bench_2026-05-13.md`.
 
 ## NVIDIA GPU backend (slices 1 and 2)

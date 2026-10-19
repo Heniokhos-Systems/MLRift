@@ -1287,7 +1287,7 @@ mid-decode (a stale cap from before slice 4.17), then fix.
 
 ### Part 1 — the cap was stale (lever 1)
 
-`examples/qwen3_generate.mlr:761/776/793` gated mks4/mks8/mks16 on
+`examples/qwen3_generate.mlr:866/882/904` gated mks4/mks8/mks16 on
 `pos + M_eff <= 64`.  Slice 4.17 had already bumped mks4 and mks8 to
 `attn_w_lds[M_EFF * 128]`; the host-side gate was never relaxed.
 
@@ -1319,7 +1319,7 @@ post-fallback degraded path.
 
 After lever 1, peak VRAM still sat at 2869 MiB vs M=1 mega's 1.7 GiB.
 Tracing showed the gap came from `matmul_bf16_weights_f32_gpu`
-(`std/inference_gpu.mlr:638`) calling `_gpu_mm_get_or_dequant`
+(`std/inference_gpu.mlr:867`) calling `_gpu_mm_get_or_dequant`
 **unconditionally**, even when the bf16-direct path was about to
 override its result.  Each prefill matmul uploaded BOTH a bf16 and a
 f32 copy of the same weight to the device.  At qwen3-0.6B the f32
