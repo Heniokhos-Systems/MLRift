@@ -17090,6 +17090,24 @@ else
 fi
 rm -rf "$ASB_DIR"
 
+# --- Running out of memory is a clean error, never a crash or partial -o ----
+# A large static array followed by a scalar static: the scalar's initialiser
+# makes the compiler write the array's zero fill into its output buffer, so in
+# a 600 MB address space the buffer cannot grow. That must be "out of memory"
+# and exit 1 with no output file -- not a segfault (KernRift's grow path
+# wrote through a refused allocation, rc 139, until cg_alloc_or_die) and not
+# a truncated binary left at -o.
+TOTAL=$((TOTAL + 1))
+OOM_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_oom.XXXXXX")
+printf 'static uint64[100000000] a\nstatic uint64 b = 5\nfn main() -> uint64 { return b - 5 }\n' > "$OOM_D/m.mlr"
+OOM_OUT=$( (ulimit -v 600000; $MLRC "$OOM_D/m.mlr" -o "$OOM_D/m.bin" 2>&1) ); OOM_RC=$?
+if [ "$OOM_RC" = "1" ] && printf '%s' "$OOM_OUT" | grep -q "^mlrc: out of memory" && [ ! -e "$OOM_D/m.bin" ]; then
+    PASS=$((PASS + 1)); echo "  oom_is_a_clean_error: PASS (exit 1, '$(printf '%s' "$OOM_OUT" | grep -m1 'out of memory')', no output file)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: oom_is_a_clean_error (rc=$OOM_RC, output file $( [ -e "$OOM_D/m.bin" ] && echo present || echo absent ), '$(printf '%s' "$OOM_OUT" | tail -1 | cut -c1-120)')"
+fi
+rm -rf "$OOM_D"
+
 # --- Zero-length arrays are refused -----------------------------------------
 # A zero-length array used to compile and silently become a SCALAR: `static
 # uint64[0] a` bound `a` to the plain value 0 instead of an address. KernRift's
