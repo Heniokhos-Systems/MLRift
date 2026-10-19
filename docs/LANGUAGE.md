@@ -6799,7 +6799,9 @@ return in it is refused, since it is written on one line of the listing.
 <!-- fence: annotation-section-text-init -->
 ```mlr
 @section(".text.init")
-fn _start() { /* placed in a separate section */ }
+fn _start() {
+    // placed in a separate section
+}
 ```
 
 Under `--emit=obj` the name is captured but the ELF relocatable still
@@ -6842,7 +6844,11 @@ reach the built-in. The name must be spelt exactly.
 
 ```kr
 @builtin_fallback
-fn str_len(uint64 s) -> uint64 { /* used only by an older compiler */ }
+fn str_len(uint64 s) -> uint64 {
+    // used only when an older compiler builds this file
+    uint64 n = 0
+    return n
+}
 ```
 
 ### `@packed`
