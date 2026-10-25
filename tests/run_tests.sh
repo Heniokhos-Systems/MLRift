@@ -3823,6 +3823,45 @@ else
 fi
 rm -f $SUITE_TMP/mlrc_migtypes_$$.mlr $SUITE_TMP/mlrc_migtypes_$$.mlr.lcverify.mlr $SUITE_TMP/mlrc_migtypes_$$.mlr.lcverify.o
 
+# --- The compiler builds itself for every target and mode ---------------------
+# 32 builds of the compiler's own sources: x86_64 and arm64, each of linux,
+# macos, windows and android, each IR, --legacy, --emit=obj and --emit=asm.
+# A source change that one backend cannot compile (defect-ports' cg_k32 once
+# made --legacy and --emit=obj fail for every target while IR was fine) shows
+# up here, not when someone needs that build.
+TOTAL=$((TOTAL + 1))
+SB_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_selfbuild.XXXXXX")
+SB_SRCS=$(awk '/^SRCS[ \t]*=/ { f = 1; sub(/^SRCS[ \t]*=/, "") } f { c = ($0 ~ /\\$/); sub(/\\$/, ""); print; if (!c) exit }' "$DIR/../Makefile")
+( cd "$DIR/.." && cat $SB_SRCS ) | grep -v '^import "' > "$SB_D/c.mlr"
+SB_BAD=""; SB_OK=0
+for SB_A in x86_64 arm64; do
+    for SB_T in linux macos windows android; do
+        for SB_M in ir legacy obj asm; do
+            # The container: --emit=<format> for IR and --legacy (it sets the
+            # OS too); --target=<os> with --emit=obj / --emit=asm.
+            case "$SB_T" in linux) SB_E="elfexe" ;; macos) SB_E="macho" ;; windows) SB_E="pe" ;; android) SB_E="android" ;; esac
+            case "$SB_M" in
+                ir)     SB_F="--emit=$SB_E" ;;
+                legacy) SB_F="--emit=$SB_E --legacy" ;;
+                obj)    SB_F="--target=$SB_T --emit=obj" ;;
+                asm)    SB_F="--target=$SB_T --emit=asm" ;;
+            esac
+            rm -f "$SB_D/o"
+            if "$MLRC_RAW" --arch=$SB_A $SB_F "$SB_D/c.mlr" -o "$SB_D/o" > "$SB_D/l" 2>&1 && [ -s "$SB_D/o" ]; then
+                SB_OK=$((SB_OK + 1))
+            else
+                SB_BAD="$SB_BAD [$SB_A $SB_T $SB_M: $(grep -m1 -i 'error' "$SB_D/l" | cut -c1-90)]"
+            fi
+        done
+    done
+done
+if [ "$SB_OK" = "32" ]; then
+    PASS=$((PASS + 1)); echo "  compiler_builds_itself_every_target_and_mode: PASS (32/32)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: compiler_builds_itself_every_target_and_mode ($SB_OK/32 built:$SB_BAD)"
+fi
+rm -rf "$SB_D"
+
 # --- Bootstrap test ---
 echo ""
 echo "--- Bootstrap test ---"

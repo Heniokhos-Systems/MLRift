@@ -5,6 +5,13 @@ All notable changes to `mlrc` are documented in this file.
 ## Unreleased
 
 ### Added
+**New row: the compiler builds itself for every target and mode.** Its
+Windows file operations (cg_k32) call `win_load_library`, which `--legacy`
+used to refuse, so the temp-file output work left the compiler's own sources
+with no `--legacy` or `--emit=obj` build for any target. Main's #675 lowering
+fixed that; `compiler_builds_itself_every_target_and_mode` builds the
+compiler in all 32 target x mode combinations so it cannot regress.
+
 **Fixed: running out of stack is a clean error.** A source nested deeper
 than the stack allows, a small `ulimit -s`, or a `ulimit -v` that stops the
 stack from growing killed `mlrc` with SIGSEGV (status 139) and no message. On
