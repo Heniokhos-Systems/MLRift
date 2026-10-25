@@ -14003,7 +14003,7 @@ PEF_SRC="$DIR/pe/win_io_freeze.mlr"
 PEF_IR=$SUITE_TMP/pe_freeze_ir_$$.exe
 PEF_LG=$SUITE_TMP/pe_freeze_lg_$$.exe
 PEF_IR_WANT=2c98269d97bead707654904474cddb37
-PEF_LG_WANT=7780f13ac19bec5d3c452673173d2bb7
+PEF_LG_WANT=0701680cb4bbe506cc8b7ba52df52e0a
 rm -f "$PEF_IR" "$PEF_LG"
 # --arch=x86_64: the frozen bytes are the x86-64 PE. Without it the build
 # follows the host (the suite's --arch=$ARCH), so an ARM64 host built an ARM64
@@ -14112,7 +14112,7 @@ PEA_SRC="$DIR/pe/win_io_freeze.mlr"
 PEA_IR=$SUITE_TMP/pe_freeze_a64_$$.exe
 PEA_LG=$SUITE_TMP/pe_freeze_a64lg_$$.exe
 PEA_IR_WANT=aff387d4efefa99d893880dda6349cd0
-PEA_LG_WANT=fce7d1656a0b13659c59cb61228606d3
+PEA_LG_WANT=b682e8c045bf1eb02f3896108ae71d1c
 rm -f "$PEA_IR" "$PEA_LG"
 # build/mlrc DIRECTLY, and this is the one place that is deliberate: $MLRC is a
 # wrapper that injects --arch=x86_64, which would fight the --arch=arm64 these
