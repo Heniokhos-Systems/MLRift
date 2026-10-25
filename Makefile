@@ -87,6 +87,11 @@ build/mlrc: build/mlrc.mlr
 	chmod +x build/mlrc
 
 # Run test suite
+# - MLRC_RAW is build/mlrc itself, by absolute path: the compiler under test
+#   with no flags injected, for the rows that pass their own flags (the
+#   lexer / import-scanner parity block). Those rows use MLRC_RAW, else $MLRC
+#   when it is a bare compiler binary, and fail when neither is one; they never
+#   fall back to a build/ compiler on their own.
 test: build/mlrc
 	@echo "=== Running MLRift test suite ==="
 	@t="build/mlrc-test.$$$$"; \

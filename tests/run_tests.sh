@@ -18738,17 +18738,23 @@ rm -rf "$LIP_D"; mkdir -p "$LIP_D"
 # on the command line, and `make test` runs the suite through a wrapper that
 # execs the RELATIVE ./build/mlrc -- so a row that cd'd and called $MLRC ran
 # nothing (exit 127) and all 32 round-1 rows failed under the real `make test`.
-# The compiler under test comes first, so a suite run against a candidate
-# compiler checks THAT compiler here too. Otherwise the convention of the
-# suite's other cd-ing rows: the tree's own build/mlrc, else build/mlrc3.
-# $MLRC_RAW is, by the suite's contract, the compiler under test with no flags
-# injected (a binary, or a script that execs one, e.g. under a ulimit).
-if [ -n "${MLRC_RAW:-}" ] && [ -f "$MLRC_RAW" ] && [ -x "$MLRC_RAW" ]; then
-    LIP_CC="$(cd "$(dirname "$MLRC_RAW")" && pwd)/$(basename "$MLRC_RAW")"
-elif [ -x "$DIR/../build/mlrc" ]; then
-    LIP_CC="$(cd "$DIR/../build" && pwd)/mlrc"
+# These rows also need the compiler with no flags injected ($MLRC may be a
+# wrapper that adds --arch, as make test's is). So the compiler is $MLRC_RAW,
+# the compiler under test with nothing injected (`make test` sets it; a
+# binary, or a script that execs one, e.g. under a ulimit), else $MLRC when
+# $MLRC is itself a compiler binary (an ELF file). Nothing else: with neither,
+# every row here FAILS and says why. It never falls back to the tree's
+# build/mlrc, which is the last compiler built, not the one under test.
+LIP_RAW="${MLRC_RAW:-}"
+if [ -z "$LIP_RAW" ] && [ -n "${MLRC:-}" ] && [ -f "$MLRC" ] && [ -x "$MLRC" ] \
+   && [ "$(head -c 4 "$MLRC" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+    LIP_RAW="$MLRC"
+fi
+if [ -n "$LIP_RAW" ] && [ -f "$LIP_RAW" ] && [ -x "$LIP_RAW" ]; then
+    LIP_CC="$(cd "$(dirname "$LIP_RAW")" && pwd)/$(basename "$LIP_RAW")"
 else
-    LIP_CC="$(cd "$DIR/../build" && pwd)/mlrc3"
+    echo "  (lexer / import-scanner parity: MLRC_RAW is not an executable file and $MLRC is not a compiler binary, so every lip_* row FAILS; set MLRC_RAW to the compiler under test)"
+    LIP_CC="/nonexistent/MLRC_RAW-not-set"
 fi
 LIP_ROOT="$(cd "$DIR/.." && pwd)"
 
