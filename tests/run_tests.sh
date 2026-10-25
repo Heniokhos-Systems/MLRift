@@ -18385,8 +18385,11 @@ sleep 1
 if pgrep -P "$STK_PID" > /dev/null 2>&1; then pkill -SEGV -P "$STK_PID"; else kill -SEGV "$STK_PID" 2>/dev/null; fi
 wait "$STK_PID"; STK_RC2=$?
 [ "$STK_RC2" = "139" ] || STK_WHY="$STK_WHY [kill -SEGV: rc=$STK_RC2, want 139]"
+# Neither leaves the compiler's temp output (.mlrc-*) behind.
+STK_LEFT=$(ls -A "$STK_D" | grep '^\.mlrc-' | tr '\n' ' ')
+[ -z "$STK_LEFT" ] || STK_WHY="$STK_WHY [temp output left: $STK_LEFT]"
 if [ -z "$STK_WHY" ]; then
-    PASS=$((PASS + 1)); echo "  stack_exhaustion_is_a_clean_error: PASS (deep nesting in 1 MiB: exit 1 'mlrc: out of stack', no output; a kill -SEGV still ends in 139)"
+    PASS=$((PASS + 1)); echo "  stack_exhaustion_is_a_clean_error: PASS (deep nesting in 1 MiB: exit 1 'mlrc: out of stack', no output, no temp; a kill -SEGV still ends in 139)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: stack_exhaustion_is_a_clean_error$STK_WHY"
 fi
