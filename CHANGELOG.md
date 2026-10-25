@@ -11,6 +11,16 @@ used to refuse, so the temp-file output work left the compiler's own sources
 with no `--legacy` or `--emit=obj` build for any target. Main's #675 lowering
 fixed that; `compiler_builds_itself_every_target_and_mode` builds the
 compiler in all 32 target x mode combinations so it cannot regress.
+**Fixed: the `--legacy` Windows `file_open` opens a file for writing with
+`FILE_SHARE_READ`, as the IR backend does.** It asked for
+`FILE_SHARE_READ|FILE_SHARE_WRITE` on every open, so a second writer could
+open a file this handle held. That made the Windows runner's
+`.\mlr-run-<n>.lock` no lock in a `--legacy` build: two runners could take the
+same slot. The read path keeps `FILE_SHARE_READ|FILE_SHARE_WRITE`. Both arches
+(x86_64, arm64); a new row runs the slot check with a `--legacy` runner under
+Wine.
+
+
 **Fixed: a character literal holds exactly one character or one escape.** The
 value used to be the first byte after the quote whatever followed: `'AB'` and
 `'ABCDEFGHI'` compiled to 65, `''` to 39 (the closing quote) and a multi-byte

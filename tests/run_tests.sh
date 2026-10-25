@@ -4273,7 +4273,7 @@ rm -rf "$RXP_D"
 # first run's program (first.exe) creates .\mlr-up and lives until .\mlr-go
 # exists, so the second run starts while the first holds its slot, whatever
 # the load.
-rws_row() {   # <row>
+rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
     TOTAL=$((TOTAL + 1))
     RWS_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
     if [ -n "${MLR_WINE+set}" ] && { [ -z "$MLR_WINE" ] || [ ! -f "$MLR_WINE" ] || [ ! -x "$MLR_WINE" ]; }; then
@@ -4288,10 +4288,10 @@ rws_row() {   # <row>
         printf 'fn main() {\n    uint64 t0 = time_ns()\n    while time_ns() - t0 < 2000000000 { }\n    exit(42)\n}\n' > "$RWS_D/slow.mlr"
         printf 'fn main() {\n    uint64 h = file_open(".\\\\mlr-run-0.lock", 1)\n    if h >= 0xFFFFFFFFFFFFF000 { exit(9) }\n    uint64 s = file_open(".\\\\mlr-held", 1)\n    if s >= 0xFFFFFFFFFFFFF000 { exit(8) }\n    file_close(s)\n    uint64 t0 = time_ns()\n    uint64 tn = 0\n    while time_ns() - t0 < 300000000000 {\n        if time_ns() - tn >= 50000000 {\n            tn = time_ns()\n            uint64 r = file_open(".\\\\mlr-release", 0)\n            if r < 0xFFFFFFFFFFFFF000 {\n                file_close(r)\n                exit(0)\n            }\n        }\n    }\n    exit(7)\n}\n' > "$RWS_D/hold.mlr"
         printf 'fn main() {\n    uint64 s = file_open(".\\\\mlr-up", 1)\n    if s >= 0xFFFFFFFFFFFFF000 { exit(8) }\n    file_close(s)\n    uint64 t0 = time_ns()\n    uint64 tn = 0\n    while time_ns() - t0 < 300000000000 {\n        if time_ns() - tn >= 50000000 {\n            tn = time_ns()\n            uint64 r = file_open(".\\\\mlr-go", 0)\n            if r < 0xFFFFFFFFFFFFF000 {\n                file_close(r)\n                exit(42)\n            }\n        }\n    }\n    exit(7)\n}\n' > "$RWS_D/first.mlr"
-        if ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/runner.mlr" -o "$RWS_D/mlr.exe" > /dev/null 2>&1 \
-           || ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/slow.mlr" -o "$RWS_D/slow.exe" > /dev/null 2>&1 \
-           || ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/hold.mlr" -o "$RWS_D/hold.exe" > /dev/null 2>&1 \
-           || ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/first.mlr" -o "$RWS_D/first.exe" > /dev/null 2>&1; then
+        if ! "$RWS_C" --arch=x86_64 --emit=pe $2 "$RWS_D/runner.mlr" -o "$RWS_D/mlr.exe" > /dev/null 2>&1 \
+           || ! "$RWS_C" --arch=x86_64 --emit=pe $2 "$RWS_D/slow.mlr" -o "$RWS_D/slow.exe" > /dev/null 2>&1 \
+           || ! "$RWS_C" --arch=x86_64 --emit=pe $2 "$RWS_D/hold.mlr" -o "$RWS_D/hold.exe" > /dev/null 2>&1 \
+           || ! "$RWS_C" --arch=x86_64 --emit=pe $2 "$RWS_D/first.mlr" -o "$RWS_D/first.exe" > /dev/null 2>&1; then
             RWS_WHY=" [build failed]"
         else
             rws_wait() {   # <file>: wait up to 60 s for it; 0 once it exists
@@ -4372,7 +4372,13 @@ rws_row() {   # <row>
         rm -rf "$RWS_D"
     fi
 }
-rws_row runner_windows_slots_are_claimed
+# The --legacy build is checked the same way. Its file_open opened every file
+# with FILE_SHARE_READ|FILE_SHARE_WRITE, so a second runner could open a held
+# .\mlr-run-<n>.lock for writing and the lock claimed nothing: the legacy row
+# was red (slot 0's .exe written while its lock was held) until the write path
+# asked for FILE_SHARE_READ, as the IR backend always has.
+rws_row runner_windows_slots_are_claimed ""
+rws_row runner_windows_slots_are_claimed_legacy --legacy
 
 # #659: every Wine launch in this file names a WINEPREFIX of the run's own (a
 # directory under $SUITE_TMP or a row's mktemp dir, e.g. IVC_D), never the default
