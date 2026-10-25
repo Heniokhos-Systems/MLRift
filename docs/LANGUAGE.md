@@ -378,7 +378,10 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
   are also valid in a char literal: `'\a'` (7, alert/bell), `'\b'` (8,
   backspace), `'\f'` (12, form feed), `'\v'` (11, vertical tab), `'\e'`
   (27, ESC — ANSI colour sequences), and `'\xHH'`, a two-hex-digit byte
-  escape (`'\x41'` is `'A'`, 65).
+  escape (`'\x41'` is `'A'`, 65). A character literal holds exactly one
+  character or one escape: `'AB'`, `''` and a multi-byte UTF-8 character
+  are errors ("a character literal holds exactly one character or one
+  escape"); use a string for more than one byte.
 - `\xHH` has four silent failure modes, all unchecked: an invalid hex
   digit pair reads as `0` (`'\xZZ'` → `0`), a
   single-digit form reads the literal's closing quote as the second hex

@@ -11,6 +11,19 @@ used to refuse, so the temp-file output work left the compiler's own sources
 with no `--legacy` or `--emit=obj` build for any target. Main's #675 lowering
 fixed that; `compiler_builds_itself_every_target_and_mode` builds the
 compiler in all 32 target x mode combinations so it cannot regress.
+**Fixed: a character literal holds exactly one character or one escape.** The
+value used to be the first byte after the quote whatever followed: `'AB'` and
+`'ABCDEFGHI'` compiled to 65, `''` to 39 (the closing quote) and a multi-byte
+UTF-8 character to its first byte, all silently. Each is now a located error,
+"a character literal holds exactly one character or one escape".
+
+**Fixed: the compiler builds itself for every target and mode again.** Its
+Windows file operations call `win_load_library`, which `--legacy` refused, so
+since the temp-file output work the compiler's own sources had no `--legacy`
+or `--emit=obj` build for ANY target (16 of 32 target × mode builds failed;
+main builds all 32). `--legacy` now lowers both Windows builtins as the default
+backend does: LoadLibraryA / GetProcAddress through the IAT on a PE slice, 0
+elsewhere. A new row builds the compiler in all 32 combinations.
 
 **Fixed: running out of stack is a clean error.** A source nested deeper
 than the stack allows, a small `ulimit -s`, or a `ulimit -v` that stops the
