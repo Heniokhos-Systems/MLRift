@@ -4001,7 +4001,8 @@ if [ -n "$QEMU_RV32" ]; then
     run_test_rv32 "rv32_volatile_width_builtins" "$VW_RV_BUILTINS" 0
     run_test_rv32 "rv32_volatile_width_device_and_compound" "$VW_RV_DEVICE" 0
 else
-    echo "  rv32_volatile_width: SKIP (qemu-riscv32 not installed)"
+    TOTAL=$((TOTAL + 1)); skip_row rv32_volatile_width_builtins "qemu-riscv32 not installed"
+    TOTAL=$((TOTAL + 1)); skip_row rv32_volatile_width_device_and_compound "qemu-riscv32 not installed"
 fi
 
 # Which instruction carries each width, not just the value: the runtime rows
