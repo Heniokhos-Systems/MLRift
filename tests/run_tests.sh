@@ -2557,6 +2557,99 @@ rm -f /tmp/mlrc_asm_err_$$.mlr /tmp/mlrc_asm_err_$$
 run_test_output "str_escape_newline" 'fn main() { print("a\nb"); exit(0) }' "a
 b"
 
+# --- F1 mirror (KernRift F1): atomics keep their operands, atomic_store is SC --
+# Ported from KernRift's F1 rows. Each fixture prints OK and exits 0, or prints
+# and exits with the number of the first failing check.
+#   atomic_value_reuse         #101: x86_64 IR `lock xadd` wrote the old value
+#                              into the delta's own register.
+#   atomic_cas_spilled_ptr     #351: a spilled CAS pointer was reloaded into rax
+#                              and overwritten by the expected value.
+#   atomic_store_value_kept    #102: x86_64 IR `lock xchg [ptr], val` swapped the
+#                              old memory word into the value's own register.
+#   atomic_cas_far_spill_slots arm64 CAS operands in spill slots past 32 KiB
+#                              (x11 was both expected and the far slot's address
+#                              scratch); x86_64 is #351 again. Generated fixture.
+# Forms: IR (host arch), --legacy, arm64 IR (qemu on an x86_64 host), and the
+# x86_64 IR Windows PE under Wine for the first three. --legacy and arm64 are
+# guards. Scratch under ${TMPDIR:-/tmp} (honours TMPDIR).
+F1_T=$(mktemp -d "${TMPDIR:-/tmp}/mlf1.XXXXXX")
+F1_QA=""
+if command -v qemu-aarch64-static > /dev/null 2>&1; then F1_QA=qemu-aarch64-static
+elif command -v qemu-aarch64 > /dev/null 2>&1; then F1_QA=qemu-aarch64; fi
+f1_ml_row() {   # ROW ARCH FLAGS FILE
+    TOTAL=$((TOTAL + 1))
+    local run="" got
+    if [ "$2" != "$RUN_ARCH" ]; then
+        if [ "$2" = arm64 ] && [ -n "$F1_QA" ]; then run="$F1_QA"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $1 (no runner for $2 binaries on this host)"; return; fi
+    fi
+    rm -f "$F1_T/b"
+    if ! $MLRC --arch=$2 $3 "$4" -o "$F1_T/b" > "$F1_T/b.log" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (compilation failed: $(head -c 120 "$F1_T/b.log"))"; return
+    fi
+    chmod +x "$F1_T/b"
+    got=$( ( ulimit -c 0; timeout 60 $run "$F1_T/b" < /dev/null > /dev/null 2>&1; echo $? ) 2>/dev/null )
+    if [ "$got" = 0 ]; then PASS=$((PASS + 1))
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 (exit $got, want 0 -- a nonzero exit is the failing check's number)"; fi
+}
+f1_ml_pe() {    # ROW FILE: no wine is a FAIL, never a skip
+    TOTAL=$((TOTAL + 1))
+    local w; w=$(command -v wine 2>/dev/null)
+    if [ -z "$w" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 (no wine: the Windows leg cannot run)"; return; fi
+    if ! $MLRC --arch=x86_64 --target=windows --emit=pe "$2" -o "$F1_T/a.exe" > "$F1_T/b.log" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (build: $(head -c 120 "$F1_T/b.log"))"; return
+    fi
+    rm -rf "$F1_T/pfx"; mkdir -p "$F1_T/pfx"
+    local rc
+    (cd "$F1_T" && WINEPREFIX="$F1_T/pfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all timeout 300 "$w" a.exe > "$F1_T/out" 2>/dev/null); rc=$?
+    WINEPREFIX="$F1_T/pfx" "$(dirname "$w")/wineserver" -k > /dev/null 2>&1
+    if [ "$rc" = 0 ] && [ "$(tr -d '\r' < "$F1_T/out")" = "OK" ]; then PASS=$((PASS + 1))
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 (rc=$rc stdout '$(tr -d '\r' < "$F1_T/out" | tr '\n' ' ' | head -c 40)', want OK and 0)"; fi
+}
+for F1_N in atomic_value_reuse atomic_cas_spilled_ptr atomic_store_value_kept; do
+    F1_FX="$DIR/fixtures/$F1_N.mlr"
+    f1_ml_row "$F1_N" "$RUN_ARCH" "" "$F1_FX"
+    f1_ml_row "${F1_N}_legacy" "$RUN_ARCH" --legacy "$F1_FX"
+    f1_ml_row "${F1_N}_arm64" arm64 "" "$F1_FX"
+    f1_ml_pe "${F1_N}_windows_wine" "$F1_FX"
+done
+if python3 "$DIR/helpers/gen_cas_far_slots.py" 6000 200 24 > "$F1_T/far.mlr" 2> /dev/null; then
+    f1_ml_row atomic_cas_far_spill_slots "$RUN_ARCH" "" "$F1_T/far.mlr"
+    f1_ml_row atomic_cas_far_spill_slots_legacy "$RUN_ARCH" --legacy "$F1_T/far.mlr"
+    f1_ml_row atomic_cas_far_spill_slots_arm64 arm64 "" "$F1_T/far.mlr"
+else
+    for F1_S in "" _legacy _arm64; do TOTAL=$((TOTAL + 1)); FAIL=$((FAIL + 1)); echo "FAIL: atomic_cas_far_spill_slots$F1_S (the fixture generator failed)"; done
+fi
+# Store-buffering litmus (KernRift's harness, one variant): two processes (fork,
+# MAP_SHARED) each `atomic_store` their own slot and then `atomic_load` the
+# other's; both reading 0 means a load passed the store. N rounds; exits with
+# the both-zero count (capped at 250). The plain-store control must see some
+# reordering, or this machine cannot tell an SC store from a plain one and the
+# row FAILS (ML has no skip). x86_64 hardware only: qemu-user's memory model is
+# not the hardware's. A guard on ML (its store was already `lock xchg`).
+if [ "$ARCH" = x86_64 ]; then
+    f1_sb() {   # BODY -> both-zero count or "no binary"
+        printf 'fn main() {\n    u64 n = 100000\n    u64 one = 1\n    u64 sz = n * 32 + 8192\n    u64 m = syscall_raw(9, 0, sz, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 xa = m\n    u64 ya = m + n * 8\n    u64 ra = m + n * 16\n    u64 rb = m + n * 24\n    u64 ca = m + n * 32\n    u64 cb = ca + 128\n    u64 i = 0\n    u64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while i < n {\n            vstore64(cb, i + 1)\n            while vload64(ca) < i + 1 { }\n%s\n            store64(rb + i * 8, r)\n            i = i + 1\n        }\n        syscall_raw(60, 0, 0, 0, 0, 0, 0)\n    }\n    while i < n {\n        vstore64(ca, i + 1)\n        while vload64(cb) < i + 1 { }\n%s\n        store64(ra + i * 8, r)\n        i = i + 1\n    }\n    syscall_raw(61, pid, 0, 0, 0, 0, 0)\n    u64 both = 0\n    i = 0\n    while i < n {\n        if load64(ra + i * 8) == 0 && load64(rb + i * 8) == 0 { both = both + 1 }\n        i = i + 1\n    }\n    if both > 250 { both = 250 }\n    exit(both)\n}\n' \
+            "$(printf '%s' "$1" | sed -e 's/@S/ya + i * 8/g' -e 's/@L/xa + i * 8/g')" \
+            "$(printf '%s' "$1" | sed -e 's/@S/xa + i * 8/g' -e 's/@L/ya + i * 8/g')" > "$F1_T/sb.mlr"
+        rm -f "$F1_T/sb"
+        if $MLRC --arch=x86_64 "$F1_T/sb.mlr" -o "$F1_T/sb" > /dev/null 2>&1; then
+            chmod +x "$F1_T/sb"; ( ulimit -c 0; timeout -k 2 15 "$F1_T/sb" < /dev/null > /dev/null 2>&1; echo $? ) 2>/dev/null
+        else echo "no binary"; fi
+    }
+    TOTAL=$((TOTAL + 1))
+    F1_CTL=$(f1_sb '            unsafe { *(@S as u64) = one }
+            unsafe { *(@L as u64) -> r }')
+    F1_GOT=$(f1_sb '            atomic_store(@S, 1)
+            u64 r = atomic_load(@L)')
+    case $F1_CTL in
+        ''|*[!0-9]*|0) FAIL=$((FAIL + 1)); echo "FAIL: store_buffering_litmus atomic x86_64 (the plain-store control saw no reordering ('$F1_CTL'), so this run cannot tell an SC store from a plain one)" ;;
+        *) if [ "$F1_GOT" = 0 ]; then PASS=$((PASS + 1))
+           else FAIL=$((FAIL + 1)); echo "FAIL: store_buffering_litmus atomic x86_64 (both-zero rounds: $F1_GOT of 100000, want 0; the plain control saw $F1_CTL)"; fi ;;
+    esac
+fi
+rm -rf "$F1_T"
+
 # --- ARM64 cross-compilation tests via QEMU ---
 QEMU_A64=""
 if command -v qemu-aarch64-static > /dev/null 2>&1; then
