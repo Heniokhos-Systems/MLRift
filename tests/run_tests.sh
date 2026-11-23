@@ -12559,7 +12559,7 @@ else
 for KHR_LEG in "bytes|MLR_TEST_MIN_FREE_GIB=999999|too full" "inodes|MLR_TEST_MIN_FREE_INODES=999999999999|inodes free, the floor is 999999999999" "nonint|MLR_TEST_MIN_FREE_GIB=abc|is not a non-negative integer"; do
     KHR_NM=${KHR_LEG%%|*}; KHR_R=${KHR_LEG#*|}; KHR_EV=${KHR_R%%|*}; KHR_W=${KHR_R#*|}
     KHR_D=$(mktemp -d "$T0_W/khr.XXXXXX")
-    env MLR_T0_CHILD=1 MLR_TEST_TMP="$KHR_D" "$KHR_EV" MLRC=/bin/false timeout -k 5 60 bash "$DIR/run_tests.sh" > "$KHR_D.out" 2> "$KHR_D.err" < /dev/null; KHR_RC=$?
+    env -u MLR_SUITE_ACTIVE MLR_T0_CHILD=1 MLR_TEST_TMP="$KHR_D" "$KHR_EV" MLRC=/bin/false timeout -k 5 60 bash "$DIR/run_tests.sh" > "$KHR_D.out" 2> "$KHR_D.err" < /dev/null; KHR_RC=$?
     KHR_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$KHR_D.out")
     if [ "$KHR_RC" = 2 ] && [ "$KHR_ROWS" = 0 ] && grep -q '^FATAL: ' "$KHR_D.err" && grep -qF -- "$KHR_W" "$KHR_D.err" \
         && { [ "$KHR_NM" = nonint ] || grep -q "scratch root $KHR_D is too full (\(quota\|statvfs\|df\);" "$KHR_D.err"; } && [ -z "$(ls -A "$KHR_D")" ]; then
@@ -12800,7 +12800,7 @@ elif [ -n "${MLR_T0_CHILD:-}" ]; then
     SNN_WHY=" [this run has MLR_T0_CHILD set and still reached the rows]"
 else
     SNN_D=$(mktemp -d "$T0_W/snn.XXXXXX")
-    env MLR_T0_CHILD=1 MLR_TEST_TMP="$SNN_D" MLR_TEST_MIN_FREE_GIB=0 MLR_TEST_MIN_FREE_INODES=0 MLRC=/bin/false \
+    env -u MLR_SUITE_ACTIVE MLR_T0_CHILD=1 MLR_TEST_TMP="$SNN_D" MLR_TEST_MIN_FREE_GIB=0 MLR_TEST_MIN_FREE_INODES=0 MLRC=/bin/false \
         timeout -k 5 20 bash "$DIR/run_tests.sh" > "$SNN_D.out" 2> "$SNN_D.err" < /dev/null; SNN_RC=$?
     SNN_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$SNN_D.out")
     if [ "$SNN_RC" != 3 ] || [ "$SNN_ROWS" != 0 ] || ! grep -q '^FATAL: MLR_T0_CHILD is set' "$SNN_D.err" || [ -n "$(ls -A "$SNN_D")" ]; then
@@ -12812,6 +12812,43 @@ if [ -z "$SNN_WHY" ]; then
     PASS=$((PASS + 1)); echo "  suite_no_nested_suite: PASS (the MLR_T0_CHILD guard precedes the first row; a marked child exits 3 before any row, nothing created)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_no_nested_suite ($SNN_WHY )"
+fi
+
+# suite_refuses_inner_suite: run_tests.sh refuses to start inside another run
+# of itself (KernRift's TC shape, ML names). Its first statement refuses with
+# FATAL + exit 2 when MLR_SUITE_ACTIVE is already set; its second exports
+# MLR_SUITE_ACTIVE=$$, which every child inherits. So any inner full suite
+# dies on its first line, while sub-harnesses a row runs (run_nn_tests.sh,
+# the smoke scripts) get the marker and are not refused. The rows that run
+# this file on purpose (suite_tmp_headroom_refuses, suite_no_nested_suite)
+# clear it for their child with env -u. Static leg: the refusal and the
+# export are the first two statements. Dynamic leg (only when the static leg
+# holds, so this row never starts an unguarded suite): with the marker set
+# and MLRC=/bin/false, a child exits 2 at once (well within its 15 s limit),
+# prints the FATAL and no row line, and creates nothing in its TMPDIR.
+TOTAL=$((TOTAL + 1))
+SRI_WHY=""
+SRI_REFUSE='if [ -n "${MLR_SUITE_ACTIVE:-}" ]; then echo "FATAL: tests/run_tests.sh started inside another run of itself (MLR_SUITE_ACTIVE=$MLR_SUITE_ACTIVE); an inner full suite never runs" >&2; exit 2; fi'
+SRI_EXPORT='export MLR_SUITE_ACTIVE=$$'
+SRI_STMTS=$(grep -vE '^[[:space:]]*(#|$)' "$DIR/run_tests.sh" | head -2)
+if [ "$SRI_STMTS" != "$(printf '%s\n%s' "$SRI_REFUSE" "$SRI_EXPORT")" ]; then
+    SRI_WHY=" [the first two statements are not the MLR_SUITE_ACTIVE refusal and export: '$(printf '%s' "$SRI_STMTS" | tr '\n' '|' | cut -c1-120)']"
+else
+    SRI_D=$(mktemp -d "$T0_W/sri.XXXXXX")
+    SRI_T0=$(date +%s)
+    env MLR_SUITE_ACTIVE=outer TMPDIR="$SRI_D" MLR_TEST_TMP="$SRI_D" MLRC=/bin/false \
+        timeout -k 5 15 bash "$DIR/run_tests.sh" > "$SRI_D.out" 2> "$SRI_D.err" < /dev/null; SRI_RC=$?
+    SRI_S=$(( $(date +%s) - SRI_T0 ))
+    SRI_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$SRI_D.out")
+    if [ "$SRI_RC" != 2 ] || [ "$SRI_ROWS" != 0 ] || [ "$SRI_S" -gt 5 ] || ! grep -q '^FATAL: tests/run_tests.sh started inside another run of itself (MLR_SUITE_ACTIVE=outer)' "$SRI_D.err" || [ -n "$(ls -A "$SRI_D")" ]; then
+        SRI_WHY=" [inner suite: rc $SRI_RC after ${SRI_S}s, $SRI_ROWS row lines, dir has '$(ls -A "$SRI_D" | tr '\n' ' ')', stderr '$(head -c 160 "$SRI_D.err")']"
+    fi
+    rm -rf "$SRI_D" "$SRI_D.out" "$SRI_D.err"
+fi
+if [ -z "$SRI_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  suite_refuses_inner_suite: PASS (MLR_SUITE_ACTIVE refusal + export are the first statements; an inner suite exits 2 at once, before any row)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_refuses_inner_suite ($SRI_WHY )"
 fi
 
 # suite_tmp_nothing_outside_root (guard; the last scratch check of the run):
