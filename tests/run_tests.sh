@@ -12301,6 +12301,494 @@ fi
 rm -f "$GUARD_SRC" "$GUARD_BIN"
 trap - EXIT
 
+# --- One scratch root: rows (T0-ML; KernRift #250 #262 #264 mirror) ----------
+# MLRift's suite writes every scratch file under ONE private directory,
+# SUITE_TMP, created under the root tests/helpers/test_tmp.sh resolves
+# ($MLR_TEST_TMP, else $TMPDIR, else /tmp), after a headroom check against
+# tests/helpers/tmp_headroom_floor.txt. These rows check that machinery; they
+# port KernRift's rows of the same names (KR tests/run_tests.sh, T0 merge
+# fef010ed). The block's own scratch is T0_W.
+T0_W=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_t0w.XXXXXX")
+T0_ROOT="${MLR_TEST_ROOT:-}"
+
+# suite_exit_trap_chain: the suite owns the ONE EXIT trap, installed exactly
+# once as `trap 'eval "$SUITE_EXIT_TRAP"' EXIT`; rows that need cleanup at exit
+# append to SUITE_EXIT_TRAP and restore it afterwards, and never call
+# `trap ... EXIT` or `trap - EXIT` themselves (either would drop the suite's
+# own cleanup of SUITE_TMP). Static leg: no other EXIT trap line in this file.
+# Child leg: a shell with a private SUITE_TMP runs the installation line taken
+# from this file, does a row-style append + restore, and exits; the private
+# SUITE_TMP must be gone (the suite's cleanup survived the row).
+TOTAL=$((TOTAL + 1))
+SETC_WHY=""
+SETC_INSTALL="trap 'eval \"\$SUITE_EXIT_TRAP\"' EXIT"
+SETC_N=$(grep -cxF -- "$SETC_INSTALL" "$DIR/run_tests.sh")
+[ "$SETC_N" = 1 ] || SETC_WHY="$SETC_WHY [the installation line occurs $SETC_N times, want 1]"
+SETC_OTHERS=$(grep -nE '^[^#]*(^|[;&|[:space:]])trap[[:space:]]+(-|'"'"'|")[^#]*[[:space:]]EXIT([[:space:];]|$)' "$DIR/run_tests.sh" \
+    | grep -vF -- "$SETC_INSTALL" | grep -vE '^[0-9]+:[[:space:]]*SETC_' | cut -d: -f1 | tr '\n' ' ')
+[ -z "$SETC_OTHERS" ] || SETC_WHY="$SETC_WHY [row EXIT traps at lines: $SETC_OTHERS]"
+if [ "$SETC_N" = 1 ]; then
+    SETC_P="$T0_W/setc_p"; mkdir -p "$SETC_P"; : > "$SETC_P/marker"
+    SUITE_TMP_CHILD="$SETC_P" bash -c 'SUITE_TMP=$SUITE_TMP_CHILD
+SUITE_EXIT_TRAP="rm -rf '"'"'$SUITE_TMP'"'"'"
+'"$SETC_INSTALL"'
+SETC_SAVED=$SUITE_EXIT_TRAP
+SUITE_EXIT_TRAP="$SUITE_EXIT_TRAP; :"
+SUITE_EXIT_TRAP=$SETC_SAVED
+exit 0' > /dev/null 2>&1
+    [ -e "$SETC_P" ] && SETC_WHY="$SETC_WHY [a row-style append + restore lost the suite's cleanup: $SETC_P left]"
+    rm -rf "$SETC_P"
+fi
+if [ -z "$SETC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  suite_exit_trap_chain: PASS (one EXIT trap, installed once; rows append/restore SUITE_EXIT_TRAP; the suite's cleanup survives a row)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_exit_trap_chain ($SETC_WHY )"
+fi
+
+# suite_tmp_single_root: no test script writes under a literal /tmp any more.
+# Scope by DISCOVERY: every tracked tests/**/*.sh, tests/**/*.py and
+# tools/**/*.py, the Makefile, and every tests/... or tools/... script that
+# run_tests.sh names. A hit is a /tmp path component on a line that is not a
+# whole-line comment; the ALLOW entries (file + fixed text, each with its
+# reason) are the only ones accepted, and an entry that matches nothing fails
+# too. Also refused: a row that cd's into SUITE_TMP or TMPDIR itself; a
+# run_tests.sh without `export TMPDIR="$SUITE_TMP"` (the tempfile users and
+# the tools the suite runs follow TMPDIR, not literal paths); and a
+# standalone test script that does not source helpers/test_tmp.sh and export
+# its root as TMPDIR (its plain mktemp would land outside the root).
+TOTAL=$((TOTAL + 1))
+STR_OUT=$(cd "$DIR/.." && python3 -I - <<'STR_PYEOF' 2>&1
+import re, subprocess
+T = '/' + 'tmp'   # spelled apart: this row's own text must not match itself
+files = subprocess.run(['git', 'ls-files', ':(glob)tests/**/*.sh', ':(glob)tests/**/*.py',
+                        ':(glob)tools/**/*.py', 'Makefile'],
+                       capture_output=True, text=True).stdout.split()
+src = open('tests/run_tests.sh', encoding='utf-8', errors='replace').read()
+for m in sorted(set(re.findall(r'(?<![A-Za-z0-9_.-])((?:tests|tools)/[A-Za-z0-9_./-]+\.(?:sh|py))', src))):
+    files.append(m)
+files = sorted(set(f for f in files if not f.startswith('tests/golden/')))
+ALLOW = [  # (file, fixed text with @ for the root, reason)
+    ('tests/helpers/test_tmp.sh', '_ktr_raw=@; _ktr_from=default', 'the default of the rule'),
+    ('tests/run_tests.sh', 'for STO_D in @ "$T0_ROOT"; do', 'suite_tmp_nothing_outside_root: looks for strays there'),
+    ('tests/run_tests.sh', 'T0_TMPS=@', 'suite_tmp_root_rule: the expected default'),
+    ('tests/run_tests.sh', 'BPO_OLD="@/mlrift_tiny.json @/mlrift_escape_test.json"', 'bpe_smoke_writes_under_tmpdir: the old output names it checks were not written'),
+]
+pat = re.compile(r'(?<![A-Za-z0-9_.}/])' + re.escape(T) + r'(?![A-Za-z0-9_])')
+used = [0] * len(ALLOW)
+bad = []
+for f in files:
+    try:
+        lines = open(f, encoding='utf-8', errors='replace').read().split('\n')
+    except OSError as e:
+        bad.append('%s: unreadable (%s)' % (f, e)); continue
+    for n, l in enumerate(lines, 1):
+        if l.lstrip().startswith('#') or not pat.search(l):
+            continue
+        hit = [k for k, (af, at, _) in enumerate(ALLOW) if af == f and at.replace('@', T) in l]
+        if hit:
+            for k in hit: used[k] += 1
+        else:
+            bad.append('%s:%d: %s' % (f, n, l.strip()[:90]))
+    for n, l in enumerate(lines, 1):
+        if f.endswith('.sh') and re.match(r'\s*cd\s+"?\$\{?(SUITE_TMP|TMPDIR)\}?"?\s*($|[;&|)])', l):
+            bad.append('%s:%d: cd into the run\'s scratch directory itself: %s' % (f, n, l.strip()[:60]))
+if 'export TMPDIR="$SUITE_TMP"' not in src:
+    bad.append('tests/run_tests.sh: does not export TMPDIR="$SUITE_TMP" (tempfile users and the tools it runs would write outside the root)')
+for f in ('tests/diff/run.sh', 'tests/fuzz/run.sh', 'tests/smoke/run.sh', 'tests/nn/run_nn_tests.sh'):
+    t = open(f).read()
+    if 'helpers/test_tmp.sh"' not in t:
+        bad.append('%s: does not source tests/helpers/test_tmp.sh' % f)
+    if 'export TMPDIR="$MLRT_R"' not in t:
+        bad.append('%s: does not export TMPDIR="$MLRT_R" (its plain mktemp would land outside the root)' % f)
+for k, u in enumerate(used):
+    if not u:
+        bad.append('allow-list entry no longer matches: %s %r' % (ALLOW[k][0], ALLOW[k][1]))
+print('SCANNED %d files, %d allowed hits, %d bad' % (len(files), sum(used), len(bad)))
+for b in bad[:12]:
+    print('BAD ' + b)
+if len(bad) > 12:
+    print('BAD ... and %d more' % (len(bad) - 12))
+STR_PYEOF
+)
+if printf '%s\n' "$STR_OUT" | grep -q '^SCANNED' && ! printf '%s\n' "$STR_OUT" | grep -q '^BAD'; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); TMPDIR exported; every standalone script sources test_tmp.sh)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($(printf '%s\n' "$STR_OUT" | tr '\n' '|' | cut -c1-900))"
+fi
+
+# suite_tmp_root_rule: tests/helpers/test_tmp.sh's rule, under bash AND dash
+# (Makefile recipes source it with /bin/sh): MLR_TEST_TMP wins over TMPDIR;
+# TMPDIR when MLR_TEST_TMP is unset or empty; /tmp with neither; the result is
+# canonical (a symlinked root resolves to its target); a refusal prints its
+# FATAL on stderr only, nothing on stdout.
+TOTAL=$((TOTAL + 1))
+if [ ! -f "$DIR/helpers/test_tmp.sh" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_root_rule (tests/helpers/test_tmp.sh is missing)"
+else
+T0_TMPS=/tmp
+KRR_D=$(mktemp -d "$T0_W/krr.XXXXXX"); mkdir -p "$KRR_D/a" "$KRR_D/b"; ln -s "$KRR_D/a" "$KRR_D/l"
+KRR_A=$(cd "$KRR_D/a" && pwd -P); KRR_B=$(cd "$KRR_D/b" && pwd -P); KRR_TMP=$(cd "$T0_TMPS" && pwd -P)
+KRR_BAD=""; KRR_N=0; KRR_NOTE=""
+KRR_DNX=$(awk -v t="$KRR_TMP" '{ m = $5; if ((t == m || index(t, m "/") == 1 || m == "/") && length(m) >= length(b)) { b = m; o = $6 } } END { print (o ~ /(^|,)noexec(,|$)/) ? 1 : 0 }' /proc/self/mountinfo 2> /dev/null)
+[ "$KRR_DNX" = 1 ] && KRR_NOTE="; leg D: the default root is on a noexec mount here, so its refusal was required"
+for KRR_SH in bash dash; do
+    if ! command -v "$KRR_SH" > /dev/null 2>&1; then KRR_BAD="$KRR_BAD [$KRR_SH not installed]"; continue; fi
+    for KRR_CASE in "A|$KRR_D/a|$KRR_D/b|$KRR_A" "B||$KRR_D/b|$KRR_B" "B-unset|-|$KRR_D/b|$KRR_B" "D|-|-|$KRR_TMP" "L|$KRR_D/l|-|$KRR_A"; do
+        KRR_NM=${KRR_CASE%%|*}; KRR_R=${KRR_CASE#*|}; KRR_K=${KRR_R%%|*}; KRR_R=${KRR_R#*|}; KRR_T=${KRR_R%%|*}; KRR_W=${KRR_R#*|}
+        KRR_ENV="env -u MLR_TEST_TMP -u TMPDIR"
+        [ "$KRR_K" = "-" ] || KRR_ENV="$KRR_ENV MLR_TEST_TMP=$KRR_K"
+        [ "$KRR_T" = "-" ] || KRR_ENV="$KRR_ENV TMPDIR=$KRR_T"
+        KRR_GOT=$($KRR_ENV "$KRR_SH" -c '. "$1/helpers/test_tmp.sh"; mlr_test_root "$1/.."' krr "$DIR" 2> "$KRR_D/err"); KRR_RC=$?
+        if [ "$KRR_NM" = D ] && [ "$KRR_DNX" = 1 ]; then
+            if [ "$KRR_RC" = 2 ] && [ -z "$KRR_GOT" ] && grep -q 'cannot be executed' "$KRR_D/err"; then KRR_N=$((KRR_N + 1))
+            else KRR_BAD="$KRR_BAD [$KRR_SH D on a noexec default root: rc $KRR_RC, got '$KRR_GOT', stderr '$(head -c 80 "$KRR_D/err")']"; fi
+        elif [ "$KRR_RC" = 0 ] && [ "$KRR_GOT" = "$KRR_W" ] && [ ! -s "$KRR_D/err" ]; then KRR_N=$((KRR_N + 1))
+        else KRR_BAD="$KRR_BAD [$KRR_SH $KRR_NM: rc $KRR_RC, got '$KRR_GOT' want '$KRR_W', stderr '$(head -c 80 "$KRR_D/err")']"; fi
+    done
+    KRR_GOT=$(env MLR_TEST_TMP=rel "$KRR_SH" -c '. "$1/helpers/test_tmp.sh"; mlr_test_root "$1/.."' krr "$DIR" 2> "$KRR_D/err"); KRR_RC=$?
+    if [ "$KRR_RC" = 2 ] && [ -z "$KRR_GOT" ] && grep -q '^FATAL: scratch root .rel. (from MLR_TEST_TMP)' "$KRR_D/err"; then KRR_N=$((KRR_N + 1))
+    else KRR_BAD="$KRR_BAD [$KRR_SH refusal: rc $KRR_RC, stdout '$KRR_GOT', stderr '$(head -c 80 "$KRR_D/err")']"; fi
+done
+rm -rf "$KRR_D"
+if [ -z "$KRR_BAD" ]; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_root_rule: PASS ($KRR_N cases under bash and dash: MLR_TEST_TMP > TMPDIR > the default, canonical, FATAL on stderr only$KRR_NOTE)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_root_rule ($KRR_BAD )"
+fi
+fi
+
+# suite_tmp_root_refusals: every root mlr_test_root must refuse, each with exit
+# 2, nothing on stdout, and a FATAL naming the variable and the reason: one
+# that does not exist; a file; a read-only directory; a relative path; one
+# inside the checkout; one per character outside [A-Za-z0-9._/+@-]; one where
+# a file cannot be executed. That last leg uses a REAL noexec directory when
+# the host has a writable one; only without one does it fall back to the
+# test-only MLR_TEST__EXEC_PROBE_MODE=0644. The PASS text says which ran.
+TOTAL=$((TOTAL + 1))
+if [ ! -f "$DIR/helpers/test_tmp.sh" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_root_refusals (tests/helpers/test_tmp.sh is missing)"
+else
+KRF_D=$(mktemp -d "$T0_W/krf.XXXXXX")
+KRF_BAD=""; KRF_N=0
+krf_leg() {   # krf_leg NAME VALUE WANT-TEXT [ENV...]
+    local nm=$1 v=$2 want=$3 got rc
+    shift 3
+    got=$(env "$@" MLR_TEST_TMP="$v" bash -c '. "$1/helpers/test_tmp.sh"; mlr_test_root "$1/.."' krf "$DIR" 2> "$KRF_D/err"); rc=$?
+    if [ "$rc" = 2 ] && [ -z "$got" ] && grep -q "(from MLR_TEST_TMP)" "$KRF_D/err" && grep -qF -- "$want" "$KRF_D/err"; then KRF_N=$((KRF_N + 1))
+    else KRF_BAD="$KRF_BAD [$nm: rc $rc, stdout '$got', stderr '$(head -c 100 "$KRF_D/err")']"; fi
+}
+: > "$KRF_D/file"; mkdir -p "$KRF_D/ro"; chmod 555 "$KRF_D/ro"
+krf_leg missing "$KRF_D/nope" "does not exist"
+krf_leg file "$KRF_D/file" "is not a directory"
+KRF_RONOTE=""
+if [ -w "$KRF_D/ro" ]; then
+    KRF_RONOTE="; read-only leg not applicable: a mode-555 directory is writable for uid $(id -u)"
+else krf_leg read-only "$KRF_D/ro" "is not writable"; fi
+krf_leg relative "krf_rel" "is a relative path"
+krf_leg in-checkout "$DIR" "inside the checkout"
+KRF_I=0
+for KRF_C in ',' '|' '&' '#' "'" '"' '\' ' ' '*' '%' '$'; do
+    KRF_I=$((KRF_I + 1)); mkdir -p "$KRF_D/c${KRF_I}x${KRF_C}y"
+    krf_leg "char[$KRF_C]" "$KRF_D/c${KRF_I}x${KRF_C}y" "has a character outside"
+done
+KRF_NX=""
+for KRF_C in /run/lock $(awk '{ for (i = 1; i <= NF; i++) if ($i == "-") break; if ($6 ~ /(^|,)noexec(,|$)/) print $5 }' /proc/self/mountinfo 2> /dev/null); do
+    if [ -d "$KRF_C" ] && [ -w "$KRF_C" ] && [ -k "$KRF_C" ] && awk -v m="$KRF_C" '$5 == m || index(m, $5 "/") == 1 { print $6 }' /proc/self/mountinfo | grep -q 'noexec'; then
+        KRF_NX=$(mktemp -d "$KRF_C/mlrprobe.XXXXXX" 2> /dev/null) && break
+    fi
+    KRF_NX=""
+done
+if [ -n "$KRF_NX" ]; then
+    krf_leg "noexec[$KRF_NX]" "$KRF_NX" "cannot be executed"
+    rm -rf "$KRF_NX"; KRF_HOW="real noexec dir ${KRF_NX%/*}"
+else
+    krf_leg "noexec[knob]" "$KRF_D" "cannot be executed" MLR_TEST__EXEC_PROBE_MODE=0644
+    KRF_HOW="fallback knob MLR_TEST__EXEC_PROBE_MODE=0644 (no writable noexec directory on this host)"
+fi
+KRF_GOT=$(env MLR_TEST_TMP="$KRF_D" MLR_TEST__EXEC_PROBE_MODE=0700 bash -c '. "$1/helpers/test_tmp.sh"; mlr_test_root "$1/.."' krf "$DIR" 2> "$KRF_D/err"); KRF_RC=$?
+if [ "$KRF_RC" = 2 ] && [ -z "$KRF_GOT" ] && grep -q "the only accepted value is 0644" "$KRF_D/err"; then KRF_N=$((KRF_N + 1)); else KRF_BAD="$KRF_BAD [knob 0700 accepted: rc $KRF_RC]"; fi
+chmod 755 "$KRF_D/ro" 2> /dev/null; rm -rf "$KRF_D"
+if [ -z "$KRF_BAD" ]; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_root_refusals: PASS ($KRF_N refusals, exit 2 + FATAL each; noexec leg: $KRF_HOW$KRF_RONOTE)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_root_refusals ($KRF_BAD )"
+fi
+fi
+
+# suite_tmp_headroom_refuses: a root below the free-space floor stops the
+# suite before it creates anything or runs a row: exit 2, a FATAL naming the
+# root, the source (quota/statvfs) and what is short. Legs: a byte floor no
+# disk meets; an inode floor no disk meets; a floor that is not an integer.
+# The child gets MLRC=/bin/false: it must never get as far as a compile.
+# Two guards keep a broken suite from running its rows in the child (and this
+# row in the child's child): (1) a suite whose prologue has no headroom check
+# is refused statically -- the patterns are assembled at run time so this
+# row's own text cannot satisfy them; (2) the child runs with MLR_T0_CHILD=1,
+# and a run that has it set spawns no children here (it fails instead). A
+# 2026-11-23 red run without (1) and (2) recursed: each child reached this row
+# and started three more.
+TOTAL=$((TOTAL + 1))
+KHR_BAD=""; KHR_N=0
+KHR_P1='python3 -I "$DIR/helpers/tmp_''headroom.py"'
+KHR_P2='mktemp -d "$MLR_TEST_ROOT/mlrc_''suite.XXXXXX"'
+if [ -n "${MLR_T0_CHILD:-}" ]; then
+    KHR_BAD=" [this run is itself a suite_tmp_headroom_refuses child (MLR_T0_CHILD set): its headroom check let it reach the rows]"
+elif ! grep -qF -- "$KHR_P1" "$DIR/run_tests.sh" || ! grep -qF -- "$KHR_P2" "$DIR/run_tests.sh"; then
+    KHR_BAD=" [run_tests.sh's prologue has no headroom check before SUITE_TMP (no tmp_headroom.py call, no mlrc_suite mktemp): a child run would start its rows]"
+else
+for KHR_LEG in "bytes|MLR_TEST_MIN_FREE_GIB=999999|too full" "inodes|MLR_TEST_MIN_FREE_INODES=999999999999|inodes free, the floor is 999999999999" "nonint|MLR_TEST_MIN_FREE_GIB=abc|is not a non-negative integer"; do
+    KHR_NM=${KHR_LEG%%|*}; KHR_R=${KHR_LEG#*|}; KHR_EV=${KHR_R%%|*}; KHR_W=${KHR_R#*|}
+    KHR_D=$(mktemp -d "$T0_W/khr.XXXXXX")
+    env MLR_T0_CHILD=1 MLR_TEST_TMP="$KHR_D" "$KHR_EV" MLRC=/bin/false timeout -k 5 60 bash "$DIR/run_tests.sh" > "$KHR_D.out" 2> "$KHR_D.err" < /dev/null; KHR_RC=$?
+    KHR_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$KHR_D.out")
+    if [ "$KHR_RC" = 2 ] && [ "$KHR_ROWS" = 0 ] && grep -q '^FATAL: ' "$KHR_D.err" && grep -qF -- "$KHR_W" "$KHR_D.err" \
+        && { [ "$KHR_NM" = nonint ] || grep -q "scratch root $KHR_D is too full (\(quota\|statvfs\|df\);" "$KHR_D.err"; } && [ -z "$(ls -A "$KHR_D")" ]; then
+        KHR_N=$((KHR_N + 1))
+    else
+        KHR_BAD="$KHR_BAD [$KHR_NM: rc $KHR_RC, $KHR_ROWS row lines, root has '$(ls -A "$KHR_D" | tr '\n' ' ')', stderr '$(head -c 160 "$KHR_D.err")']"
+    fi
+    rm -rf "$KHR_D" "$KHR_D.out" "$KHR_D.err"
+done
+fi
+if [ -z "$KHR_BAD" ]; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_headroom_refuses: PASS ($KHR_N legs: byte floor, inode floor, non-integer floor -- exit 2 before any row, nothing created)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_headroom_refuses ($KHR_BAD )"
+fi
+
+# suite_tmp_headroom_reads_quota: tests/helpers/tmp_headroom.py sees a quota
+# that statvfs (and `df`) cannot, and does not invent an inode limit. Ported
+# from KernRift: one-directional per directory (a quota mount must give
+# source=quota and bytes between an independent decode taken just before and
+# just after; otherwise source=statvfs and bytes > 0), on the scratch root AND
+# the host's first quota-mounted directory; plus the f_files == 0 legs.
+TOTAL=$((TOTAL + 1))
+if [ ! -f "$DIR/helpers/tmp_headroom.py" ]; then
+    KHQ_OUT="BAD tests/helpers/tmp_headroom.py is missing"
+else
+KHQ_OUT=$(python3 -I - "${T0_ROOT:-$T0_W}" "$DIR/helpers/tmp_headroom.py" <<'KHQ_PYEOF' 2>&1
+import ctypes, os, struct, subprocess, sys
+root, helper = sys.argv[1], sys.argv[2]
+mounts = []
+for line in open('/proc/self/mountinfo'):
+    f = line.split()
+    sep = f.index('-')
+    mounts.append((f[4].replace('\\040', ' '), f[5] + ',' + (f[sep + 3] if len(f) > sep + 3 else '')))
+QOPT = ('usrquota', 'uquota', 'quota', 'grpquota', 'gquota')
+def mount_of(p):
+    best, opts = '', ''
+    for mp, o in mounts:
+        if (p == mp or p.startswith(mp.rstrip('/') + '/')) and len(mp) >= len(best):
+            best, opts = mp, o
+    return best, any(x in opts.split(',') for x in QOPT)
+libc = ctypes.CDLL(None, use_errno=True)
+def indep(d):
+    s = os.statvfs(d)
+    v = s.f_bavail * s.f_frsize
+    for t, i in ((0, os.geteuid()), (1, os.getegid())):
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+        b = ctypes.create_string_buffer(80)
+        r = libc.syscall(443, fd, ctypes.c_uint((0x800007 << 8) | t), ctypes.c_int(i), b)
+        os.close(fd)
+        if r == 0:
+            bh, bs, cur = struct.unpack_from('<QQQ', b.raw, 0)
+            lim = min([x for x in (bh, bs) if x] or [0])
+            if lim:
+                v = min(v, max(0, lim * 1024 - cur))
+    return v
+def helper_kv(args):
+    out = subprocess.run([sys.executable, '-I'] + args, capture_output=True, text=True).stdout.strip()
+    return out, dict(x.split('=', 1) for x in out.split() if '=' in x)
+def leg(d):
+    mp, has_q = mount_of(d)
+    lo = indep(d)
+    out, kv = helper_kv([helper, d])
+    hi = indep(d)
+    by = int(kv.get('bytes', '-1'))
+    if has_q:
+        ok = kv.get('source') == 'quota' and min(lo, hi) <= by <= max(lo, hi)
+    else:
+        ok = kv.get('source') == 'statvfs' and by > 0
+    return ok, '%s (mount %s, quota option %s): [%s] independent %d..%d' % (d, mp, has_q, out, lo, hi)
+bad, notes = [], []
+ok, m = leg(root); notes.append('root ' + m); ok or bad.append(m)
+qdir = next((mp for mp, o in mounts if any(x in o.split(',') for x in QOPT) and os.path.isdir(mp) and os.access(mp, os.R_OK | os.X_OK)), None)
+if qdir and mount_of(root)[0] != qdir:
+    ok, m = leg(qdir); notes.append('QUOTA LEG RAN on ' + m); ok or bad.append(m)
+elif qdir:
+    notes.append('QUOTA LEG RAN (the root itself is on quota mount %s)' % qdir)
+else:
+    notes.append('quota leg not run: no quota-mounted directory on this host')
+mock = ("import os, runpy, sys\n"
+        "real = os.statvfs\n"
+        "class Z:\n"
+        "    def __init__(self, s): self.s = s\n"
+        "    def __getattr__(self, k): return 0 if k in ('f_files', 'f_ffree', 'f_favail') else getattr(self.s, k)\n"
+        "os.statvfs = lambda p: Z(real(p))\n"
+        "sys.argv = ['tmp_headroom.py', sys.argv[1]]\n"
+        "runpy.run_path(%r, run_name='__main__')\n" % helper)
+out, kv = helper_kv(['-c', mock, root])
+if kv.get('inodes') != '-':
+    bad.append('statvfs with f_files=0: helper said [%s], want inodes=-' % out)
+else:
+    notes.append('f_files=0 mock -> inodes=-')
+zero = next((mp for mp, o in mounts if os.path.isdir(mp) and os.access(mp, os.R_OK | os.X_OK) and not mount_of(mp)[1]
+             and (lambda s: s.f_files == 0 and s.f_blocks > 0)(os.statvfs(mp))), None)
+if zero:
+    out, kv = helper_kv([helper, zero])
+    if kv.get('inodes') != '-':
+        bad.append('%s reports f_files=0, helper said [%s], want inodes=-' % (zero, out))
+    else:
+        notes.append('real f_files=0 mount %s -> inodes=-' % zero)
+print(('BAD ' + ' || '.join(bad)) if bad else ('OK ' + '; '.join(notes)))
+KHQ_PYEOF
+)
+fi
+if printf '%s' "$KHQ_OUT" | grep -q '^OK '; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_headroom_reads_quota: PASS (${KHQ_OUT#OK })"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_headroom_reads_quota ($(printf '%s' "$KHQ_OUT" | tr '\n' '|' | cut -c1-600))"
+fi
+
+# suite_tmp_helpers_match_kr: the two helpers are KernRift's, not forks.
+# tmp_headroom.py is KernRift's file byte for byte; test_tmp.sh is KernRift's
+# after tests/helpers/kr_name_map.sed (kr_test_root -> mlr_test_root,
+# KR_TEST_TMP -> MLR_TEST_TMP, KR_TEST__EXEC_PROBE_MODE ->
+# MLR_TEST__EXEC_PROBE_MODE, KRT_R -> MLRT_R) plus its '# MLRift copy' header
+# lines. The pins are KernRift main 9371dbe6, helpers last changed in KR
+# 000baf67; a KR change to either is ported by updating both pins here.
+TOTAL=$((TOTAL + 1))
+HMK_WHY=""
+HMK_PY_PIN=ae83bf78dc8b4ab7a95deda3b44b5de11cd09d7fb9f3dd6509e572c6360ddb8a
+HMK_SH_PIN=0622309126072be71332a2d6d323540577491995e292e8467ba33d602c91714d
+if [ -f "$DIR/helpers/tmp_headroom.py" ]; then
+    HMK_PY=$(sha256sum < "$DIR/helpers/tmp_headroom.py" | cut -d' ' -f1)
+    [ "$HMK_PY" = "$HMK_PY_PIN" ] || HMK_WHY="$HMK_WHY [tmp_headroom.py sha256 $HMK_PY, want KR's $HMK_PY_PIN]"
+else HMK_WHY="$HMK_WHY [tests/helpers/tmp_headroom.py is missing]"; fi
+if [ -f "$DIR/helpers/test_tmp.sh" ]; then
+    HMK_SH=$(grep -v '^# MLRift copy' "$DIR/helpers/test_tmp.sh" | sha256sum | cut -d' ' -f1)
+    [ "$HMK_SH" = "$HMK_SH_PIN" ] || HMK_WHY="$HMK_WHY [test_tmp.sh without its '# MLRift copy' header: sha256 $HMK_SH, want KR's through kr_name_map.sed $HMK_SH_PIN]"
+    grep -q '^# MLRift copy' "$DIR/helpers/test_tmp.sh" || HMK_WHY="$HMK_WHY [test_tmp.sh has no '# MLRift copy' header naming its KR source]"
+else HMK_WHY="$HMK_WHY [tests/helpers/test_tmp.sh is missing]"; fi
+[ -f "$DIR/helpers/kr_name_map.sed" ] || HMK_WHY="$HMK_WHY [tests/helpers/kr_name_map.sed is missing]"
+if [ -z "$HMK_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_helpers_match_kr: PASS (tmp_headroom.py = KR's bytes; test_tmp.sh = KR's through kr_name_map.sed)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_helpers_match_kr ($HMK_WHY )"
+fi
+
+# suite_abort_removes_scratch: suite_abort removes the run's private scratch
+# directory SUITE_TMP and nothing outside it. Checked in a child shell (its
+# own $$) whose SUITE_TMP is a private P: it fills P, puts a same-pattern
+# sibling next to P (a name-based sweep would take it), starts a writer that
+# keeps re-creating P and a file in it and, once SUITE_ABORT_HOOK TERMs it,
+# goes on for three more 50 ms rounds (suite_abort looks again and removes P
+# until it stays gone), and calls the real suite_abort, taken from this file.
+# P must be gone, the sibling must survive, the exit status is 130.
+TOTAL=$((TOTAL + 1))
+sab_fn=$(sed -n '/^suite_abort() {/,/^}/p' "$DIR/run_tests.sh")
+if [ -z "$sab_fn" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_abort_removes_scratch (run_tests.sh defines no suite_abort())"
+else
+SAB_R=$(mktemp -d "$T0_W/sab.XXXXXX")
+sab_out=$(DIR="$DIR" SUITE_TMP="$SAB_R/p" SAB_R="$SAB_R" bash -c "$sab_fn"'
+echo "pid $$"
+mkdir -p "$SUITE_TMP/mlrc_x_$$.d"
+: > "$SUITE_TMP/mlrc_test_$$"; : > "$SUITE_TMP/mlrc_ir_$$.ll"
+: > "$SAB_R/mlrc_test_$$"
+( trap "n=3" TERM; n=-1; while :; do mkdir -p "$SUITE_TMP"; : > "$SUITE_TMP/x"; if [ "$n" -ge 0 ]; then [ "$n" -eq 0 ] && exit 0; n=$((n - 1)); fi; sleep 0.05; done ) &
+SUITE_ABORT_HOOK="kill -TERM $!"
+sleep 0.1
+suite_abort 130' 2>&1)
+sab_rc=$?
+sleep 0.5
+sab_pid=$(printf '%s\n' "$sab_out" | sed -n 's/^pid //p')
+sab_why=""
+[ -n "$sab_pid" ] || sab_why="$sab_why no child pid;"
+[ "$sab_rc" = 130 ] || sab_why="$sab_why rc=$sab_rc;"
+[ -e "$SAB_R/p" ] && sab_why="$sab_why P left: $(ls -A "$SAB_R/p" | tr '\n' ' ');"
+[ -n "$sab_pid" ] && [ ! -e "$SAB_R/mlrc_test_$sab_pid" ] && sab_why="$sab_why the sibling mlrc_test_<pid> outside P was removed;"
+rm -rf "$SAB_R"
+if [ -z "$sab_why" ]; then
+    PASS=$((PASS + 1)); echo "  suite_abort_removes_scratch: PASS (SUITE_TMP removed although a writer kept re-creating it after SUITE_ABORT_HOOK TERMed it; a sibling outside it kept; exit 130)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_abort_removes_scratch ($sab_why output: $(printf '%s' "$sab_out" | tr '\n' '|' | head -c 160))"
+fi
+fi
+
+# bpe_smoke_writes_under_tmpdir: the two bpe smoke programs that write files
+# (writer_smoke: mlrift_tiny.json and mlrift_escape_test.json; wordcount_smoke:
+# its 6 MiB multi-thread fixture) take the directory from TMPDIR, so under the
+# suite they write inside SUITE_TMP. Static leg: neither source has a /tmp
+# string literal on a non-comment line, and both call getenv("TMPDIR").
+# Dynamic leg (x86_64 hosts, where both run): writer_smoke run with TMPDIR
+# set to a private directory must leave its two files there and must not
+# create or modify /tmp/mlrift_tiny.json or /tmp/mlrift_escape_test.json.
+TOTAL=$((TOTAL + 1))
+BPO_WHY=""
+for BPO_F in writer_smoke wordcount_smoke; do
+    BPO_S="$DIR/bpe/$BPO_F.mlr"
+    grep -nE '"/[t]mp/' "$BPO_S" | grep -vE '^[0-9]+:[[:space:]]*//' > "$T0_W/bpo_lit" && BPO_WHY="$BPO_WHY [$BPO_F.mlr has system-temp-dir string literals at lines $(cut -d: -f1 "$T0_W/bpo_lit" | tr '\n' ' ')]"
+    grep -q 'getenv("TMPDIR")' "$BPO_S" || BPO_WHY="$BPO_WHY [$BPO_F.mlr does not read getenv(\"TMPDIR\")]"
+done
+BPO_OLD="/tmp/mlrift_tiny.json /tmp/mlrift_escape_test.json"
+if [ "$RUN_ARCH" = "x86_64" ]; then
+    BPO_D=$(mktemp -d "$T0_W/bpo.XXXXXX")
+    : > "$T0_W/bpo_stamp"; sleep 1
+    if (cd "$DIR/.." && $MLRC --arch=x86_64 tests/bpe/writer_smoke.mlr -o "$BPO_D/w" > /dev/null 2>&1); then
+        (cd "$DIR/.." && TMPDIR="$BPO_D" timeout 300 "$BPO_D/w" > "$BPO_D/out" 2>&1); BPO_RC=$?
+        [ "$BPO_RC" = 0 ] || BPO_WHY="$BPO_WHY [writer_smoke exit $BPO_RC]"
+        for BPO_N in mlrift_tiny.json mlrift_escape_test.json; do
+            [ -s "$BPO_D/$BPO_N" ] || BPO_WHY="$BPO_WHY [$BPO_N not written under TMPDIR]"
+        done
+        for BPO_O in $BPO_OLD; do
+            if [ -e "$BPO_O" ] && [ "$BPO_O" -nt "$T0_W/bpo_stamp" ]; then
+                BPO_WHY="$BPO_WHY [$BPO_O written by this run]"
+                rm -f "$BPO_O"   # this run wrote it, so it is this run's to remove
+            fi
+        done
+    else BPO_WHY="$BPO_WHY [writer_smoke did not compile]"; fi
+    rm -rf "$BPO_D"
+fi
+rm -f "$T0_W/bpo_stamp" "$T0_W/bpo_lit"
+if [ -z "$BPO_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  bpe_smoke_writes_under_tmpdir: PASS (no system-temp-dir literal; getenv(\"TMPDIR\") in both; writer_smoke's two files under TMPDIR, none in the system temp dir)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: bpe_smoke_writes_under_tmpdir ($BPO_WHY )"
+fi
+
+# suite_tmp_nothing_outside_root (guard; the last scratch check of the run):
+# nothing this run wrote is left OUTSIDE its SUITE_TMP. Looks for entries
+# directly in /tmp and in the scratch root (outside SUITE_TMP) whose names
+# carry this suite's pid (_<pid>, the naming of every row's scratch). With a
+# SUITE_TMP, it also checks where the implicit temp users write: a python3
+# tempfile and a bare mktemp started from here must land inside SUITE_TMP (they
+# follow the exported TMPDIR; tools/nvptx_coverage.py and
+# tests/perturb_float_static_bits.py clean up after themselves, so a
+# leftover check cannot see them escape -- their temp directory can).
+TOTAL=$((TOTAL + 1))
+STO_LEFT=""
+for STO_D in /tmp "$T0_ROOT"; do
+    [ -n "$STO_D" ] || continue
+    for STO_F in "$STO_D"/*_$$ "$STO_D"/*_$$.* "$STO_D"/*_$$_*; do
+        [ -e "$STO_F" ] && [ "$STO_F" != "${SUITE_TMP:-}" ] && STO_LEFT="$STO_LEFT $STO_F"
+    done
+done
+STO_NOTE="no SUITE_TMP: the temp-directory leg did not run"
+if [ -n "${SUITE_TMP:-}" ]; then
+    STO_PY=$(python3 -I -c 'import tempfile; print(tempfile.gettempdir())' 2> /dev/null)
+    STO_MK=$(mktemp -u 2> /dev/null)
+    case "$STO_PY/" in "$SUITE_TMP"/*) : ;; *) STO_LEFT="$STO_LEFT [python3 tempfile writes to '$STO_PY', not under SUITE_TMP]" ;; esac
+    case "$STO_MK" in "$SUITE_TMP"/*) : ;; *) STO_LEFT="$STO_LEFT [a bare mktemp writes to '$STO_MK', not under SUITE_TMP]" ;; esac
+    STO_NOTE="python3 tempfile and bare mktemp write under SUITE_TMP"
+fi
+if [ -z "$STO_LEFT" ]; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_nothing_outside_root: PASS (no _<suite pid> entry in the system temp dir or the scratch root outside SUITE_TMP; $STO_NOTE)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_nothing_outside_root (left outside SUITE_TMP:$STO_LEFT)"
+fi
+rm -rf "$T0_W"
+
 # --- Summary ---
 echo ""
 echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
