@@ -6,6 +6,24 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **`atomic_store` changed the variable it stored (#102, x86_64).** The IR
+  backend lowered it to `lock xchg [ptr], val`, and `xchg` swaps: the old memory
+  word landed in the value's own register, so code that used the value after the
+  call read what had been in memory before. It is now `xchg` through a scratch
+  register -- still sequentially consistent, value untouched.
+- **`atomic_add` changed its delta operand (#101, x86_64).** `lock xadd` returned
+  the old value in the delta's own register (`v = 6; old = atomic_add(p, v);
+  v * 100 + old` was 4040, not 640). `atomic_sub` was safe; both now share one
+  lowering through a scratch register.
+- **`atomic_cas` through a spilled pointer swapped at a wild address (#351,
+  x86_64).** A pointer not held in a register was reloaded into rax and then
+  overwritten by the expected value (register pressure, or a static's address
+  hoisted out of a CAS loop) -- a crash. arm64 and `--legacy` were correct.
+- **arm64 `atomic_cas` with operands in far stack slots reported failure.** A
+  desired value in a spill slot more than 32 KiB up was reloaded through x11,
+  which already held the expected value, so the compare ran against an address.
+  Mirror of KernRift F1, as is the x86_64 and arm64 scratch-register cleanup in
+  the same change.
 - **`fn f() -> f32 { return 1.5f }` no longer fails type checking.** Sema
   reported every float literal as `f64` regardless of the `f` suffix, so the
   return-kind check saw f32-declared against f64-actual and rejected it —

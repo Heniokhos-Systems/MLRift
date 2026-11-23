@@ -690,17 +690,50 @@ Lock-free atomic primitives are available as builtins:
 ```kr
 u64 v = atomic_load(addr)
 atomic_store(addr, v)
-u64 old = atomic_cas(addr, expected, desired)   // compare-and-swap
-u64 old = atomic_add(addr, delta)               // returns old value
+u64 ok  = atomic_cas(addr, expected, desired)   // 1 if swapped, 0 if not
+u64 old = atomic_add(addr, delta)               // returns the OLD value
 u64 old = atomic_sub(addr, delta)
 u64 old = atomic_and(addr, mask)
 u64 old = atomic_or(addr, mask)
 u64 old = atomic_xor(addr, mask)
 ```
 
-These compile to `LOCK`-prefixed instructions on x86_64 and `LDXR`/`STXR`
-exclusive pairs on ARM64. `atomic_cas` returns `1` on success, `0` on
-failure.
+**`atomic_cas` does not return the previous value.** It returns `1` when the
+compare matched and the swap happened, `0` when it did not. The
+read-modify-write family (`atomic_add` and the four below it) *does* return the
+old value.
+
+What is emitted:
+
+- **x86_64**, IR backend (the default):
+  - `atomic_store` is **`xchg [ptr], reg`** through a scratch register. An
+    `xchg` with memory is implicitly locked, i.e. a full barrier, so a later
+    load cannot pass the store (the `store_buffering_litmus atomic` row
+    measures it). The register holding the value you stored is not changed.
+  - `atomic_load` is a `mov` followed by `mfence`.
+  - `atomic_add` / `atomic_sub` are `lock xadd`; `atomic_cas` is
+    `lock cmpxchg`; `atomic_and` / `or` / `xor` are a `lock cmpxchg` retry loop.
+- **x86_64, `--legacy`**: the same instructions (`lock xchg`, `mov` + `mfence`,
+  `lock xadd`, `lock cmpxchg`).
+- **ARM64**: `atomic_cas` and the read-modify-writes become **`LDAXR`/`STLXR`**
+  retry loops — the *acquire/release* exclusive forms, not plain `LDXR`/`STXR`.
+  `atomic_load` and `atomic_store` become **`LDAR`** and **`STLR`**.
+
+**Every atomic is sequentially consistent on both architectures**, including
+the store→load pattern (store your flag, then load another thread's): on
+x86_64 because `atomic_store` is an `xchg`, on ARM64 because a later `LDAR`
+cannot pass an earlier `STLR`. **No atomic changes its value operand**: after
+`atomic_store(p, v)` or `old = atomic_add(p, v)` the variable `v` still holds
+what it held before the call.
+
+**What the `mfence` after an x86_64 `atomic_load` does — and does not.** For
+ordinary (write-back) memory it adds nothing: x86 never reorders a load with a
+later load or a later store. What it still orders is a load from
+write-combining or otherwise weakly-ordered memory before the accesses after
+it. It does **not** make an earlier plain store (`store64`, or a store inside
+an `asm` block) visible before the load — the fence comes after the load. If a
+plain store must be ordered before a later load, make the store an
+`atomic_store` or put `dmb()` between them.
 
 ---
 
