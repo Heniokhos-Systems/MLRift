@@ -17,6 +17,19 @@ PASS=0
 FAIL=0
 TOTAL=0
 
+# The suite owns the ONE EXIT trap (T0-ML, KernRift #250 discipline): it runs
+# SUITE_EXIT_TRAP. A row that needs cleanup at exit appends to it
+# (SAVED=$SUITE_EXIT_TRAP; SUITE_EXIT_TRAP="$SUITE_EXIT_TRAP; rm -f ...") and
+# restores the saved value when done; no row calls `trap ... EXIT` or
+# `trap - EXIT`, which would drop the suite's own cleanup (row
+# suite_exit_trap_chain).
+SUITE_EXIT_TRAP=':'
+trap 'eval "$SUITE_EXIT_TRAP"' EXIT
+# A suite_tmp_headroom_refuses child (MLR_T0_CHILD set) must stop at the
+# headroom check; one that gets this far never runs a row (row
+# suite_no_nested_suite).
+if [ -n "${MLR_T0_CHILD:-}" ]; then echo "FATAL: MLR_T0_CHILD is set: a suite_tmp_headroom_refuses child got past the headroom check; a nested suite never runs rows" >&2; exit 3; fi
+
 run_test() {
     local name="$1"
     local input="$2"
@@ -8324,7 +8337,7 @@ done
 # convention as the nw_coupling_guard rows). No refusal WANT below names the
 # source path, and the compile still runs from the repo root.
 NVR_SRC="/tmp/nvptx_refuse_src_$$.mlr"
-trap 'rm -f "$NVR_SRC"' EXIT
+NVR_SAVED_EXIT_TRAP=$SUITE_EXIT_TRAP; SUITE_EXIT_TRAP="$SUITE_EXIT_TRAP; rm -f \"\$NVR_SRC\""
 printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 
 # $1 = row name, $2 = expected stderr substring, $3.. = mlrc flags.
@@ -9386,7 +9399,7 @@ else
 fi
 rm -f "$NVBAD" /tmp/nvptx_bad_$$ /tmp/nvptx_bad_$$.ptx
 rm -f "$NVR_SRC"
-trap - EXIT
+SUITE_EXIT_TRAP=$NVR_SAVED_EXIT_TRAP
 
 # Tier 1: golden PTX over the kernel-only fixture. Detects CHANGE, not
 # correctness -- reseeded from hardware-validated output in Task 4.
@@ -12252,7 +12265,7 @@ done
 # mid-test must not leave a stray test_tmp_*.mlr behind in the user's tree.
 GUARD_SRC="/tmp/mlrc_nwguard_src_$$.mlr"
 GUARD_BIN="/tmp/mlrc_nwguard_$$"
-trap 'rm -f "$GUARD_SRC" "$GUARD_BIN"' EXIT
+GUARD_SAVED_EXIT_TRAP=$SUITE_EXIT_TRAP; SUITE_EXIT_TRAP="$SUITE_EXIT_TRAP; rm -f \"\$GUARD_SRC\" \"\$GUARD_BIN\""
 
 # The value the emitter bakes in, read straight out of the source, so neither
 # half of this test hardcodes an NW that a legitimate re-tune would break.
@@ -12299,7 +12312,7 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -f "$GUARD_SRC" "$GUARD_BIN"
-trap - EXIT
+SUITE_EXIT_TRAP=$GUARD_SAVED_EXIT_TRAP
 
 # --- One scratch root: rows (T0-ML; KernRift #250 #262 #264 mirror) ----------
 # MLRift's suite writes every scratch file under ONE private directory,
@@ -12327,6 +12340,13 @@ SETC_N=$(grep -cxF -- "$SETC_INSTALL" "$DIR/run_tests.sh")
 SETC_OTHERS=$(grep -nE '^[^#]*(^|[;&|[:space:]])trap[[:space:]]+(-|'"'"'|")[^#]*[[:space:]]EXIT([[:space:];]|$)' "$DIR/run_tests.sh" \
     | grep -vF -- "$SETC_INSTALL" | grep -vE '^[0-9]+:[[:space:]]*SETC_' | cut -d: -f1 | tr '\n' ' ')
 [ -z "$SETC_OTHERS" ] || SETC_WHY="$SETC_WHY [row EXIT traps at lines: $SETC_OTHERS]"
+# Every row that saves the chain (NAME_SAVED_EXIT_TRAP=$SUITE_EXIT_TRAP) restores
+# it (SUITE_EXIT_TRAP=$NAME_SAVED_EXIT_TRAP) later in the file.
+for SETC_V in $(grep -oE '^[[:space:]]*[A-Z0-9_]+_SAVED_EXIT_TRAP=\$SUITE_EXIT_TRAP' "$DIR/run_tests.sh" | sed 's/=.*//; s/^[[:space:]]*//'); do
+    SETC_S=$(grep -nE "^[[:space:]]*$SETC_V=\\\$SUITE_EXIT_TRAP" "$DIR/run_tests.sh" | head -1 | cut -d: -f1)
+    SETC_R=$(grep -nxE "[[:space:]]*SUITE_EXIT_TRAP=\\\$$SETC_V" "$DIR/run_tests.sh" | head -1 | cut -d: -f1)
+    if [ -z "$SETC_R" ] || [ "$SETC_R" -le "$SETC_S" ]; then SETC_WHY="$SETC_WHY [$SETC_V saved at line $SETC_S is never restored after it]"; fi
+done
 if [ "$SETC_N" = 1 ]; then
     SETC_P="$T0_W/setc_p"; mkdir -p "$SETC_P"; : > "$SETC_P/marker"
     SUITE_TMP_CHILD="$SETC_P" bash -c 'SUITE_TMP=$SUITE_TMP_CHILD
