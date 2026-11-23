@@ -1,6 +1,14 @@
 #!/bin/bash
 # No set -e: test binaries return non-zero exit codes intentionally
 
+# A full suite never runs inside another one (KernRift TC shape): the outer run
+# exports MLR_SUITE_ACTIVE=<its pid>, and a run that finds it set stops here,
+# before anything else (row suite_refuses_inner_suite). Sub-harnesses a row
+# runs inherit the marker and are not refused; the rows that start this file
+# on purpose clear it for their child (env -u MLR_SUITE_ACTIVE).
+if [ -n "${MLR_SUITE_ACTIVE:-}" ]; then echo "FATAL: tests/run_tests.sh started inside another run of itself (MLR_SUITE_ACTIVE=$MLR_SUITE_ACTIVE); an inner full suite never runs" >&2; exit 2; fi
+export MLR_SUITE_ACTIVE=$$
+
 DIR="$(cd "$(dirname "$0")" && pwd)"
 MLRC="${MLRC:-$DIR/../build/mlrc3}"
 ARCH=$(uname -m)
