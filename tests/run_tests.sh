@@ -12757,6 +12757,43 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: bpe_smoke_writes_under_tmpdir ($BPO_WHY )"
 fi
 
+# suite_no_nested_suite: a suite started with MLR_T0_CHILD set (the marker
+# suite_tmp_headroom_refuses puts on its children) never runs a row: it stops
+# with exit 3 at a guard placed before the first row (after the headroom check,
+# which is where such a child is meant to stop with exit 2). This is the
+# backstop against the recursion a 2026-11-23 red run hit. Static leg: the
+# guard line occurs exactly once, before the first run_test call. Dynamic leg
+# (only when the static leg holds, so a suite without the guard is never
+# started): a child with MLR_T0_CHILD=1, the floors at 0, MLRC=/bin/false and
+# a private MLR_TEST_TMP exits 3 within 20 s, says FATAL, prints no row line
+# and leaves the private directory empty.
+TOTAL=$((TOTAL + 1))
+SNN_WHY=""
+SNN_GUARD='if [ -n "${MLR_T0_CHILD:-}" ]; then echo "FATAL: MLR_T0_CHILD is set: a suite_tmp_headroom_refuses child got past the headroom check; a nested suite never runs rows" >&2; exit 3; fi'
+SNN_AT=$(grep -nxF -- "$SNN_GUARD" "$DIR/run_tests.sh" | cut -d: -f1)
+SNN_FIRST=$(grep -nE '^run_test ' "$DIR/run_tests.sh" | head -1 | cut -d: -f1)
+if [ "$(printf '%s\n' "$SNN_AT" | grep -c .)" != 1 ]; then
+    SNN_WHY=" [the MLR_T0_CHILD guard line occurs $(printf '%s\n' "$SNN_AT" | grep -c .) times, want 1]"
+elif [ -z "$SNN_FIRST" ] || [ "$SNN_AT" -gt "$SNN_FIRST" ]; then
+    SNN_WHY=" [the MLR_T0_CHILD guard (line $SNN_AT) comes after the first row (line $SNN_FIRST)]"
+elif [ -n "${MLR_T0_CHILD:-}" ]; then
+    SNN_WHY=" [this run has MLR_T0_CHILD set and still reached the rows]"
+else
+    SNN_D=$(mktemp -d "$T0_W/snn.XXXXXX")
+    env MLR_T0_CHILD=1 MLR_TEST_TMP="$SNN_D" MLR_TEST_MIN_FREE_GIB=0 MLR_TEST_MIN_FREE_INODES=0 MLRC=/bin/false \
+        timeout -k 5 20 bash "$DIR/run_tests.sh" > "$SNN_D.out" 2> "$SNN_D.err" < /dev/null; SNN_RC=$?
+    SNN_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$SNN_D.out")
+    if [ "$SNN_RC" != 3 ] || [ "$SNN_ROWS" != 0 ] || ! grep -q '^FATAL: MLR_T0_CHILD is set' "$SNN_D.err" || [ -n "$(ls -A "$SNN_D")" ]; then
+        SNN_WHY=" [child: rc $SNN_RC, $SNN_ROWS row lines, dir has '$(ls -A "$SNN_D" | tr '\n' ' ')', stderr '$(head -c 160 "$SNN_D.err")']"
+    fi
+    rm -rf "$SNN_D" "$SNN_D.out" "$SNN_D.err"
+fi
+if [ -z "$SNN_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  suite_no_nested_suite: PASS (the MLR_T0_CHILD guard precedes the first row; a marked child exits 3 before any row, nothing created)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_no_nested_suite ($SNN_WHY )"
+fi
+
 # suite_tmp_nothing_outside_root (guard; the last scratch check of the run):
 # nothing this run wrote is left OUTSIDE its SUITE_TMP. Looks for entries
 # directly in /tmp and in the scratch root (outside SUITE_TMP) whose names
