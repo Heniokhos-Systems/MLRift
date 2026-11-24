@@ -11762,6 +11762,33 @@ else
 fi
 rm -f "$DIFF_LOG"
 
+# --- differential fuzzer (#378) -------------------------------------------
+# tests/fuzz/run.sh generates FUZZ_COUNT programs with generate.py, builds each
+# with --legacy and the IR backend and compares both against the Python
+# oracle. It was VACUOUS: generate.py (a KernRift copy) wrote <name>.kr and
+# run.sh looked for *.mlr, so every run reported "0 passed, 0 failed" and
+# exited 0. This row runs a small corpus and requires that programs actually
+# ran -- passed == FUZZ_COUNT + the replayed regressions, more than zero --
+# and none failed. FUZZ_RECORD=0: a failure here is reported, not copied into
+# the checkout's tests/fuzz/regressions/.
+TOTAL=$((TOTAL + 1))
+FZ_LOG=$SUITE_TMP/fuzzcorpus_$$.log
+FZ_N=12
+(cd "$RR" && MLRC="$MLRC" FUZZ_COUNT=$FZ_N FUZZ_RECORD=0 timeout -k 5 600 bash tests/fuzz/run.sh > "$FZ_LOG" 2>&1)
+FZ_RC=$?
+FZ_SUM=$(grep -o '=== fuzz: [0-9]* passed, [0-9]* failed (seed=[0-9]*, count=[0-9]* + [0-9]* regressions) ===' "$FZ_LOG" | head -1)
+FZ_P=$(printf '%s\n' "$FZ_SUM" | sed -n 's/^=== fuzz: \([0-9]*\) passed.*/\1/p')
+FZ_F=$(printf '%s\n' "$FZ_SUM" | sed -n 's/.* passed, \([0-9]*\) failed.*/\1/p')
+FZ_R=$(printf '%s\n' "$FZ_SUM" | sed -n 's/.* + \([0-9]*\) regressions.*/\1/p')
+if [ $FZ_RC -eq 0 ] && [ -n "$FZ_SUM" ] && [ "$FZ_F" = 0 ] && [ "${FZ_P:-0}" -gt 0 ] && [ "$FZ_P" = $((FZ_N + FZ_R)) ]; then
+    PASS=$((PASS + 1)); echo "  fuzz_corpus_runs: PASS ($FZ_SUM)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: fuzz_corpus_runs (rc=$FZ_RC; '${FZ_SUM:-no summary line}'; want $FZ_N + regressions passed, 0 failed)"
+    grep -E "^(FAIL|fuzz:)" "$FZ_LOG" | head -5
+fi
+rm -f "$FZ_LOG"
+
 # --- arm64 PE freeze -------------------------------------------------------
 #
 # The arm64 Windows shim carried EVERY defect the x86 one did -- no -ENOSYS
