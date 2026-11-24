@@ -31,7 +31,8 @@ build: build/mlrc
 # clobbered, slice bus-errors at startup on the device).
 #
 # `mlr` is a shell wrapper (packaging/mlr.sh) that catches exit-120 from
-# mlr-bin and re-execs the extracted ./mlr-exec — needed on Termux/Android
+# mlr-bin and runs the slice mlr-bin wrote to the wrapper's own per-run file
+# ($MLR_EXEC_FALLBACK) — needed on Termux/Android
 # where raw execve from app data dirs is SELinux-denied. Other hosts hit
 # the wrapper's `exit $status` line as a no-op since the runner exec's
 # the slice directly.

@@ -3697,8 +3697,14 @@ rm -f $SUITE_TMP/mlrc_rt_$$.mlr $SUITE_TMP/mlrc_rt_kr_$$.mlr $SUITE_TMP/mlrc_rt_
 # the unlinked-file descriptor exec (MLR_RUNNER_EXEC=file) and the child route
 # macOS uses (MLR_RUNNER_EXEC=fork) -- with a fat and a plain image: both runs
 # must exit with the program's own 42, MLR_RUNNER_TRACE must name the route
-# asked for, the child route's file must be IN $TMPDIR while the program runs,
-# and nothing may be left there. The runner must also build for every release
+# asked for (the last route named is the one that ran), $TMPDIR (private)
+# must hold NOTHING while the program runs on the memfd and file routes and
+# the program's own file on the child route, and be empty afterwards. Each
+# route also runs once with SIGCHLD ignored by the caller (KernRift 28f8b45e:
+# the child route used to read the kernel-reaped program as exit 0). The
+# memfd route needs a kernel that lets a memfd be executed: under bwrap, or
+# with vm.memfd_noexec=2, it is refused and the file route runs, and this row
+# says so. The runner must also build for every release
 # target (Linux, Windows, macOS, Android x x86_64, arm64), whose routes this
 # host cannot run. Red with the fixed-path runner: the second run of every pair
 # exits 1 and no route is named.
@@ -3722,32 +3728,166 @@ if ! "$RXP_C" --arch=$RUN_ARCH "$RXP_D/runner.mlr" -o "$RXP_D/mlr" > /dev/null 2
 else
     chmod +x "$RXP_D/mlr"
     for RXP_M in memfd file fork; do
-        RXP_R=$RXP_M; [ "$RXP_M" = fork ] && RXP_R=child
+        RXP_WANT=$RXP_M
+        [ "$RXP_M" = "fork" ] && RXP_WANT=child
         for RXP_I in p.mlrbo p.raw; do
             rm -f "$RXP_D/a.st"
-            ( MLR_RUNNER_EXEC=$RXP_M TMPDIR="$RXP_D/tmp" timeout -k 5 30 "$RXP_D/mlr" "$RXP_D/$RXP_I" > /dev/null 2>&1; echo $? > "$RXP_D/a.st" ) &
+            ( MLR_RUNNER_TRACE=1 MLR_RUNNER_EXEC=$RXP_M TMPDIR="$RXP_D/tmp" timeout -k 5 30 "$RXP_D/mlr" "$RXP_D/$RXP_I" > /dev/null 2> "$RXP_D/a.err"; echo $? > "$RXP_D/a.st" ) &
             RXP_BG=$!
             sleep 0.5
             RXP_DURING=$(ls -A "$RXP_D/tmp" | grep -c '^\.mlr-exec\.')
-            MLR_RUNNER_EXEC=$RXP_M MLR_RUNNER_TRACE=1 TMPDIR="$RXP_D/tmp" timeout -k 5 30 "$RXP_D/mlr" "$RXP_D/$RXP_I" > "$RXP_D/b.out" 2>&1
+            RXP_OTHER=$(ls -A "$RXP_D/tmp" | grep -vc '^\.mlr-exec\.')
+            MLR_RUNNER_TRACE=1 MLR_RUNNER_EXEC=$RXP_M TMPDIR="$RXP_D/tmp" timeout -k 5 30 "$RXP_D/mlr" "$RXP_D/$RXP_I" > "$RXP_D/b.out" 2>&1
             RXP_B=$?
             wait "$RXP_BG"
             RXP_A=$(cat "$RXP_D/a.st" 2>/dev/null)
-            RXP_LAST=$(grep '^mlr: route ' "$RXP_D/b.out" | tail -1)
             [ "$RXP_A" = "42" ] && [ "$RXP_B" = "42" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: exits $RXP_A and $RXP_B, want 42 42; $(head -c 80 "$RXP_D/b.out" | tr '\n' ' ')]"
-            [ "$RXP_LAST" = "mlr: route $RXP_R" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: the route that ran is '${RXP_LAST#mlr: route }', want $RXP_R]"
+            for RXP_E in "$RXP_D/a.err" "$RXP_D/b.out"; do
+                RXP_LAST=$(grep '^mlr: route ' "$RXP_E" | tail -1 | sed 's/^mlr: route //')
+                [ "$RXP_LAST" = "$RXP_WANT" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: route '$RXP_LAST' ran, want $RXP_WANT]"
+            done
             [ -z "$(ls -A "$RXP_D/tmp")" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: left $(ls -A "$RXP_D/tmp" | tr '\n' ' ')in TMPDIR]"
-            if [ "$RXP_M" = "fork" ] && [ "$RXP_DURING" = "0" ]; then RXP_WHY="$RXP_WHY [fork $RXP_I: no .mlr-exec.* in TMPDIR while the program ran]"; fi
+            [ "$RXP_OTHER" = "0" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: a non-.mlr-exec file in TMPDIR while the program ran]"
+            if [ "$RXP_M" = "fork" ]; then
+                [ "$RXP_DURING" != "0" ] || RXP_WHY="$RXP_WHY [fork $RXP_I: no .mlr-exec.* in TMPDIR while the program ran]"
+            else
+                [ "$RXP_DURING" = "0" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: $RXP_DURING .mlr-exec.* in TMPDIR while the program ran, want 0]"
+            fi
+            rm -rf "$RXP_D/tmp"/.mlr-exec.* 2>/dev/null
+            # The same run with SIGCHLD ignored by whoever started the runner.
+            # (Set after `timeout`, which itself resets SIGCHLD for its child.)
+            MLR_RUNNER_EXEC=$RXP_M TMPDIR="$RXP_D/tmp" timeout -k 5 30 bash -c 'trap "" CHLD; exec "$@"' rxp "$RXP_D/mlr" "$RXP_D/$RXP_I" > /dev/null 2>&1
+            RXP_S=$?
+            [ "$RXP_S" = "42" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I with SIGCHLD ignored: exit $RXP_S, want 42]"
+            [ -z "$(ls -A "$RXP_D/tmp")" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I with SIGCHLD ignored: left $(ls -A "$RXP_D/tmp" | tr '\n' ' ')in TMPDIR]"
             rm -rf "$RXP_D/tmp"/.mlr-exec.* 2>/dev/null
         done
     done
 fi
 if [ -z "$RXP_WHY" ]; then
-    PASS=$((PASS + 1)); echo "  runner_exec_paths_are_per_run: PASS (memfd, file and child routes, fat and plain images, two runs at once each; nothing left in TMPDIR; builds for 8 targets)"
+    PASS=$((PASS + 1)); echo "  runner_exec_paths_are_per_run: PASS (memfd, file and child routes each seen to run, fat and plain images, two runs at once each and once with SIGCHLD ignored; TMPDIR empty during and after, but for the child route's own file; builds for 8 targets)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: runner_exec_paths_are_per_run$RXP_WHY"
 fi
 rm -rf "$RXP_D"
+
+# --- The Windows runner claims its slot until the program has started --------
+# On Windows the runner writes .\mlr-run-<n>.exe and runs it; the file cannot be
+# removed. It used to write ONE fixed .\mlr-run.exe (#377), and KernRift's
+# first fix -- the first name it could open for writing, closed before
+# CreateProcess -- still let a second runner rewrite the bytes between the
+# first one's write and its program starting. Slot <n> is claimed by
+# holding .\mlr-run-<n>.lock open for writing to the end of the run. Checked
+# under Wine with the x86_64 PE runner: (1) with slot 0's lock held by another
+# process the runner must take slot 1 (mlr-run-1.exe, never mlr-run-0.exe) and
+# exit with the program's 42 -- red on a lock-less runner, which writes
+# mlr-run-0.exe, and on the fixed-name one; (2) two runs at once both exit 42, from two slots. Wine is
+# $MLR_WINE when it is set (set but not an executable file is a FAIL, never a
+# skip), else `wine` from PATH; none is a SKIP (counted as a pass, this
+# suite's convention). KernRift's row (#377 here).
+#
+# EVERY OVERLAP IS A HANDSHAKE, NOT A SLEEP. The row used to wait up to 10 s
+# for the holder's lock file and then run the runner whether or not the holder
+# had it, and the holder held for a fixed 6 s; under load Wine took longer than
+# that to start, the runner took slot 0 and the holder exited 9 -- a red with
+# nothing wrong. Now hold.exe takes the lock, creates .\mlr-held and holds until
+# .\mlr-release exists (exit 7 if that never comes within 300 s); the row waits
+# up to 60 s for mlr-held (none is an inconclusive FAIL, and the runner is not
+# run), and releases the holder only after the runner has returned. In (2) the
+# first run's program (first.exe) creates .\mlr-up and lives until .\mlr-go
+# exists, so the second run starts while the first holds its slot, whatever
+# the load.
+rws_row() {   # <row>
+    TOTAL=$((TOTAL + 1))
+    RWS_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
+    if [ -n "${MLR_WINE+set}" ] && { [ -z "$MLR_WINE" ] || [ ! -f "$MLR_WINE" ] || [ ! -x "$MLR_WINE" ]; }; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (MLR_WINE='$MLR_WINE' is not an executable regular file)"
+    elif [ -z "$RWS_WINE" ]; then
+        PASS=$((PASS + 1)); echo "  $1: SKIP (no wine; set MLR_WINE=<path to wine>)"
+    else
+        RWS_D=$(mktemp -d "$SUITE_TMP/mlrc_rws.XXXXXX")
+        RWS_WHY=""
+        RWS_C="$DIR/../build/mlrc"
+        cat "$DIR/../src/runner.mlr" "$DIR/../src/bcj.mlr" > "$RWS_D/runner.mlr"
+        printf 'fn main() {\n    uint64 t0 = time_ns()\n    while time_ns() - t0 < 2000000000 { }\n    exit(42)\n}\n' > "$RWS_D/slow.mlr"
+        printf 'fn main() {\n    uint64 h = file_open(".\\\\mlr-run-0.lock", 1)\n    if h >= 0xFFFFFFFFFFFFF000 { exit(9) }\n    uint64 s = file_open(".\\\\mlr-held", 1)\n    if s >= 0xFFFFFFFFFFFFF000 { exit(8) }\n    file_close(s)\n    uint64 t0 = time_ns()\n    uint64 tn = 0\n    while time_ns() - t0 < 300000000000 {\n        if time_ns() - tn >= 50000000 {\n            tn = time_ns()\n            uint64 r = file_open(".\\\\mlr-release", 0)\n            if r < 0xFFFFFFFFFFFFF000 {\n                file_close(r)\n                exit(0)\n            }\n        }\n    }\n    exit(7)\n}\n' > "$RWS_D/hold.mlr"
+        printf 'fn main() {\n    uint64 s = file_open(".\\\\mlr-up", 1)\n    if s >= 0xFFFFFFFFFFFFF000 { exit(8) }\n    file_close(s)\n    uint64 t0 = time_ns()\n    uint64 tn = 0\n    while time_ns() - t0 < 300000000000 {\n        if time_ns() - tn >= 50000000 {\n            tn = time_ns()\n            uint64 r = file_open(".\\\\mlr-go", 0)\n            if r < 0xFFFFFFFFFFFFF000 {\n                file_close(r)\n                exit(42)\n            }\n        }\n    }\n    exit(7)\n}\n' > "$RWS_D/first.mlr"
+        if ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/runner.mlr" -o "$RWS_D/mlr.exe" > /dev/null 2>&1 \
+           || ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/slow.mlr" -o "$RWS_D/slow.exe" > /dev/null 2>&1 \
+           || ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/hold.mlr" -o "$RWS_D/hold.exe" > /dev/null 2>&1 \
+           || ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/first.mlr" -o "$RWS_D/first.exe" > /dev/null 2>&1; then
+            RWS_WHY=" [build failed]"
+        else
+            rws_wait() {   # <file>: wait up to 60 s for it; 0 once it exists
+                local t=0
+                while [ ! -e "$RWS_D/$1" ] && [ $t -lt 600 ]; do sleep 0.1; t=$((t + 1)); done
+                [ -e "$RWS_D/$1" ]
+            }
+            # Interrupted while the holder (or the first run) waits for its
+            # release: release it, give it 2 s, then TERM its timeout (whose
+            # PID $! is: the subshell execs it), before suite_abort removes
+            # $RWS_D and with it any chance of a release. A foreground run is
+            # started the same way (rws_fg) and simply TERMed.
+            # Each PID is cleared the moment it is reaped, so the hook never
+            # signals a finished run's PID (which the system may have reused).
+            RWS_FG=""; RWS_BG=""
+            # (The output file is an argument, not a redirection of the call:
+            # a trap that runs during the call would write into it.)
+            rws_fg() {     # <output file> <args>: under Wine, 120 s; its status
+                local o="$1"; shift
+                ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 120 "$RWS_WINE" "$@" > "$o" 2>&1 ) &
+                RWS_FG=$!
+                wait "$RWS_FG"
+                local rc=$?
+                RWS_FG=""
+                return $rc
+            }
+            rws_abort() {
+                [ -z "$RWS_FG" ] || { kill -0 $RWS_FG 2> /dev/null && kill -TERM $RWS_FG 2> /dev/null; }
+                : > "$RWS_D/mlr-release" 2> /dev/null; : > "$RWS_D/mlr-go" 2> /dev/null
+                local t=0
+                [ -n "$RWS_BG" ] || return 0
+                while [ $t -lt 20 ] && kill -0 $RWS_BG 2> /dev/null; do sleep 0.1; t=$((t + 1)); done
+                kill -0 $RWS_BG 2> /dev/null && kill -TERM $RWS_BG 2> /dev/null
+            }
+            ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" hold.exe > /dev/null 2>&1 ) &
+            RWS_BG=$!
+            SUITE_ABORT_HOOK=rws_abort
+            if ! rws_wait mlr-held; then
+                RWS_WHY="$RWS_WHY [the holder did not take slot 0's lock within 60 s: inconclusive]"
+            else
+                rws_fg "$RWS_D/r1.out" mlr.exe slow.exe; RWS_R=$?
+                [ "$RWS_R" = "42" ] || RWS_WHY="$RWS_WHY [slot 0 held: exit $RWS_R, want 42; $(head -c 80 "$RWS_D/r1.out" | tr '\n' ' ')]"
+                [ ! -e "$RWS_D/mlr-run-0.exe" ] || RWS_WHY="$RWS_WHY [mlr-run-0.exe was written while slot 0's lock was held]"
+                [ -e "$RWS_D/mlr-run-1.exe" ] || RWS_WHY="$RWS_WHY [no mlr-run-1.exe: slot 1 was not used]"
+            fi
+            : > "$RWS_D/mlr-release"
+            wait "$RWS_BG"; RWS_H=$?; RWS_BG=""
+            [ "$RWS_H" = "0" ] || RWS_WHY="$RWS_WHY [the lock holder exited ${RWS_H:-?}, want 0 (9: it could not take slot 0's lock; 8: no mlr-held; 7: never released)]"
+            rm -f "$RWS_D"/mlr-run-*
+            ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" mlr.exe first.exe > /dev/null 2>&1 ) &
+            RWS_BG=$!
+            RWS_B=""
+            if ! rws_wait mlr-up; then
+                RWS_WHY="$RWS_WHY [the first run's program did not start within 60 s: not two at once, inconclusive]"
+            else
+                rws_fg /dev/null mlr.exe slow.exe; RWS_B=$?
+            fi
+            : > "$RWS_D/mlr-go"
+            wait "$RWS_BG"; RWS_A=$?; RWS_BG=""
+            SUITE_ABORT_HOOK=""
+            [ "$RWS_A" = "42" ] && [ "$RWS_B" = "42" ] || RWS_WHY="$RWS_WHY [two at once: exits ${RWS_A:-?} and ${RWS_B:-?}, want 42 42 (first: 8 no mlr-up, 7 never released)]"
+            [ -e "$RWS_D/mlr-run-0.exe" ] && [ -e "$RWS_D/mlr-run-1.exe" ] || RWS_WHY="$RWS_WHY [two at once did not use two slots: $(cd "$RWS_D" && ls mlr-run-* 2>/dev/null | tr '\n' ' ')]"
+        fi
+        if [ -z "$RWS_WHY" ]; then
+            PASS=$((PASS + 1)); echo "  $1: PASS (under Wine: a held slot is passed over, two runs at once use two slots, all exit 42)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: $1$RWS_WHY"
+        fi
+        rm -rf "$RWS_D"
+    fi
+}
+rws_row runner_windows_slots_are_claimed
 
 echo ""
 echo "--- float types ---"

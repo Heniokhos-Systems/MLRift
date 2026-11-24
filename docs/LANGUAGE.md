@@ -1369,11 +1369,37 @@ mlr --help
 
 The `mlr` runner auto-detects the host architecture (x86_64 / arm64 / Linux
 / Windows / macOS / Android), extracts the matching slice from `.mlrbo`,
-BCJ-unfilters the decompressed code, and execves it. On Android (Linux
-≥ 3.17) it uses `memfd_create` + `execveat(AT_EMPTY_PATH)` to bypass
-SELinux file-exec restrictions without writing to cwd; older kernels
-fall back to a `/data/local/tmp/mlr-exec` / cwd temp file plus a
-`exit(120)` shell-wrapper trampoline.
+BCJ-unfilters the decompressed code, and executes it -- through a name no
+other run shares, so any number of `mlr` runs can happen at once:
+
+- Linux and Android: from an anonymous `memfd_create` descriptor with
+  `execveat(AT_EMPTY_PATH)`, so no file is written. Failing that, from a
+  file created exclusively under `$TMPDIR` (else `/tmp`, or
+  `/data/local/tmp` on Android) as `.mlr-exec.<pid>.<n>`, which is unlinked
+  before the exec. Where no descriptor exec works (a kernel without
+  `execveat`, or qemu-user), the macOS route below.
+- macOS: the same exclusive file under `$TMPDIR`, run as a child; `mlr`
+  waits, removes the file, and exits with the program's status (or dies of
+  its signal). `SIGCHLD` is set to its default in `mlr` while it waits (the
+  program gets the disposition it inherited back), so an ignored `SIGCHLD`
+  cannot turn the program's status into 0; a fork or wait that fails is an
+  error (exit 1), never a status.
+- Windows: `.\mlr-run-<n>.exe` for the first of 64 slots whose lock,
+  `.\mlr-run-<n>.lock`, `mlr` can open for writing. `mlr` holds the lock
+  until it exits -- after the program does -- so no other run can rewrite
+  the `.exe` before the program has started. Neither file is removed
+  afterwards: the runner has no way to delete a file there, and
+  `exec_process` ends the runner with the child's exit code; the next runs
+  reuse the slots.
+- Termux, where SELinux refuses the runner's own exec: the `mlr` shell
+  wrapper (`packaging/mlr.sh`) makes a per-run file with `mktemp` and names
+  it in `MLR_EXEC_FALLBACK`; the runner writes the slice there and exits
+  120, and the wrapper runs the file and removes it.
+
+`MLR_RUNNER_EXEC=file` or `=fork` forces the file or the child route on
+Linux, and `MLR_RUNNER_TRACE=1` makes `mlr` name each route on stderr as it
+tries it (the last one named is the one that ran); the suite uses both to
+test the routes (row `runner_exec_paths_are_per_run`).
 
 ---
 

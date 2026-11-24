@@ -6,6 +6,21 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **Two `mlr` runs at once no longer share one staging file (#377).** The
+  runner wrote every extracted program to one fixed path, ignoring `TMPDIR` --
+  `/tmp/.mlr-exec` on Linux and macOS, `.\mlr-run.exe` on Windows,
+  `/data/local/tmp/mlr-exec` or `./mlr-exec` on Android -- so a second run
+  started while the first one's program ran failed ("mlr: failed to create
+  temp file") or replaced the bytes the first was about to exec. KernRift's
+  fix is ported: Linux and Android exec from a memfd (no file), else from an
+  exclusive `$TMPDIR/.mlr-exec.<pid>.<n>` unlinked before the exec; macOS
+  runs that file as a child and removes it (SIGCHLD reset so an ignored one
+  cannot turn the status into 0); Windows claims slot `.\mlr-run-<n>.exe` by
+  holding `.\mlr-run-<n>.lock`; Termux writes to the wrapper's per-run
+  `$MLR_EXEC_FALLBACK` file (`packaging/mlr.sh`, which must be installed with
+  `mlr-bin`). `MLR_RUNNER_EXEC=file|fork` and `MLR_RUNNER_TRACE=1` let the
+  suite drive and see each route (rows `runner_exec_paths_are_per_run`,
+  `runner_windows_slots_are_claimed`).
 - **`fn f() -> f32 { return 1.5f }` no longer fails type checking.** Sema
   reported every float literal as `f64` regardless of the `f` suffix, so the
   return-kind check saw f32-declared against f64-actual and rejected it —
