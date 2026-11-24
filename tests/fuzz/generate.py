@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-KernRift fuzz-program generator.
+MLRift fuzz-program generator (from KernRift's).
 
-Produces syntactically valid .kr programs that exercise arithmetic,
+Produces syntactically valid .mlr programs that exercise arithmetic,
 bitwise, control-flow, and mixed integer/pointer operations. Each
 generated program prints one or more u64 results on stdout. Python
 acts as the oracle — we compute the expected output here and write
-it alongside the .kr file as <name>.expected.
+it alongside the .mlr file as <name>.expected.
 
 Usage:
     generate.py --out <dir> --count <N> --seed <S>
 
-The differential harness picks up <dir> automatically — every .kr
+The differential harness picks up <dir> automatically — every .mlr
 gets compiled with --legacy and with the default IR backend, both
 outputs get compared against each other AND against <name>.expected.
 A three-way agreement means the generated program is deterministic
@@ -187,7 +187,7 @@ GENERATORS = [gen_arith, gen_control_flow, gen_fn_chain]
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", required=True, help="output dir for .kr and .expected files")
+    ap.add_argument("--out", required=True, help="output dir for .mlr and .expected files")
     ap.add_argument("--count", type=int, default=50)
     ap.add_argument("--seed", type=int, default=0xDEADBEEF)
     args = ap.parse_args()
@@ -198,7 +198,7 @@ def main() -> int:
         gen = rng.choice(GENERATORS)
         prog, expected = gen(rng, idx)
         name = f"{gen.__name__.replace('gen_', '')}_{idx:03d}"
-        with open(os.path.join(args.out, f"{name}.kr"), "w") as f:
+        with open(os.path.join(args.out, f"{name}.mlr"), "w") as f:
             f.write(prog)
         with open(os.path.join(args.out, f"{name}.expected"), "w") as f:
             for v in expected:
