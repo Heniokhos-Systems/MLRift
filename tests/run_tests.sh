@@ -12740,13 +12740,15 @@ for f in files:
     for n, l in enumerate(lines, 1):
         if f.endswith('.sh') and re.match(r'\s*cd\s+"?\$\{?(SUITE_TMP|TMPDIR)\}?"?\s*($|[;&|)])', l):
             bad.append('%s:%d: cd into the run\'s scratch directory itself: %s' % (f, n, l.strip()[:60]))
-if 'export TMPDIR="$SUITE_TMP"' not in src:
+# Statements, not mentions: each must START a line (leading blanks allowed),
+# so a comment, a quoted copy or this check's own text never satisfies it.
+if not re.search(r'(?m)^[ \t]*export TMPDIR="\$SUITE_TMP"(?:[ \t]|$)', src):
     bad.append('tests/run_tests.sh: does not export TMPDIR="$SUITE_TMP" (tempfile users and the tools it runs would write outside the root)')
 for f in ('tests/diff/run.sh', 'tests/fuzz/run.sh', 'tests/smoke/run.sh', 'tests/nn/run_nn_tests.sh'):
     t = open(f).read()
-    if 'helpers/test_tmp.sh"' not in t:
+    if not re.search(r'(?m)^[ \t]*\. "\$DIR/\.\./helpers/test_tmp\.sh"[ \t]*$', t):
         bad.append('%s: does not source tests/helpers/test_tmp.sh' % f)
-    if 'export TMPDIR="$MLRT_R"' not in t:
+    if not re.search(r'(?m)^[ \t]*export TMPDIR="\$MLRT_R"[ \t]*$', t):
         bad.append('%s: does not export TMPDIR="$MLRT_R" (its plain mktemp would land outside the root)' % f)
 for k, u in enumerate(used):
     if not u:
