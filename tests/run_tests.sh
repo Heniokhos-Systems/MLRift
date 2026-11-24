@@ -3687,6 +3687,68 @@ else
 fi
 rm -f $SUITE_TMP/mlrc_rt_$$.mlr $SUITE_TMP/mlrc_rt_kr_$$.mlr $SUITE_TMP/mlrc_rt_$$.mlrbo $SUITE_TMP/mlrc_rt_kr_$$
 
+# --- Two runner runs at once: per-run exec paths (#377, KernRift 058f37f7) ---
+# The runner used to write every extracted program to ONE fixed path
+# (/tmp/.mlr-exec on Linux and macOS, .\mlr-run.exe on Windows,
+# /data/local/tmp/mlr-exec or ./mlr-exec on Android), ignoring TMPDIR, so a
+# second run started while the first one's program ran failed ("mlr: failed
+# to create temp file": the file was busy) or replaced the bytes the first was
+# about to exec. Each Linux route is run twice at once -- the memfd default,
+# the unlinked-file descriptor exec (MLR_RUNNER_EXEC=file) and the child route
+# macOS uses (MLR_RUNNER_EXEC=fork) -- with a fat and a plain image: both runs
+# must exit with the program's own 42, MLR_RUNNER_TRACE must name the route
+# asked for, the child route's file must be IN $TMPDIR while the program runs,
+# and nothing may be left there. The runner must also build for every release
+# target (Linux, Windows, macOS, Android x x86_64, arm64), whose routes this
+# host cannot run. Red with the fixed-path runner: the second run of every pair
+# exits 1 and no route is named.
+TOTAL=$((TOTAL + 1))
+RXP_D=$(mktemp -d "$SUITE_TMP/mlrc_rxp.XXXXXX")
+RXP_WHY=""
+RXP_C="$DIR/../build/mlrc"
+mkdir -p "$RXP_D/tmp"
+cat "$DIR/../src/runner.mlr" "$DIR/../src/bcj.mlr" > "$RXP_D/runner.mlr"
+printf 'fn main() {\n    uint64 t0 = time_ns()\n    while time_ns() - t0 < 2000000000 { }\n    exit(42)\n}\n' > "$RXP_D/p.mlr"
+for RXP_T in "x86_64 elf" "arm64 elf" "x86_64 pe" "arm64 pe" "x86_64 macho" "arm64 macho" "x86_64 android" "arm64 android"; do
+    set -- $RXP_T
+    RXP_E="--emit=$2"; [ "$2" = elf ] && RXP_E=""
+    "$RXP_C" --arch=$1 $RXP_E "$RXP_D/runner.mlr" -o "$RXP_D/r_$1_$2" > "$RXP_D/build.log" 2>&1 && [ -s "$RXP_D/r_$1_$2" ] \
+        || RXP_WHY="$RXP_WHY [the runner does not build for $1 $2: $(head -c 120 "$RXP_D/build.log" | tr '\n' ' ')]"
+done
+if ! "$RXP_C" --arch=$RUN_ARCH "$RXP_D/runner.mlr" -o "$RXP_D/mlr" > /dev/null 2>&1 \
+   || ! "$RXP_C" "$RXP_D/p.mlr" -o "$RXP_D/p.mlrbo" > /dev/null 2>&1 \
+   || ! "$RXP_C" --arch=$RUN_ARCH "$RXP_D/p.mlr" -o "$RXP_D/p.raw" > /dev/null 2>&1; then
+    RXP_WHY="$RXP_WHY [build failed]"
+else
+    chmod +x "$RXP_D/mlr"
+    for RXP_M in memfd file fork; do
+        RXP_R=$RXP_M; [ "$RXP_M" = fork ] && RXP_R=child
+        for RXP_I in p.mlrbo p.raw; do
+            rm -f "$RXP_D/a.st"
+            ( MLR_RUNNER_EXEC=$RXP_M TMPDIR="$RXP_D/tmp" timeout -k 5 30 "$RXP_D/mlr" "$RXP_D/$RXP_I" > /dev/null 2>&1; echo $? > "$RXP_D/a.st" ) &
+            RXP_BG=$!
+            sleep 0.5
+            RXP_DURING=$(ls -A "$RXP_D/tmp" | grep -c '^\.mlr-exec\.')
+            MLR_RUNNER_EXEC=$RXP_M MLR_RUNNER_TRACE=1 TMPDIR="$RXP_D/tmp" timeout -k 5 30 "$RXP_D/mlr" "$RXP_D/$RXP_I" > "$RXP_D/b.out" 2>&1
+            RXP_B=$?
+            wait "$RXP_BG"
+            RXP_A=$(cat "$RXP_D/a.st" 2>/dev/null)
+            RXP_LAST=$(grep '^mlr: route ' "$RXP_D/b.out" | tail -1)
+            [ "$RXP_A" = "42" ] && [ "$RXP_B" = "42" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: exits $RXP_A and $RXP_B, want 42 42; $(head -c 80 "$RXP_D/b.out" | tr '\n' ' ')]"
+            [ "$RXP_LAST" = "mlr: route $RXP_R" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: the route that ran is '${RXP_LAST#mlr: route }', want $RXP_R]"
+            [ -z "$(ls -A "$RXP_D/tmp")" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: left $(ls -A "$RXP_D/tmp" | tr '\n' ' ')in TMPDIR]"
+            if [ "$RXP_M" = "fork" ] && [ "$RXP_DURING" = "0" ]; then RXP_WHY="$RXP_WHY [fork $RXP_I: no .mlr-exec.* in TMPDIR while the program ran]"; fi
+            rm -rf "$RXP_D/tmp"/.mlr-exec.* 2>/dev/null
+        done
+    done
+fi
+if [ -z "$RXP_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  runner_exec_paths_are_per_run: PASS (memfd, file and child routes, fat and plain images, two runs at once each; nothing left in TMPDIR; builds for 8 targets)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: runner_exec_paths_are_per_run$RXP_WHY"
+fi
+rm -rf "$RXP_D"
+
 echo ""
 echo "--- float types ---"
 run_test "f64_parse" 'fn main() { f64 x = 0.0; exit(0) }' 0
@@ -12953,7 +13015,8 @@ fi
 # suite_tmp_nothing_outside_root (guard; the last scratch check of the run):
 # nothing this run wrote is left OUTSIDE its SUITE_TMP. Looks for entries
 # directly in /tmp and in the scratch root (outside SUITE_TMP) whose names
-# carry this suite's pid (_<pid>, the naming of every row's scratch). With a
+# carry this suite's pid (_<pid>, the naming of every row's scratch), and
+# the runner's old fixed staging names written since the run started. With a
 # SUITE_TMP, it also checks where the implicit temp users write: a python3
 # tempfile and a bare mktemp started from here must land inside SUITE_TMP (they
 # follow the exported TMPDIR; tools/nvptx_coverage.py and
@@ -12966,6 +13029,14 @@ for STO_D in /tmp "$T0_ROOT"; do
     for STO_F in "$STO_D"/*_$$ "$STO_D"/*_$$.* "$STO_D"/*_$$_*; do
         [ -e "$STO_F" ] && [ "$STO_F" != "${SUITE_TMP:-}" ] && STO_LEFT="$STO_LEFT $STO_F"
     done
+    # The runner's old fixed staging names (#377) carry no pid: one written
+    # since this run started is this run's (or another fixed-name runner's,
+    # which is the same bug).
+    if [ -n "${SUITE_TMP:-}" ] && [ -f "$SUITE_TMP/run_start.stamp" ]; then
+        for STO_F in "$STO_D"/.mlr-exec "$STO_D"/mlr-exec "$STO_D"/mlr-run.exe; do
+            [ -e "$STO_F" ] && [ "$STO_F" -nt "$SUITE_TMP/run_start.stamp" ] && STO_LEFT="$STO_LEFT $STO_F (a fixed-name runner staging file, written during this run)"
+        done
+    fi
 done
 STO_NOTE="no SUITE_TMP: the temp-directory leg did not run"
 if [ -n "${SUITE_TMP:-}" ]; then
