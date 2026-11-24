@@ -12740,16 +12740,40 @@ for f in files:
     for n, l in enumerate(lines, 1):
         if f.endswith('.sh') and re.match(r'\s*cd\s+"?\$\{?(SUITE_TMP|TMPDIR)\}?"?\s*($|[;&|)])', l):
             bad.append('%s:%d: cd into the run\'s scratch directory itself: %s' % (f, n, l.strip()[:60]))
-# Statements, not mentions: each must START a line (leading blanks allowed),
-# so a comment, a quoted copy or this check's own text never satisfies it.
-if not re.search(r'(?m)^[ \t]*export TMPDIR="\$SUITE_TMP"(?:[ \t]|$)', src):
-    bad.append('tests/run_tests.sh: does not export TMPDIR="$SUITE_TMP" (tempfile users and the tools it runs would write outside the root)')
+# Statements, not mentions, and in their place: each must START a line
+# (leading blanks allowed) -- so a comment or this check's own text never
+# satisfies it -- occur EXACTLY ONCE, and sit where it takes effect, so a
+# heredoc body or a later copy cannot stand in for the real one. In
+# run_tests.sh the export is in the prologue, before the EXIT-trap install
+# line; in a standalone script the three lines run in KR's order: the source
+# of test_tmp.sh, the MLRT_R=$(mlr_test_root ...) || exit 2 line right after
+# it, then the export (only comment or blank lines between those two).
+STR_EXP = re.compile(r'^[ \t]*export TMPDIR="\$SUITE_TMP"(?:[ \t]|$)')
+STR_TRAP = re.compile(r'^trap \'eval "\$SUITE_EXIT_TRAP"\' EXIT$')
+STR_SRC = re.compile(r'^[ \t]*\. "\$DIR/\.\./helpers/test_tmp\.sh"[ \t]*$')
+STR_ROOT = re.compile(r'^MLRT_R=\$\(mlr_test_root "\$[A-Z]+"\) \|\| exit 2$')
+STR_SEXP = re.compile(r'^[ \t]*export TMPDIR="\$MLRT_R"[ \t]*$')
+rl = src.split('\n')
+ex = [i for i, l in enumerate(rl) if STR_EXP.match(l)]
+tr = [i for i, l in enumerate(rl) if STR_TRAP.match(l)]
+if len(ex) != 1:
+    bad.append('tests/run_tests.sh: export TMPDIR="$SUITE_TMP" starts %d lines, want exactly one (tempfile users and the tools it runs would write outside the root)' % len(ex))
+elif not tr or ex[0] > tr[0]:
+    bad.append('tests/run_tests.sh: export TMPDIR="$SUITE_TMP" (line %d) is not in the prologue, before the EXIT-trap install' % (ex[0] + 1))
 for f in ('tests/diff/run.sh', 'tests/fuzz/run.sh', 'tests/smoke/run.sh', 'tests/nn/run_nn_tests.sh'):
-    t = open(f).read()
-    if not re.search(r'(?m)^[ \t]*\. "\$DIR/\.\./helpers/test_tmp\.sh"[ \t]*$', t):
-        bad.append('%s: does not source tests/helpers/test_tmp.sh' % f)
-    if not re.search(r'(?m)^[ \t]*export TMPDIR="\$MLRT_R"[ \t]*$', t):
-        bad.append('%s: does not export TMPDIR="$MLRT_R" (its plain mktemp would land outside the root)' % f)
+    tl = open(f).read().split('\n')
+    so = [i for i, l in enumerate(tl) if STR_SRC.match(l)]
+    se = [i for i, l in enumerate(tl) if STR_SEXP.match(l)]
+    if len(so) != 1:
+        bad.append('%s: sources tests/helpers/test_tmp.sh on %d lines, want exactly one' % (f, len(so)))
+    if len(se) != 1:
+        bad.append('%s: export TMPDIR="$MLRT_R" starts %d lines, want exactly one (its plain mktemp would land outside the root)' % (f, len(se)))
+    if len(so) == 1 and len(se) == 1:
+        i = so[0]
+        gap = tl[i + 2:se[0]] if i + 1 < len(tl) else []
+        if not (i + 1 < len(tl) and STR_ROOT.match(tl[i + 1]) and se[0] > i + 1
+                and all(g.strip() == '' or g.lstrip().startswith('#') for g in gap)):
+            bad.append('%s: the test_tmp.sh source, the MLRT_R=$(mlr_test_root ...) line and export TMPDIR="$MLRT_R" are not consecutive statements in that order' % f)
 for k, u in enumerate(used):
     if not u:
         bad.append('allow-list entry no longer matches: %s %r' % (ALLOW[k][0], ALLOW[k][1]))
