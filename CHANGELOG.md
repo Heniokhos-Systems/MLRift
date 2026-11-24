@@ -6,6 +6,35 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **The test suite keeps every scratch file in one private directory (T0-ML,
+  KernRift #250 mirror).** `tests/run_tests.sh` wrote some 600 literal `/tmp`
+  paths and left files behind on an interrupted run. It now resolves one root
+  (`MLR_TEST_TMP` > `TMPDIR` > `/tmp`, refused with exit 2 when relative,
+  inside the checkout, not exec-capable or oddly named), checks its free space
+  -- quota included -- against `tests/helpers/tmp_headroom_floor.txt`
+  (`MLR_TEST_MIN_FREE_GIB` / `_INODES` override), creates `mlrc_suite.XXXXXX`
+  there, exports it as `TMPDIR`, and removes it at exit and on INT/TERM/HUP.
+  The standalone harnesses, `make test`'s compiler wrapper (now
+  `build/mlrc-test`), `make bootstrap` and the bpe smoke programs follow the
+  same root. The suite refuses to start inside another run of itself
+  (`MLR_SUITE_ACTIVE`). Rows `suite_tmp_*`, `suite_exit_trap_chain`,
+  `suite_abort_removes_scratch`, `suite_no_nested_suite`,
+  `suite_refuses_inner_suite` and `bpe_smoke_writes_under_tmpdir` hold it.
+- **Two `mlr` runs at once no longer share one staging file (#377).** The
+  runner wrote every extracted program to one fixed path, ignoring `TMPDIR` --
+  `/tmp/.mlr-exec` on Linux and macOS, `.\mlr-run.exe` on Windows,
+  `/data/local/tmp/mlr-exec` or `./mlr-exec` on Android -- so a second run
+  started while the first one's program ran failed ("mlr: failed to create
+  temp file") or replaced the bytes the first was about to exec. KernRift's
+  fix is ported: Linux and Android exec from a memfd (no file), else from an
+  exclusive `$TMPDIR/.mlr-exec.<pid>.<n>` unlinked before the exec; macOS
+  runs that file as a child and removes it (SIGCHLD reset so an ignored one
+  cannot turn the status into 0); Windows claims slot `.\mlr-run-<n>.exe` by
+  holding `.\mlr-run-<n>.lock`; Termux writes to the wrapper's per-run
+  `$MLR_EXEC_FALLBACK` file (`packaging/mlr.sh`, which must be installed with
+  `mlr-bin`). `MLR_RUNNER_EXEC=file|fork` and `MLR_RUNNER_TRACE=1` let the
+  suite drive and see each route (rows `runner_exec_paths_are_per_run`,
+  `runner_windows_slots_are_claimed`).
 - **`fn f() -> f32 { return 1.5f }` no longer fails type checking.** Sema
   reported every float literal as `f64` regardless of the `f` suffix, so the
   return-kind check saw f32-declared against f64-actual and rejected it —

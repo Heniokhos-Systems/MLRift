@@ -22,6 +22,13 @@
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$DIR/.." && pwd)"
+# Scratch under the one scratch root (T0-ML, KernRift #250): $MLR_TEST_TMP,
+# else $TMPDIR, else /tmp (tests/helpers/test_tmp.sh; refuses a bad root,
+# exit 2).
+. "$DIR/../helpers/test_tmp.sh"
+MLRT_R=$(mlr_test_root "$REPO") || exit 2
+# ...and every plain mktemp (no template) of this script lands there too.
+export TMPDIR="$MLRT_R"
 MLRC="${MLRC:-$REPO/../build/mlrc2}"
 if [ ! -x "$MLRC" ]; then MLRC="$REPO/build/mlrc2"; fi
 if [ ! -x "$MLRC" ]; then echo "diff: mlrc not found ($MLRC)" >&2; exit 2; fi
@@ -56,8 +63,8 @@ run_bin() {
 if [ "$MODE" = "backend" ]; then
     for src in "$DIR"/corpus/*.mlr; do
         name="$(basename "$src" .mlr)"
-        leg_bin="$(mktemp /tmp/mlrc_diff_${name}_leg_XXXX)"; rm -f "$leg_bin"
-        ir_bin="$(mktemp /tmp/mlrc_diff_${name}_ir_XXXX)"; rm -f "$ir_bin"
+        leg_bin="$(mktemp "$MLRT_R"/mlrc_diff_${name}_leg_XXXX)"; rm -f "$leg_bin"
+        ir_bin="$(mktemp "$MLRT_R"/mlrc_diff_${name}_ir_XXXX)"; rm -f "$ir_bin"
         leg_log="$(mktemp)"; ir_log="$(mktemp)"
 
         $MLRC --legacy $MLRC_ARCH "$src" -o "$leg_bin" > "$leg_log" 2>&1
@@ -106,8 +113,8 @@ elif [ "$MODE" = "crossarch" ]; then
     # to behave identically across x86_64 and arm64 IR.
     for src in "$DIR"/corpus/*.mlr "$DIR"/ir-only/*.mlr; do
         name="$(basename "$src" .mlr)"
-        x64_bin="$(mktemp /tmp/mlrc_diff_${name}_x64_XXXX)"; rm -f "$x64_bin"
-        a64_bin="$(mktemp /tmp/mlrc_diff_${name}_a64_XXXX)"; rm -f "$a64_bin"
+        x64_bin="$(mktemp "$MLRT_R"/mlrc_diff_${name}_x64_XXXX)"; rm -f "$x64_bin"
+        a64_bin="$(mktemp "$MLRT_R"/mlrc_diff_${name}_a64_XXXX)"; rm -f "$a64_bin"
         blog="$(mktemp)"
 
         if ! $MLRC --arch=x86_64 "$src" -o "$x64_bin" > "$blog" 2>&1; then

@@ -24,6 +24,19 @@ make test        # full suite
 make bootstrap   # verify stage3 == stage4 (fixed point)
 ```
 
+The suite's scratch files live in one private directory (`mlrc_suite.XXXXXX`,
+removed when the run ends, also on INT/TERM/HUP) under `MLR_TEST_TMP` (else
+`TMPDIR`, else `/tmp`), which must be absolute, outside the checkout and
+exec-capable; the run prints it on its `scratch root:` line. The suite first
+checks the free space there against `tests/helpers/tmp_headroom_floor.txt` --
+a user or group quota included where the kernel lets it be read (Linux 5.14+;
+older kernels and hosts without python3 get a warning that the headroom may be
+overstated) -- and stops if it is short (`MLR_TEST_MIN_FREE_GIB` /
+`MLR_TEST_MIN_FREE_INODES` lower the floor on a small host; 0 disables a
+check). The standalone harnesses (`tests/smoke`, `tests/diff`, `tests/fuzz`,
+`tests/nn`) and `make bootstrap` use the same root. One full suite never runs
+inside another (`MLR_SUITE_ACTIVE`).
+
 ## Install
 
 ```sh
