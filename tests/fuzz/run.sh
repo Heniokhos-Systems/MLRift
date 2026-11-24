@@ -27,6 +27,13 @@
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$DIR/.." && pwd)"
+# Scratch under the one scratch root (T0-ML, KernRift #250): $MLR_TEST_TMP,
+# else $TMPDIR, else /tmp (tests/helpers/test_tmp.sh; refuses a bad root,
+# exit 2).
+. "$DIR/../helpers/test_tmp.sh"
+MLRT_R=$(mlr_test_root "$REPO") || exit 2
+# ...and every plain mktemp (no template) of this script lands there too.
+export TMPDIR="$MLRT_R"
 MLRC="${MLRC:-$REPO/../build/mlrc2}"
 if [ ! -x "$MLRC" ]; then MLRC="$REPO/build/mlrc2"; fi
 if [ ! -x "$MLRC" ]; then echo "fuzz: mlrc not found ($MLRC)" >&2; exit 2; fi
@@ -66,8 +73,8 @@ record_regression() {
 run_one() {
     local src="$1" expected="$2" category="$3"
     local name="$(basename "$src" .mlr)"
-    local leg_bin="$(mktemp /tmp/mlrc_fuzz_${name}_leg_XXXX)"; rm -f "$leg_bin"
-    local ir_bin="$(mktemp /tmp/mlrc_fuzz_${name}_ir_XXXX)"; rm -f "$ir_bin"
+    local leg_bin="$(mktemp "$MLRT_R"/mlrc_fuzz_${name}_leg_XXXX)"; rm -f "$leg_bin"
+    local ir_bin="$(mktemp "$MLRT_R"/mlrc_fuzz_${name}_ir_XXXX)"; rm -f "$ir_bin"
     local blog="$(mktemp)"
 
     if ! $MLRC --legacy $MLRC_ARCH "$src" -o "$leg_bin" > "$blog" 2>&1; then
@@ -135,7 +142,7 @@ if [ "$reg_count" -gt 0 ]; then
 fi
 
 # --- Fresh random programs ---
-FUZZ_TMP="$(mktemp -d /tmp/mlrc_fuzz_corpus_XXXX)"
+FUZZ_TMP="$(mktemp -d "$MLRT_R"/mlrc_fuzz_corpus_XXXX)"
 if ! python3 "$DIR/generate.py" --out "$FUZZ_TMP" --count "$FUZZ_COUNT" --seed "$FUZZ_SEED" > /dev/null 2>&1; then
     echo "fuzz: generate.py failed (seed=$FUZZ_SEED is probably non-decimal — use a plain integer)" >&2
     rm -rf "$FUZZ_TMP"

@@ -69,22 +69,17 @@ build/mlrc: build/mlrc.mlr
 # Run test suite
 test: build/mlrc
 	@echo "=== Running MLRift test suite ==="
-	@echo '#!/bin/bash' > /tmp/mlrc-test && echo 'exec ./build/mlrc --arch=x86_64 "$$@"' >> /tmp/mlrc-test && chmod +x /tmp/mlrc-test
-	@MLRC=/tmp/mlrc-test bash tests/run_tests.sh
+	@t="build/mlrc-test.$$$$"; \
+	 printf '%s\n' '#!/bin/bash' 'exec "$${0%/*}/mlrc" --arch=x86_64 "$$@"' > "$$t" && chmod +x "$$t" && mv -f "$$t" build/mlrc-test || exit 1; \
+	 MLRC="$(CURDIR)/build/mlrc-test" bash tests/run_tests.sh
 
 # Verify self-host fixed point (stage3 == stage4)
 bootstrap: build/mlrc
 	@echo "=== Bootstrap verification ==="
-	@cp build/mlrc.mlr /tmp/mlrc_bs_src.mlr
-	@./build/mlrc --arch=x86_64 /tmp/mlrc_bs_src.mlr -o /tmp/mlrc3_bs 2>/dev/null
-	@chmod +x /tmp/mlrc3_bs
-	@/tmp/mlrc3_bs --arch=x86_64 /tmp/mlrc_bs_src.mlr -o /tmp/mlrc4_bs 2>/dev/null
-	@if diff /tmp/mlrc3_bs /tmp/mlrc4_bs >/dev/null 2>&1; then \
-		echo "PASS: fixed point at $$(wc -c < /tmp/mlrc3_bs) bytes"; \
-	else \
-		echo "FAIL: stage3 != stage4"; exit 1; \
-	fi
-	@rm -f /tmp/mlrc_bs_src.mlr /tmp/mlrc3_bs /tmp/mlrc4_bs
+	@. tests/helpers/test_tmp.sh && R=$$(mlr_test_root "$(CURDIR)") && B=$$(mktemp -d "$$R/mlrc_bs.XXXXXX") || exit 2; trap 'rm -rf "$$B"' EXIT; \
+	 cp build/mlrc.mlr "$$B/src.mlr"; ./build/mlrc --arch=x86_64 "$$B/src.mlr" -o "$$B/mlrc3" 2>/dev/null; chmod +x "$$B/mlrc3" 2>/dev/null; \
+	 "$$B/mlrc3" --arch=x86_64 "$$B/src.mlr" -o "$$B/mlrc4" 2>/dev/null; \
+	 if [ -s "$$B/mlrc3" ] && cmp -s "$$B/mlrc3" "$$B/mlrc4"; then echo "PASS: fixed point at $$(wc -c < "$$B/mlrc3") bytes"; else echo "FAIL: stage3 != stage4"; exit 1; fi
 
 # Install as "mlrc" in INSTALL_DIR
 install: build/mlrc
