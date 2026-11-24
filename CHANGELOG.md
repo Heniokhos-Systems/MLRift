@@ -6,6 +6,20 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **The test suite keeps every scratch file in one private directory (T0-ML,
+  KernRift #250 mirror).** `tests/run_tests.sh` wrote some 600 literal `/tmp`
+  paths and left files behind on an interrupted run. It now resolves one root
+  (`MLR_TEST_TMP` > `TMPDIR` > `/tmp`, refused with exit 2 when relative,
+  inside the checkout, not exec-capable or oddly named), checks its free space
+  -- quota included -- against `tests/helpers/tmp_headroom_floor.txt`
+  (`MLR_TEST_MIN_FREE_GIB` / `_INODES` override), creates `mlrc_suite.XXXXXX`
+  there, exports it as `TMPDIR`, and removes it at exit and on INT/TERM/HUP.
+  The standalone harnesses, `make test`'s compiler wrapper (now
+  `build/mlrc-test`), `make bootstrap` and the bpe smoke programs follow the
+  same root. The suite refuses to start inside another run of itself
+  (`MLR_SUITE_ACTIVE`). Rows `suite_tmp_*`, `suite_exit_trap_chain`,
+  `suite_abort_removes_scratch`, `suite_no_nested_suite`,
+  `suite_refuses_inner_suite` and `bpe_smoke_writes_under_tmpdir` hold it.
 - **Two `mlr` runs at once no longer share one staging file (#377).** The
   runner wrote every extracted program to one fixed path, ignoring `TMPDIR` --
   `/tmp/.mlr-exec` on Linux and macOS, `.\mlr-run.exe` on Windows,
