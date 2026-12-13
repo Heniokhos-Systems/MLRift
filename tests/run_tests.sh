@@ -12177,6 +12177,97 @@ else
 fi
 rm -f "$ANF_OUT" "$ANF_OUT.co"
 
+# --- General amdgpu-native lowering (src/format_amdgpu_general.mlr) ---------
+# tests/amdgpu_general/check.py disassembles the generated gfx11 code, runs it
+# in a simulator and compares every memory write, bit for bit, with the same
+# kernel compiled as C++ for the CPU. No GPU is used.
+TOTAL=$((TOTAL + 1))
+AGC_PY=""
+for AGC_C in python3 python3.14 python3.13; do
+    if command -v $AGC_C > /dev/null 2>&1 && $AGC_C -c 'import math; math.fma' 2> /dev/null; then AGC_PY=$AGC_C; break; fi
+done
+if [ -z "$AGC_PY" ] || ! command -v llvm-objdump > /dev/null 2>&1 \
+   || ! llvm-objdump --version 2> /dev/null | grep -q amdgcn \
+   || ! { command -v clang++ > /dev/null 2>&1 || command -v g++ > /dev/null 2>&1; }; then
+    PASS=$((PASS + 1)); echo "  amdgpu_general_matches_cpu: SKIP (needs llvm-objdump with amdgcn, a C++ compiler and Python 3.13+)"
+else
+    AGC_OUT=$( (cd "$RR" && $AGC_PY tests/amdgpu_general/check.py "$DIR/../build/mlrc" tests/amdgpu_general/features.mlr --trials 12 \
+                && $AGC_PY tests/amdgpu_general/check.py "$DIR/../build/mlrc" examples/gpu_ring.mlr --trials 6) 2>&1)
+    if [ $? -eq 0 ]; then
+        PASS=$((PASS + 1)); echo "  amdgpu_general_matches_cpu: PASS"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: amdgpu_general_matches_cpu ($(echo "$AGC_OUT" | grep -m2 -E 'FAIL|rror' | tr '\n' ' '))"
+    fi
+fi
+
+# A kernel outside the subset is refused by name of the construct, with no .co.
+TOTAL=$((TOTAL + 1))
+AGR=$SUITE_TMP/agc_refuse_$$
+cat > "$AGR.mlr" << 'AGR_EOF'
+fn tid_x() -> uint64 { return 0 }
+@kernel
+fn mixes_types(uint64 out_ptr, uint64 n, uint64 a, uint64 b, uint64 c, f64 s) {
+    uint64 i = tid_x()
+    if i < n { unsafe { *((out_ptr + i * 8) as f64) = s * i } }
+}
+fn main() { exit(0) }
+AGR_EOF
+AGR_ERR=$($MLRC --arch=x86_64 --target=amdgpu-native "$AGR.mlr" -o "$AGR.out" 2>&1 > /dev/null)
+AGR_RC=$?
+if [ $AGR_RC -ne 0 ] && [ ! -e "$AGR.out.co" ] \
+   && echo "$AGR_ERR" | grep -q "arithmetic between an integer and an f64"; then
+    PASS=$((PASS + 1)); echo "  amdgpu_general_refuses_by_name: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: amdgpu_general_refuses_by_name (rc=$AGR_RC err='$(echo "$AGR_ERR" | tail -2)')"
+fi
+rm -f "$AGR.mlr" "$AGR.out" "$AGR.out.co"
+
+# Source the CPU build or the launcher would read differently is refused too.
+TOTAL=$((TOTAL + 1))
+AGD_WHY=""
+while IFS='|' read -r AGD_MSG AGD_PAR AGD_BODY; do
+    printf 'fn tid_x() -> uint64 { return 0 }\n@kernel\nfn k(uint64 p, %s) { uint64 i = tid_x()\n %s }\nfn main() { exit(0) }\n' "$AGD_PAR" "$AGD_BODY" > "$AGR.mlr"
+    AGD_ERR=$($MLRC --arch=x86_64 --target=amdgpu-native "$AGR.mlr" -o "$AGR.out" 2>&1 > /dev/null)
+    AGD_RC=$?
+    if [ $AGD_RC -eq 0 ] || ! echo "$AGD_ERR" | grep -q "$AGD_MSG"; then AGD_WHY="$AGD_WHY [$AGD_MSG: rc=$AGD_RC]"; fi
+    rm -f "$AGR.mlr" "$AGR.out" "$AGR.out.co"
+done << 'AGD_EOF'
+may not fit its narrow local|uint64 n|uint8 b = i + n unsafe { *(p as uint64) = b }
+load wider than its destination|uint64 n|uint8 b = 0 unsafe { *(n as uint64) -> b } unsafe { *(p as uint64) = b }
+shadows another name|uint64 n|if i < n { uint64 i = n unsafe { *(p as uint64) = i } }
+next to another one|uint32 a, uint32 b|unsafe { *(p as uint64) = i + a + b }
+AGD_EOF
+if [ -z "$AGD_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  amdgpu_general_refuses_ambiguous: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: amdgpu_general_refuses_ambiguous ($AGD_WHY )"
+fi
+
+# Kernels with the outline of a hand-tuned one but another body: six parameters
+# and a `while` (gemm_f32), and a guarded five-parameter body (relax_step). Both
+# used to compile, at rc 0, into the code of the kernel they resemble.
+TOTAL=$((TOTAL + 1))
+AGO=$SUITE_TMP/agc_outline_$$
+AGO_WHY=""
+for AGO_K in "count(uint64 a, uint64 b, uint64 c, uint64 m, uint64 n, uint64 k) { uint64 i = tid_x()
+    uint64 j = 0
+    if i < n { while j < k { atomic_add_u64(a + j * 8, i)
+        j = j + 1 } } }" \
+    "bump(uint64 a, uint64 n, f64 b, f64 c, uint64 d) { if tid_x() < n { atomic_add_u64(a, d) } }"; do
+    printf 'fn tid_x() -> uint64 { return 0 }\nfn atomic_add_u64(uint64 p, uint64 v) -> uint64 { return v }\n@kernel\nfn %s\nfn main() { exit(0) }\n' "$AGO_K" > "$AGO.mlr"
+    AGO_ERR=$($MLRC --arch=x86_64 --target=amdgpu-native "$AGO.mlr" -o "$AGO.out" 2>&1 > /dev/null)
+    AGO_RC=$?
+    if [ $AGO_RC -eq 0 ] || [ -e "$AGO.out.co" ] || ! echo "$AGO_ERR" | grep -q "no lowerer matched"; then
+        AGO_WHY="$AGO_WHY ${AGO_K%%(*}:rc=$AGO_RC"
+    fi
+    rm -f "$AGO.mlr" "$AGO.out" "$AGO.out.co"
+done
+if [ -z "$AGO_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  amdgpu_native_no_outline_match: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: amdgpu_native_no_outline_match ($AGO_WHY )"
+fi
+
 # --- G6: syscall_raw must not reach the NT kernel --------------------------
 #
 # A raw `syscall`/`svc` on a PE target enters the NT kernel at whatever ordinal

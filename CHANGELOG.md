@@ -4,8 +4,31 @@ All notable changes to `mlrc` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- **`--target=amdgpu-native` compiles ordinary kernels, not only recognised
+  ones.** The native AMD backend matched a kernel against a fixed set of
+  shapes and refused everything else. `src/format_amdgpu_general.mlr` lowers
+  the body as written for integer and `f64` kernels: up to 38 parameters,
+  loads and stores, 64-bit integer arithmetic including `/` and `%`,
+  correctly rounded `f64` division, `if`/`else`, `while`, `for a..b`,
+  `break`, `continue`, `return`. Other kernels reach the recognisers as
+  before. `tests/amdgpu_general/check.py` simulates the generated code and
+  compares it with the CPU, without a GPU. A code object now holds up to 256
+  kernels (was 32).
+- **`--target=hip-amd` prints `&&`, `||`, unary `-` `!` `~` and `for a..b`**
+  inside kernels; they used to come out as a C++ syntax error.
+
 ### Fixed
 
+- **`--target=amdgpu-native` no longer compiles a kernel into a different
+  one.** Several shape recognisers accepted a kernel on its outline and
+  ignored its body: any kernel with six parameters and a `while` became
+  `gemm_f32`, and a guarded five-parameter kernel became `relax_step`, with
+  exit status 0. `csr_e_deliver` in `examples/gpu_stage13.mlr` was one such
+  kernel. The recognisers now see only kernels with an `f32`/`f16` value or a
+  marker call, and the fallback shapes only kernels that call nothing it would
+  not emit. Row `amdgpu_native_no_outline_match`.
 - **The test suite keeps every scratch file in one private directory (T0-ML,
   KernRift #250 mirror).** `tests/run_tests.sh` wrote some 600 literal `/tmp`
   paths and left files behind on an interrupted run. It now resolves one root
