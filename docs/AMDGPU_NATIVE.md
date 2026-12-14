@@ -130,6 +130,12 @@ with a null entry.
 subset against the CPU without a GPU: it simulates the generated machine
 code and compares every byte written.
 
+Checked on hardware (RX 7800 XT, 14 December 2026): a 51,200-neuron
+simulation built on one 48-kernel module (it runs some of them, not all)
+printed exactly the same 3 MB of output with the native build as with two builds by AMD's
+compiler, one fusing `a*b + c` and one not. The native build took about
+20% longer (1249 s against 1033 s and 1048 s).
+
 ## Supported launchers
 
 Verified GREEN under `--target=amdgpu-native` with zero ROCm linkage:
