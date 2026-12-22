@@ -52,7 +52,24 @@ Reproducer:
         exit(0)
     }
 
+## N3. `tests/amdgpu_general/check.py`: some failures cannot be reproduced without editing it (OPEN, tooling)
+
+- Failures raised while the machine code is being simulated ("access to X, which the reference never
+  touched", "did not terminate") print no arguments, seed, grid or block. Only the write and value
+  comparisons do. To find the trial I had to wrap the wave loop in a local copy and re-raise with the
+  args. Fix: catch `Bad` around the wave loop in `check_kernel` and append the same
+  `(args …, seed …, grid …, block …)` suffix the comparisons already print.
+- Every integer parameter is drawn from up to 47 with no way to bound it. A kernel whose loops multiply
+  (nd-nav's homing episode: T × win × nh², with nh = 46, win = 18, 42 steps) blows the 60M-step budget,
+  so `--seed` 1 of 4 fails with "did not terminate" although nothing is wrong. Fix: an option to cap
+  scalar values (`--max-int N`), or per-parameter ranges.
+
 ## Not bugs (recorded so nobody re-investigates)
+
+- check.py reporting "access to 0x1000000040, which the reference never touched" on nd-nav's kernel
+  (n_in = 1) was MY kernel's bug, not the compiler's. The kernel always wrote 3 inputs, so with
+  n_in < 3 it overran into the next thread's scratch. Lockstep lanes saw the corruption; the
+  sequential reference did not. Fixed in nd-nav; the simulator was right.
 
 - main's AMDGPU lowering refuses kernels with more than 5 parameters
   ("lowering supports 1-5 params, got 22"). That is a limitation; this branch lifts it to 38.
