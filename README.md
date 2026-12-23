@@ -489,8 +489,9 @@ which would probably work and has never been tried.
   the eleven stage-2 files carry only six distinct kernel names.
 
 All seven print GREEN and exit 0 on the machines in the table below. Two more
-launchers cover slice 2 and **have not run on hardware yet** (they build as ELF
-and PE, and their CPU halves run green in the suite):
+launchers cover slice 2; both print GREEN and exit 0 on the same RTX 5080
+Laptop GPU (sm_120), Windows native and WSL2 (driver 621.47 for the CSR LIF
+run):
 
 - `examples/nvptx_slice2_exec.mlr` executes five kernels covering f64
   parameters and arithmetic (including division, an FMA discriminator and every

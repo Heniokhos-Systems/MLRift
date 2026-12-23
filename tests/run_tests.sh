@@ -10046,6 +10046,96 @@ fn k(uint64 p, uint64 n) {
 fn main() { exit(0) }
 EOF
 nvptx_refuse_row_exact nvptx_refuses_continue_outside_loop "continue outside a while loop" --arch=x86_64 --emit=pe --target=nvptx
+# A declaration that reuses a name still in scope. The host gives locals
+# FUNCTION scope, so the inner declaration rebinds the outer variable and its
+# value survives the block; the emitter scopes declarations to their block and
+# would shadow instead. Each of the three is a silent miscompile if admitted:
+# s reads 12 on the host and 1 on the device, m 12 and 5, and q holds the bits
+# 0x9 on the host but 1.5 on the device.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 a) {
+    uint64 s = 1
+    if a > 0 {
+        uint64 s = 2
+        s = s + 10
+    }
+    unsafe { *(p as uint64) = s }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_inner_redeclaration "declaration of \`s\` while another declaration of that name (a local or a parameter) is in scope (the host gives locals function scope, so it would rebind the outer variable, possibly changing its type, where PTX would shadow it; rename one of them)" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 a) {
+    uint64 m = 5
+    if a > 0 {
+        uint64 m = m + 1
+        m = m * 2
+    }
+    unsafe { *(p as uint64) = m }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_inner_redeclaration_self_init "declaration of \`m\` while another declaration of that name (a local or a parameter) is in scope (the host gives locals function scope, so it would rebind the outer variable, possibly changing its type, where PTX would shadow it; rename one of them)" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 a) {
+    f64 q = 1.5
+    if a > 0 {
+        uint64 q = 9
+        unsafe { *((p + 8) as uint64) = q }
+    }
+    unsafe { *(p as f64) = q }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_inner_redeclaration_retyped "declaration of \`q\` while another declaration of that name (a local or a parameter) is in scope (the host gives locals function scope, so it would rebind the outer variable, possibly changing its type, where PTX would shadow it; rename one of them)" --arch=x86_64 --emit=pe --target=nvptx
+# The refusal must not catch a declaration that is merely re-executed: the one
+# declaration of its name, inside a loop body, and two declarations of one name
+# in sibling blocks (each out of scope before the other begins; on the host
+# they bind the same variable, and each is read only after its own
+# assignment). Both build, and the module holds the kernel.
+TOTAL=$((TOTAL + 1))
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        uint64 x = i * 3
+        unsafe { *((p + i * 8) as uint64) = x }
+        i = i + 1
+    }
+    if n > 4 {
+        uint64 y = 1
+        unsafe { *(p as uint64) = y }
+    } else {
+        uint64 y = 2
+        unsafe { *(p as uint64) = y }
+    }
+}
+fn main() { exit(0) }
+EOF
+rm -f $SUITE_TMP/nvptx_rd_$$ $SUITE_TMP/nvptx_rd_$$.ptx
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVR_SRC" -o $SUITE_TMP/nvptx_rd_$$ >/dev/null 2>&1)
+NVRD_RC=$?
+if [ $NVRD_RC -eq 0 ] && LC_ALL=C grep -q '^\.visible \.entry k($' $SUITE_TMP/nvptx_rd_$$.ptx 2>/dev/null; then
+    PASS=$((PASS + 1)); echo "  nvptx_accepts_loop_and_sibling_redeclaration: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_accepts_loop_and_sibling_redeclaration (rc=$NVRD_RC; a declaration re-executed in a loop, or repeated in a sibling block, must still build)"
+fi
+rm -f $SUITE_TMP/nvptx_rd_$$ $SUITE_TMP/nvptx_rd_$$.ptx
+# A constant shift amount above 63: the host's x86 shift masks the count to
+# its low 6 bits (1 << 64 is 1), PTX shl/shr clamp it (1 << 64 is 0).
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 a) {
+    uint64 x = a << 64
+    unsafe { *(p as uint64) = x }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_shift_above_63 "constant shift amount above 63 on uint64 (the host's x86 shift masks the count to its low 6 bits, PTX shl/shr clamp it to the register width; write the amount you mean, 0-63)" --arch=x86_64 --emit=pe --target=nvptx
 # Barrier-bearing intrinsics. Lane uniformity is analysed for straight-line
 # code and if/else; a loop or an early exit in the same kernel could let one
 # lane skip a barrier its block waits on, so the two are not mixed -- whether
@@ -11260,9 +11350,9 @@ cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.ml
 # tests/golden/nvptx_slice2_{f64,control}.mlr and
 # examples/nvptx_slice2_csr_lif_exec.mlr the one of
 # tests/golden/nvptx_slice2_csr_lif.mlr, each against CPU results computed
-# in the same program. They have not run on hardware from this tree yet, so
-# nothing about them is in tests/golden/nvptx_hw_validated.md5 and no row here
-# claims a hardware result; a hardware run adds their pins.
+# in the same program. Both ran GREEN on an RTX 5080 Laptop GPU (Windows
+# native and WSL2); tests/golden/nvptx_hw_validated.md5 pins what ran, and
+# nvsl2_pin_row below checks it.
 #
 # nvptx_slice2_launcher_row: the launcher builds as PE with --target=nvptx; each
 # kernel name is in the image and looked up exactly once in the source as
@@ -11318,6 +11408,99 @@ nvptx_slice2_launcher_row() {
 nvptx_slice2_launcher_row nvptx_slice2_exec_runs_the_goldens nvptx_slice2_exec \
     "slice2_f64:s2_f64_arith slice2_f64:s2_convert slice2_f64:s2_compare slice2_control:s2_loops slice2_control:s2_many_params" 5
 nvptx_slice2_launcher_row nvptx_slice2_csr_lif_exec_runs_the_golden nvptx_slice2_csr_lif_exec "slice2_csr_lif:s2_csr_lif" 1
+
+# nvsl2_pin_row: what runs on the GPU is what was validated on one, for the two
+# slice-2 launchers -- the stage-2 rows' checks (nvs2_goldens_row, below), with
+# examples/nvptx_slice2_ref.mlr as the one reference module. Every check reads
+# tests/golden/nvptx_hw_validated.md5, and an absent key is a failure:
+#   SIDECAR   sidecar_<launcher>, the whole .ptx sidecar
+#   BLOCKS    block_<tag>_<kernel>, each `.visible .entry NAME(` through `}`
+#   SOURCE    source_<launcher> and source_nvptx_slice2_ref: the host half
+#             decides the geometry, the inputs and the reference, and leaves
+#             no trace in the sidecar
+#   IMPORTS   the std modules, through cuda_support_sources_drift, and every
+#             `import "../std/X.mlr"` line of the launcher or the reference
+#             module must match its own source_std_X key; any other import form
+#             except `import "nvptx_slice2_ref.mlr"` is refused outright.
+# $1 = row name, $2 = launcher basename, $3 = manifest tag, $4 = kernel list,
+# $5 = its count.
+nvsl2_pin_row() {
+    local ROW="$1" L="$2" TAG="$3" KS="$4" WANT="$5"
+    TOTAL=$((TOTAL + 1))
+    local OUT=$SUITE_TMP/nvptx_sl2pin_${L}_$$
+    local MAN="$DIR/golden/nvptx_hw_validated.md5"
+    local REFM="examples/nvptx_slice2_ref.mlr"
+    rm -f "$OUT" "$OUT.ptx"
+    (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+        "examples/$L.mlr" -o "$OUT" >/dev/null 2>&1)
+    local RC=$?
+    local MISS="" NB=0 K SWANT SGOT BWANT BGOT KEY REL PAIR
+    if [ $RC -eq 0 ] && [ -s "$OUT.ptx" ]; then
+        SWANT=$(LC_ALL=C awk -v k="sidecar_$L" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        SGOT=$(LC_ALL=C md5sum < "$OUT.ptx" | cut -d' ' -f1)
+        if [ -z "$SWANT" ] || [ "$SGOT" != "$SWANT" ]; then
+            MISS="$MISS sidecar(md5 $SGOT != pinned ${SWANT:-<absent>})"
+        fi
+        for K in $KS; do
+            LC_ALL=C awk -v e=".visible .entry $K(" \
+                'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
+                "$OUT.ptx" > $SUITE_TMP/nvsl2_blk_$$
+            BWANT=$(LC_ALL=C awk -v k="block_${TAG}_$K" '$1==k{print $2}' "$MAN" 2>/dev/null)
+            if [ ! -s $SUITE_TMP/nvsl2_blk_$$ ] || [ "$(tail -1 $SUITE_TMP/nvsl2_blk_$$)" != "}" ]; then
+                MISS="$MISS $K(no block in the sidecar)"
+            else
+                BGOT=$(LC_ALL=C md5sum < $SUITE_TMP/nvsl2_blk_$$ | cut -d' ' -f1)
+                if [ -n "$BWANT" ] && [ "$BGOT" = "$BWANT" ]; then
+                    NB=$((NB + 1))
+                else
+                    MISS="$MISS $K(md5 $BGOT != pinned ${BWANT:-<absent>})"
+                fi
+            fi
+            rm -f $SUITE_TMP/nvsl2_blk_$$
+        done
+    else
+        MISS="$MISS build(rc=$RC or empty sidecar)"
+    fi
+    for PAIR in "source_$L:examples/$L.mlr" "source_nvptx_slice2_ref:$REFM"; do
+        KEY=${PAIR%%:*}; REL=${PAIR#*:}
+        SWANT=$(LC_ALL=C awk -v k="$KEY" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        SGOT=""
+        if [ -f "$DIR/../$REL" ]; then SGOT=$(LC_ALL=C md5sum < "$DIR/../$REL" | cut -d' ' -f1); fi
+        if [ -z "$SWANT" ] || [ "$SGOT" != "$SWANT" ]; then
+            MISS="$MISS $REL(md5 ${SGOT:-<missing file>} != pinned ${SWANT:-<absent>})"
+        fi
+    done
+    local SUP; SUP=$(cuda_support_sources_drift "$MAN")
+    if [ -n "$SUP" ]; then MISS="$MISS imports:$SUP"; fi
+    local NIMP=0 MOD IWANT IGOT
+    for MOD in $(LC_ALL=C sed -n 's/^import "\.\.\/std\/\([A-Za-z0-9_]*\)\.mlr"$/\1/p' \
+            "$DIR/../examples/$L.mlr" "$DIR/../$REFM" 2>/dev/null | sort -u); do
+        NIMP=$((NIMP + 1))
+        IWANT=$(LC_ALL=C awk -v k="source_std_$MOD" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        IGOT=$(LC_ALL=C md5sum < "$DIR/../std/$MOD.mlr" 2>/dev/null | cut -d' ' -f1)
+        if { [ -z "$IWANT" ] || [ "$IGOT" != "$IWANT" ]; } \
+           && ! printf '%s' "$SUP" | grep -qF " std/$MOD.mlr("; then
+            MISS="$MISS std/$MOD.mlr(md5 $IGOT != pinned ${IWANT:-<absent>})"
+        fi
+    done
+    local ODD; ODD=$(LC_ALL=C grep -h '^[[:space:]]*import ' \
+        "$DIR/../examples/$L.mlr" "$DIR/../$REFM" 2>/dev/null \
+        | LC_ALL=C grep -v -x -E 'import "\.\./std/[A-Za-z0-9_]+\.mlr"|import "nvptx_slice2_ref\.mlr"')
+    if [ -n "$ODD" ]; then MISS="$MISS unpinnable-import($ODD)"; fi
+    if [ "$NIMP" -lt 3 ]; then MISS="$MISS imports(found $NIMP std imports, want >= 3)"; fi
+    if [ $RC -eq 0 ] && [ "$NB" = "$WANT" ] && [ -z "$MISS" ]; then
+        PASS=$((PASS + 1)); echo "  $ROW: PASS (sidecar, $WANT/$WANT kernel blocks under block_${TAG}_*, launcher source, the reference module and $NIMP imported std modules match the hardware pin)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $ROW (rc=$RC blocks=$NB/$WANT problems:$MISS)"
+        echo "      what runs on the GPU is no longer what was validated on one."
+        echo "      RE-RUN examples/$L.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
+    fi
+    rm -f "$OUT" "$OUT.ptx"
+}
+nvsl2_pin_row nvptx_slice2_exec_matches_hw_pin nvptx_slice2_exec slice2_exec \
+    "s2_f64_arith s2_convert s2_compare s2_loops s2_many_params" 5
+nvsl2_pin_row nvptx_slice2_csr_lif_exec_matches_hw_pin nvptx_slice2_csr_lif_exec slice2_csr_lif "s2_csr_lif" 1
 
 # The ELF builds, run on this host: each launcher computes and checks its CPU
 # half (known answers, references, the kernels run on the CPU) BEFORE it loads

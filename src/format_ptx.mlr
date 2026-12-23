@@ -710,8 +710,11 @@ fn ptx_var_add(uint64 name_tok, uint64 cls, uint64 reg) {
     ptx_var_count = ptx_var_count + 1
 }
 
-// Innermost-first lookup so a shadowing inner declaration wins. Returns the
-// slot index, or 0xFFFFFFFF when the name is not a kernel local/parameter.
+// Innermost-first lookup. Shadowing cannot actually arise -- the VarDecl
+// lowering refuses a declaration whose name this already resolves, because
+// the host gives locals function scope -- so the order matters only for
+// speed. Returns the slot index, or 0xFFFFFFFF when the name is not a kernel
+// local/parameter.
 fn ptx_var_find(uint64 name_tok) -> uint64 {
     uint64 i = ptx_var_count
     while i > 0 {
@@ -2228,10 +2231,16 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
 
         // Shifts: PTX takes the shift amount as a .u32, so a %rd operand is
         // not accepted there. A constant amount becomes an immediate; a
-        // variable one is refused rather than silently narrowed.
+        // variable one is refused rather than silently narrowed. A constant
+        // above 63 is refused too: the host's x86 shl/shr mask the count to
+        // its low 6 bits (x << 64 is x), while PTX shl/shr clamp it (x << 64
+        // is 0), so no single PTX shift reproduces the host there.
         if ok == 43 || ok == 44 {
             if rhs_is_lit == 0 {
-                ptx_refuse("variable shift amount on uint64 (slice 1 lowers constant shifts only)")
+                ptx_refuse("variable shift amount on uint64 (slices 1 and 2 lower constant shifts only)")
+            }
+            if rhs_lit > 63 {
+                ptx_refuse("constant shift amount above 63 on uint64 (the host's x86 shift masks the count to its low 6 bits, PTX shl/shr clamp it to the register width; write the amount you mean, 0-63)")
             }
             uint64 as1 = ptx_eval_u64(wl)
             uint64 ds1 = ptx_new_r64()
@@ -3848,8 +3857,10 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
     uint32 k = ast_kind(node)
     uint64 wk = k
 
-    // Block — new scope, so inner declarations do not leak out. Only the
-    // LAST statement inherits the block's own tail join.
+    // Block — new scope, so inner declarations do not leak out (a later
+    // use of the name outside the block is refused as unknown, and a
+    // redeclaration of a name still in scope is refused at the VarDecl).
+    // Only the LAST statement inherits the block's own tail join.
     if wk == 15 {
         uint64 saved = ptx_var_count
         uint32 c = ast_child(node)
@@ -3883,6 +3894,23 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         // and its counter has no declared type for the emitter to model.
         if wtt == 0 {
             ptx_refuse("for-range loop (desugared `for i in a..b`; write it as a while loop)")
+        }
+        // The host gives a local FUNCTION scope: a declaration inside an
+        // inner block whose name is already declared rebinds that same
+        // variable (and can change its type), so the value survives the
+        // block. This emitter scopes declarations to their block, which
+        // would shadow instead -- `uint64 s = 1; if c { uint64 s = 2 }` reads
+        // s as 2 after the block on the host and 1 here. So a declaration is
+        // refused when another declaration of the name (a local or a
+        // parameter) is still in scope. A declaration that is only
+        // re-executed -- the one declaration of its name, inside a loop body
+        // -- is not affected: its block scope has ended before the emitter
+        // could see it again, and the host rebinding it to itself each trip
+        // is the same variable either way.
+        uint32 dnt = ast_data2(node)
+        uint64 wdnt = dnt
+        if ptx_var_find(wdnt) != 0xFFFFFFFF {
+            ptx_refuse_tok("declaration of ", wdnt, " while another declaration of that name (a local or a parameter) is in scope (the host gives locals function scope, so it would rebind the outer variable, possibly changing its type, where PTX would shadow it; rename one of them)")
         }
         ptx_refuse_if_signed_type_tok(wtt)
         uint64 cls = ptx_class_of_type_tok(wtt)
@@ -4103,10 +4131,9 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         // that compute the same address still read memory the emitter knows
         // nothing about, and a uniform address is not a uniform value. So the
         // flag is cleared unconditionally, which also covers the depth > 0
-        // case. In stage 2 this is closed by the grammar as well -- these
-        // loads are f32 and an f32 comparison in a condition is refused -- but
-        // the rule is written here so a later typed-load stage does not
-        // inherit a hole.
+        // case. This clear is the SOLE guard: since slice 2 a loaded f32, f64
+        // or uint64 value can feed a comparison in a condition, so nothing in
+        // the grammar closes the hole any more. Do not remove it.
         ptx_var_clear_uniform(slot2)
         ptx_s("    ld.global.")
         ptx_s(ptx_class_type_name(lcls))
@@ -4475,7 +4502,7 @@ fn ptx_emit_kernel(uint64 fn_node) {
 // and asserts a non-empty .ptx, so "no kernel, no sidecar" would break it.
 //
 // Exits non-zero, with a diagnostic, when out_cap is too small or the module
-// contains a construct slice 1 does not lower.
+// contains a construct slices 1 and 2 do not lower.
 fn ptx_emit_from_module(uint64 root, uint64 source, uint64 out_buf, uint64 out_cap) -> uint64 {
     ptx_src = source
     ptx_out_buf = out_buf

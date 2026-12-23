@@ -109,6 +109,27 @@ raw bits; convert with int_to_f64() or f64_to_int())", "uint64 initialiser for a
 belongs in the checker: refuse a uint64/float mix in compares and arithmetic, or convert it, and do the same
 for every declaration rather than only the bare-name form.
 
+## N6. x86-64: `f64_to_int`'s NaN test reads the wrong register when its operand lives in xmm8-xmm15 (OPEN, host codegen)
+
+Found by code review while checking the PTX emitter's `f64_to_int` against the host. The host lowering
+(`src/ir.mlr`, the f64_to_int case near "Sentinel path: distinguish NaN from a genuine overflow") runs
+`cvttsd2si`, and when the result is the 0x8000000000000000 sentinel it tells NaN (-> 0) from overflow
+(-> INT64_MIN / INT64_MAX) with `ucomisd xa, xa`. For `xa >= 8` it emits the REX prefix `0x44`, which sets
+only REX.R, so the ModRM byte `0xC0 | (xa&7)<<3 | (xa&7)` encodes `ucomisd xmm(xa), xmm(xa-8)`: the
+operand is compared with an unrelated low register. If that register holds a NaN, an out-of-range input
+(+-inf, |x| >= 2^63) takes the NaN path and returns 0 instead of saturating; if the operand is a NaN, the
+answer is right by luck (unordered either way). The neighbouring `comisd xa, xmm1` is correctly
+`0x44` (only the reg field is extended) and `cvttsd2si` builds its REX correctly.
+
+Fix (one byte): `if xa >= 8 { uc_rex = 0x45 }` (REX.R | REX.B), since both ModRM fields name `xa`.
+
+Reproducing it needs the converted value to be homed in xmm8+ by the xmm allocator while xmm(N-8) holds
+a NaN. A plain `f64_to_int(-inf)` in `main` keeps the operand in a low register and prints
+9223372036854775808 correctly, and the few register-pressure programs I tried also kept it below xmm8,
+so this entry rests on the encoding, not on an observed wrong answer. Consequence: CPU references in the
+nvptx launchers (which run kernels on the host) could disagree with a correct device result next to live
+NaNs; no launcher in the tree has shown it.
+
 ## Not bugs (recorded so nobody re-investigates)
 
 - check.py reporting "access to 0x1000000040, which the reference never touched" on nd-nav's kernel

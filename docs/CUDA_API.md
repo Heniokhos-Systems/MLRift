@@ -405,9 +405,15 @@ uses, with the host's semantics reproduced operation by operation:
 
 Refused by name: a compare or arithmetic mix of a uint64 with a float (the host
 compares or reinterprets raw bits there), `f64 x = <uint64 expr>`, a typed
-store of the other class, `for` ranges, f32 and narrow-integer parameters, and
-a barrier-bearing intrinsic in a kernel that also uses `while`, `break`,
-`continue` or `return`. Both slice-2 launchers check every output against the
+store of the other class, `for` ranges, f32 and narrow-integer parameters, a
+declaration that reuses the name of a local or parameter still in scope (the
+host gives locals function scope, so it rebinds the outer variable where PTX
+would shadow it), a constant shift amount above 63 (x86 masks the count to 6
+bits, PTX clamps it), and a barrier-bearing intrinsic in a kernel that also
+uses `while`, `break`, `continue` or `return`. Not refused, and different:
+an integer `/` or `%` by zero traps on the host (`#DE`) but yields a value on
+the device, so a kernel that can divide by zero has no CPU result to agree
+with. Both slice-2 launchers check every output against the
 CPU: NaN results compare by NaN-ness (the device returns the canonical NaN
 where x86 keeps a payload) and everything else bitwise.
 
@@ -421,9 +427,11 @@ Build either launcher exactly like the others:
 ```
 
 They print `NVPTX SLICE2 EXEC: GREEN` / `NVPTX CSR LIF EXEC: GREEN` and exit 0,
-or `... RED` and exit 1. **Neither has run on hardware yet**; they are not in
-the table below and nothing of theirs is pinned in
-`tests/golden/nvptx_hw_validated.md5` until one has.
+or `... RED` and exit 1. Both have run GREEN on the RTX 5080 Laptop GPU
+(sm_120), Windows native and WSL2: `NVPTX SLICE2 EXEC: GREEN` (91520 words
+compared) and `NVPTX CSR LIF EXEC: GREEN` (108378 words compared, driver
+621.47). Their sidecars, kernel blocks and sources are pinned in
+`tests/golden/nvptx_hw_validated.md5` like the launchers in the table below.
 
 ### What has actually been run
 
@@ -431,6 +439,7 @@ the table below and nothing of theirs is pinned in
 |---|---|---|---|
 | **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)`, `NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture)`, `NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels)`, `NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures)`, `NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture)`, `NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel)` |
 | **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same seven lines, same exit 0 |
+| both of the above, slice 2 | same GPU; 621.47 for the CSR LIF run | as above | ✅ `NVPTX SLICE2 EXEC: GREEN`, `NVPTX CSR LIF EXEC: GREEN` |
 | **Native Linux** | — | — | ❌ **not run** |
 
 > ⚠️ **WSL2 is not native Linux.** Its `libcuda.so.1` is a passthrough shim
