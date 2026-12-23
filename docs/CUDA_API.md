@@ -204,6 +204,19 @@ cuda_params_set(pp, 0, s0)    // the ADDRESS of the slot
 cuda_params_set(pp, 1, s1)
 ```
 
+**An f64 parameter** (slice 2 emits `.param .f64` for an `f64` kernel
+parameter) goes in its slot the same way, as the double's 64 bits — every slot
+is 8 bytes and the driver copies the declared width:
+
+```mlr
+unsafe { *(s2 as f64) = dt }  // the VALUE of an f64 argument: its bits
+```
+
+There is no count limit of the shim's own; slice 2's launchers pass 30
+and 31 parameters (`examples/nvptx_slice2_exec.mlr`,
+`examples/nvptx_slice2_csr_lif_exec.mlr`) from one buffer of that many slots,
+pointing `kernelParams[i]` at `buf + i*8`.
+
 ### `fn cuda_params_new(u64 n) -> u64`
 
 An array of `n` kernel-parameter pointers, **zeroed**. A slot the caller forgot
@@ -372,6 +385,45 @@ kernel is also a host function.
 
 All seven are dual-platform, and the sidecar discovery is the only part of them that
 had to learn a second OS — `std/exe_path.mlr` owns it.
+
+### Slice 2: f64, control flow and `tid_x()`
+
+Slice 2 of the emitter (`src/format_ptx.mlr`, header section WHAT SLICE 2 ADDS)
+lowers what a scientific kernel written for the CPU and AMD paths typically
+uses, with the host's semantics reproduced operation by operation:
+
+| construct | PTX | host semantics it matches |
+|---|---|---|
+| `f64` locals, parameters, `+ - * /` | `%fd` registers, `.param .f64`, `add/sub/mul/div.rn.f64` | one SSE op each, rounded to nearest; `a*b + c` is never fused |
+| `unsafe { *(p as f64) }`, `*(p as uint64)` | `ld/st.global.f64`, `.u64` | a load rebinds to the pointer's class, so a load into a local of another class is refused |
+| `int_to_f64(u)` | `cvt.rn.f64.s64` | `cvtsi2sd` is SIGNED: `0x8000000000000001` -> -2^63 |
+| `f64_to_int(x)` | `cvt.rzi.s64.f64` + `setp`/`selp` | truncation; NaN -> 0, >= 2^63 -> 2^63-1, < -2^63 -> -2^63; admitted only as the whole value of a uint64 local (its host result is signed) |
+| `if`/`else`, `else if` | branch-if-false + join label | — |
+| `while`, `break`, `continue`, `return` | loop head/exit labels, `ret;` | — |
+| f64/f32 compares, `&&`, `\|\|` | `setp.<op>.f64`, `and.pred`/`or.pred` | ordered compares; `!=` is `setp.neu` (true on NaN, as `ucomisd` + `setne`) |
+| `tid_x()` | `mad.lo.u32 ctaid.x, ntid.x, tid.x` + `cvt.u64.u32` | the global index, as the AMD and HIP backends compute it |
+
+Refused by name: a compare or arithmetic mix of a uint64 with a float (the host
+compares or reinterprets raw bits there), `f64 x = <uint64 expr>`, a typed
+store of the other class, `for` ranges, f32 and narrow-integer parameters, and
+a barrier-bearing intrinsic in a kernel that also uses `while`, `break`,
+`continue` or `return`. Both slice-2 launchers check every output against the
+CPU: NaN results compare by NaN-ness (the device returns the canonical NaN
+where x86 keeps a payload) and everything else bitwise.
+
+Build either launcher exactly like the others:
+
+```
+./build/mlrc --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_slice2_exec.mlr -o nvptx_slice2_exec.exe   # Windows
+./build/mlrc --arch=x86_64           --target=nvptx examples/nvptx_slice2_exec.mlr -o nvptx_slice2_exec       # Linux / WSL2
+./build/mlrc --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_slice2_csr_lif_exec.mlr -o nvptx_slice2_csr_lif_exec.exe   # Windows
+./build/mlrc --arch=x86_64           --target=nvptx examples/nvptx_slice2_csr_lif_exec.mlr -o nvptx_slice2_csr_lif_exec       # Linux / WSL2
+```
+
+They print `NVPTX SLICE2 EXEC: GREEN` / `NVPTX CSR LIF EXEC: GREEN` and exit 0,
+or `... RED` and exit 1. **Neither has run on hardware yet**; they are not in
+the table below and nothing of theirs is pinned in
+`tests/golden/nvptx_hw_validated.md5` until one has.
 
 ### What has actually been run
 

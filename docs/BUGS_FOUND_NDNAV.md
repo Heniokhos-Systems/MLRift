@@ -64,6 +64,51 @@ Reproducer:
   so `--seed` 1 of 4 fails with "did not terminate" although nothing is wrong. Fix: an option to cap
   scalar values (`--max-int N`), or per-parameter ranges.
 
+## N4. `volatile { *(p as uint64) -> x }` reads back as an f64 (DUPLICATE of register #55 / #107, new consequence for --target=nvptx)
+
+Found while adding f64 support to the PTX emitter (slice 2). The parser marks a `volatile {}` block load
+by setting the PtrLoad node's `data3` to 1, which is the same value an f64 load carries, so every
+later stage, the IR and now the PTX emitter, sees an f64 load. On the default x86-64 backend:
+
+    fn main() {
+        uint64 s = alloc(8)
+        uint64 w = 5
+        unsafe { *(s as uint64) = w }
+        uint64 x = 0
+        volatile { *(s as uint64) -> x }
+        uint64 y = x + 1
+        println(y)          // prints 0.000000, expected 6
+        exit(0)
+    }
+
+This is register #55 / #107, fixed on the unmerged `arm64-volatile-width` branch (which moves the
+volatile mark to bit 4 of `data3`). Consequence for nvptx: the emitter cannot tell a `volatile` uint64
+load from an f64 load today, so it lowers it as an f64 load, which matches what the host does (the same
+wrong answer on both sides, not a divergence). `src/format_ptx.mlr` already refuses `data3` bit 4
+(`ptx_refuse_if_volatile`), so once that branch merges, `volatile` in a kernel is refused by name instead
+of being read as f64. No kernel in the tree puts `volatile` inside a `@kernel`.
+
+## N5. Comparing a uint64 with a float compares the raw bits, silently (OPEN, sibling of FLOAT_TYPE_FLOW_DEFECTS "f64 l = 3")
+
+`uint64 a = 1; if a < 0.5 { ... }` takes the branch on x86-64: the compare is done on the 64-bit
+patterns (1 < 0x3FE0000000000000), not on the values. The same holds with an f64 local
+(`f64 h = 0.5; if a < h`). There is no diagnostic. It is the compare half of the already-recorded
+"runtime `f64 l = 3` stores the raw bits" behaviour (docs/FLOAT_TYPE_FLOW_DEFECTS.md, R6), and the
+declaration half has an irregular exception: `f64 y = n` with `n` a bare uint64 name DOES convert
+(ITOF), while `f64 y = n + 0` reinterprets the bits.
+
+    fn main() {
+        uint64 a = 1
+        if a < 0.5 { exit(1) }     // exits 1
+        exit(0)
+    }
+
+nd-nav's kernel never mixes the two, which is why it was not hit there. The PTX emitter refuses all of
+these by name rather than reproduce them ("comparison between a uint64 and a float (the host compares the
+raw bits; convert with int_to_f64() or f64_to_int())", "uint64 initialiser for an f64 local ..."). The fix
+belongs in the checker: refuse a uint64/float mix in compares and arithmetic, or convert it, and do the same
+for every declaration rather than only the bare-name form.
+
 ## Not bugs (recorded so nobody re-investigates)
 
 - check.py reporting "access to 0x1000000040, which the reference never touched" on nd-nav's kernel
@@ -75,3 +120,10 @@ Reproducer:
   ("lowering supports 1-5 params, got 22"). That is a limitation; this branch lifts it to 38.
 - Importing `std/time.mlr` next to `std/hip_kfd.mlr` (which already imports it) compiles and runs
   fine. My earlier note of a duplicate-import error did not reproduce.
+- `int_to_f64(u)` is a SIGNED conversion (`cvtsi2sd`): a uint64 at or above 2^63 becomes a negative
+  double, so `int_to_f64(0x8000000000000001)` is -2^63. `f64_to_int(x)` truncates and saturates (NaN -> 0,
+  >= 2^63 -> 2^63-1, < -2^63 -> -2^63) and returns a signed value. Both are the host's documented
+  behaviour, and the PTX emitter reproduces them exactly (`cvt.rn.f64.s64`, `cvt.rzi.s64.f64` plus
+  explicit saturation); recorded because "uint64 in, double out" suggests an unsigned conversion.
+- `u8`, `u16`, `u32`, `u64`, `f32`, `f64` are type keywords, so a parameter named `u8` is a parse error
+  ("expected identifier, got '{'" several lines later). Expected, but the error lands far from the name.
