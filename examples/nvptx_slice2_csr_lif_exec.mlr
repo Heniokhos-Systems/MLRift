@@ -1,0 +1,790 @@
+// examples/nvptx_slice2_csr_lif_exec.mlr — the slice-2 CSR LIF network
+// kernel on an NVIDIA GPU, bit-for-bit against the same kernel run on the CPU.
+//
+// WHAT THIS IS. s2_csr_lif below is CHARACTER-FOR-CHARACTER the kernel of
+// tests/golden/nvptx_slice2_csr_lif.mlr; the suite row
+// nvptx_slice2_csr_lif_exec_runs_the_golden checks that this program's sidecar
+// block is byte-identical to the golden's, so a green run is evidence about the
+// golden. It is the large slice-2 kernel: one thread simulates one batched
+// leaky integrate-and-fire network over a padded CSR synapse list in IEEE f64,
+// with 31 parameters (8 f64), four nested while loops with break and continue,
+// early return, else-if chains, f64 compares joined by && and ||, int_to_f64
+// and f64_to_int, and the tid_x() guard.
+//
+// WHAT IT IS COMPARED AGAINST. The claim under test is that --target=nvptx
+// computes what the CPU build of the same source computes, bit for bit. So the
+// reference is the kernel itself, called on the CPU once per thread index of
+// the launch grid (tid_x() below is the host stub that hands each call its
+// index). The slice-2 constructs themselves are checked against independent
+// references by examples/nvptx_slice2_exec.mlr; this launcher checks that they
+// compose in one large kernel.
+//
+// THE RUN. Four variants, each with its own sizes, flags and random networks
+// (all from examples/nvptx_slice2_ref.mlr's deterministic generator):
+//
+//   v0  192 instances over 6 networks of 24 neurons, 4 synapse slots per row,
+//       20 steps x 3 substeps, flags 0 (spike signal, no reset), 4 x 64 threads
+//   v1  v0's inputs with flags 3: a mid-run reset at step 10 and synaptic traces
+//   v2  100 instances over 5 networks of 40 neurons, 5 slots, 24 x 2, a spike
+//       cap of 6 and a low clamp ceiling, flags 6 (traces + early return of
+//       silent instances), stop after 5 silent steps, 2 x 64 threads
+//   v3  250 instances over 7 networks of 17 neurons, 3 slots, 16 x 4, flags 5
+//       (reset at step 8 + early return), stop after 4 silent steps, 4 x 64
+//
+// Threads at and past the instance count must write nothing. Every output
+// buffer (v, sc, ref, cnt, first, sum) is followed by one instance's worth of
+// 0xFF canary and prefilled with 0xFF on both sides, so a skipped store (the
+// early return leaves sum words 2 and 3 of silent instances untouched) is
+// compared as exactly as a written one. f64 slots compare bitwise except that a
+// NaN may be any NaN (none is expected; the device's canonical NaN differs from
+// x86's). Before the GPU is touched the CPU runs decide whether the test is
+// meaningful: a variant in which nothing fires, no CSR row is cut short by
+// padding, the early return or the quiet stop is configured but never taken, or
+// v0 and v1 are indistinguishable, is reported RED as a degenerate test.
+//
+// x86-64 WINDOWS AND x86-64 LINUX (native or WSL2). Build and run:
+//
+//   Windows
+//     ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+//         examples/nvptx_slice2_csr_lif_exec.mlr -o nvptx_slice2_csr_lif_exec.exe
+//     (copy nvptx_slice2_csr_lif_exec.exe AND nvptx_slice2_csr_lif_exec.exe.ptx
+//     side by side)
+//     nvptx_slice2_csr_lif_exec.exe
+//
+//   Linux / WSL2
+//     ./build/mlrc --arch=x86_64 --target=nvptx \
+//         examples/nvptx_slice2_csr_lif_exec.mlr -o nvptx_slice2_csr_lif_exec
+//     ./nvptx_slice2_csr_lif_exec
+//
+// Prints "NVPTX CSR LIF EXEC: GREEN" and exits 0 when every check passes, or
+// "NVPTX CSR LIF EXEC: RED" and exits 1.
+
+import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
+import "../std/io.mlr"
+import "nvptx_slice2_ref.mlr"
+
+// Host stub for the device intrinsic: the CPU run sets g_tid before each call.
+static uint64 g_tid = 0
+fn tid_x() -> uint64 { return g_tid }
+
+@kernel
+fn s2_csr_lif(
+    uint64 rp_ptr, uint64 ci_ptr, uint64 cw_ptr, uint64 bias_ptr, uint64 tau_ptr,
+    uint64 stim_ptr, uint64 v_ptr, uint64 sc_ptr, uint64 ref_ptr, uint64 cnt_ptr,
+    uint64 first_ptr, uint64 sum_ptr,
+    uint64 n_inst, uint64 n_graphs, uint64 n, uint64 n_stim, uint64 steps, uint64 sub,
+    uint64 refrac, uint64 max_spikes, uint64 quiet_after, uint64 reset_step, uint64 flags,
+    f64 dt, f64 vth, f64 v_reset, f64 v_floor, f64 vmax, f64 tr_decay, f64 stim_gain, f64 w_scale
+) {
+    uint64 b = tid_x()
+    if b >= n_inst { return }
+    uint64 g = b % n_graphs
+    uint64 RP = rp_ptr + g * (n + 1) * 8
+    uint64 BIAS = bias_ptr + g * n * 8
+    uint64 TAU = tau_ptr + g * n * 8
+    uint64 V = v_ptr + b * n * 8
+    uint64 TR = sc_ptr + b * 2 * n * 8
+    uint64 DRV = TR + n * 8
+    uint64 REF = ref_ptr + b * n * 8
+    uint64 CNT = cnt_ptr + b * n * 8
+    uint64 FIRST = first_ptr + b * n * 8
+    uint64 never = steps * sub
+    uint64 j = 0
+    while j < n {
+        unsafe { *((V + j * 8) as f64) = 0.0 }
+        unsafe { *((TR + j * 8) as f64) = 0.0 }
+        unsafe { *((REF + j * 8) as uint64) = 0 }
+        unsafe { *((CNT + j * 8) as uint64) = 0 }
+        unsafe { *((FIRST + j * 8) as uint64) = never }
+        j = j + 1
+    }
+    uint64 total = 0
+    uint64 quiet = 0
+    uint64 run = 0
+    uint64 t = 0
+    while t < steps {
+        if (flags & 1) != 0 && t == reset_step {
+            j = 0
+            while j < n {
+                unsafe { *((V + j * 8) as f64) = 0.0 }
+                unsafe { *((TR + j * 8) as f64) = 0.0 }
+                unsafe { *((REF + j * 8) as uint64) = 0 }
+                j = j + 1
+            }
+        }
+        f64 u = 0.0
+        unsafe { *((stim_ptr + ((b / n_graphs) * n_stim + t % n_stim) * 8) as f64) -> u }
+        uint64 fired = 0
+        uint64 s = 0
+        while s < sub {
+            // synaptic drive: sum over presynaptic neurons with a nonzero signal
+            j = 0
+            while j < n {
+                unsafe { *((DRV + j * 8) as f64) = 0.0 }
+                j = j + 1
+            }
+            uint64 i = 0
+            while i < n {
+                uint64 pre = i
+                i = i + 1
+                f64 x = 0.0
+                unsafe { *((TR + pre * 8) as f64) -> x }
+                if x == 0.0 { continue }
+                uint64 e = 0
+                uint64 e_end = 0
+                unsafe { *((RP + pre * 8) as uint64) -> e }
+                unsafe { *((RP + (pre + 1) * 8) as uint64) -> e_end }
+                while e < e_end {
+                    uint64 tgt = 0
+                    unsafe { *((ci_ptr + e * 8) as uint64) -> tgt }
+                    if tgt >= n { break }
+                    f64 w = 0.0
+                    unsafe { *((cw_ptr + e * 8) as f64) -> w }
+                    f64 d = 0.0
+                    unsafe { *((DRV + tgt * 8) as f64) -> d }
+                    d = d + x * w
+                    unsafe { *((DRV + tgt * 8) as f64) = d }
+                    e = e + 1
+                }
+            }
+            // neuron update
+            j = 0
+            while j < n {
+                uint64 k = j
+                j = j + 1
+                f64 sp = 0.0
+                uint64 r = 0
+                unsafe { *((REF + k * 8) as uint64) -> r }
+                if r > 0 {
+                    uint64 r1 = r - 1
+                    unsafe { *((REF + k * 8) as uint64) = r1 }
+                } else {
+                    f64 bias = 0.0
+                    unsafe { *((BIAS + k * 8) as f64) -> bias }
+                    f64 tau = 0.0
+                    unsafe { *((TAU + k * 8) as f64) -> tau }
+                    f64 syn = 0.0
+                    unsafe { *((DRV + k * 8) as f64) -> syn }
+                    f64 ext = 0.0
+                    if k < n / 2 {
+                        ext = stim_gain * u
+                    } else if u < 0.0 && k + 1 == n {
+                        ext = 0.0 - stim_gain * u
+                    }
+                    f64 cur = bias + ext
+                    cur = cur + w_scale * syn
+                    f64 v = 0.0
+                    unsafe { *((V + k * 8) as f64) -> v }
+                    f64 dv = cur - v
+                    dv = dt * dv
+                    dv = dv / tau
+                    v = v + dv
+                    if v < v_floor {
+                        v = v_floor
+                    } else if v > vmax {
+                        v = vmax
+                    }
+                    uint64 c = 0
+                    unsafe { *((CNT + k * 8) as uint64) -> c }
+                    if (v >= vth && c < max_spikes) || v == vmax {
+                        sp = 1.0
+                        v = v_reset
+                        unsafe { *((REF + k * 8) as uint64) = refrac }
+                        uint64 c1 = c + 1
+                        unsafe { *((CNT + k * 8) as uint64) = c1 }
+                        uint64 f0 = 0
+                        unsafe { *((FIRST + k * 8) as uint64) -> f0 }
+                        if f0 == never {
+                            uint64 now = t * sub + s
+                            unsafe { *((FIRST + k * 8) as uint64) = now }
+                        }
+                        fired = fired + 1
+                    }
+                    unsafe { *((V + k * 8) as f64) = v }
+                }
+                if (flags & 2) != 0 {
+                    f64 tr = 0.0
+                    unsafe { *((TR + k * 8) as f64) -> tr }
+                    tr = tr_decay * tr
+                    tr = tr + sp
+                    if tr <= 0.0000001 && sp != 1.0 { tr = 0.0 }
+                    unsafe { *((TR + k * 8) as f64) = tr }
+                } else {
+                    unsafe { *((TR + k * 8) as f64) = sp }
+                }
+            }
+            s = s + 1
+        }
+        total = total + fired
+        run = t + 1
+        t = t + 1
+        if fired == 0 {
+            quiet = quiet + 1
+        } else {
+            quiet = 0
+        }
+        if quiet_after != 0 && quiet >= quiet_after { break }
+    }
+    uint64 o = sum_ptr + b * 32
+    unsafe { *(o as uint64) = total }
+    unsafe { *((o + 8) as uint64) = run }
+    if (flags & 4) != 0 && total == 0 { return }
+    f64 rate = int_to_f64(total) / (int_to_f64(run * sub) * dt)
+    rate = rate / int_to_f64(n)
+    unsafe { *((o + 16) as f64) = rate }
+    f64 vsum = 0.0
+    j = 0
+    while j < n {
+        f64 vj = 0.0
+        unsafe { *((V + j * 8) as f64) -> vj }
+        vsum = vsum + vj
+        j = j + 1
+    }
+    vsum = vsum / int_to_f64(n)
+    uint64 vq = 0
+    if vsum > vmax || vsum != vsum {
+        vq = 0
+    } else {
+        uint64 q = f64_to_int(vsum * 1024.0)
+        vq = q
+        if vsum < v_floor { vq = f64_to_int(v_floor * 1024.0) }
+    }
+    unsafe { *((o + 24) as uint64) = vq }
+}
+
+// ---------------------------------------------------------------------------
+// Variants
+// ---------------------------------------------------------------------------
+
+static u64 NV = 4          // variants
+static u64 NP = 31         // kernel parameters
+
+// Integer configuration of the current variant.
+static u64 c_inst = 0      // instances
+static u64 c_graphs = 0    // networks
+static u64 c_n = 0         // neurons per network
+static u64 c_fan = 0       // synapse slots per CSR row
+static u64 c_nstim = 0     // stimulus period
+static u64 c_steps = 0
+static u64 c_sub = 0
+static u64 c_refrac = 0
+static u64 c_maxsp = 0
+static u64 c_quiet = 0
+static u64 c_reset = 0
+static u64 c_flags = 0
+static u64 c_gx = 0        // blocks
+static u64 c_bx = 64       // threads per block
+static u64 c_seed = 0
+// f64 configuration: dt, vth, v_reset, v_floor, vmax, tr_decay, stim_gain,
+// w_scale, as raw bits.
+static u64 c_f = 0
+
+static u64 g_fail = 0
+static u64 g_words = 0
+
+fn die(u64 msg) {
+    print("[csrlif] ")
+    print_str(msg)
+    print("\n")
+    print("NVPTX CSR LIF EXEC: RED\n")
+    exit(1)
+}
+
+fn print_hex64(u64 v) {
+    u64 b = alloc(24)
+    if b == 0 {
+        print("<oom>")
+    } else {
+        store8(b, 48)
+        store8(b + 1, 120)
+        u64 i = 0
+        while i < 16 {
+            u64 nib = (v >> ((15 - i) * 4)) & 15
+            u64 c = 48 + nib
+            if nib > 9 { c = 87 + nib }
+            store8(b + 2 + i, c)
+            i = i + 1
+        }
+        store8(b + 18, 0)
+        print_str(b)
+        dealloc(b)
+    }
+}
+
+fn halloc(u64 nbytes) -> u64 {
+    u64 p = alloc(nbytes)
+    if p == 0 { die("out of memory allocating a host buffer") }
+    return p
+}
+
+fn d_upload(u64 h, u64 nbytes) -> u64 {
+    u64 d = cuda_malloc(nbytes)
+    cuda_memcpy_h2d(d, h, nbytes)
+    return d
+}
+
+fn put_f64(u64 p, f64 v) {
+    unsafe { *(p as f64) = v }
+}
+
+fn get_f64(u64 p) -> f64 {
+    f64 v = 0.0
+    unsafe { *(p as f64) -> v }
+    return v
+}
+
+fn set_f(f64 dt, f64 vth, f64 v_reset, f64 v_floor) {
+    put_f64(c_f, dt)
+    put_f64(c_f + 8, vth)
+    put_f64(c_f + 16, v_reset)
+    put_f64(c_f + 24, v_floor)
+}
+
+fn set_f2(f64 vmax, f64 tr_decay, f64 stim_gain, f64 w_scale) {
+    put_f64(c_f + 32, vmax)
+    put_f64(c_f + 40, tr_decay)
+    put_f64(c_f + 48, stim_gain)
+    put_f64(c_f + 56, w_scale)
+}
+
+fn set_sizes(u64 inst, u64 graphs, u64 n, u64 fan, u64 nstim, u64 steps, u64 sub) {
+    c_inst = inst
+    c_graphs = graphs
+    c_n = n
+    c_fan = fan
+    c_nstim = nstim
+    c_steps = steps
+    c_sub = sub
+}
+
+fn set_ctl(u64 refrac, u64 maxsp, u64 quiet, u64 reset, u64 flags, u64 gx, u64 seed) {
+    c_refrac = refrac
+    c_maxsp = maxsp
+    c_quiet = quiet
+    c_reset = reset
+    c_flags = flags
+    c_gx = gx
+    c_seed = seed
+}
+
+fn select_variant(u64 v) {
+    if v == 0 {
+        set_sizes(192, 6, 24, 4, 5, 20, 3)
+        set_ctl(2, 1000, 0, 0, 0, 4, 0x5C51F001)
+        set_f(0.5, 1.0, 0.0, -1.0)
+        set_f2(2.5, 0.8, 1.5, 0.7)
+    } else if v == 1 {
+        set_sizes(192, 6, 24, 4, 5, 20, 3)
+        set_ctl(2, 1000, 0, 10, 3, 4, 0x5C51F001)
+        set_f(0.5, 1.0, 0.0, -1.0)
+        set_f2(2.5, 0.8, 1.5, 0.7)
+    } else if v == 2 {
+        set_sizes(100, 5, 40, 5, 7, 24, 2)
+        set_ctl(1, 6, 5, 0, 6, 2, 0x5C51F002)
+        set_f(0.5, 1.0, 0.0, -1.0)
+        set_f2(1.6, 0.7, 2.5, 0.6)
+    } else {
+        set_sizes(250, 7, 17, 3, 4, 16, 4)
+        set_ctl(3, 1000, 4, 8, 5, 4, 0x5C51F003)
+        set_f(0.4, 1.0, -0.25, -0.5)
+        set_f2(2.0, 0.9, 3.0, 0.8)
+    }
+}
+
+// Input sizes in 64-bit words.
+fn rp_words() -> u64 { return c_graphs * (c_n + 1) }
+fn e_words() -> u64 { return c_graphs * c_n * c_fan }
+fn nw_words() -> u64 { return c_graphs * c_n }
+fn stim_rows() -> u64 { return (c_inst + c_graphs - 1) / c_graphs }
+fn stim_words() -> u64 { return stim_rows() * c_nstim }
+// Output sizes in 64-bit words, each with one instance's worth of canary.
+fn n_words() -> u64 { return (c_inst + 1) * c_n }
+fn sc_words() -> u64 { return (c_inst + 1) * 2 * c_n }
+fn sum_words() -> u64 { return (c_inst + 1) * 4 }
+
+// ---------------------------------------------------------------------------
+// Random networks and stimuli
+// ---------------------------------------------------------------------------
+
+static u64 h_rp = 0
+static u64 h_ci = 0
+static u64 h_cw = 0
+static u64 h_bias = 0
+static u64 h_tau = 0
+static u64 h_stim = 0
+static u64 g_padded = 0    // CSR rows holding at least one padding slot
+
+// Row i of network g: empty when i % 9 == 8, else c_fan slots of ascending
+// targets from a random start with random strides. A third of the rows are
+// cut short at a random slot; from there, and past the last in-range target,
+// the slots hold a padding target >= n, which ends the row. Even
+// networks have sub-threshold biases (they fire only when driven), odd ones a
+// few neurons above threshold. Stimulus rows r % 4 == 0 are silent; others
+// mix negative, zero and positive drive.
+fn gen_inputs() {
+    s2r_seed(c_seed)
+    g_padded = 0
+    u64 e = 0
+    u64 g = 0
+    while g < c_graphs {
+        u64 i = 0
+        while i < c_n {
+            store64(h_rp + (g * (c_n + 1) + i) * 8, e)
+            if i % 9 != 8 {
+                u64 tgt = s2r_rand64() % 5
+                u64 cut = c_fan
+                if s2r_rand64() % 3 == 0 { cut = s2r_rand64() % c_fan }
+                u64 f = 0
+                u64 pad = 0
+                while f < c_fan {
+                    if tgt < c_n && f < cut {
+                        store64(h_ci + e * 8, tgt)
+                    } else {
+                        store64(h_ci + e * 8, c_n + s2r_rand64() % 3)
+                        pad = 1
+                    }
+                    put_f64(h_cw + e * 8, s2r_uniform(-0.8, 1.2))
+                    e = e + 1
+                    tgt = tgt + 1 + s2r_rand64() % 7
+                    f = f + 1
+                }
+                g_padded = g_padded + pad
+            }
+            put_f64(h_tau + (g * c_n + i) * 8, s2r_uniform(2.0, 6.0))
+            if g % 2 == 0 {
+                put_f64(h_bias + (g * c_n + i) * 8, s2r_uniform(-0.6, 0.9))
+            } else {
+                put_f64(h_bias + (g * c_n + i) * 8, s2r_uniform(-0.6, 1.3))
+            }
+            i = i + 1
+        }
+        store64(h_rp + (g * (c_n + 1) + c_n) * 8, e)
+        g = g + 1
+    }
+    u64 r = 0
+    while r < stim_rows() {
+        u64 k = 0
+        while k < c_nstim {
+            f64 u = 0.0
+            if r % 4 != 0 {
+                u64 pick = s2r_rand64() % 4
+                if pick == 0 {
+                    u = 0.0
+                } else {
+                    u = s2r_uniform(-1.0, 1.5)
+                }
+            }
+            put_f64(h_stim + (r * c_nstim + k) * 8, u)
+            k = k + 1
+        }
+        r = r + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU run and checks
+// ---------------------------------------------------------------------------
+
+// Output buffer set: v | sc | ref | cnt | first | sum, each prefilled 0xFF.
+fn out_bytes() -> u64 { return (4 * n_words() + sc_words() + sum_words()) * 8 }
+fn o_v(u64 o) -> u64 { return o }
+fn o_sc(u64 o) -> u64 { return o + n_words() * 8 }
+fn o_ref(u64 o) -> u64 { return o_sc(o) + sc_words() * 8 }
+fn o_cnt(u64 o) -> u64 { return o_ref(o) + n_words() * 8 }
+fn o_first(u64 o) -> u64 { return o_cnt(o) + n_words() * 8 }
+fn o_sum(u64 o) -> u64 { return o_first(o) + n_words() * 8 }
+
+fn run_cpu(u64 o) {
+    memset(o, 0xFF, out_bytes())
+    f64 dt = get_f64(c_f)
+    f64 vth = get_f64(c_f + 8)
+    f64 v_reset = get_f64(c_f + 16)
+    f64 v_floor = get_f64(c_f + 24)
+    f64 vmax = get_f64(c_f + 32)
+    f64 tr_decay = get_f64(c_f + 40)
+    f64 stim_gain = get_f64(c_f + 48)
+    f64 w_scale = get_f64(c_f + 56)
+    u64 t = 0
+    while t < c_gx * c_bx {
+        g_tid = t
+        s2_csr_lif(h_rp, h_ci, h_cw, h_bias, h_tau, h_stim,
+            o_v(o), o_sc(o), o_ref(o), o_cnt(o), o_first(o), o_sum(o),
+            c_inst, c_graphs, c_n, c_nstim, c_steps, c_sub,
+            c_refrac, c_maxsp, c_quiet, c_reset, c_flags,
+            dt, vth, v_reset, v_floor, vmax, tr_decay, stim_gain, w_scale)
+        t = t + 1
+    }
+}
+
+// Compare `nwords` words; f64s = 1 lets a NaN reference slot hold any NaN.
+fn verify(u64 name, u64 got, u64 want, u64 nwords, u64 f64s) {
+    g_words = g_words + nwords
+    u64 bad = 0
+    u64 fi = 0
+    u64 fg = 0
+    u64 fw = 0
+    u64 w = 0
+    while w < nwords {
+        u64 g = load64(got + w * 8)
+        u64 e = load64(want + w * 8)
+        if g != e {
+            u64 ok = 0
+            if f64s != 0 && e != 0xFFFFFFFFFFFFFFFF && s2r_is_nan64(g) != 0 && s2r_is_nan64(e) != 0 { ok = 1 }
+            if ok == 0 {
+                if bad == 0 {
+                    fi = w
+                    fg = g
+                    fw = e
+                }
+                bad = bad + 1
+            }
+        }
+        w = w + 1
+    }
+    print("    ")
+    print_str(name)
+    if bad != 0 {
+        print(": FAIL - ")
+        print(bad)
+        print(" of ")
+        print(nwords)
+        print(" words differ; first at word ")
+        print(fi)
+        print(": gpu ")
+        print_hex64(fg)
+        print(" cpu ")
+        print_hex64(fw)
+        print("\n")
+        g_fail = g_fail + 1
+    } else {
+        print(": PASS (")
+        print(nwords)
+        print(" words)\n")
+    }
+}
+
+fn differs(u64 p, u64 q, u64 nwords) -> u64 {
+    u64 d = 0
+    u64 w = 0
+    while w < nwords {
+        if load64(p + w * 8) != load64(q + w * 8) { d = d + 1 }
+        w = w + 1
+    }
+    return d
+}
+
+// Degeneracy checks on a CPU run of the current variant.
+fn check_cpu(u64 v, u64 o) {
+    u64 spikes = 0
+    u64 silent = 0
+    u64 stopped = 0
+    u64 capped = 0
+    u64 b = 0
+    while b < c_inst {
+        u64 tot = load64(o_sum(o) + b * 32)
+        spikes = spikes + tot
+        if tot == 0 { silent = silent + 1 }
+        if load64(o_sum(o) + b * 32 + 8) < c_steps { stopped = stopped + 1 }
+        u64 j = 0
+        while j < c_n {
+            if load64(o_cnt(o) + (b * c_n + j) * 8) >= c_maxsp { capped = capped + 1 }
+            j = j + 1
+        }
+        b = b + 1
+    }
+    u64 canary_ok = 1
+    u64 w = c_inst * 4
+    while w < sum_words() {
+        if load64(o_sum(o) + w * 8) != 0xFFFFFFFFFFFFFFFF { canary_ok = 0 }
+        w = w + 1
+    }
+    print("[csrlif] CPU variant ")
+    print(v)
+    print(": ")
+    print(spikes)
+    print(" spikes, ")
+    print(silent)
+    print(" of ")
+    print(c_inst)
+    print(" instances silent, ")
+    print(stopped)
+    print(" stopped early, ")
+    print(capped)
+    print(" neurons at the spike cap, ")
+    print(g_padded)
+    print(" padded CSR rows\n")
+    if spikes == 0 { die("degenerate test: no neuron fires, so the spike path is unobserved") }
+    if silent == c_inst { die("degenerate test: every instance is silent") }
+    if g_padded == 0 { die("degenerate test: no CSR row holds padding, so the row break is unobserved") }
+    if (c_flags & 4) != 0 && silent == 0 { die("degenerate test: the early return is configured but no instance takes it") }
+    if c_quiet != 0 && stopped == 0 { die("degenerate test: the quiet stop is configured but no instance takes it") }
+    if c_maxsp < 1000 && capped == 0 { die("degenerate test: the spike cap is configured but no neuron reaches it") }
+    if canary_ok == 0 { die("the CPU run wrote past the last instance") }
+}
+
+fn main() {
+    // CPU runs of all variants first: they decide whether the test is
+    // meaningful before the GPU is touched.
+    c_f = halloc(8 * 8)
+    u64 c_out = halloc(NV * 8)
+    u64 v = 0
+    while v < NV {
+        select_variant(v)
+        h_rp = halloc(rp_words() * 8)
+        h_ci = halloc(e_words() * 8)
+        h_cw = halloc(e_words() * 8)
+        h_bias = halloc(nw_words() * 8)
+        h_tau = halloc(nw_words() * 8)
+        h_stim = halloc(stim_words() * 8)
+        gen_inputs()
+        u64 o = halloc(out_bytes())
+        store64(c_out + v * 8, o)
+        run_cpu(o)
+        check_cpu(v, o)
+        dealloc(h_rp)
+        dealloc(h_ci)
+        dealloc(h_cw)
+        dealloc(h_bias)
+        dealloc(h_tau)
+        dealloc(h_stim)
+        v = v + 1
+    }
+    select_variant(0)
+    u64 d01 = differs(load64(c_out), load64(c_out + 8), out_bytes() / 8)
+    print("[csrlif] output words that differ, v0 (flags 0) vs v1 (flags 3): ")
+    print(d01)
+    print("\n")
+    if d01 == 0 { die("degenerate test: the reset and trace branches do not change the result") }
+
+    // ---- GPU -----------------------------------------------------------------
+    u64 ir = cuda_init()
+    if ir != 0 {
+        print("[csrlif] cuda_init returned ")
+        print(ir)
+        print("\n")
+        die("no CUDA driver")
+    }
+    u64 path = exe_sidecar_path(".ptx")
+    print("[csrlif] sidecar: ")
+    println_str(path)
+    u64 lenslot = halloc(8)
+    u64 ptx = mlr_map_file(path, lenslot)
+    if ptx == 0 {
+        die("no usable PTX beside this binary (a --target=nvptx build writes it by appending .ptx to -o)")
+    }
+    u64 ptx_len = load64(lenslot)
+    dealloc(lenslot)
+    if sidecar_has_marker(ptx, ptx_len, "// mlrc-nvptx-sidecar v1\n") == 0 {
+        die("the file beside this binary was not written by this toolchain; refusing to JIT it")
+    }
+    u64 mod = cuda_module_load_ptx(ptx, ptx_len)
+    if mod == 0 { die("cuModuleLoadDataEx handed back a null CUmodule") }
+    mlr_unmap_file(ptx, ptx_len)
+    u64 kf = cuda_get_function(mod, "s2_csr_lif")
+
+    u64 pw = halloc(NP * 8)
+    v = 0
+    while v < NV {
+        select_variant(v)
+        h_rp = halloc(rp_words() * 8)
+        h_ci = halloc(e_words() * 8)
+        h_cw = halloc(e_words() * 8)
+        h_bias = halloc(nw_words() * 8)
+        h_tau = halloc(nw_words() * 8)
+        h_stim = halloc(stim_words() * 8)
+        gen_inputs()
+        u64 d_rp = d_upload(h_rp, rp_words() * 8)
+        u64 d_ci = d_upload(h_ci, e_words() * 8)
+        u64 d_cw = d_upload(h_cw, e_words() * 8)
+        u64 d_bias = d_upload(h_bias, nw_words() * 8)
+        u64 d_tau = d_upload(h_tau, nw_words() * 8)
+        u64 d_stim = d_upload(h_stim, stim_words() * 8)
+        u64 g_out = halloc(out_bytes())
+        memset(g_out, 0xFF, out_bytes())
+        u64 d_out = d_upload(g_out, out_bytes())
+        store64(pw, d_rp)
+        store64(pw + 8, d_ci)
+        store64(pw + 16, d_cw)
+        store64(pw + 24, d_bias)
+        store64(pw + 32, d_tau)
+        store64(pw + 40, d_stim)
+        store64(pw + 48, o_v(d_out))
+        store64(pw + 56, o_sc(d_out))
+        store64(pw + 64, o_ref(d_out))
+        store64(pw + 72, o_cnt(d_out))
+        store64(pw + 80, o_first(d_out))
+        store64(pw + 88, o_sum(d_out))
+        store64(pw + 96, c_inst)
+        store64(pw + 104, c_graphs)
+        store64(pw + 112, c_n)
+        store64(pw + 120, c_nstim)
+        store64(pw + 128, c_steps)
+        store64(pw + 136, c_sub)
+        store64(pw + 144, c_refrac)
+        store64(pw + 152, c_maxsp)
+        store64(pw + 160, c_quiet)
+        store64(pw + 168, c_reset)
+        store64(pw + 176, c_flags)
+        u64 i = 0
+        while i < 8 {
+            store64(pw + 184 + i * 8, load64(c_f + i * 8))    // dt .. w_scale
+            i = i + 1
+        }
+        u64 pp = cuda_params_new(NP)
+        i = 0
+        while i < NP {
+            cuda_params_set(pp, i, pw + i * 8)
+            i = i + 1
+        }
+        cuda_launch(kf, c_gx, 1, 1, c_bx, 1, 1, 0, pp)
+        cuda_sync()
+        cuda_params_free(pp)
+        cuda_memcpy_d2h(g_out, d_out, out_bytes())
+        u64 o = load64(c_out + v * 8)
+        print("[csrlif] GPU variant ")
+        print(v)
+        print(" (flags ")
+        print(c_flags)
+        print(", ")
+        print(c_inst)
+        print(" instances of ")
+        print(c_n)
+        print(" neurons)\n")
+        verify("v (f64 membrane)", o_v(g_out), o_v(o), n_words(), 1)
+        verify("sc (f64 trace | drive)", o_sc(g_out), o_sc(o), sc_words(), 1)
+        verify("ref (refractory)", o_ref(g_out), o_ref(o), n_words(), 0)
+        verify("cnt (spike count)", o_cnt(g_out), o_cnt(o), n_words(), 0)
+        verify("first (first spike)", o_first(g_out), o_first(o), n_words(), 0)
+        verify("sum (per instance)", o_sum(g_out), o_sum(o), sum_words(), 0)
+        cuda_free(d_rp)
+        cuda_free(d_ci)
+        cuda_free(d_cw)
+        cuda_free(d_bias)
+        cuda_free(d_tau)
+        cuda_free(d_stim)
+        cuda_free(d_out)
+        dealloc(g_out)
+        dealloc(h_rp)
+        dealloc(h_ci)
+        dealloc(h_cw)
+        dealloc(h_bias)
+        dealloc(h_tau)
+        dealloc(h_stim)
+        v = v + 1
+    }
+    dealloc(pw)
+    cuda_shutdown()
+
+    print("[csrlif] ")
+    print(g_words)
+    print(" words compared\n")
+    if g_fail != 0 {
+        print("NVPTX CSR LIF EXEC: RED (")
+        print(g_fail)
+        print(" check(s) failed)\n")
+        exit(1)
+    }
+    print("NVPTX CSR LIF EXEC: GREEN\n")
+    exit(0)
+}

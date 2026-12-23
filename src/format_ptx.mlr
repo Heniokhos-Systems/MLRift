@@ -47,6 +47,26 @@
 // N as a LITERAL operand, never `%ntid.x` -- see ptx_emit_index_form().
 // `block_idx_y()` is never fused; see ptx_call_special().
 //
+// WHAT SLICE 2 ADDS
+// Slice 2 is what a scalar per-thread simulation kernel needs -- one thread
+// runs a whole agent, with loops, branches and f64 state. On top of slice 1:
+//   - `f64` locals and `f64` kernel parameters (`.param .f64`), class 2 below;
+//     `+ - * /` and unary `-` on f64, every op `.rn` (HOST FLOAT SEMANTICS)
+//   - `unsafe { *(p as f64) -> v }` / `= v` and `unsafe { *(p as uint64) -> v }`
+//     / `= v`, beside slice 1's f32 accesses
+//   - `int_to_f64(x)` and `f64_to_int(x)`, with the host's signed conversion
+//     and its SATURATING truncation (see ptx_emit_f64_to_int)
+//   - `if` / `else` (and `else if`), `while`, `break`, `continue`, and a bare
+//     `return` anywhere in the kernel (see CONTROL FLOW below)
+//   - conditions built from `==, !=, <, <=, >, >=` on uint64, f32 or f64
+//     operands, joined by `&&` and `||`; float compares keep the host's NaN
+//     behaviour (see ptx_cond_true)
+//   - `tid_x()`, the GLOBAL thread index ctaid.x * ntid.x + tid.x, which is
+//     the meaning src/format_amdgpu_general.mlr and src/format_hip.mlr give it
+//     (see ptx_emit_tid_x)
+// Slice-1 kernels emit the same bytes they always did: every slice-2 path is
+// reached only by a construct slice 1 refused.
+//
 // EVERYTHING ELSE IS REFUSED, LOUDLY, NAMING THE CONSTRUCT. A silently
 // skipped statement would yield PTX that JITs cleanly and computes the wrong
 // thing — the worst possible failure mode, and the exact defect class
@@ -69,6 +89,15 @@
 //     contract a*b + c into an FMA, which the host never does.
 //   - Negation is `0.0 - x` in the operand's own kind (ir.mlr UnaryOp); a
 //     negate differs from it on +0.0.
+//   - Float compares are IEEE: ==, <, <=, >, >= are false when either side is
+//     a NaN and != is true (ir.mlr's ucomisd + setcc/parity sequence), which
+//     PTX spells setp.eq/lt/le/gt/ge and setp.neu. An f32 meeting an f64 in a
+//     compare is widened first, as in arithmetic.
+//   - A uint64 never meets a float implicitly. The host would convert a bare
+//     uint64 NAME assigned to an f64 but reinterpret the bits of any other
+//     integer expression, and compare or add raw bits across the two kinds,
+//     so every such mix is refused; int_to_f64() / f64_to_int() say which
+//     conversion is meant.
 //
 // REGISTER MODEL
 // One PTX register per MLRift local, reassigned in place — NOT SSA. So
@@ -83,6 +112,33 @@
 // emitted before the declarations can be printed. The body therefore goes
 // into a second buffer (ptx_body_*) and is concatenated after the `.reg`
 // block. That is the only reason two buffers exist.
+//
+// The in-place model is what makes loops free: PTX registers are virtual, the
+// driver's JIT does the data-flow analysis, and a local that a loop body
+// rewrites is simply the same register written again on the next trip.
+//
+// CONTROL FLOW
+// Every construct is a forward or backward `bra` to a `$L<n>` label, numbered
+// per kernel:
+//   if c { A }               branch-if-false to J; A; J:
+//   if c { A } else { B }    branch-if-false to E; A; bra J; E: B; J:
+//   while c { A }            H: branch-if-false to X; A; bra H; X:
+//   break / continue         bra X / bra H of the innermost loop
+//   return                   ret
+// A join label that would land where the enclosing construct's own join lands
+// is SHARED (the `tail_join` parameter of ptx_stmt), and a loop head that
+// would land on a label just placed REUSES it, so no two labels are ever
+// stacked on one statement. The one shape neither rule covers (an empty
+// `else`, say) gets a branch to the very next label -- see ptx_place_label.
+//
+// A barrier-bearing intrinsic is legal only where every lane of the block
+// reaches it (S8a). The lane-uniformity analysis that decides that is a
+// single forward walk, which is exact for `if` / `else` (the flags are merged
+// at every join, see ptx_uni_push) but not for a loop body, which runs again
+// with the flags its own end left, nor after a `return` / `break` / `continue`
+// that only some lanes take. So a kernel uses barriers OR loops and early
+// exits, never both (ptx_note_barrier / ptx_note_loop_cf); the two families
+// serve different kernels.
 
 // ─────────────────────────────────────────────────────────────────────
 // Emitter state
@@ -109,9 +165,10 @@ static uint64 ptx_n_f32 = 0
 static uint64 ptx_n_f64 = 0
 
 // Local/parameter table: name token index -> (class, register number,
-// marker flag, uniform flag). class 0 = uint64 (%rd), class 1 = f32 (%f).
-// Class 2 (f64, %fd) is an expression kind only: no local or parameter is
-// ever class 2.
+// marker flag, uniform flag). class 0 = uint64 (%rd), class 1 = f32 (%f),
+// class 2 = f64 (%fd). In slice 1 class 2 was an expression kind only (the
+// f64 intermediates of host float typing); slice 2 adds f64 locals and
+// parameters, which are class 2 as well.
 // The marker flag is 1 only for a uint64 local initialised by a marker call;
 // such a local is write-only (see ptx_refuse_if_marker_read).
 // The uniform flag is 1 when every lane of the block holds the same bits in
@@ -125,6 +182,39 @@ static uint64 ptx_var_uni = 0
 static uint64 ptx_var_count = 0
 
 static uint64 ptx_label_seq = 0
+
+// Where the most recent ptx_place_label line ENDS in the body buffer, and its
+// number. A label is "just placed" exactly when nothing has been written since
+// (ptx_body_len still equals the end), which is how a loop head reuses it and
+// how ptx_place_label avoids stacking two labels. Number 0 = none. Reset per
+// kernel.
+static uint64 ptx_label_end_pos = 0
+static uint64 ptx_label_end_num = 0
+
+// The innermost enclosing `while`'s head and exit labels, for `continue` and
+// `break`; 0 outside every loop. Saved and restored by the `while` arm, so
+// nesting is a property of ptx_stmt's recursion rather than of a stack here.
+static uint64 ptx_loop_head = 0
+static uint64 ptx_loop_exit = 0
+
+// A kernel uses barriers OR loops and early exits, never both (see CONTROL
+// FLOW above). Each flag records the first construct of its family; whichever
+// family arrives second refuses, naming both. Reset per kernel.
+static uint64 ptx_saw_barrier = 0
+static uint64 ptx_saw_loop_cf = 0
+
+// How many `&&` / `||` operands enclose the expression being lowered. The host
+// evaluates the right operand only when the left one does not decide the
+// result, and the emitter evaluates both, which is exact for everything an
+// operand can hold EXCEPT a barrier: so a barrier-bearing intrinsic inside one
+// is refused (ptx_stage2_gate).
+static uint64 ptx_logical_depth = 0
+
+// Snapshot stack for the uniform flags (ptx_uni_push). Words: a count, then
+// that many flags, per snapshot. Allocated on first use; ptx_uni_top is reset
+// per kernel.
+static uint64 ptx_uni_stk = 0
+static uint64 ptx_uni_top = 0
 
 // How many enclosing `if` bodies have a condition that is NOT lane-uniform.
 // A barrier-bearing intrinsic at depth > 0 is refused (S8a): an `if` is
@@ -316,7 +406,7 @@ fn ptx_refuse_begin(uint64 what) {
 }
 
 fn ptx_refuse_end() {
-    uint64 m3 = "\nerror: --target=nvptx: slice 1 emits uint64/f32 locals, integer and f32 arithmetic, unsafe f32 load/store, `if` guards including nested ones, block_idx_x() / tid_local_x() / block_dim_x(), the block_idx_x() * N + tid_local_x() index form, block_idx_y(), uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument, plus the stage-2 scalar intrinsics rsqrt_f32(), rcp_f32() and causal_mask_f32() and the stage-2 block reductions lds_reduce_sum_f32() and lds_reduce_max_f32() in value position under a lane-uniform condition, lds_load_f32() in value position and lds_store_f32() as a statement, lds_barrier() as a statement under a lane-uniform condition, and atomic_add_u64() as a statement\n"
+    uint64 m3 = "\nerror: --target=nvptx: slices 1 and 2 emit uint64, f32 and f64 locals, uint64 and f64 parameters, integer, f32 and f64 arithmetic, unsafe f32, f64 and uint64 load/store, int_to_f64() and f64_to_int(), if/else, while, break, continue and return, conditions comparing uint64, f32 or f64 values joined by && and ||, tid_x() / block_idx_x() / tid_local_x() / block_dim_x() / block_idx_y(), the block_idx_x() * N + tid_local_x() index form, uint64 marker locals, relu_f32() on an f32 argument, and exp_f32(), silu() and silu_f32() on an f32 argument, plus the stage-2 scalar intrinsics rsqrt_f32(), rcp_f32() and causal_mask_f32() and the stage-2 block reductions lds_reduce_sum_f32() and lds_reduce_max_f32() in value position under a lane-uniform condition, lds_load_f32() in value position and lds_store_f32() as a statement, lds_barrier() as a statement under a lane-uniform condition, and atomic_add_u64() as a statement; a kernel that uses the barrier-bearing intrinsics uses no loops or early exits\n"
     write(2, m3, str_len(m3))
     ptx_drop_stale_sidecar()
     exit(1)
@@ -494,6 +584,55 @@ fn ptx_reg(uint64 cls, uint64 n) {
     else if cls == 1 { ptx_s("%f") }
     else { ptx_s("%fd") }
     ptx_dec(n)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Labels
+// ─────────────────────────────────────────────────────────────────────
+
+fn ptx_new_label() -> uint64 {
+    ptx_label_seq = ptx_label_seq + 1
+    return ptx_label_seq
+}
+
+// The number of the label placed with nothing written after it, or 0. Only the
+// body buffer holds labels, so a module-buffer write never counts as one.
+fn ptx_label_here() -> uint64 {
+    if ptx_to_body == 0 { return 0 }
+    if ptx_label_end_num == 0 { return 0 }
+    if ptx_body_len != ptx_label_end_pos { return 0 }
+    return ptx_label_end_num
+}
+
+// `$L<n>:` on its own line.
+//
+// A PTX label prefixes ONE statement, so two labels stacked on the same
+// statement are not something to rely on a JIT accepting (see ptx_stmt's
+// tail_join). The sharing rules keep that from happening for every shape the
+// control-flow arms produce except one: a join that falls directly after a
+// label whose construct emitted nothing in between -- `if c { A } else { }`,
+// whose `else` label is followed at once by the join. For that case alone a
+// `bra` to this very label goes in between, a one-instruction no-op that gives
+// the first label a statement of its own. A slice-1 kernel never reaches it:
+// its labels are always separated by the instruction the sharing rule leaves.
+fn ptx_place_label(uint64 n) {
+    if ptx_label_here() != 0 {
+        ptx_s("    bra $L")
+        ptx_dec(n)
+        ptx_s(";\n")
+    }
+    ptx_s("$L")
+    ptx_dec(n)
+    ptx_s(":\n")
+    ptx_label_end_pos = ptx_body_len
+    ptx_label_end_num = n
+}
+
+// `    bra $L<n>;` -- an unconditional jump.
+fn ptx_bra(uint64 n) {
+    ptx_s("    bra $L")
+    ptx_dec(n)
+    ptx_s(";\n")
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -837,10 +976,12 @@ fn ptx_narrow_f64_bits(uint64 bits64) -> uint64 {
 //   2 = tid_local_x  (%tid.x)
 //   3 = block_dim_x  (%ntid.x)
 //   4 = block_idx_y  (%ctaid.y)
+//   5 = tid_x        (%ctaid.x * %ntid.x + %tid.x, the GLOBAL index; slice 2)
 //   0 = something else
 //
 // ptx_index_mul_lit matches only 1, so block_idx_y() is never fused into the
-// mad.lo.u32 index form; `block_idx_y() * N` takes the generic u64 path.
+// mad.lo.u32 index form; `block_idx_y() * N` takes the generic u64 path. Nor
+// is tid_x(): it is already the whole index (ptx_emit_tid_x).
 fn ptx_call_special(uint64 node) -> uint64 {
     uint32 k = ast_kind(node)
     uint64 wk = k
@@ -851,6 +992,7 @@ fn ptx_call_special(uint64 node) -> uint64 {
     if ptx_tok_is(tok, "tid_local_x", 11) != 0 { return 2 }
     if ptx_tok_is(tok, "block_dim_x", 11) != 0 { return 3 }
     if ptx_tok_is(tok, "block_idx_y", 11) != 0 { return 4 }
+    if ptx_tok_is(tok, "tid_x", 5) != 0 { return 5 }
     return 0
 }
 
@@ -901,6 +1043,55 @@ fn ptx_call_exp_kind(uint64 node) -> uint64 {
     if ptx_tok_is(tok, "silu", 4) != 0 { return 2 }
     if ptx_tok_is(tok, "silu_f32", 8) != 0 { return 2 }
     return 0
+}
+
+// Is this node a call to one of slice 2's conversion builtins? Returns 1 for
+// int_to_f64, 2 for f64_to_int, 0 otherwise. Like the other intrinsics they are
+// recognised by the callee's spelling and lowered by name. These two are
+// COMPILER builtins on the host (src/ir.mlr, IR_ITOF / IR_FTOI) rather than
+// stubs in the source, so their meaning is the host code generator's:
+//   int_to_f64(x)   cvtsi2sd: x read as a SIGNED 64-bit integer, rounded to
+//                   nearest -> cvt.rn.f64.s64
+//   f64_to_int(x)   cvttsd2si plus the host's saturation fix-up: truncation
+//                   toward zero, NaN -> 0, too large -> INT64_MAX, too small ->
+//                   INT64_MIN (see ptx_emit_f64_to_int)
+fn ptx_call_conv_kind(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk != 35 { return 0 }
+    uint32 ct = ast_data1(node)
+    uint64 tok = ct
+    if ptx_tok_is(tok, "int_to_f64", 10) != 0 { return 1 }
+    if ptx_tok_is(tok, "f64_to_int", 10) != 0 { return 2 }
+    return 0
+}
+
+// The single argument of a conversion builtin, refused by name unless there is
+// exactly one and it has the class the conversion reads: uint64 (0) for
+// int_to_f64, f64 (2) for f64_to_int. An f32 argument to f64_to_int is refused
+// rather than widened, because the host's IR_FTOI reads the operand register as
+// an f64 whatever kind it carries.
+fn ptx_conv_arg(uint64 node) -> uint64 {
+    uint64 ck = ptx_call_conv_kind(node)
+    uint64 nm = "int_to_f64"
+    uint64 want = 0
+    if ck == 2 {
+        nm = "f64_to_int"
+        want = 2
+    }
+    if ptx_call_argc(node) != 1 { ptx_refuse_arity(nm, "one argument") }
+    uint64 a0 = ptx_call_arg(node, 0)
+    uint64 c0 = ptx_class_of(a0)
+    if c0 != want {
+        ptx_refuse_begin(ptx_class_text(c0))
+        ptx_err(" argument to ")
+        ptx_err(nm)
+        ptx_err(" (it takes ")
+        ptx_err(ptx_class_src_name(want))
+        ptx_err(")")
+        ptx_refuse_end()
+    }
+    return a0
 }
 
 // The single argument of a call to the intrinsic spelled `name`, refused by
@@ -1025,21 +1216,123 @@ fn ptx_expr_is_uniform(uint64 node) -> uint64 {
     return 0
 }
 
-// An `if` condition is lane-uniform when both compare operands are.
-// If = 13: child = condition. Compare = 38: child = lhs, data2 = rhs
-// (src/ast.mlr:30,48) -- the same two reads ptx_stmt's `if` arm makes.
-fn ptx_cond_is_uniform(uint64 if_node) -> uint64 {
-    uint32 c32 = ast_child(if_node)
-    uint64 c = c32
+// A condition is lane-uniform when every compare operand in it is. Compare =
+// 38, LogicalAnd = 39 and LogicalOr = 40 all keep the left side in child and
+// the right side in data2 (src/ast.mlr), so one walk covers the three; any
+// other node is non-uniform, the conservative answer.
+fn ptx_cond_expr_is_uniform(uint64 c) -> uint64 {
     if c == 0 { return 0 }
+    uint32 ck = ast_kind(c)
+    uint64 wck = ck
     uint32 l32 = ast_child(c)
     uint64 l = l32
-    if l == 0 { return 0 }
-    if ptx_expr_is_uniform(l) == 0 { return 0 }
     uint32 r32 = ast_data2(c)
     uint64 r = r32
-    if r == 0 { return 0 }
-    return ptx_expr_is_uniform(r)
+    if l == 0 || r == 0 { return 0 }
+    if wck == 38 {
+        if ptx_expr_is_uniform(l) == 0 { return 0 }
+        return ptx_expr_is_uniform(r)
+    }
+    if wck == 39 || wck == 40 {
+        if ptx_cond_expr_is_uniform(l) == 0 { return 0 }
+        return ptx_cond_expr_is_uniform(r)
+    }
+    return 0
+}
+
+// The condition of an If (13) or While (14); both keep it in child.
+fn ptx_cond_is_uniform(uint64 stmt_node) -> uint64 {
+    uint32 c32 = ast_child(stmt_node)
+    uint64 c = c32
+    return ptx_cond_expr_is_uniform(c)
+}
+
+// UNIFORM FLAGS ACROSS A JOIN. After `if c { A }` a local is uniform only if it
+// was uniform both on entry (the path that skipped A) and at the end of A; after
+// `if c { A } else { B }`, only if it was at the end of A and at the end of B.
+// Under a non-uniform condition the in-place writes in A and B already clear
+// the flags they touch, so the merge only matters for a uniform condition --
+// and there it is what keeps `uint64 k = tid_local_x(); if n > 0 { k = 0 }`
+// from leaving k marked uniform on the run where the `if` is not taken.
+//
+// ptx_uni_push snapshots the flags of every slot now in the table and returns
+// the snapshot's base; ptx_uni_restore writes a snapshot back, ptx_uni_and
+// clears every flag the snapshot does not also have, and ptx_uni_pop drops the
+// snapshot and everything pushed after it. The table length at a join equals
+// the length at the snapshot, because each branch body is a scope that ends
+// where it began.
+fn ptx_uni_push() -> uint64 {
+    if ptx_uni_stk == 0 { ptx_uni_stk = alloc(65536 * 8) }
+    uint64 n = ptx_var_count
+    if ptx_uni_top + n + 1 > 65536 {
+        ptx_refuse("if/else nested too deeply for the lane-uniformity snapshots")
+    }
+    uint64 base = ptx_uni_top
+    uint64 bp = ptx_uni_stk + base * 8
+    unsafe { *(bp as uint64) = n }
+    uint64 i = 0
+    while i < n {
+        uint64 dp = ptx_uni_stk + (base + 1 + i) * 8
+        uint64 v = ptx_var_is_uniform(i)
+        unsafe { *(dp as uint64) = v }
+        i = i + 1
+    }
+    ptx_uni_top = base + 1 + n
+    return base
+}
+
+fn ptx_uni_saved_count(uint64 base) -> uint64 {
+    uint64 bp = ptx_uni_stk + base * 8
+    uint64 n = 0
+    unsafe { *(bp as uint64) -> n }
+    if n > ptx_var_count { n = ptx_var_count }
+    return n
+}
+
+fn ptx_uni_saved_flag(uint64 base, uint64 i) -> uint64 {
+    uint64 dp = ptx_uni_stk + (base + 1 + i) * 8
+    uint64 v = 0
+    unsafe { *(dp as uint64) -> v }
+    return v
+}
+
+fn ptx_uni_restore(uint64 base) {
+    uint64 n = ptx_uni_saved_count(base)
+    uint64 i = 0
+    while i < n {
+        if ptx_uni_saved_flag(base, i) != 0 { ptx_var_set_uniform(i) } else { ptx_var_clear_uniform(i) }
+        i = i + 1
+    }
+}
+
+fn ptx_uni_and(uint64 base) {
+    uint64 n = ptx_uni_saved_count(base)
+    uint64 i = 0
+    while i < n {
+        if ptx_uni_saved_flag(base, i) == 0 { ptx_var_clear_uniform(i) }
+        i = i + 1
+    }
+}
+
+fn ptx_uni_pop(uint64 base) {
+    ptx_uni_top = base
+}
+
+// The barrier / loop-and-early-exit exclusion (CONTROL FLOW, above). Each
+// records its family and refuses when the other one is already present, so the
+// kernel is refused at whichever construct arrives second, naming both.
+fn ptx_refuse_barrier_with_loop_cf() {
+    ptx_refuse("barrier-bearing intrinsic in a kernel that also uses while, break, continue or return (lane uniformity is analysed for straight-line code and if/else only; a barrier must be reached by every lane of the block)")
+}
+
+fn ptx_note_barrier() {
+    ptx_saw_barrier = 1
+    if ptx_saw_loop_cf != 0 { ptx_refuse_barrier_with_loop_cf() }
+}
+
+fn ptx_note_loop_cf() {
+    ptx_saw_loop_cf = 1
+    if ptx_saw_barrier != 0 { ptx_refuse_barrier_with_loop_cf() }
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1127,34 +1420,35 @@ fn ptx_stage2_is_f32_lowered(uint64 s) -> uint64 {
 }
 
 // Which stage-2 DEFERRAL does this Call node name (S14)?
-//   1 tid_x   2 block_id_x   3 tid_local_y   4 sync_block   0 = something else
+//   2 block_id_x   3 tid_local_y   4 sync_block   0 = something else
 //
-// ptx_tok_is compares the length first, so `tid_x` does not match
-// `tid_local_x`, which ptx_call_special has already claimed by the time
-// anything asks this.
+// Index 1 was tid_x, deferred because the AMD side gave it three readings.
+// Slice 2 lowers it with the one reading of the general AMD lowering and the
+// HIP backend -- the global thread index, ptx_call_special's 5 -- so it is no
+// longer a deferral. block_id_x() stays refused, which keeps the legacy
+// recognisers' `block_id_x() * bdim + tid_x()` spelling (tid_x() as a LOCAL
+// index) from ever compiling to something else on this target.
 fn ptx_call_deferred(uint64 node) -> uint64 {
     uint32 k = ast_kind(node)
     uint64 wk = k
     if wk != 35 { return 0 }
     uint32 ct = ast_data1(node)
     uint64 tok = ct
-    if ptx_tok_is(tok, "tid_x", 5) != 0 { return 1 }
     if ptx_tok_is(tok, "block_id_x", 10) != 0 { return 2 }
     if ptx_tok_is(tok, "tid_local_y", 11) != 0 { return 3 }
     if ptx_tok_is(tok, "sync_block", 10) != 0 { return 4 }
     return 0
 }
 
-// Refuse one of S14's four deferred names with its OWN reason, so a kernel
-// author learns WHY the name is out of scope instead of only reading it off
-// the generic unknown-call list. Returns normally when the callee is not one
-// of the four. `value_position` is 1 at the sites that want a value: only
+// Refuse one of S14's deferred names (three since slice 2 lowered tid_x) with
+// its OWN reason, so a kernel author learns WHY the name is out of scope
+// instead of only reading it off the generic unknown-call list. Returns
+// normally when the callee is not one of the three. `value_position` is 1 at the sites that want a value: only
 // sync_block cares, because its host stub in the two gemm files returns
 // uint64, so using its result is a second, distinct mistake.
 fn ptx_refuse_deferred(uint64 node, uint64 value_position) {
     uint64 d = ptx_call_deferred(node)
     if d == 0 { return }
-    if d == 1 { ptx_refuse("tid_x (three incompatible AMD lowerings; deferred until one is chosen)") }
     if d == 2 { ptx_refuse("block_id_x (no lowering exists on any backend)") }
     if d == 3 { ptx_refuse("tid_local_y (deferred to stage 3, where its callers arrive)") }
     if value_position != 0 {
@@ -1396,6 +1690,16 @@ fn ptx_stage2_gate(uint64 node, uint64 value_position) -> uint64 {
     if ptx_nonuniform_depth != 0 && ptx_stage2_has_barrier(s) != 0 {
         ptx_refuse("barrier-bearing intrinsic under a non-uniform condition")
     }
+    // Slice 2. Both checks sit with the uniformity rule they extend: a barrier
+    // the host might skip (the right operand of && / ||, which the emitter
+    // always evaluates), and a barrier in a kernel whose control flow the
+    // uniformity walk does not model (CONTROL FLOW, at the top of this file).
+    if ptx_stage2_has_barrier(s) != 0 {
+        if ptx_logical_depth != 0 {
+            ptx_refuse("barrier-bearing intrinsic inside a && or || operand (the host evaluates the right operand only when the left one does not decide the result)")
+        }
+        ptx_note_barrier()
+    }
     if value_position != 0 {
         // Three of the nine produce nothing on the device, whatever their
         // host stub returns: lds_store_f32 has a `-> uint64` stub shape in the
@@ -1502,6 +1806,22 @@ fn ptx_class_of(uint64 node) -> uint64 {
         if ptx_call_is_marker(node) != 0 {
             ptx_refuse("marker call outside a uint64 local initializer")
         }
+        // int_to_f64 is f64-classed wherever it appears. f64_to_int never
+        // reaches a classification from a position it is lowered in: VarDecl
+        // and Assign recognise it as the WHOLE value of a uint64 local and
+        // lower it without asking (ptx_is_f64_to_int_value), so arriving here
+        // means it sits inside a larger expression. There the host's result is
+        // a SIGNED integer (ir.mlr marks the FTOI vreg signed), which turns the
+        // enclosing compare, `/`, `%` or `>>` into its signed form; only a
+        // uint64 declaration or assignment drops that flag.
+        uint64 cvk = ptx_call_conv_kind(node)
+        if cvk == 1 {
+            ptx_conv_arg(node)
+            return 2
+        }
+        if cvk == 2 {
+            ptx_refuse("f64_to_int() other than as the whole value of a uint64 local's initialiser or assignment (inside an expression its host result is signed, which changes the meaning of compares, /, % and >>)")
+        }
         // THIS is the arm that gates every value-position call, so it is where
         // the stage-2 refusals live. A call in a value position is CLASSIFIED
         // before it is evaluated -- VarDecl, Assign, ptx_intrinsic_arg, the
@@ -1520,7 +1840,7 @@ fn ptx_class_of(uint64 node) -> uint64 {
         // refusal from here never evaluates.
         ptx_refuse_deferred(node, 1)
         if ptx_admit_stage2(node, 1) != 0 { return 1 }
-        ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32/lds_reduce_sum_f32/lds_reduce_max_f32/rsqrt_f32/rcp_f32/causal_mask_f32/lds_load_f32/lds_store_f32/lds_barrier/atomic_add_u64 (device-side calls are not lowered in slice 1)")
+        ptx_refuse("call to a function other than tid_x/block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32/lds_reduce_sum_f32/lds_reduce_max_f32/rsqrt_f32/rcp_f32/causal_mask_f32/lds_load_f32/lds_store_f32/lds_barrier/atomic_add_u64/int_to_f64/f64_to_int (device-side calls are not lowered; intrinsics are recognised by name)")
     }
     ptx_refuse_kind_named("expression", wk)
     return 0
@@ -1653,6 +1973,113 @@ fn ptx_emit_index_form(uint64 node) -> uint64 {
     return d
 }
 
+// tid_x() -> the GLOBAL thread index, ctaid.x * ntid.x + tid.x (slice 2).
+//
+// WHY THIS READING. The host stub `fn tid_x() -> uint64 { return 0 }` says
+// nothing about the device, and the AMD side once had three readings of the
+// name; slice 1 deferred it for that reason. The general AMD lowering
+// (src/format_amdgpu_general.mlr, agc_geometry) -- the path that compiles an
+// ordinary @kernel such as slice 2's CSR LIF kernel -- reads it as the global
+// index, block_dim.x * block_idx.x + local id, in 32-bit arithmetic
+// (v_mul_lo_u32 + v_add_nc_u32) zero-extended to 64 bits, and so does
+// src/format_hip.mlr ("blockIdx.x * blockDim.x + threadIdx.x", unsigned int).
+// Taking that reading is what lets one kernel source serve both vendors.
+//
+//   mov.u32 a, %ctaid.x; mov.u32 b, %ntid.x; mov.u32 c, %tid.x;
+//   mad.lo.u32 g, a, b, c; cvt.u64.u32 d, g;
+//
+// mad.lo.u32 keeps the low 32 bits of the product and wraps the add, exactly
+// as the AMD pair does, so the two agree even for a grid past 2^32 threads.
+// Unlike the fused index form the multiplier is the RUNTIME block size,
+// because that is what the name means; a kernel wanting a compile-time stride
+// writes `block_idx_x() * N + tid_local_x()` instead.
+fn ptx_emit_tid_x() -> uint64 {
+    uint64 rc = ptx_read_special(1)                // %ctaid.x
+    uint64 rn = ptx_read_special(3)                // %ntid.x
+    uint64 rt = ptx_read_special(2)                // %tid.x
+    uint64 rm = ptx_new_r32()
+    ptx_s("    mad.lo.u32 %r")
+    ptx_dec(rm)
+    ptx_s(", %r")
+    ptx_dec(rc)
+    ptx_s(", %r")
+    ptx_dec(rn)
+    ptx_s(", %r")
+    ptx_dec(rt)
+    ptx_s(";\n")
+    uint64 d = ptx_new_r64()
+    ptx_s("    cvt.u64.u32 %rd")
+    ptx_dec(d)
+    ptx_s(", %r")
+    ptx_dec(rm)
+    ptx_s(";\n")
+    ptx_last_fresh = 1
+    return d
+}
+
+// f64_to_int(x), the host's IR_FTOI (src/ir.mlr): cvttsd2si -- truncation
+// toward zero -- followed by a fix-up that makes it SATURATING, so NaN gives 0,
+// x >= 2^63 gives INT64_MAX and x < -2^63 keeps cvttsd2si's INT64_MIN.
+//
+// cvt.rzi.s64.f64 is the same truncation for every x in [-2^63, 2^63), where
+// the result is exact. Outside that range PTX documents a saturating cvt too,
+// but the three out-of-range answers are pinned here with explicit selects
+// rather than left to that reading, so the result is the host's by
+// construction, not by agreement of two specifications:
+//
+//   cvt.rzi.s64.f64 t, x;
+//   setp.ge.f64 p, x, 0d43E0000000000000;   selp.b64 t1, INT64_MAX, t,  p;
+//   setp.lt.f64 q, x, 0dC3E0000000000000;   selp.b64 t2, INT64_MIN, t1, q;
+//   setp.nan.f64 n, x, x;                   selp.b64 d,  0,         t2, n;
+//
+// Both range compares are ordered, so a NaN fails them and only the last
+// select acts on it. The result is a uint64 local's value (the only position
+// ptx_class_of admits f64_to_int in), so it is an unsigned 64-bit pattern from
+// here on, as on the host.
+fn ptx_emit_f64_to_int(uint64 x) -> uint64 {
+    uint64 t = ptx_new_r64()
+    ptx_s("    cvt.rzi.s64.f64 %rd")
+    ptx_dec(t)
+    ptx_s(", %fd")
+    ptx_dec(x)
+    ptx_s(";\n")
+    uint64 hi = ptx_new_f64()
+    ptx_s("    mov.f64 %fd")
+    ptx_dec(hi)
+    ptx_s(", 0d43E0000000000000;\n")
+    uint64 lo = ptx_new_f64()
+    ptx_s("    mov.f64 %fd")
+    ptx_dec(lo)
+    ptx_s(", 0dC3E0000000000000;\n")
+    uint64 imax = ptx_u64_lit(0x7FFFFFFFFFFFFFFF)
+    uint64 imin = ptx_u64_lit(0x8000000000000000)
+    uint64 zero = ptx_u64_lit(0)
+    uint64 p = ptx_setp("setp.ge.f64", 2, x, hi)
+    uint64 t1 = ptx_new_r64()
+    ptx_selp_u64(t1, imax, t, p)
+    uint64 q = ptx_setp("setp.lt.f64", 2, x, lo)
+    uint64 t2 = ptx_new_r64()
+    ptx_selp_u64(t2, imin, t1, q)
+    uint64 n = ptx_setp("setp.nan.f64", 2, x, x)
+    uint64 d = ptx_new_r64()
+    ptx_selp_u64(d, zero, t2, n)
+    ptx_last_fresh = 1
+    return d
+}
+
+// `    selp.b64 %rd<d>, %rd<a>, %rd<b>, %p<p>;` -- d = p ? a : b.
+fn ptx_selp_u64(uint64 d, uint64 a, uint64 b, uint64 p) {
+    ptx_s("    selp.b64 %rd")
+    ptx_dec(d)
+    ptx_s(", %rd")
+    ptx_dec(a)
+    ptx_s(", %rd")
+    ptx_dec(b)
+    ptx_s(", %p")
+    ptx_dec(p)
+    ptx_s(";\n")
+}
+
 // log2 of a power of two, or 64 when v is not one.
 fn ptx_log2_pow2(uint64 v) -> uint64 {
     if v == 0 { return 64 }
@@ -1690,6 +2117,9 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
             ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
         }
         ptx_refuse_if_marker_read(slot)
+        if ptx_var_class_at(slot) == 2 {
+            ptx_refuse("f64 value used where a uint64 was required")
+        }
         if ptx_var_class_at(slot) != 0 {
             ptx_refuse("f32 value used where a uint64 was required")
         }
@@ -1730,12 +2160,19 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
                 ptx_refuse("f32 value used where a uint64 was required")
             }
         }
+        // The conversion builtins, likewise: ptx_class_of has already refused
+        // f64_to_int in this position and classed int_to_f64 f64.
+        if sp == 0 && ptx_call_conv_kind(node) == 1 {
+            ptx_refuse("f64 value used where a uint64 was required")
+        }
+        if sp == 0 && ptx_call_conv_kind(node) == 2 { ptx_class_of(node) }
         if sp == 0 {
-            ptx_refuse("call to a function other than block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32/lds_reduce_sum_f32/lds_reduce_max_f32/rsqrt_f32/rcp_f32/causal_mask_f32/lds_load_f32/lds_store_f32/lds_barrier/atomic_add_u64 (device-side calls are not lowered in slice 1)")
+            ptx_refuse("call to a function other than tid_x/block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32/lds_reduce_sum_f32/lds_reduce_max_f32/rsqrt_f32/rcp_f32/causal_mask_f32/lds_load_f32/lds_store_f32/lds_barrier/atomic_add_u64/int_to_f64/f64_to_int (device-side calls are not lowered; intrinsics are recognised by name)")
         }
         if ptx_call_is_nullary(node) == 0 {
-            ptx_refuse("block_idx_x/block_idx_y/tid_local_x/block_dim_x called with arguments")
+            ptx_refuse("tid_x/block_idx_x/block_idx_y/tid_local_x/block_dim_x called with arguments")
         }
+        if sp == 5 { return ptx_emit_tid_x() }
         uint64 r = ptx_read_special(sp)
         uint64 d2 = ptx_new_r64()
         ptx_s("    cvt.u64.u32 %rd")
@@ -1900,7 +2337,7 @@ fn ptx_f32_op(uint64 mn, uint64 a, uint64 b) -> uint64 {
 }
 
 // `    <mn> %p<p>, <a>, <b>;` over two registers of class `cls` (0 = %rd,
-// 1 = %f) into a fresh predicate, which is returned.
+// 1 = %f, 2 = %fd) into a fresh predicate, which is returned.
 fn ptx_setp(uint64 mn, uint64 cls, uint64 a, uint64 b) -> uint64 {
     uint64 p = ptx_new_pred()
     ptx_s("    ")
@@ -1915,7 +2352,8 @@ fn ptx_setp(uint64 mn, uint64 cls, uint64 a, uint64 b) -> uint64 {
     return p
 }
 
-// `    mov.<t> <d>, <s>;`, prefixed `@%p<p> ` when p != 0. cls 0 = u64, 1 = f32.
+// `    mov.<t> <d>, <s>;`, prefixed `@%p<p> ` when p != 0. cls 0 = u64, 1 = f32,
+// 2 = f64.
 fn ptx_mov(uint64 p, uint64 cls, uint64 d, uint64 src) {
     ptx_s("    ")
     if p != 0 {
@@ -1923,7 +2361,7 @@ fn ptx_mov(uint64 p, uint64 cls, uint64 d, uint64 src) {
         ptx_dec(p)
         ptx_s(" ")
     }
-    if cls == 0 { ptx_s("mov.u64 ") } else { ptx_s("mov.f32 ") }
+    if cls == 0 { ptx_s("mov.u64 ") } else if cls == 2 { ptx_s("mov.f64 ") } else { ptx_s("mov.f32 ") }
     ptx_reg(cls, d)
     ptx_s(", ")
     ptx_reg(cls, src)
@@ -2711,6 +3149,9 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
             ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
         }
         ptx_refuse_if_marker_read(slot)
+        if ptx_var_class_at(slot) == 2 {
+            ptx_refuse("f64 value used where an f32 was required")
+        }
         if ptx_var_class_at(slot) != 1 {
             ptx_refuse("uint64 value used where an f32 was required")
         }
@@ -2809,11 +3250,47 @@ fn ptx_eval_as_f64(uint64 node) -> uint64 {
     return d
 }
 
-// A class-2 expression. These registers exist only for intermediates the
-// host types as f64; there are no f64 locals or parameters in slice 1.
+// A class-2 expression: an f64 intermediate of host float typing (slice 1), or
+// an f64 local, parameter or int_to_f64() call and the arithmetic over them
+// (slice 2).
 fn ptx_eval_f64(uint64 node) -> uint64 {
     uint32 k = ast_kind(node)
     uint64 wk = k
+
+    if wk == 30 {
+        ptx_refuse("integer literal used where an f64 was required (write it as a decimal, e.g. 1.0)")
+    }
+
+    if wk == 32 {
+        uint32 t2 = ast_data1(node)
+        uint64 slot = ptx_var_find(t2)
+        if slot == 0xFFFFFFFF {
+            ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
+        }
+        ptx_refuse_if_marker_read(slot)
+        uint64 vc = ptx_var_class_at(slot)
+        // An f32 local is widened by ptx_eval_as_f64, which every f64
+        // operand position goes through; reaching here with one means a
+        // caller skipped that, so it is refused rather than mis-typed.
+        if vc == 1 { ptx_refuse("f32 value used where an f64 was required") }
+        if vc != 2 { ptx_refuse("uint64 value used where an f64 was required") }
+        ptx_last_fresh = 0
+        return ptx_var_reg_at(slot)
+    }
+
+    // int_to_f64(x): cvt.rn.f64.s64, the host's cvtsi2sd (signed source,
+    // round to nearest -- the default MXCSR mode the host runs in).
+    if wk == 35 && ptx_call_conv_kind(node) == 1 {
+        uint64 iv = ptx_eval_u64(ptx_conv_arg(node))
+        uint64 id = ptx_new_f64()
+        ptx_s("    cvt.rn.f64.s64 %fd")
+        ptx_dec(id)
+        ptx_s(", %rd")
+        ptx_dec(iv)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return id
+    }
 
     if wk == 46 {
         uint32 t = ast_data1(node)
@@ -2956,13 +3433,65 @@ fn ptx_refuse_if_signed_type_tok(uint64 type_tok) {
     }
 }
 
-// Type token kind -> register class, refusing every type slice 1 does not
-// model. uint64/u64 = 83, f32 = 95.
+// The register class an `unsafe` access through `(p as T)` moves, from the
+// node's type size and float kind (parser.mlr: data1 = size, data3 bits 0..3 =
+// 1 f64, 2 f32, 3 f16, 0 integer): 1 for f32, 2 for f64, 0 for uint64, and 3
+// for every other type, which the callers refuse. The node does not record
+// signedness, so `as int64` is the same 8-byte integer move as `as uint64` --
+// which is also all the host makes of it (ir.mlr kind 41 sets no signed flag).
+fn ptx_ptr_class(uint64 size, uint64 fkind) -> uint64 {
+    if size == 4 && fkind == 2 { return 1 }
+    if size == 8 && fkind == 1 { return 2 }
+    if size == 8 && fkind == 0 { return 0 }
+    return 3
+}
+
+// A `volatile { ... }` access is refused: an ordinary ld/st.global is not one.
+// The node layout reserves bit 4 of data3 for volatile (src/ast.mlr, kind 56).
+//
+// KNOWN GAP, recorded in docs/BUGS_FOUND_NDNAV.md: today the parser's plain
+// `volatile { *(p as T) -> v }` / `= v` forms store data3 = 1 whatever T is --
+// the f64 float kind, with bit 4 clear -- so such a node is indistinguishable
+// from an `unsafe` f64 access, here and in src/ir.mlr alike (which types the
+// destination f64; register #55/#107). An f64-sized volatile access therefore
+// compiles as an ordinary f64 one, and any other volatile access is refused as
+// a type mismatch. This check is what makes the parser fix, which sets bit 4,
+// turn every volatile access into a named refusal here.
+fn ptx_refuse_if_volatile(uint64 data3) {
+    if (data3 & 16) != 0 {
+        ptx_refuse("volatile pointer access (an ordinary global load/store is not volatile)")
+    }
+}
+
+// `u64` / `f32` / `f64`: the PTX type suffix of a register class.
+fn ptx_class_type_name(uint64 cls) -> uint64 {
+    if cls == 0 { return "u64" }
+    if cls == 1 { return "f32" }
+    return "f64"
+}
+
+// `uint64` / `f32` / `f64`: a register class as the source spells its type.
+fn ptx_class_src_name(uint64 cls) -> uint64 {
+    if cls == 0 { return "uint64" }
+    if cls == 1 { return "f32" }
+    return "f64"
+}
+
+// `a uint64 local` / `an f32 local` / `an f64 local`.
+fn ptx_class_local_phrase(uint64 cls) -> uint64 {
+    if cls == 0 { return "a uint64 local" }
+    if cls == 1 { return "an f32 local" }
+    return "an f64 local"
+}
+
+// Type token kind -> register class, refusing every type the emitter does not
+// model. uint64/u64 = 83, f32 = 95, f64 = 96 (slice 2).
 fn ptx_class_of_type_tok(uint64 type_tok) -> uint64 {
     uint64 tk = ptx_tok_kind(type_tok)
     if tk == 83 { return 0 }
     if tk == 95 { return 1 }
-    ptx_refuse_tok("local of type ", type_tok, " (slice 1 models uint64 and f32 only)")
+    if tk == 96 { return 2 }
+    ptx_refuse_tok("local of type ", type_tok, " (slices 1 and 2 model uint64, f32 and f64 only)")
     return 0
 }
 
@@ -2976,6 +3505,179 @@ fn ptx_inverted_setp(uint64 op_kind) -> uint64 {
     if op_kind == 35 { return "setp.ne.u64" }      // ==  -> !=
     if op_kind == 36 { return "setp.eq.u64" }      // !=  -> ==
     return 0
+}
+
+// The NON-inverted setp comparison for operator token `op_kind`, without its
+// type suffix: the predicate is TRUE when the source condition holds. For a
+// float operand `!=` is `neu` -- true when the operands differ OR either is a
+// NaN -- because that is what the host's `!=` computes (ucomisd, setne | setp);
+// the other five are the ordered forms, false on a NaN, as on the host. For
+// uint64, `ne` and `neu` would be the same instruction; `ne` is the spelling.
+fn ptx_cond_op(uint64 op_kind, uint64 is_float) -> uint64 {
+    if op_kind == 35 { return "eq" }
+    if op_kind == 36 {
+        if is_float != 0 { return "neu" }
+        return "ne"
+    }
+    if op_kind == 37 { return "lt" }
+    if op_kind == 38 { return "le" }
+    if op_kind == 39 { return "gt" }
+    if op_kind == 40 { return "ge" }
+    return 0
+}
+
+// Lower a condition to a predicate that is TRUE when the condition holds
+// (slice 2). Accepts a comparison, or `&&` / `||` over conditions; anything
+// else is refused by name.
+//
+// A comparison's operands are typed by the emitter the way the host types
+// them (ir.mlr Compare): two uint64 operands compare unsigned; two floats
+// compare as f64 if either is f64 -- the f32 side widened with the exact
+// cvt.f64.f32 -- and as f32 otherwise. A uint64 meeting a float is refused,
+// since the host would compare the raw bits.
+//
+// `&&` and `||` evaluate BOTH sides and combine with and.pred / or.pred. The
+// host short-circuits instead, and the two agree because nothing an operand
+// can contain has an effect or can trap on the device: there are no device
+// calls, a pointer load is a statement, and PTX integer division by zero
+// returns a value rather than faulting. The one effectful operand, a barrier,
+// is refused inside them (ptx_logical_depth, ptx_stage2_gate).
+fn ptx_cond_true(uint64 c) -> uint64 {
+    uint32 ck = ast_kind(c)
+    uint64 wck = ck
+    uint32 l32 = ast_child(c)
+    uint64 l = l32
+    uint32 r32 = ast_data2(c)
+    uint64 r = r32
+    if wck == 39 || wck == 40 {
+        if l == 0 || r == 0 { ptx_refuse("malformed && or || condition") }
+        ptx_logical_depth = ptx_logical_depth + 1
+        uint64 pa = ptx_cond_true(l)
+        uint64 pb = ptx_cond_true(r)
+        ptx_logical_depth = ptx_logical_depth - 1
+        uint64 pd = ptx_new_pred()
+        if wck == 39 { ptx_s("    and.pred %p") } else { ptx_s("    or.pred %p") }
+        ptx_dec(pd)
+        ptx_s(", %p")
+        ptx_dec(pa)
+        ptx_s(", %p")
+        ptx_dec(pb)
+        ptx_s(";\n")
+        return pd
+    }
+    if wck != 38 {
+        ptx_refuse_kind_named("condition that is not a comparison or a && / || of comparisons", wck)
+    }
+    if l == 0 || r == 0 { ptx_refuse("malformed comparison") }
+    uint32 cop = ast_data1(c)
+    uint64 wcop = cop
+    uint64 lc = ptx_class_of(l)
+    uint64 rc = ptx_class_of(r)
+    uint64 l_is_float = 0
+    uint64 r_is_float = 0
+    if lc != 0 { l_is_float = 1 }
+    if rc != 0 { r_is_float = 1 }
+    if l_is_float != r_is_float {
+        ptx_refuse("comparison between a uint64 and a float (the host compares the raw bits; convert with int_to_f64() or f64_to_int())")
+    }
+    uint64 cls = 0
+    if lc != 0 {
+        cls = 1
+        if lc == 2 || rc == 2 { cls = 2 }
+    }
+    uint64 op = ptx_cond_op(ptx_tok_kind(wcop), cls)
+    if op == 0 { ptx_refuse("comparison operator in a condition") }
+    uint64 lv = 0
+    uint64 rv = 0
+    if cls == 0 {
+        lv = ptx_eval_u64(l)
+        rv = ptx_eval_u64(r)
+    } else if cls == 2 {
+        lv = ptx_eval_as_f64(l)
+        rv = ptx_eval_as_f64(r)
+    } else {
+        lv = ptx_eval_f32(l)
+        rv = ptx_eval_f32(r)
+    }
+    uint64 p = ptx_new_pred()
+    ptx_s("    setp.")
+    ptx_s(op)
+    if cls == 0 { ptx_s(".u64 %p") } else if cls == 2 { ptx_s(".f64 %p") } else { ptx_s(".f32 %p") }
+    ptx_dec(p)
+    ptx_s(", ")
+    ptx_reg(cls, lv)
+    ptx_s(", ")
+    ptx_reg(cls, rv)
+    ptx_s(";\n")
+    return p
+}
+
+// Is `c` the slice-1 condition shape: ONE comparison of two uint64 operands?
+// That shape keeps slice 1's lowering -- an INVERTED setp and a branch on the
+// true predicate (`gid < n` -> `setp.ge.u64` + `@%p bra`) -- so every slice-1
+// kernel emits the bytes it always did. Inverting is exact for unsigned
+// integers; a float compare is never inverted (with a NaN, `!(a < b)` is not
+// `a >= b`), which is why every other condition goes through ptx_cond_true and
+// branches on the NEGATED predicate instead.
+fn ptx_cond_is_u64_compare(uint64 c) -> uint64 {
+    uint32 ck = ast_kind(c)
+    uint64 wck = ck
+    if wck != 38 { return 0 }
+    uint32 l32 = ast_child(c)
+    uint64 l = l32
+    uint32 r32 = ast_data2(c)
+    uint64 r = r32
+    if l == 0 || r == 0 { return 0 }
+    if ptx_class_of(l) != 0 { return 0 }
+    if ptx_class_of(r) != 0 { return 0 }
+    uint32 cop = ast_data1(c)
+    uint64 wcop = cop
+    if ptx_inverted_setp(ptx_tok_kind(wcop)) == 0 { return 0 }
+    return 1
+}
+
+// Emit `branch to $L<lbl> when condition c is FALSE`, allocating the label
+// AFTER the condition is evaluated when lbl == 0 (and returning it). The
+// allocation order is slice 1's: its `if` arm numbered the join label only
+// after the operands were lowered, and an operand may itself take labels.
+fn ptx_branch_unless(uint64 c, uint64 want_lbl) -> uint64 {
+    uint64 lbl = want_lbl
+    if ptx_cond_is_u64_compare(c) != 0 {
+        uint32 cop = ast_data1(c)
+        uint64 wcop = cop
+        uint64 setp = ptx_inverted_setp(ptx_tok_kind(wcop))
+        uint32 cl = ast_child(c)
+        uint64 wcl = cl
+        uint32 cr = ast_data2(c)
+        uint64 wcr = cr
+        uint64 lv = ptx_eval_u64(wcl)
+        uint64 rv = ptx_eval_u64(wcr)
+        uint64 p = ptx_new_pred()
+        if lbl == 0 { lbl = ptx_new_label() }
+        ptx_s("    ")
+        ptx_s(setp)
+        ptx_s(" %p")
+        ptx_dec(p)
+        ptx_s(", %rd")
+        ptx_dec(lv)
+        ptx_s(", %rd")
+        ptx_dec(rv)
+        ptx_s(";\n")
+        ptx_s("    @%p")
+        ptx_dec(p)
+        ptx_s(" bra $L")
+        ptx_dec(lbl)
+        ptx_s(";\n")
+        return lbl
+    }
+    uint64 pt = ptx_cond_true(c)
+    if lbl == 0 { lbl = ptx_new_label() }
+    ptx_s("    @!%p")
+    ptx_dec(pt)
+    ptx_s(" bra $L")
+    ptx_dec(lbl)
+    ptx_s(";\n")
+    return lbl
 }
 
 // Does this token's spelling end in `_marker`?
@@ -3081,9 +3783,9 @@ fn ptx_stmt_call_dispatch(uint64 node) -> uint64 {
 
 // Expression statement (kind 16). A bare call statement is refused naming the
 // callee whenever the emitter recognises it -- slice 1's known non-goals, the
-// nine stage-2 intrinsics and S14's four deferrals -- so the megakernels, the
-// f64 atomic kernels and every stage-2 caller report WHY they are out of scope
-// instead of the generic "expression statement".
+// nine stage-2 intrinsics and S14's three remaining deferrals -- so the
+// megakernels, the f64 atomic kernels and every stage-2 caller report WHY they
+// are out of scope instead of the generic "expression statement".
 //
 // Returns only when ptx_stmt_call_dispatch lowered the call: lds_barrier(),
 // lds_store_f32(...) and atomic_add_u64(...).
@@ -3176,8 +3878,11 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         // identifies it exactly. Quoting token 0 would name whatever the file
         // starts with (`fn`, `@`), and treating 0 as uint64 would misname the
         // refusal as the desugared while.
+        // Slice 2 lowers `while` but not the for-range desugar: its END bound is
+        // a ForEndHoist (AST kind 57) to evaluate once before the first trip,
+        // and its counter has no declared type for the emitter to model.
         if wtt == 0 {
-            ptx_refuse("for-range loop (desugared `for i in a..b`; loops are not lowered in slice 1)")
+            ptx_refuse("for-range loop (desugared `for i in a..b`; write it as a while loop)")
         }
         ptx_refuse_if_signed_type_tok(wtt)
         uint64 cls = ptx_class_of_type_tok(wtt)
@@ -3192,6 +3897,10 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
                 ptx_s("    mov.u64 %rd")
                 ptx_dec(z)
                 ptx_s(", 0;\n")
+            } else if cls == 2 {
+                ptx_s("    mov.f64 %fd")
+                ptx_dec(z)
+                ptx_s(", 0d0000000000000000;\n")
             } else {
                 ptx_s("    mov.f32 %f")
                 ptx_dec(z)
@@ -3223,6 +3932,15 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
             // reaches ptx_expr_is_uniform.
             return
         }
+        // `uint64 k = f64_to_int(x)`: the one position f64_to_int is lowered
+        // in (see ptx_class_of). Its value is per-lane as far as this walk
+        // knows, so the local keeps the non-uniform default.
+        if cls == 0 && ptx_call_conv_kind(wi) == 2 {
+            uint64 cx = ptx_eval_f64(ptx_conv_arg(wi))
+            uint64 cd = ptx_emit_f64_to_int(cx)
+            ptx_var_add(wnt, 0, cd)
+            return
+        }
         uint64 icls = ptx_class_of(wi)
         if cls == 0 && icls == 1 {
             ptx_refuse("f32 initialiser for a uint64 local")
@@ -3233,8 +3951,16 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         if cls == 1 && icls == 0 {
             ptx_refuse("uint64 initialiser for an f32 local")
         }
+        // The host converts `f64 x = <uint64 name>` (ITOF) but RELABELS the
+        // bits of any other uint64 initialiser (ir.mlr VarDecl), so neither
+        // reading is safe to guess at; int_to_f64() says which is meant.
+        if cls == 2 && icls == 0 {
+            ptx_refuse("uint64 initialiser for an f64 local (the host converts a bare name but reinterprets the bits of any other expression; write int_to_f64(...))")
+        }
         uint64 sv = 0
-        if cls == 1 { sv = ptx_eval_to_f32(wi) } else { sv = ptx_eval(wi, cls) }
+        if cls == 1 { sv = ptx_eval_to_f32(wi) }
+        else if cls == 2 { sv = ptx_eval_as_f64(wi) }
+        else { sv = ptx_eval(wi, cls) }
         // The local is lane-uniform exactly when its initializer is. Both
         // register paths below take the same answer, and it is computed
         // BEFORE ptx_var_add so the walk resolves the initializer's names
@@ -3249,11 +3975,7 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
             return
         }
         uint64 d = ptx_new_reg(cls)
-        if cls == 0 { ptx_s("    mov.u64 ") } else { ptx_s("    mov.f32 ") }
-        ptx_reg(cls, d)
-        ptx_s(", ")
-        ptx_reg(cls, sv)
-        ptx_s(";\n")
+        ptx_mov(0, cls, d, sv)
         ptx_var_add(wnt, cls, d)
         if init_uni != 0 { ptx_var_set_uniform(ptx_var_count - 1) }
         return
@@ -3284,6 +4006,17 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint32 rhs = ast_child(node)
         uint64 wrhs = rhs
         if wrhs == 0 { ptx_refuse("malformed assignment") }
+        // `k = f64_to_int(x)` into a uint64 local: lowered here, as in VarDecl.
+        // The host's Assign makes the LHS's (unsigned) flag authoritative, so
+        // the value is unsigned from here on. It is per-lane as far as the
+        // uniformity walk knows, so the flag is cleared.
+        if cls2 == 0 && ptx_call_conv_kind(wrhs) == 2 {
+            uint64 ax = ptx_eval_f64(ptx_conv_arg(wrhs))
+            uint64 ad = ptx_emit_f64_to_int(ax)
+            ptx_var_clear_uniform(slot)
+            ptx_mov(0, 0, ptx_var_reg_at(slot), ad)
+            return
+        }
         uint64 rcls = ptx_class_of(wrhs)
         if cls2 == 0 && rcls == 1 {
             ptx_refuse("assignment between a uint64 and an f32")
@@ -3293,6 +4026,9 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         }
         if cls2 == 1 && rcls == 0 {
             ptx_refuse("assignment between a uint64 and an f32")
+        }
+        if cls2 == 2 && rcls == 0 {
+            ptx_refuse("assignment of a uint64 value to an f64 local (the host converts a bare name but reinterprets the bits of any other expression; write int_to_f64(...))")
         }
         // An in-place write can reach a local declared OUTSIDE this `if`, so
         // this is one of the two sites where the uniformity of an existing
@@ -3313,26 +4049,30 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
             ptx_var_clear_uniform(slot)
         }
         uint64 sv2 = 0
-        if cls2 == 1 { sv2 = ptx_eval_to_f32(wrhs) } else { sv2 = ptx_eval(wrhs, cls2) }
+        if cls2 == 1 { sv2 = ptx_eval_to_f32(wrhs) }
+        else if cls2 == 2 { sv2 = ptx_eval_as_f64(wrhs) }
+        else { sv2 = ptx_eval(wrhs, cls2) }
         uint64 dst = ptx_var_reg_at(slot)
         if sv2 == dst { return }
-        if cls2 == 0 { ptx_s("    mov.u64 ") } else { ptx_s("    mov.f32 ") }
-        ptx_reg(cls2, dst)
-        ptx_s(", ")
-        ptx_reg(cls2, sv2)
-        ptx_s(";\n")
+        ptx_mov(0, cls2, dst, sv2)
         return
     }
 
-    // PtrLoad: unsafe { *(addr as f32) -> dest }
+    // PtrLoad: unsafe { *(addr as T) -> dest }, T = f32 (slice 1), or f64 or
+    // uint64 (slice 2). The destination's class must be T's: the host's load
+    // REBINDS the destination to a fresh value of the pointer's kind
+    // (ir.mlr, kind 41), so `*(p as f64) -> u` would silently retype a uint64
+    // `u` as f64 from that statement on -- there is no conversion to mirror.
     if wk == 41 {
         uint32 ts = ast_data1(node)
         uint64 wts = ts
         uint32 fk = ast_data3(node)
         uint64 wfk = fk & 15
         if wfk == 3 { ptx_refuse("f16 pointer type (out of scope in slice 1)") }
-        if wts != 4 || wfk != 2 {
-            ptx_refuse("unsafe pointer load of a type other than f32 (slice 1 lowers f32 global loads only)")
+        ptx_refuse_if_volatile(fk)
+        uint64 lcls = ptx_ptr_class(wts, wfk)
+        if lcls == 3 {
+            ptx_refuse("unsafe pointer load of a type other than f32, f64 or uint64 (slices 1 and 2 lower these global loads only)")
         }
         uint32 ae = ast_child(node)
         uint64 wae = ae
@@ -3352,8 +4092,12 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         if ptx_var_is_marker(slot2) != 0 {
             ptx_refuse("unsafe pointer load into a uint64 marker local (a marker has no device value)")
         }
-        if ptx_var_class_at(slot2) != 1 {
-            ptx_refuse("unsafe f32 pointer load into a uint64 local")
+        if ptx_var_class_at(slot2) != lcls {
+            ptx_refuse_begin("unsafe ")
+            ptx_err(ptx_class_src_name(lcls))
+            ptx_err(" pointer load into ")
+            ptx_err(ptx_class_local_phrase(ptx_var_class_at(slot2)))
+            ptx_refuse_end()
         }
         // A pointer-loaded value is per-lane WHATEVER its address: two lanes
         // that compute the same address still read memory the emitter knows
@@ -3364,23 +4108,32 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         // the rule is written here so a later typed-load stage does not
         // inherit a hole.
         ptx_var_clear_uniform(slot2)
-        ptx_s("    ld.global.f32 %f")
-        ptx_dec(ptx_var_reg_at(slot2))
+        ptx_s("    ld.global.")
+        ptx_s(ptx_class_type_name(lcls))
+        ptx_s(" ")
+        ptx_reg(lcls, ptx_var_reg_at(slot2))
         ptx_s(", [%rd")
         ptx_dec(ar)
         ptx_s("];\n")
         return
     }
 
-    // PtrStore: unsafe { *(addr as f32) = value }
+    // PtrStore: unsafe { *(addr as T) = value }, T = f32 (slice 1), or f64 or
+    // uint64 (slice 2). A float value is converted to T's width exactly as the
+    // host's ir_coerce_float_store does: narrowed to an f32 pointer, widened to
+    // an f64 one. The host stores an integer value's BITS through a float
+    // pointer and a float's bits through an integer one, so a store that mixes
+    // the two kinds is refused rather than given either reading.
     if wk == 42 {
         uint32 ts2 = ast_data1(node)
         uint64 wts2 = ts2
         uint32 fk2 = ast_data3(node)
         uint64 wfk2 = fk2 & 15
         if wfk2 == 3 { ptx_refuse("f16 pointer type (out of scope in slice 1)") }
-        if wts2 != 4 || wfk2 != 2 {
-            ptx_refuse("unsafe pointer store of a type other than f32 (slice 1 lowers f32 global stores only)")
+        ptx_refuse_if_volatile(fk2)
+        uint64 scls = ptx_ptr_class(wts2, wfk2)
+        if scls == 3 {
+            ptx_refuse("unsafe pointer store of a type other than f32, f64 or uint64 (slices 1 and 2 lower these global stores only)")
         }
         uint32 ae2 = ast_child(node)
         uint64 wae2 = ae2
@@ -3392,102 +4145,153 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint32 ve = ast_data2(node)
         uint64 wve = ve
         if wve == 0 { ptx_refuse("malformed unsafe pointer store") }
-        if ptx_class_of(wve) == 0 {
+        uint64 vcls = ptx_class_of(wve)
+        if scls == 1 && vcls == 0 {
             ptx_refuse("unsafe f32 pointer store of a uint64 value")
         }
-        uint64 vr = ptx_eval_to_f32(wve)
-        ptx_s("    st.global.f32 [%rd")
+        if scls == 2 && vcls == 0 {
+            ptx_refuse("unsafe f64 pointer store of a uint64 value (the host stores the integer's bits; write int_to_f64(...))")
+        }
+        if scls == 0 && vcls != 0 {
+            ptx_refuse_begin("unsafe uint64 pointer store of an ")
+            ptx_err(ptx_class_src_name(vcls))
+            ptx_err(" value (the host stores the float's bits)")
+            ptx_refuse_end()
+        }
+        uint64 vr = 0
+        if scls == 1 { vr = ptx_eval_to_f32(wve) }
+        else if scls == 2 { vr = ptx_eval_as_f64(wve) }
+        else { vr = ptx_eval_u64(wve) }
+        ptx_s("    st.global.")
+        ptx_s(ptx_class_type_name(scls))
+        ptx_s(" [%rd")
         ptx_dec(ar2)
-        ptx_s("], %f")
-        ptx_dec(vr)
+        ptx_s("], ")
+        ptx_reg(scls, vr)
         ptx_s(";\n")
         return
     }
 
-    // If guard, without else.
+    // If, with or without `else` (CONTROL FLOW, at the top of this file).
     if wk == 13 {
-        if ast_data2(node) != 0 {
-            ptx_refuse("`else` branch (slice 1 lowers a bare `if` guard only)")
-        }
         uint32 cond = ast_child(node)
         uint64 wcond = cond
         if wcond == 0 { ptx_refuse("malformed if statement") }
-        uint32 ck = ast_kind(wcond)
-        uint64 wck = ck
-        if wck != 38 {
-            ptx_refuse_kind("if condition that is not a single comparison", wck)
-        }
-        uint32 cop = ast_data1(wcond)
-        uint64 wcop = cop
-        uint64 setp = ptx_inverted_setp(ptx_tok_kind(wcop))
-        if setp == 0 { ptx_refuse("comparison operator in an if condition") }
-        uint32 cl = ast_child(wcond)
-        uint64 wcl = cl
-        uint32 cr = ast_data2(wcond)
-        uint64 wcr = cr
-        if wcl == 0 || wcr == 0 { ptx_refuse("malformed if condition") }
-        // f32 compares are refused rather than inverted: inverting an
-        // ordered float compare is not a mechanical opcode swap once NaN is
-        // in play, and getting it wrong is a silent wrong answer.
-        // A genuine f32 operand keeps the f32 wording; one typed f64 by a
-        // bare float literal is named f64, like the VarDecl refusal.
-        uint64 lcc = ptx_class_of(wcl)
-        uint64 rcc = ptx_class_of(wcr)
-        if lcc == 1 || rcc == 1 {
-            ptx_refuse("f32 comparison in an if condition (slice 1 compares uint64 only)")
-        }
-        if lcc == 2 || rcc == 2 {
-            ptx_refuse("f64-typed comparison in an if condition (a bare float literal is f64 on the host; slice 1 compares uint64 only)")
-        }
-        uint64 lv = ptx_eval_u64(wcl)
-        uint64 rv = ptx_eval_u64(wcr)
-        uint64 p = ptx_new_pred()
-        // Reuse the enclosing join label when it lands at the same place.
-        uint64 lbl = tail_join
-        uint64 place_here = 0
-        if lbl == 0 {
-            ptx_label_seq = ptx_label_seq + 1
-            lbl = ptx_label_seq
-            place_here = 1
-        }
-        ptx_s("    ")
-        ptx_s(setp)
-        ptx_s(" %p")
-        ptx_dec(p)
-        ptx_s(", %rd")
-        ptx_dec(lv)
-        ptx_s(", %rd")
-        ptx_dec(rv)
-        ptx_s(";\n")
-        ptx_s("    @%p")
-        ptx_dec(p)
-        ptx_s(" bra $L")
-        ptx_dec(lbl)
-        ptx_s(";\n")
         uint32 tb = ast_data1(node)
         uint64 wtb = tb
+        uint32 eb = ast_data2(node)
+        uint64 web = eb
+        // An empty `else { }` is a bare `if`: same meaning, and no label with
+        // nothing after it.
+        if web != 0 {
+            uint32 ebk = ast_kind(web)
+            uint64 webk = ebk
+            uint32 ebc = ast_child(web)
+            uint64 webc = ebc
+            if webk == 15 && webc == 0 { web = 0 }
+        }
         // Barrier-bearing intrinsics are legal under a guard only when every
-        // lane makes the same decision about it (S8a). The `if` above is a
-        // branch-around, so a non-uniform condition means some lanes skip the
+        // lane makes the same decision about it (S8a). The `if` is a
+        // branch-around, so a non-uniform condition means some lanes skip a
         // body entirely; a barrier inside it would then be reached by only
         // part of the block. The depth is a counter, not a flag, so a uniform
-        // `if` nested inside a non-uniform one stays refused. Stage 2 has no
-        // loops, so this single forward pass is exact.
+        // `if` nested inside a non-uniform one stays refused. Both bodies of an
+        // if/else are under the condition, so both are counted.
         uint64 cond_uni = ptx_cond_is_uniform(node)
-        if cond_uni == 0 { ptx_nonuniform_depth = ptx_nonuniform_depth + 1 }
-        if wtb != 0 { ptx_stmt(wtb, lbl) }
-        if cond_uni == 0 { ptx_nonuniform_depth = ptx_nonuniform_depth - 1 }
-        if place_here != 0 {
-            ptx_s("$L")
-            ptx_dec(lbl)
-            ptx_s(":\n")
+        uint64 uni0 = ptx_uni_push()
+        if web == 0 {
+            // Reuse the enclosing join label when it lands at the same place.
+            uint64 lbl = ptx_branch_unless(wcond, tail_join)
+            if cond_uni == 0 { ptx_nonuniform_depth = ptx_nonuniform_depth + 1 }
+            if wtb != 0 { ptx_stmt(wtb, lbl) }
+            if cond_uni == 0 { ptx_nonuniform_depth = ptx_nonuniform_depth - 1 }
+            ptx_uni_and(uni0)
+            ptx_uni_pop(uni0)
+            if tail_join == 0 { ptx_place_label(lbl) }
+            return
         }
+        uint64 lelse = ptx_branch_unless(wcond, 0)
+        if cond_uni == 0 { ptx_nonuniform_depth = ptx_nonuniform_depth + 1 }
+        if wtb != 0 { ptx_stmt(wtb, 0) }
+        uint64 ljoin = tail_join
+        uint64 place_join = 0
+        if ljoin == 0 {
+            ljoin = ptx_new_label()
+            place_join = 1
+        }
+        ptx_bra(ljoin)
+        // The else branch starts from the flags the condition saw, not from
+        // the ones the then branch left; the join keeps what both agree on.
+        uint64 uni1 = ptx_uni_push()
+        ptx_uni_restore(uni0)
+        ptx_place_label(lelse)
+        ptx_stmt(web, ljoin)
+        if cond_uni == 0 { ptx_nonuniform_depth = ptx_nonuniform_depth - 1 }
+        ptx_uni_and(uni1)
+        ptx_uni_pop(uni0)
+        if place_join != 0 { ptx_place_label(ljoin) }
+        return
+    }
+
+    // While loop (CONTROL FLOW). The head label is the one just placed when
+    // there is one -- the same program point, and no stacked labels -- and the
+    // exit label is the enclosing join when the loop is the last thing before
+    // it, exactly as an `if` shares its join.
+    if wk == 14 {
+        ptx_note_loop_cf()
+        uint32 wc32 = ast_child(node)
+        uint64 wcnd = wc32
+        if wcnd == 0 { ptx_refuse("malformed while loop") }
+        uint32 wb32 = ast_data1(node)
+        uint64 wbody = wb32
+        uint64 lhead = ptx_label_here()
+        if lhead == 0 {
+            lhead = ptx_new_label()
+            ptx_place_label(lhead)
+        }
+        uint64 lexit = ptx_branch_unless(wcnd, tail_join)
+        uint64 saved_head = ptx_loop_head
+        uint64 saved_exit = ptx_loop_exit
+        ptx_loop_head = lhead
+        ptx_loop_exit = lexit
+        // Counted like an `if` body: under a per-lane condition the lanes
+        // leave the loop on different trips. (A kernel that loops has no
+        // barriers -- ptx_note_loop_cf -- so this only keeps the flags honest.)
+        uint64 wuni = ptx_cond_is_uniform(node)
+        if wuni == 0 { ptx_nonuniform_depth = ptx_nonuniform_depth + 1 }
+        if wbody != 0 { ptx_stmt(wbody, 0) }
+        if wuni == 0 { ptx_nonuniform_depth = ptx_nonuniform_depth - 1 }
+        ptx_loop_head = saved_head
+        ptx_loop_exit = saved_exit
+        ptx_bra(lhead)
+        if tail_join == 0 { ptx_place_label(lexit) }
+        return
+    }
+
+    // break / continue: a jump to the innermost loop's exit / head. Code after
+    // one in the same block is unreachable and is emitted as such.
+    if wk == 17 || wk == 18 {
+        ptx_note_loop_cf()
+        if ptx_loop_head == 0 {
+            if wk == 17 { ptx_refuse("break outside a while loop") }
+            ptx_refuse("continue outside a while loop")
+        }
+        if wk == 17 { ptx_bra(ptx_loop_exit) } else { ptx_bra(ptx_loop_head) }
+        return
+    }
+
+    // return: `ret`, from anywhere. A kernel has no return type, so a value is
+    // refused (the kernel-level check refuses a declared return type first).
+    if wk == 12 {
+        uint32 rv32 = ast_child(node)
+        uint64 wrv = rv32
+        if wrv != 0 { ptx_refuse("return with a value (a PTX .entry returns nothing)") }
+        ptx_note_loop_cf()
+        ptx_s("    ret;\n")
         return
     }
 
     if wk == 36 { ptx_refuse_kind("struct field assignment", wk) }
-    if wk == 14 { ptx_refuse_kind("while loop", wk) }
-    if wk == 12 { ptx_refuse_kind("return statement", wk) }
     // ptx_refuse_expr_stmt RETURNS once ptx_stmt_call_dispatch lowers the call,
     // so a dispatched statement must not fall through to the generic refusal
     // below. Observable from Task 5 on: without this `return`, a lowered
@@ -3540,6 +4344,15 @@ fn ptx_emit_kernel(uint64 fn_node) {
     // reduce-free kernel a `.shared` line, changing its text and its launcher's
     // pinned block hash for no reason.
     ptx_lds_need = 0
+    // Slice 2's per-kernel state, reset for the same reason as the rest.
+    ptx_label_end_pos = 0
+    ptx_label_end_num = 0
+    ptx_loop_head = 0
+    ptx_loop_exit = 0
+    ptx_saw_barrier = 0
+    ptx_saw_loop_cf = 0
+    ptx_logical_depth = 0
+    ptx_uni_top = 0
 
     // Signature. `.visible .entry <name>` is UNMANGLED so
     // cuModuleGetFunction(..., "<name>") resolves it.
@@ -3564,28 +4377,38 @@ fn ptx_emit_kernel(uint64 fn_node) {
         uint32 ptt = ast_data1(wp)
         uint64 wptt = ptt
         ptx_refuse_if_signed_type_tok(wptt)
-        if ptx_tok_kind(wptt) != 83 {
-            ptx_refuse_tok("parameter of type ", wptt, " (slice 1 takes uint64 parameters only)")
+        // uint64 (83) since slice 0; f64 (96) since slice 2. An f64 argument is
+        // eight bytes at eight-byte alignment, exactly like a uint64, so the
+        // host passes it the same way: a slot holding the value's bits.
+        uint64 ptk = ptx_tok_kind(wptt)
+        uint64 pcls = 0
+        if ptk == 96 { pcls = 2 }
+        if ptk != 83 && ptk != 96 {
+            ptx_refuse_tok("parameter of type ", wptt, " (slices 1 and 2 take uint64 and f64 parameters only)")
         }
         if np != 0 { ptx_s(",\n") }
-        ptx_s("    .param .u64 ")
+        ptx_s("    .param .")
+        ptx_s(ptx_class_type_name(pcls))
+        ptx_s(" ")
         ptx_tok_text(ptx_kernel_tok)
         ptx_s("_param_")
         ptx_dec(np)
 
-        uint64 reg = ptx_new_r64()
+        uint64 reg = ptx_new_reg(pcls)
         uint32 pnt = ast_data2(wp)
         uint64 wpnt = pnt
         ptx_to_body = 1
-        ptx_s("    ld.param.u64 %rd")
-        ptx_dec(reg)
+        ptx_s("    ld.param.")
+        ptx_s(ptx_class_type_name(pcls))
+        ptx_s(" ")
+        ptx_reg(pcls, reg)
         ptx_s(", [")
         ptx_tok_text(ptx_kernel_tok)
         ptx_s("_param_")
         ptx_dec(np)
         ptx_s("];\n")
         ptx_to_body = 0
-        ptx_var_add(wpnt, 0, reg)
+        ptx_var_add(wpnt, pcls, reg)
         // A kernel parameter is ONE value for the whole launch: every lane
         // reads the same .param slot, so it is lane-uniform. Missing this is
         // not a conservative error but a trap -- `if row < m` compares a

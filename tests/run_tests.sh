@@ -8931,12 +8931,15 @@ printf '%s\n' \
   '    for _i in 0..p { }' \
   '}' \
   'fn main() { exit(0) }' > "$NVR_SRC"
-nvptx_refuse_row nvptx_refuses_for_range "for-range loop (desugared \`for i in a..b\`; loops are not lowered in slice 1)" --arch=x86_64 --emit=pe --target=nvptx
+nvptx_refuse_row nvptx_refuses_for_range "for-range loop (desugared \`for i in a..b\`; write it as a while loop)" --arch=x86_64 --emit=pe --target=nvptx
 
 # A bare float literal is f64-typed on the host (and in the emitter since the
-# float-kind typing), so a uint64 expression or an `if` comparison that meets
-# one must NAME f64, not f32: "f32" there sends the author looking for an f32
-# variable that does not exist. Genuine f32 operands keep the f32 wording.
+# float-kind typing), so a uint64 expression that meets one must NAME f64, not
+# f32: "f32" there sends the author looking for an f32 variable that does not
+# exist. Genuine f32 operands keep the f32 wording. Slice 2 compares f32 and
+# f64 values, but a compare of a uint64 against either is still refused, with
+# one message for both: the host compares the raw bits there (`uint64 a = 1;
+# if a < 0.5` is TRUE on x86-64), which no device compare reproduces honestly.
 printf '%s\n' \
   '@kernel' \
   'fn k(uint64 n) {' \
@@ -8953,7 +8956,7 @@ printf '%s\n' \
   '    }' \
   '}' \
   'fn main() { exit(0) }' > "$NVR_SRC"
-nvptx_refuse_row nvptx_refuses_f64_compare "f64-typed comparison in an if condition (a bare float literal is f64 on the host; slice 1 compares uint64 only)" --arch=x86_64 --emit=pe --target=nvptx
+nvptx_refuse_row nvptx_refuses_f64_compare "comparison between a uint64 and a float (the host compares the raw bits; convert with int_to_f64() or f64_to_int())" --arch=x86_64 --emit=pe --target=nvptx
 
 printf '%s\n' \
   '@kernel' \
@@ -8985,7 +8988,7 @@ printf '%s\n' \
   '    }' \
   '}' \
   'fn main() { exit(0) }' > "$NVR_SRC"
-nvptx_refuse_row nvptx_refuses_f32_compare "f32 comparison in an if condition (slice 1 compares uint64 only)" --arch=x86_64 --emit=pe --target=nvptx
+nvptx_refuse_row nvptx_refuses_f32_compare "comparison between a uint64 and a float (the host compares the raw bits; convert with int_to_f64() or f64_to_int())" --arch=x86_64 --emit=pe --target=nvptx
 
 printf '%s\n' \
   '@kernel' \
@@ -9594,18 +9597,52 @@ fn main() { exit(0) }
 EOF
 nvptx_refuse_row nvptx_refuses_stmt_barrier_under_nonuniform_if "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
 
-# S14's four deferrals. Each is refused with its OWN reason rather than being
-# swept into the generic unknown-call message, so a kernel author learns why
-# the name is out of scope instead of only that it is.
+# tid_x() was S14's fourth deferral; slice 2 lowers it as the GLOBAL index,
+# ctaid.x * ntid.x + tid.x in 32-bit arithmetic, zero-extended -- what the
+# general AMD backend (format_amdgpu_general.mlr, v_mul_lo_u32 +
+# v_add_nc_u32) and the HIP backend compute. nvptx_lowers_tid_x pins that
+# exact sequence (the goldens pin it too, but this row names it), and
+# nvptx_refuses_tid_x_with_args that the arity check still refuses a call
+# with arguments.
+TOTAL=$((TOTAL + 1))
 cat > "$NVR_SRC" <<'EOF'
 fn tid_x() -> uint64 { return 0 }
 @kernel
 fn k(uint64 p) {
-    uint64 _i = tid_x()
+    uint64 i = tid_x()
+    unsafe { *((p + i * 8) as uint64) = i }
 }
 fn main() { exit(0) }
 EOF
-nvptx_refuse_row nvptx_refuses_tid_x "tid_x (three incompatible AMD lowerings; deferred until one is chosen)" --arch=x86_64 --emit=pe --target=nvptx
+rm -f $SUITE_TMP/nvptx_tx_$$ $SUITE_TMP/nvptx_tx_$$.ptx
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVR_SRC" -o $SUITE_TMP/nvptx_tx_$$ >/dev/null 2>&1)
+NVTX_RC=$?
+NVTX_WANT=$(printf '%s\n' \
+  '    mov.u32 %r1, %ctaid.x;' \
+  '    mov.u32 %r2, %ntid.x;' \
+  '    mov.u32 %r3, %tid.x;' \
+  '    mad.lo.u32 %r4, %r1, %r2, %r3;' \
+  '    cvt.u64.u32 %rd2, %r4;')
+NVTX_GOT=$(LC_ALL=C grep -A4 -F -x '    mov.u32 %r1, %ctaid.x;' $SUITE_TMP/nvptx_tx_$$.ptx 2>/dev/null)
+if [ $NVTX_RC -eq 0 ] && [ "$NVTX_GOT" = "$NVTX_WANT" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_lowers_tid_x: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_lowers_tid_x (rc=$NVTX_RC; want the ctaid*ntid+tid sequence, got '$NVTX_GOT')"
+fi
+rm -f $SUITE_TMP/nvptx_tx_$$ $SUITE_TMP/nvptx_tx_$$.ptx
+cat > "$NVR_SRC" <<'EOF'
+fn tid_x(uint64 z) -> uint64 { return z }
+@kernel
+fn k(uint64 p) {
+    uint64 _i = tid_x(p)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_tid_x_with_args "tid_x/block_idx_x/block_idx_y/tid_local_x/block_dim_x called with arguments" --arch=x86_64 --emit=pe --target=nvptx
+
+# S14's three remaining deferrals. Each is refused with its OWN reason rather
+# than being swept into the generic unknown-call message, so a kernel author
+# learns why the name is out of scope instead of only that it is.
 
 cat > "$NVR_SRC" <<'EOF'
 fn block_id_x() -> uint64 { return 0 }
@@ -9857,6 +9894,237 @@ fi
 # the emitter's output.
 nvptx_golden_row lds_region1
 
+# Slice 2's goldens. slice2_f64 pins f64 parameters, loads, stores and
+# arithmetic (.rn on every op, a*b + k left unfused), int_to_f64 as
+# cvt.rn.f64.s64 (the host's cvtsi2sd is signed), f64_to_int as cvt.rzi.s64.f64
+# plus the host's saturation fix-ups (NaN -> 0, >= 2^63 -> 2^63-1, < -2^63 ->
+# -2^63, each an explicit setp/selp), f64 and f32 compares with `!=` as the
+# UNORDERED setp.neu (x86's ucomisd + setne is true on NaN) and the rest
+# ordered, && / || as and.pred / or.pred, an else-if chain sharing one join
+# label, and tid_x(). slice2_control pins early return, nested while loops with
+# break and continue, and a 30-parameter kernel mixing uint64 and f64.
+# slice2_csr_lif is the large slice-2 kernel, where those constructs compose: a
+# batched leaky integrate-and-fire network over a padded CSR synapse list, one
+# thread per instance, with 31 parameters (8 f64), four nested while loops with
+# break and continue, early return, else-if chains, every f64 compare under &&
+# and ||, int_to_f64 / f64_to_int, and uint64 and f64 loads and stores through
+# computed and indirect addresses. All three run on hardware through
+# examples/nvptx_slice2_exec.mlr and examples/nvptx_slice2_csr_lif_exec.mlr;
+# see the rows for those launchers below.
+nvptx_golden_row slice2_f64
+nvptx_golden_row slice2_control
+nvptx_golden_row slice2_csr_lif
+
+# Slice 2's refusals: each construct the host gives a meaning no PTX sequence
+# reproduces honestly is refused by name rather than approximated.
+#
+# f64_to_int's host result is a SIGNED vreg, so inside a larger expression it
+# changes how compares, /, % and >> read it; only the whole value of a uint64
+# local's initialiser or assignment is admitted.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, f64 x) {
+    uint64 _a = 1 + f64_to_int(x)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_to_int_in_expr "f64_to_int() other than as the whole value of a uint64 local's initialiser or assignment (inside an expression its host result is signed, which changes the meaning of compares, /, % and >>)" --arch=x86_64 --emit=pe --target=nvptx
+# int_to_f64 and f64_to_int check their argument's class.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    f64 _z = int_to_f64(1.5)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_int_to_f64_f64_arg "f64-typed argument to int_to_f64 (it takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    f32 h = 1.0f
+    uint64 _w = f64_to_int(h)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_to_int_f32_arg "f32 argument to f64_to_int (it takes f64)" --arch=x86_64 --emit=pe --target=nvptx
+# The host's `f64 y = p` converts a bare uint64 name but reinterprets the bits
+# of any other uint64 expression, so the emitter admits neither: the author
+# writes int_to_f64(...) and gets one meaning on both sides.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, f64 x) {
+    f64 _y = p
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_local_from_u64 "uint64 initialiser for an f64 local (the host converts a bare name but reinterprets the bits of any other expression; write int_to_f64(...))" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    f64 y = 0.0
+    y = n
+    unsafe { *(p as f64) = y }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_assign_from_u64 "assignment of a uint64 value to an f64 local (the host converts a bare name but reinterprets the bits of any other expression; write int_to_f64(...))" --arch=x86_64 --emit=pe --target=nvptx
+# A typed store of the other class stores raw bits on the host.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, f64 x) {
+    unsafe { *(p as f64) = p }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_store_of_u64 "unsafe f64 pointer store of a uint64 value (the host stores the integer's bits; write int_to_f64(...))" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    f64 y = 1.0
+    unsafe { *(p as uint64) = y }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_u64_store_of_f64 "unsafe uint64 pointer store of an f64 value (the host stores the float's bits)" --arch=x86_64 --emit=pe --target=nvptx
+# The host's PtrLoad rebinds its destination to the pointer's class, so a load
+# into a local of another class is refused (the f32 -> uint64 wording is
+# slice 1's).
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, f64 x) {
+    uint64 v = 0
+    unsafe { *(p as f64) -> v }
+    unsafe { *((p + 8) as uint64) = v }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_load_into_u64 "unsafe f64 pointer load into a uint64 local" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    uint64 w = 0
+    unsafe { *(p as uint32) -> w }
+    unsafe { *((p + 8) as uint64) = w }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_u32_load "unsafe pointer load of a type other than f32, f64 or uint64 (slices 1 and 2 lower these global loads only)" --arch=x86_64 --emit=pe --target=nvptx
+# Parameters: uint64 and f64 only (an f32 parameter would need its own
+# kernelParams width discipline in std/cuda.mlr).
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, f32 n) {
+
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f32_param "parameter of type \`f32\` (slices 1 and 2 take uint64 and f64 parameters only)" --arch=x86_64 --emit=pe --target=nvptx
+# A condition must be a comparison or a && / || of comparisons; a bare value
+# is truthiness on the host and is refused rather than guessed at.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    if n { unsafe { *(p as uint64) = n } }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_bare_condition "condition that is not a comparison or a && / || of comparisons (AST kind 32: name reference)" --arch=x86_64 --emit=pe --target=nvptx
+# break and continue outside a while loop.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    if n == 0 { break }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_break_outside_loop "break outside a while loop" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    continue
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_continue_outside_loop "continue outside a while loop" --arch=x86_64 --emit=pe --target=nvptx
+# Barrier-bearing intrinsics. Lane uniformity is analysed for straight-line
+# code and if/else; a loop or an early exit in the same kernel could let one
+# lane skip a barrier its block waits on, so the two are not mixed -- whether
+# the loop comes first or the return comes after.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_barrier() { }
+@kernel
+fn k(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n { i = i + 1 }
+    lds_barrier()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_barrier_with_while "barrier-bearing intrinsic in a kernel that also uses while, break, continue or return (lane uniformity is analysed for straight-line code and if/else only; a barrier must be reached by every lane of the block)" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+fn lds_barrier() { }
+@kernel
+fn k(uint64 p, uint64 n) {
+    lds_barrier()
+    if n == 0 { return }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_barrier_then_return "barrier-bearing intrinsic in a kernel that also uses while, break, continue or return (lane uniformity is analysed for straight-line code and if/else only; a barrier must be reached by every lane of the block)" --arch=x86_64 --emit=pe --target=nvptx
+# The host evaluates the right operand of && / || only when the left one does
+# not decide; a barrier there is reached by some lanes only.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 p, uint64 n) {
+    f32 v = 1.0f
+    if n == 0 || lds_reduce_sum_f32(v) > 0.0f { unsafe { *(p as uint64) = n } }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_barrier_in_logical "barrier-bearing intrinsic inside a && or || operand (the host evaluates the right operand only when the left one does not decide the result)" --arch=x86_64 --emit=pe --target=nvptx
+# Uniformity merges across if/else. A local assigned a uniform value under a
+# uniform condition stays uniform only if every arm keeps it so; slice 1
+# accepted this kernel, in which kk stays lane-varying on the path that skips
+# the `if`, and the barrier below it was reachable by some lanes only.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_barrier() { }
+@kernel
+fn k(uint64 p, uint64 n) {
+    uint64 kk = tid_local_x()
+    if n > 0 { kk = 0 }
+    if kk == 0 { lds_barrier() }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_barrier_after_partial_uniform_assign "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
+
+# ...and the counterpart: when BOTH arms leave kk uniform, the barrier is
+# accepted (the merge is an AND over the arms, not a blanket refusal).
+TOTAL=$((TOTAL + 1))
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_barrier() { }
+@kernel
+fn k(uint64 p, uint64 n) {
+    uint64 kk = tid_local_x()
+    if n > 0 { kk = 0 } else { kk = 1 }
+    if kk == 0 { lds_barrier() }
+}
+fn main() { exit(0) }
+EOF
+rm -f $SUITE_TMP/nvptx_um_$$ $SUITE_TMP/nvptx_um_$$.ptx
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVR_SRC" -o $SUITE_TMP/nvptx_um_$$ >/dev/null 2>&1)
+NVUM_RC=$?
+if [ $NVUM_RC -eq 0 ] && LC_ALL=C grep -qF 'bar.sync 0;' $SUITE_TMP/nvptx_um_$$.ptx 2>/dev/null; then
+    PASS=$((PASS + 1)); echo "  nvptx_accepts_barrier_after_uniform_if_else: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_accepts_barrier_after_uniform_if_else (rc=$NVUM_RC or no bar.sync in the sidecar)"
+fi
+rm -f $SUITE_TMP/nvptx_um_$$ $SUITE_TMP/nvptx_um_$$.ptx
+
+
 # nvptx_lds_region1_golden_shape: the properties of tests/golden/
 # nvptx_lds_region1.ptx that S6 and S7 fix, each as its own literal count.
 #
@@ -10014,7 +10282,7 @@ rm -f "$NVES_SRC" $SUITE_TMP/nvstub_es_a_$$ $SUITE_TMP/nvstub_es_a_$$.ptx $SUITE
 # EXACT, so deleting a golden -- the cheapest way to make a grep pass -- is red,
 # and each task that adds goldens bumps the number in the same commit.
 TOTAL=$((TOTAL + 1))
-NVRN_WANT=13
+NVRN_WANT=16
 NVRN_N=$(ls "$DIR"/golden/nvptx_*.ptx 2>/dev/null | wc -l)
 NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b|\.approx\.' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
 if [ "$NVRN_N" = "$NVRN_WANT" ] && [ -z "$NVRN_HITS" ]; then
@@ -10030,13 +10298,14 @@ fi
 # reference cannot arrive as a copy of the device formula through the same
 # file. Every examples/nvptx_*_ref.mlr must contain no `@kernel` line, and at
 # least the expected modules must exist -- zero files would otherwise pass.
-# Three are expected: nvptx_golden_ref.mlr (nvptx_golden_exec),
+# Four are expected: nvptx_golden_ref.mlr (nvptx_golden_exec),
 # nvptx_stage1_ref.mlr (shared by nvptx_stage1_exec and
-# nvptx_stage1_silu_mul_exec) and nvptx_stage2_ref.mlr (shared by all three
+# nvptx_stage1_silu_mul_exec), nvptx_stage2_ref.mlr (shared by all three
 # stage-2 launchers, and itself importing nvptx_stage1_ref.mlr for its verbatim
-# copy of std/qwen3.mlr's exp_f32_fast).
+# copy of std/qwen3.mlr's exp_f32_fast) and nvptx_slice2_ref.mlr (the slice-2
+# references, and the input generators nvptx_slice2_csr_lif_exec also uses).
 TOTAL=$((TOTAL + 1))
-NVREF_MIN=3
+NVREF_MIN=4
 NVREF_N=0
 NVREF_BAD=""
 for NVREF_F in "$RR"/examples/nvptx_*_ref.mlr; do
@@ -10113,7 +10382,9 @@ rm -f "$NVIX_SRC" $SUITE_TMP/nvptx_ix_$$ $SUITE_TMP/nvptx_ix_$$.ptx
 # discover that their `==` is the problem; the kind stays because it is what
 # you grep for in the emitter. Sites that already name their construct must
 # NOT gain a second copy of the name -- this row pins both halves, since the
-# first attempt printed "while loop (AST kind 14: while loop)".
+# first attempt printed "while loop (AST kind 14: while loop)". (Slice 2 lowers
+# while loops, so the already-named half now uses a match statement, which is
+# refused through the same named-kind path.)
 TOTAL=$((TOTAL + 1))
 NVKN_SRC="$DIR/../test_tmp_nvptxkn_$$.mlr"
 {
@@ -10128,13 +10399,13 @@ NVKN_SRC="$DIR/../test_tmp_nvptxkn_$$.mlr"
 NVKNERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
     "test_tmp_nvptxkn_$$.mlr" -o $SUITE_TMP/nvptx_kn_$$ 2>&1 >/dev/null) )
 NVKNRC=$?
-printf '@kernel\nfn loopy(uint64 p, uint64 n) { uint64 i = 0 while i < n { i = i + 1 } }\nfn main() { exit(0) }\n' > "$NVKN_SRC"
+printf '@kernel\nfn loopy(uint64 p, uint64 n) { match n { 1 => { } } }\nfn main() { exit(0) }\n' > "$NVKN_SRC"
 NVKNERR2=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
     "test_tmp_nvptxkn_$$.mlr" -o $SUITE_TMP/nvptx_kn_$$ 2>&1 >/dev/null) )
 if [ $NVKNRC -ne 0 ] \
    && printf '%s' "$NVKNERR"  | grep -qF "AST kind 38: comparison" \
-   && printf '%s' "$NVKNERR2" | grep -qF "while loop (AST kind 14)" \
-   && ! printf '%s' "$NVKNERR2" | grep -qF "14: while loop"; then
+   && printf '%s' "$NVKNERR2" | grep -qF "match statement (AST kind 19)" \
+   && ! printf '%s' "$NVKNERR2" | grep -qF "19: match statement"; then
     PASS=$((PASS + 1)); echo "  nvptx_refusal_names_kind: PASS"
 else
     FAIL=$((FAIL + 1))
@@ -10150,13 +10421,13 @@ rm -f "$NVKN_SRC" $SUITE_TMP/nvptx_kn_$$ $SUITE_TMP/nvptx_kn_$$.ptx
 # collapsing the diagnostic back to a bare "unsupported" with no locus.
 TOTAL=$((TOTAL + 1))
 NVU="$DIR/../test_tmp_nvptxuns_$$.mlr"
-printf '@kernel\nfn loopy(uint64 p, uint64 n) { uint64 i = 0 while i < n { i = i + 1 } }\nfn main() { exit(0) }\n' > "$NVU"
+printf '@kernel\nfn loopy(uint64 p, uint64 n) { match n { 1 => { } } }\nfn main() { exit(0) }\n' > "$NVU"
 rm -f $SUITE_TMP/nvptx_uns_$$ $SUITE_TMP/nvptx_uns_$$.ptx
 NVUERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVU" -o $SUITE_TMP/nvptx_uns_$$ 2>&1 >/dev/null) )
 NVURC=$?
 if [ $NVURC -ne 0 ] && [ ! -e $SUITE_TMP/nvptx_uns_$$.ptx ] \
-   && printf '%s' "$NVUERR" | grep -qF "unsupported construct in @kernel 'loopy': while loop (AST kind 14)" \
-   && printf '%s' "$NVUERR" | grep -qF "slice 1 emits uint64/f32 locals"; then
+   && printf '%s' "$NVUERR" | grep -qF "unsupported construct in @kernel 'loopy': match statement (AST kind 19)" \
+   && printf '%s' "$NVUERR" | grep -qF "slices 1 and 2 emit uint64, f32 and f64 locals"; then
     PASS=$((PASS + 1)); echo "  nvptx_refuses_unsupported: PASS"
 else
     FAIL=$((FAIL + 1))
@@ -10172,7 +10443,7 @@ rm -f "$NVU" $SUITE_TMP/nvptx_uns_$$ $SUITE_TMP/nvptx_uns_$$.ptx
 # at the SAME output path.
 TOTAL=$((TOTAL + 1))
 NVT="$DIR/../test_tmp_nvptxstale_$$.mlr"
-printf '@kernel\nfn loopy(uint64 p, uint64 n) { uint64 i = 0 while i < n { i = i + 1 } }\nfn main() { exit(0) }\n' > "$NVT"
+printf '@kernel\nfn loopy(uint64 p, uint64 n) { match n { 1 => { } } }\nfn main() { exit(0) }\n' > "$NVT"
 rm -f $SUITE_TMP/nvptx_stale_$$ $SUITE_TMP/nvptx_stale_$$.ptx
 (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
     tests/golden/nvptx_add_f32.mlr -o $SUITE_TMP/nvptx_stale_$$ >/dev/null 2>&1)
@@ -10984,6 +11255,76 @@ fi
 rm -f "$GEPE_BIN"
 
 cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.mlr
+
+# SLICE 2'S LAUNCHERS. examples/nvptx_slice2_exec.mlr runs the five kernels of
+# tests/golden/nvptx_slice2_{f64,control}.mlr and
+# examples/nvptx_slice2_csr_lif_exec.mlr the one of
+# tests/golden/nvptx_slice2_csr_lif.mlr, each against CPU results computed
+# in the same program. They have not run on hardware from this tree yet, so
+# nothing about them is in tests/golden/nvptx_hw_validated.md5 and no row here
+# claims a hardware result; a hardware run adds their pins.
+#
+# nvptx_slice2_launcher_row: the launcher builds as PE with --target=nvptx; each
+# kernel name is in the image and looked up exactly once in the source as
+# `cuda_get_function(mod, "NAME")` (comments stripped), with no other lookup;
+# the sidecar holds exactly those entries; and each entry's block, from
+# `.visible .entry NAME(` through the first `}`, is byte-identical to the same
+# block in tests/golden/nvptx_<golden>.ptx -- which is what makes a green run of
+# the launcher evidence about the golden.
+# $1 = row name, $2 = launcher basename, $3 = "golden:kernel ..." list, $4 = count.
+nvptx_slice2_launcher_row() {
+    local ROW="$1" L="$2" KS="$3" WANT="$4"
+    TOTAL=$((TOTAL + 1))
+    local BIN=$SUITE_TMP/nvptx_s2l_${L}_$$.exe
+    rm -f "$BIN" "$BIN.ptx"
+    (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "examples/$L.mlr" -o "$BIN" >/dev/null 2>&1)
+    local RC=$?
+    local MZ; MZ=$(head -c 2 "$BIN" 2>/dev/null)
+    local TXT=$SUITE_TMP/nvptx_s2l_${L}_$$.txt
+    local SRC=$SUITE_TMP/nvptx_s2l_${L}_src_$$.mlr
+    tr '\0' '\001' < "$BIN" > "$TXT" 2>/dev/null
+    LC_ALL=C sed 's#//.*##' "$DIR/../examples/$L.mlr" > "$SRC" 2>/dev/null
+    local N=0 MISS="" PAIR G K
+    for PAIR in $KS; do
+        G=${PAIR%%:*}; K=${PAIR#*:}
+        LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$K")" "$TXT" 2>/dev/null || MISS="$MISS $K(image)"
+        [ "$(LC_ALL=C grep -c -F "cuda_get_function(mod, \"$K\")" "$SRC" 2>/dev/null)" = "1" ] || MISS="$MISS $K(lookup)"
+        LC_ALL=C awk -v e=".visible .entry $K(" \
+            'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
+            "$BIN.ptx" > $SUITE_TMP/nvs2l_a_$$ 2>/dev/null
+        LC_ALL=C awk -v e=".visible .entry $K(" \
+            'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
+            "$DIR/golden/nvptx_$G.ptx" > $SUITE_TMP/nvs2l_b_$$ 2>/dev/null
+        if [ -s $SUITE_TMP/nvs2l_a_$$ ] && [ "$(tail -1 $SUITE_TMP/nvs2l_a_$$)" = "}" ] \
+           && cmp -s $SUITE_TMP/nvs2l_a_$$ $SUITE_TMP/nvs2l_b_$$; then
+            N=$((N + 1))
+        else
+            MISS="$MISS $K(block differs from tests/golden/nvptx_$G.ptx)"
+        fi
+        rm -f $SUITE_TMP/nvs2l_a_$$ $SUITE_TMP/nvs2l_b_$$
+    done
+    local ALL; ALL=$(LC_ALL=C grep -c '^\.visible \.entry ' "$BIN.ptx" 2>/dev/null)
+    local LOOK; LOOK=$(LC_ALL=C grep -c 'cuda_get_function(' "$SRC" 2>/dev/null)
+    rm -f "$TXT" "$SRC"
+    if [ $RC -eq 0 ] && [ "$MZ" = "MZ" ] && [ "$N" = "$WANT" ] && [ "$ALL" = "$WANT" ] \
+       && [ "$LOOK" = "$WANT" ] && [ -z "$MISS" ]; then
+        PASS=$((PASS + 1)); echo "  $ROW: PASS ($WANT/$WANT kernels looked up, in the image, and byte-identical to their golden blocks)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $ROW (rc=$RC magic='$MZ' verbatim=$N/$WANT entries=${ALL:-none} lookups=${LOOK:-none}/$WANT problems:$MISS)"
+    fi
+    rm -f "$BIN" "$BIN.ptx"
+}
+nvptx_slice2_launcher_row nvptx_slice2_exec_runs_the_goldens nvptx_slice2_exec \
+    "slice2_f64:s2_f64_arith slice2_f64:s2_convert slice2_f64:s2_compare slice2_control:s2_loops slice2_control:s2_many_params" 5
+nvptx_slice2_launcher_row nvptx_slice2_csr_lif_exec_runs_the_golden nvptx_slice2_csr_lif_exec "slice2_csr_lif:s2_csr_lif" 1
+
+# The ELF builds, run on this host: each launcher computes and checks its CPU
+# half (known answers, references, the kernels run on the CPU) BEFORE it loads
+# the driver, so without libcuda this row also proves that half green -- a
+# CPU-side disagreement prints RED instead of reaching the libcuda diagnostic.
+cuda_elf_row nvptx_slice2_exec_elf_reaches_libcuda examples/nvptx_slice2_exec.mlr
+cuda_elf_row nvptx_slice2_csr_lif_exec_elf_reaches_libcuda examples/nvptx_slice2_csr_lif_exec.mlr
 
 # THE SAME EVIDENCE LINK FOR THE OTHER FIVE GOLDENS, plus the things that
 # link cannot carry on its own.
@@ -12102,17 +12443,19 @@ else
         NCOMP=$(LC_ALL=C awk -F'\t' '$3=="compiles"' "$COV_TMP" | wc -l)
         NALL=$(LC_ALL=C awk -F'\t' 'NR>1' "$COV_TMP" | wc -l)
         # The second count drops every row whose file is examples/nvptx_*. The
-        # only such files holding a @kernel are the seven Tier-3 launchers --
+        # only such files holding a @kernel are the nine Tier-3 launchers --
         # nvptx_add_smoke (1 row), nvptx_golden_exec (7), nvptx_stage1_exec (11),
         # nvptx_stage1_silu_mul_exec (1), nvptx_stage2_norm_exec (8),
-        # nvptx_stage2_n128_exec (6) and nvptx_stage2_qknorm_exec (1), so 35 rows
-        # in all. TWENTY-TWO of those 35 are copies of examples/llm kernels that
-        # both figures also count, so the first figure counts those 22 twice:
-        # eleven in the two stage-1 launchers and eleven across the three stage-2
-        # launchers. The remaining 13 are the launchers' own -- nvptx_add_smoke's
-        # add_f32, nvptx_golden_exec's seven, stage 1's exp_f32_fixture and stage
+        # nvptx_stage2_n128_exec (6), nvptx_stage2_qknorm_exec (1),
+        # nvptx_slice2_exec (5) and nvptx_slice2_csr_lif_exec (1), so 41 rows
+        # in all.
+        # TWENTY-TWO of those 41 are copies of examples/llm kernels that both
+        # figures also count, so the first figure counts those 22 twice: eleven
+        # in the two stage-1 launchers and eleven across the three stage-2
+        # launchers. The remaining 19 are the launchers' own -- nvptx_add_smoke's
+        # add_f32, nvptx_golden_exec's seven, stage 1's exp_f32_fixture, stage
         # 2's four fixtures (lds_sum_fixture, lds_max_fixture, atomic_fixture and
-        # lds_oob_fixture).
+        # lds_oob_fixture), slice 2's five plus its CSR LIF kernel.
         NCOMP_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/ && $3=="compiles"' "$COV_TMP" | wc -l)
         NALL_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/' "$COV_TMP" | wc -l)
         PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile incl. the examples/nvptx_* launchers; $NCOMP_NL of $NALL_NL excluding them)"

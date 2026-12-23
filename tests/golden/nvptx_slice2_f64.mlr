@@ -1,0 +1,83 @@
+// tests/golden/nvptx_slice2_f64.mlr — golden fixture for slice 2 of the PTX
+// backend: f64 parameters, locals, loads and stores, + - * / on f64 (each
+// rounded once, no contraction), int_to_f64 / f64_to_int, f64 and f32
+// compares joined by && and ||, if/else, and the tid_x() global-index idiom.
+// Kernel-only on purpose: imports nothing. examples/nvptx_slice2_exec.mlr runs
+// these three kernels, verbatim, on hardware.
+fn tid_x() -> uint64 { return 0 }
+
+@kernel
+fn s2_f64_arith(uint64 a_ptr, uint64 b_ptr, uint64 out_ptr, uint64 n, f64 k) {
+    uint64 i = tid_x()
+    if i < n {
+        f64 a = 0.0
+        unsafe { *((a_ptr + i * 8) as f64) -> a }
+        f64 b = 0.0
+        unsafe { *((b_ptr + i * 8) as f64) -> b }
+        uint64 o = out_ptr + i * 48
+        unsafe { *(o as f64) = a + b }
+        unsafe { *((o + 8) as f64) = a - b }
+        unsafe { *((o + 16) as f64) = a * b }
+        unsafe { *((o + 24) as f64) = a / b }
+        f64 p = a * b + k
+        unsafe { *((o + 32) as f64) = p }
+        f64 q = (a - b) * (a + b)
+        q = q / k
+        unsafe { *((o + 40) as f64) = q }
+    }
+}
+
+@kernel
+fn s2_convert(uint64 a_ptr, uint64 u_ptr, uint64 out_ptr, uint64 n) {
+    uint64 i = tid_x()
+    if i < n {
+        f64 a = 0.0
+        unsafe { *((a_ptr + i * 8) as f64) -> a }
+        uint64 u = 0
+        unsafe { *((u_ptr + i * 8) as uint64) -> u }
+        uint64 o = out_ptr + i * 32
+        uint64 t = f64_to_int(a)
+        unsafe { *(o as uint64) = t }
+        f64 c = int_to_f64(u)
+        unsafe { *((o + 8) as f64) = c }
+        f64 r = int_to_f64(i) * 0.5
+        unsafe { *((o + 16) as f64) = r }
+        uint64 m = 0
+        m = f64_to_int(c / 3.0)
+        unsafe { *((o + 24) as uint64) = m }
+    }
+}
+
+@kernel
+fn s2_compare(uint64 a_ptr, uint64 b_ptr, uint64 h_ptr, uint64 out_ptr, uint64 n) {
+    uint64 i = tid_x()
+    if i < n {
+        f64 a = 0.0
+        unsafe { *((a_ptr + i * 8) as f64) -> a }
+        f64 b = 0.0
+        unsafe { *((b_ptr + i * 8) as f64) -> b }
+        f32 h = 0.0
+        unsafe { *((h_ptr + i * 4) as f32) -> h }
+        uint64 m = 0
+        if a == b { m = m + 1 }
+        if a != b { m = m + 2 }
+        if a < b { m = m + 4 }
+        if a <= b { m = m + 8 }
+        if a > b { m = m + 16 }
+        if a >= b { m = m + 32 }
+        if a < b && b < 1.0 { m = m + 64 }
+        if a > b || a != a { m = m + 128 }
+        if a < 0.0 {
+            m = m + 256
+        } else if a > 0.0 {
+            m = m + 512
+        } else {
+            m = m + 1024
+        }
+        if h < 0.5 { m = m + 2048 }
+        if h != h || h >= 2.0 { m = m + 4096 }
+        unsafe { *((out_ptr + i * 8) as uint64) = m }
+    }
+}
+
+fn main() { exit(0) }
