@@ -3889,6 +3889,7 @@ rws_row() {   # <row>
 }
 rws_row runner_windows_slots_are_claimed
 
+
 echo ""
 echo "--- float types ---"
 run_test "f64_parse" 'fn main() { f64 x = 0.0; exit(0) }' 0
@@ -6957,6 +6958,85 @@ fn main() {
     }
     exit(0)
 }' 0
+
+# read_line / scan_int at end of input and on CR (KernRift #637 #644 #645
+# #655, mirrored). tests/fixtures/io_read_line_eof.mlr: the first stdin byte
+# picks the calls (see the fixture), the rest is the input. The end-of-input
+# half was already fixed here (b2c03c5); red before this change: a CR before
+# LF was kept, scan_int stopped at CR so the next call saw "\n" (7\r\n8\n ->
+# 7, 0), and read_line(0xFFFFFFFFFFFFFFFF) asked alloc for 0 bytes (len 0, not
+# 0). The rule now (docs/STDLIB.md): read_line stops at LF or end of input and
+# drops ONE CR when it is the last byte stored before either; a line cut at
+# max_len keeps its CR; a bare CR is an ordinary byte. scan_int's buffer is on
+# the stack. Unlike KernRift there is no alloc-returns-0 row: MLRift has no
+# @builtin_override, so read_line's 0 return is pinned by the wrap case only.
+# IO655_CASES: "<input>|<Windows input>|<want, ';' per line>"; the Windows
+# input feeds CRLF where the Linux one has a bare LF.
+IO655_CASES=(
+    'Aab|Aab|len=2 hex=6162;'
+    'A|A|len=0 hex=;'
+    'Bx\n7|Bx\r\n7|len=1 hex=78;int=7;'
+    'C12\r\nab\r\n|C12\r\nab\r\n|int=12;len=2 hex=6162;'
+    'Aa\rb\n|Aa\rb\r\n|len=3 hex=610d62;'
+    'Aab\r|Aab\r|len=2 hex=6162;'
+    'D7\r\n8\n|D7\r\n8\r\n|int=7;int=8;'
+    'Eabcd\r\n|Eabcd\r\n|len=2 hex=6162;len=2 hex=6364;'
+    'Fab\r\n|Fab\r\n|len=3 hex=61620d;len=0 hex=;'
+    'G|G|null;'
+)
+IO655_D=$(mktemp -d "$SUITE_TMP/mlrc_io655.XXXXXX")
+# io655_check <row> <field 1|2> <cmd...>: every case through <cmd>, the case's
+# input (field 1 Linux, 2 Windows) on stdin as a file; one row for all.
+io655_check() {
+    local row="$1" fld="$2" c inp want got rc bad="" n=0; shift 2
+    for c in "${IO655_CASES[@]}"; do
+        IFS='|' read -r -a IO655_F <<< "$c"
+        inp="${IO655_F[$((fld - 1))]}"; want="${IO655_F[2]}"
+        printf "$inp" > "$IO655_D/in"
+        ("$@" < "$IO655_D/in" > "$IO655_D/out") 2> /dev/null; rc=$?   # (the shell's own fault notice too)
+        got=$(tr -d '\r' < "$IO655_D/out" | tr '\n' ';')
+        n=$((n + 1))
+        [ "$rc" = 0 ] && [ "$got" = "$want" ] || bad="$bad [$inp] got '$(printf '%s' "$got" | head -c 60)' rc=$rc, want '$want';"
+    done
+    if [ -z "$bad" ]; then PASS=$((PASS + 1)); echo "  $row: PASS ($n cases)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $row ($bad)"; fi
+}
+IO655_HOST=$ARCH; [ "$ARCH" = aarch64 ] && IO655_HOST=arm64   # (uname -m spells it aarch64)
+for IO655_V in "x86_64 IR" "x86_64 --legacy" "arm64 IR" "arm64 --legacy"; do
+    set -- $IO655_V
+    IO655_A=$1; IO655_FL=""; IO655_S=$1
+    [ "$2" = --legacy ] && { IO655_FL=--legacy; IO655_S=${1}_legacy; }
+    IO655_ROW=io_read_line_eof_cr_$IO655_S
+    TOTAL=$((TOTAL + 1))
+    IO655_RUN=""
+    if [ "$IO655_A" = "$IO655_HOST" ]; then IO655_RUN=native
+    elif [ "$IO655_A" = arm64 ] && [ -n "$QEMU_A64" ]; then IO655_RUN=$QEMU_A64
+    else PASS=$((PASS + 1)); echo "  $IO655_ROW: SKIP (no runner for $IO655_A on $IO655_HOST)"; continue; fi
+    if ! $MLRC --arch=$IO655_A $IO655_FL "$DIR/fixtures/io_read_line_eof.mlr" -o "$IO655_D/p-$IO655_S" > "$IO655_D/log" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $IO655_ROW (build failed: $(grep -m1 'error' "$IO655_D/log" | cut -c1-140))"; continue
+    fi
+    chmod +x "$IO655_D/p-$IO655_S"
+    if [ "$IO655_RUN" = native ]; then io655_check $IO655_ROW 1 timeout 60 "$IO655_D/p-$IO655_S"
+    else io655_check $IO655_ROW 1 timeout 60 $IO655_RUN "$IO655_D/p-$IO655_S"; fi
+done
+# The same program as a Windows x86_64 executable under Wine, the line ends fed
+# as CRLF. Wine is $MLR_WINE when set (set but not an executable file is a
+# FAIL), else `wine` from PATH; none is a SKIP (counted as a pass). The prefix
+# is the run's own, under $SUITE_TMP, never ~/.wine.
+TOTAL=$((TOTAL + 1))
+IO655_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
+if [ -n "${MLR_WINE+set}" ] && { [ -z "$MLR_WINE" ] || [ ! -f "$MLR_WINE" ] || [ ! -x "$MLR_WINE" ]; }; then
+    FAIL=$((FAIL + 1)); echo "FAIL: io_read_line_eof_cr_windows_wine (MLR_WINE='$MLR_WINE' is not an executable regular file)"
+elif [ -z "$IO655_WINE" ]; then
+    PASS=$((PASS + 1)); echo "  io_read_line_eof_cr_windows_wine: SKIP (no wine; set MLR_WINE=<path to wine>)"
+elif ! $MLRC --arch=x86_64 --emit=pe "$DIR/fixtures/io_read_line_eof.mlr" -o "$IO655_D/p.exe" > "$IO655_D/log" 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: io_read_line_eof_cr_windows_wine (build failed: $(grep -m1 'error' "$IO655_D/log" | cut -c1-140))"
+else
+    mkdir -p "$IO655_D/wpfx"
+    io655_wine() { (cd "$IO655_D" && WINEPREFIX="$IO655_D/wpfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all exec timeout -k 5 300 "$IO655_WINE" p.exe); }
+    io655_check io_read_line_eof_cr_windows_wine 2 io655_wine
+fi
+rm -rf "$IO655_D"
 
 echo ""
 echo "--- call-argument capacity ---"
