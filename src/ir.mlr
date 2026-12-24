@@ -11382,11 +11382,28 @@ fn ir_emit_x86_insn(uint64 ii) {
             // entry point that silently returns 0 in rax, which is what
             // made time_ns() come back zero on every arm64 and x86_64
             // macOS build until today.
+            //
+            // Darwin's gettimeofday takes a third argument (#618):
+            // gettimeofday(tp, tzp, uint64_t *mach_absolute_time). XNU
+            // copies the time into tp and then, if arg 3 is non-NULL,
+            // mach_absolute_time into *arg3, so a stale rdx is an 8-byte
+            // write through whatever pointer was last in it. Zero rdx,
+            // zero the timeval so a failed call leaves no stack garbage,
+            // and mask the result to 0 when the call fails (rax != 0:
+            // MLRift has no Darwin errno fixup, so a failure leaves
+            // +errno in rax; success leaves 0 either way).
             emit_byte(0x48); emit_byte(0x83); emit_byte(0xEC); emit_byte(16)       // sub rsp, 16
             emit_byte(0x48); emit_byte(0x89); emit_byte(0xE7)                      // mov rdi, rsp
+            emit_byte(0x48); emit_byte(0xC7); emit_byte(0x07); emit_u32_le(0)      // mov qword [rdi], 0
+            emit_byte(0x48); emit_byte(0xC7); emit_byte(0x47); emit_byte(8)        // mov qword [rdi+8], 0
+            emit_u32_le(0)
             emit_byte(0x31); emit_byte(0xF6)                                       // xor esi, esi
+            emit_byte(0x31); emit_byte(0xD2)                                       // xor edx, edx (arg 3 = NULL)
             ir_emit_mov_r64_imm64(0, 0x2000074)                                    // mov rax, gettimeofday
             emit_byte(0x0F); emit_byte(0x05)                                       // syscall
+            emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)                      // neg rax (CF = rax != 0)
+            emit_byte(0x48); emit_byte(0x19); emit_byte(0xD2)                      // sbb rdx, rdx
+            emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD2)                      // not rdx (-1 on success)
             emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(0x24)     // mov rax, [rsp]
             emit_byte(0x48); emit_byte(0x69); emit_byte(0xC0)                      // imul rax, rax, 1e9
             emit_u32_le(1000000000)
@@ -11395,6 +11412,7 @@ fn ir_emit_x86_insn(uint64 ii) {
             emit_byte(0x48); emit_byte(0x69); emit_byte(0xC9)                      // imul rcx, rcx, 1000
             emit_u32_le(1000)
             emit_byte(0x48); emit_byte(0x01); emit_byte(0xC8)                      // add rax, rcx
+            emit_byte(0x48); emit_byte(0x21); emit_byte(0xD0)                      // and rax, rdx (0 on failure)
             emit_byte(0x48); emit_byte(0x83); emit_byte(0xC4); emit_byte(16)       // add rsp, 16
         } else {
             // Linux / Android x86_64: clock_gettime(CLOCK_MONOTONIC, &ts)

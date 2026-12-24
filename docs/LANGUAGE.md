@@ -1172,6 +1172,7 @@ signed_le(a, b)    signed_ge(a, b)
 | `get_arch_id()` | Compile-time arch ID: `1` Linux x86_64, `2` Linux arm64, `3` Win x86_64, `4` Win arm64, `5` macOS x86_64, `6` macOS arm64, `7` Android arm64, `8` Android x86_64. |
 | `exec_process(path)` | Spawn and wait for a process. Returns exit code. |
 | `set_executable(path)` | `chmod +x` equivalent. |
+| `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC` on Linux and Android, `QueryPerformanceCounter` on Windows). On macOS it is the wall clock (`gettimeofday`, microsecond resolution), not monotonic, and it returns 0 if that call fails. |
 | `get_module_path(buf, size)` | Write the current binary's path into `buf`. |
 | `fmt_uint(buf, val)` | Format `val` as decimal into `buf`. Returns length. |
 | `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. |
@@ -1759,6 +1760,7 @@ in `rax`; arguments go in `rdi rsi rdx rcx r8 r9` like Linux.
 | `write`    | `0x2000004` | `write`  |
 | `read`     | `0x2000003` | `read`   |
 | `alloc`    | `0x20000C5` | `mmap`   |
+| `time_ns`  | `0x2000074` | `gettimeofday` |
 
 ### macOS arm64
 
@@ -1771,6 +1773,7 @@ Linux). Numbers are the plain Darwin numbers, not the class-tagged form.
 | `write`    | 4   |
 | `read`     | 3   |
 | `alloc`    | 197 |
+| `time_ns`  | 116 |
 
 Darwin syscall table (both arches): xnu
 [`bsd/kern/syscalls.master`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master).

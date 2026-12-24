@@ -21,6 +21,22 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **macOS `time_ns()` passes gettimeofday's third argument (KernRift
+  #618).** Darwin's gettimeofday is `(tp, tzp, uint64_t
+  *mach_absolute_time)` and XNU writes the third pointer when it is
+  non-NULL. Every macOS `time_ns()` -- IR and `--legacy`, x86_64 and arm64,
+  so `-c` objects too -- zeroed only the first two, leaving rdx / x2 holding
+  whatever the previous call put there: real XNU then wrote 8 bytes of
+  mach_absolute_time through it (or failed with EFAULT, ignored), and
+  iDroid's ikernel faulted on it. The third argument is now 0, the timeval
+  is zeroed before the call, a failed call returns 0 instead of whatever the
+  timeval holds, and on arm64 tv_usec (an int32 followed by 4 padding bytes)
+  is read with a 32-bit load. Witnesses: the `macos_time_ns_*` rows
+  (`tests/helpers/macho_time_ns.py` decodes the sequence, with in-place
+  mutants; `tests/helpers/mlrbo_slices.py` extracts the fat binary's
+  slices) and `tests/smoke/gtod_sentinel.mlr`, which the smoke loops run on
+  macOS: arg 3 points at a sentinel that the old code let the kernel
+  overwrite.
 - **`--target=amdgpu-native` no longer compiles a kernel into a different
   one.** Several shape recognisers accepted a kernel on its outline and
   ignored its body: any kernel with six parameters and a `while` became

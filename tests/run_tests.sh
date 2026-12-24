@@ -13257,6 +13257,145 @@ fi
 rm -f "$GUARD_SRC" "$GUARD_BIN"
 SUITE_EXIT_TRAP=$GUARD_SAVED_EXIT_TRAP
 
+# --- #618: macOS time_ns passes gettimeofday's THIRD argument -----------------
+# Darwin's gettimeofday is (tp, tzp, uint64_t *mach_absolute_time) and XNU writes
+# the third pointer when it is non-NULL; time_ns left rdx / x2 holding whatever
+# the previous call put there (iDroid faulted at 0xb; real XNU wrote 8 bytes into
+# it). tests/helpers/macho_time_ns.py (the same file as KernRift's) decodes the
+# emitted sequence; its header defines every field. tests/smoke/gtod_sentinel.mlr
+# has exactly 3 time_ns() calls and one write right before the first, in the same
+# basic block; the smoke loops run it on Linux, macOS and Windows.
+# build/mlrc is called directly: the $MLRC wrapper forces --arch=x86_64, which
+# rules out the arm64 images and the fat build.
+# Missing python3 / llvm-objdump / llvm-mc: FAIL when CI=true (ci.yml installs
+# llvm in both Linux jobs); locally a SKIP that counts in neither PASS nor TOTAL.
+TN_D=$SUITE_TMP/time_ns; rm -rf $TN_D; mkdir -p $TN_D
+TN_C="$DIR/../build/mlrc"
+TN_H="$DIR/helpers/macho_time_ns.py"
+TN_P="$DIR/smoke/gtod_sentinel.mlr"
+TN_GOOD="gtod=3 gtod_raw=0 arg3_zero=3 arg3_unwritten=0 tv_zeroed=3 usec32=3 masked=3 sentinel_arg3=1"
+tn_build() {   # tn_build OUT FLAGS... -> TN_E: why it did not build ("" when it did)
+    local o=$1 e; shift
+    rm -f "$o"
+    e=$(timeout -k 5 120 "$TN_C" "$@" "$TN_P" -o "$o" 2>&1)
+    if [ -s "$o" ]; then TN_E=""; else TN_E="does not build: $(printf '%s\n' "$e" | grep -m1 -i error | cut -c1-140)"; fi
+}
+tn_scan() { python3 -I "$TN_H" "$1" 2>&1; }
+TN_NA=""
+command -v python3 > /dev/null 2>&1 && command -v llvm-objdump > /dev/null 2>&1 && command -v llvm-mc > /dev/null 2>&1 \
+    || TN_NA="needs python3, llvm-objdump and llvm-mc"
+tn_row() {     # tn_row NAME WHY WHAT -- WHY empty = pass
+    if [ -n "$TN_NA" ] && [ "${CI:-}" != true ]; then echo "  $1: SKIP (not counted: $TN_NA)"; return; fi
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$TN_NA" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($TN_NA; CI=true)"
+    elif [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+
+# The sequence in each backend's macOS image: IR, --legacy, and the -c object (legacy).
+for TN_A in x86_64 arm64; do for TN_B in ir legacy obj; do
+    TN_W=""; TN_O=""
+    if [ -z "$TN_NA" ]; then
+        TN_F=--emit=macho; [ $TN_B = legacy ] && TN_F="--legacy --emit=macho"; [ $TN_B = obj ] && TN_F="--target=macos -c"
+        tn_build $TN_D/i --arch=$TN_A $TN_F
+        if [ -n "$TN_E" ]; then TN_W="$TN_E"; else TN_O=$(tn_scan $TN_D/i); [ "$TN_O" = "$TN_GOOD" ] || TN_W="$TN_O, want $TN_GOOD"; fi
+    fi
+    tn_row macos_time_ns_${TN_A}_$TN_B "$TN_W" "$TN_O"
+done; done
+
+# A fat binary: both macOS slices carry it, no other slice has a gettimeofday trap.
+TN_W=""; TN_S=""
+if [ -z "$TN_NA" ]; then
+    rm -rf $TN_D/f.mlrbo $TN_D/sl
+    tn_build $TN_D/f.mlrbo
+    if [ -n "$TN_E" ]; then TN_W="$TN_E"
+    elif ! python3 -I "$DIR/helpers/mlrbo_slices.py" $TN_D/f.mlrbo $TN_D/sl > /dev/null 2>&1; then TN_W="mlrbo_slices.py failed"
+    else
+        for TN_T in mac-x64:cffaedfe mac-arm64:cffaedfe linux-x64:7f454c46 linux-arm64:7f454c46 android-x64:7f454c46 \
+                    android-arm64:7f454c46 win-x64:4d5a win-arm64:4d5a; do
+            TN_N=${TN_T%%:*}; TN_M=${TN_T#*:}
+            case "$(od -An -tx1 -N4 "$TN_D/sl/$TN_N" 2> /dev/null | tr -d ' \n')" in "$TN_M"*) ;; *) TN_W="$TN_W $TN_N: magic is not $TN_M;"; continue ;; esac
+            TN_O=$(tn_scan $TN_D/sl/$TN_N)
+            case "$TN_N $TN_O" in "mac-x64 $TN_GOOD"|"mac-arm64 $TN_GOOD") TN_S="$TN_S $TN_N" ;;
+                mac-*) TN_W="$TN_W $TN_N: $TN_O;" ;;
+                *" gtod=0 gtod_raw=0 "*) TN_S="$TN_S $TN_N" ;;
+                *) TN_W="$TN_W $TN_N: $TN_O;" ;; esac
+        done
+    fi
+fi
+tn_row macos_time_ns_fat_slices "$TN_W" "the sequence in the two macOS slices, no gettimeofday elsewhere:$TN_S"
+
+# Control: Linux and Android never trap into gettimeofday.
+TN_W=""; TN_K=0
+if [ -z "$TN_NA" ]; then
+    for TN_T in linux android; do for TN_A in x86_64 arm64; do for TN_B in "" --legacy; do
+        tn_build $TN_D/c --arch=$TN_A --target=$TN_T $TN_B
+        if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_E;"; continue; fi
+        TN_O=$(tn_scan $TN_D/c)
+        case "$TN_O" in "gtod=0 gtod_raw=0 "*) TN_K=$((TN_K + 1)) ;; *) TN_W="$TN_W $TN_T $TN_A $TN_B: $TN_O;" ;; esac
+    done; done; done
+fi
+tn_row linux_no_time_ns_gtod "$TN_W" "$TN_K Linux and Android images: no gettimeofday trap"
+
+# Mutants: each in-place patch must turn exactly its own field red. arg3 also
+# leaves arg 3 unwritten in the window (arg3_unwritten = 3): that IS the old
+# behaviour. x86_64 has no same-length 64-bit tv_usec load: --mutate usec must
+# refuse (exit 2); the helper's --selftest carries that mutant as a buffer.
+for TN_A in x86_64 arm64; do
+    TN_W=""; TN_N=0
+    if [ -z "$TN_NA" ]; then
+        for TN_B in "" --legacy; do
+            tn_build $TN_D/m0 --arch=$TN_A --emit=macho $TN_B
+            if [ -n "$TN_E" ]; then TN_W="$TN_W $TN_B: $TN_E;"; continue; fi
+            for TN_K in arg3 tv usec mask; do
+                rm -f $TN_D/m1
+                TN_X=$(python3 -I "$TN_H" --mutate $TN_K $TN_D/m0 $TN_D/m1 2>&1); TN_RC=$?
+                if [ $TN_A = x86_64 ] && [ $TN_K = usec ]; then
+                    [ $TN_RC = 2 ] && [ ! -e $TN_D/m1 ] || TN_W="$TN_W $TN_B usec: rc $TN_RC, want 2 and no output;"
+                    TN_N=$((TN_N + 1)); continue
+                fi
+                case $TN_K in
+                    arg3) TN_X2="${TN_GOOD/arg3_zero=3 arg3_unwritten=0/arg3_zero=0 arg3_unwritten=3}" ;;
+                    tv)   TN_X2="${TN_GOOD/tv_zeroed=3/tv_zeroed=0}" ;;
+                    usec) TN_X2="${TN_GOOD/usec32=3/usec32=0}" ;;
+                    mask) TN_X2="${TN_GOOD/masked=3/masked=0}" ;;
+                esac
+                if [ $TN_RC != 0 ]; then TN_W="$TN_W $TN_B $TN_K: --mutate rc $TN_RC: $TN_X;"; continue; fi
+                TN_O=$(tn_scan $TN_D/m1)
+                [ "$TN_O" = "$TN_X2" ] && TN_N=$((TN_N + 1)) || TN_W="$TN_W $TN_B $TN_K: $TN_O, want $TN_X2;"
+            done
+        done
+    fi
+    tn_row macos_time_ns_mutants_$TN_A "$TN_W" "$TN_N mutants, IR and --legacy, each red in its own field only"
+done
+
+TN_W=""; TN_O=""
+if [ -z "$TN_NA" ]; then
+    TN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$TN_H" --selftest 2>&1 ); TN_RC=$?
+    [ $TN_RC = 0 ] && [[ "$TN_O" =~ ^selftest\ ok\ [0-9]+$ ]] || TN_W="rc $TN_RC: $(head -c 200 <<< "$TN_O")"
+fi
+tn_row macos_time_ns_selftest "$TN_W" "$TN_O"
+
+# The helper on malformed Mach-O images (KernRift's parser_py_helpers_bounded_on_malformed
+# recipe): it must stop with rc 2 and name the bad field, under a memory cap and a timeout.
+TN_W=""
+if [ -z "$TN_NA" ]; then
+    tn_le() { local v=$2 i; for ((i = 0; i < $1; i++)); do printf "\\$(printf %03o $(( (v >> (8 * i)) & 255 )))"; done; }
+    tn_z() { head -c "$1" /dev/zero; }
+    tn_mo() { tn_le 4 $((0xfeedfacf)); tn_le 4 $((0x0100000c)); tn_le 4 0; tn_le 4 2; tn_le 4 "$1"; tn_le 4 "$2"; tn_z 8; }   # NCMDS SIZEOFCMDS
+    { tn_mo $((0xffffffff)) 8; tn_le 4 $((0x19)); tn_le 4 0; tn_z 64; } > "$TN_D/mo_zero"        # cmdsize 0
+    { tn_mo $((0x10000000)) 72; tn_le 4 $((0x19)); tn_le 4 72; } > "$TN_D/mo_trunc"              # commands past EOF
+    { tn_mo 1 72; tn_le 4 $((0x19)); tn_le 4 72; printf '__TEXT'; tn_z 50; tn_le 4 $((0xffffffff)); tn_le 4 0; } > "$TN_D/mo_bigns"   # nsects 2^32-1
+    { tn_mo 1 16; tn_le 4 $((0x19)); tn_le 4 16; tn_z 8; } > "$TN_D/mo_seg16"                     # LC_SEGMENT_64 of 16 bytes
+    for TN_F in mo_zero mo_trunc mo_bigns mo_seg16; do
+        TN_B=cmdsize; [ $TN_F = mo_bigns ] && TN_B=nsects; [ $TN_F = mo_seg16 ] && TN_B="cmdsize 16"
+        TN_O=$( ulimit -v 1000000; timeout -k 2 20 python3 -I "$TN_H" "$TN_D/$TN_F" 2>&1 ); TN_RC=$?
+        { [ $TN_RC = 2 ] && grep -q "Mach-O load command .*$TN_B" <<< "$TN_O"; } || TN_W="$TN_W [$TN_F: rc $TN_RC '$(head -c 120 <<< "$TN_O")', want rc 2 naming $TN_B]"
+    done
+fi
+tn_row macho_time_ns_bounded_on_malformed "$TN_W" "4 malformed images: rc 2 naming the bad field, no hang"
+rm -rf $TN_D
+
 # --- One scratch root: rows (T0-ML; KernRift #250 #262 #264 mirror) ----------
 # MLRift's suite writes every scratch file under ONE private directory,
 # SUITE_TMP, created under the root tests/helpers/test_tmp.sh resolves
