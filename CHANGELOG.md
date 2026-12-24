@@ -36,7 +36,8 @@ All notable changes to `mlrc` are documented in this file.
   mutants; `tests/helpers/mlrbo_slices.py` extracts the fat binary's
   slices) and `tests/smoke/gtod_sentinel.mlr`, which the smoke loops run on
   macOS: arg 3 points at a sentinel that the old code let the kernel
-  overwrite.
+  overwrite. The mac-x64 smoke runs on macos-14 (Apple silicon) under
+  Rosetta, not on x86 XNU: the x86_64 evidence is the static rows.
 - **`--target=amdgpu-native` no longer compiles a kernel into a different
   one.** Several shape recognisers accepted a kernel on its outline and
   ignored its body: any kernel with six parameters and a `while` became
