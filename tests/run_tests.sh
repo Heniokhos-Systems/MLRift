@@ -3835,7 +3835,7 @@ rws_row() {   # <row>
             # a trap that runs during the call would write into it.)
             rws_fg() {     # <output file> <args>: under Wine, 120 s; its status
                 local o="$1"; shift
-                ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 120 "$RWS_WINE" "$@" > "$o" 2>&1 ) &
+                ( cd "$RWS_D" && WINEPREFIX="$RWS_D/wpfx" WINEDEBUG=-all exec timeout -k 5 120 "$RWS_WINE" "$@" > "$o" 2>&1 ) &
                 RWS_FG=$!
                 wait "$RWS_FG"
                 local rc=$?
@@ -3850,7 +3850,14 @@ rws_row() {   # <row>
                 while [ $t -lt 20 ] && kill -0 $RWS_BG 2> /dev/null; do sleep 0.1; t=$((t + 1)); done
                 kill -0 $RWS_BG 2> /dev/null && kill -TERM $RWS_BG 2> /dev/null
             }
-            ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" hold.exe > /dev/null 2>&1 ) &
+            # The run's own Wine prefix (#659: these launches used to set no
+            # WINEPREFIX, so Wine used ~/.wine), made by a first foreground
+            # run, so the holder below does not spend its 60 s handshake
+            # window creating the prefix.
+            mkdir -p "$RWS_D/wpfx"
+            rws_fg "$RWS_D/w.out" slow.exe; RWS_R=$?
+            [ "$RWS_R" = "42" ] || RWS_WHY="$RWS_WHY [the prefix's first run: exit $RWS_R, want 42; $(head -c 80 "$RWS_D/w.out" | tr '\n' ' ')]"
+            ( cd "$RWS_D" && WINEPREFIX="$RWS_D/wpfx" WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" hold.exe > /dev/null 2>&1 ) &
             RWS_BG=$!
             SUITE_ABORT_HOOK=rws_abort
             if ! rws_wait mlr-held; then
@@ -3865,7 +3872,7 @@ rws_row() {   # <row>
             wait "$RWS_BG"; RWS_H=$?; RWS_BG=""
             [ "$RWS_H" = "0" ] || RWS_WHY="$RWS_WHY [the lock holder exited ${RWS_H:-?}, want 0 (9: it could not take slot 0's lock; 8: no mlr-held; 7: never released)]"
             rm -f "$RWS_D"/mlr-run-*
-            ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" mlr.exe first.exe > /dev/null 2>&1 ) &
+            ( cd "$RWS_D" && WINEPREFIX="$RWS_D/wpfx" WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" mlr.exe first.exe > /dev/null 2>&1 ) &
             RWS_BG=$!
             RWS_B=""
             if ! rws_wait mlr-up; then
@@ -3889,6 +3896,16 @@ rws_row() {   # <row>
 }
 rws_row runner_windows_slots_are_claimed
 
+# #659: every Wine launch in this file names a WINEPREFIX of the run's own (a
+# directory under $SUITE_TMP or a row's mktemp dir), never the default
+# ~/.wine. A launch is a line that runs "$<NAME>WINE" under timeout; red when
+# runner_windows_slots_are_claimed's three launches set no prefix.
+TOTAL=$((TOTAL + 1))
+WPX_RE='timeout[^"]*"[$][A-Z0-9_]*WINE"'
+WPX_N=$(grep -v '^[[:space:]]*#' "$DIR/run_tests.sh" | grep -c -E "$WPX_RE")
+WPX_BAD=$(grep -n -E "$WPX_RE" "$DIR/run_tests.sh" | grep -v '^[0-9]*:[[:space:]]*#' | grep -v -E 'WINEPREFIX="[$](RWS_D|IO655_D|SUITE_TMP)/' | cut -d: -f1 | tr '\n' ' ')
+if [ "$WPX_N" -ge 4 ] && [ -z "$WPX_BAD" ]; then PASS=$((PASS + 1)); echo "  wine_launches_use_a_private_prefix: PASS ($WPX_N launches)"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_launches_use_a_private_prefix (launches found: $WPX_N, want >= 4; without a private WINEPREFIX at lines: ${WPX_BAD:-none})"; fi
 
 echo ""
 echo "--- float types ---"
