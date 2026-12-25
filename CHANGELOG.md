@@ -32,7 +32,11 @@ All notable changes to `mlrc` are documented in this file.
   name is evaluated, so names held in locals and nested calls work); every
   other target, Windows arm64 included, gets 0. A Windows COFF object
   (`--emit=obj --target=windows`) is accepted, but its import calls carry no
-  relocation yet (#678), so such an object does not run. Rows:
+  relocation yet (#678), so such an object does not run. A `-c` build of a
+  `std/io.mlr` importer (for example `examples/nvptx_add_smoke.mlr`) still
+  fails, now with "undefined function 'str_cat'": `std/io.mlr` calls
+  `str_cat` without importing `std/string.mlr`, and an object keeps every
+  function (#680). Rows:
   `legacy_win_builtins_off_windows_{x86_64,arm64}`,
   `legacy_win_builtins_evaluate_args_{x86_64,arm64}`,
   `win_builtins_obj_off_windows_{x86_64,arm64}`,

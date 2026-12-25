@@ -7228,7 +7228,8 @@ done
 # That row checks the exit code alone: time_basic returns 0 only after every
 # check passed (each failure returns its own code before the print), and a
 # legacy Windows file_write(1, ...) prints nothing (it hands fd 1 to WriteFile
-# as the handle; a separate legacy-PE defect), so its "OK" never shows.
+# as the handle: #679), so its "OK" never shows. Once #679 is fixed, give the
+# row the want "OK" like the IR row above and drop its exit-code-only case.
 TSW_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
 mkdir -p "$TSW_D/wpfx"
 for TSW_V in "time_monotonic_and_sleep_windows_wine:macos_errno/time_basic:OK" \
@@ -7247,8 +7248,7 @@ for TSW_V in "time_monotonic_and_sleep_windows_wine:macos_errno/time_basic:OK" \
     fi
     (cd "$TSW_D" && WINEPREFIX="$TSW_D/wpfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all exec timeout -k 5 300 "$TSW_WINE" $TSW_N.exe > "$TSW_D/out" 2> /dev/null); TSW_RC=$?
     if [ $TSW_N = time_sleep_next ]; then TSW_GOT=$(tr -d '\r' < "$TSW_D/out" | tr '\n' ' '); else TSW_GOT=$(tr -d '\r' < "$TSW_D/out"); fi
-    [ -n "$TSW_FL" ] && TSW_GOT=$TSW_WANT
-    if [ "$TSW_RC" = 0 ] && [ "$TSW_GOT" = "$TSW_WANT" ]; then PASS=$((PASS + 1)); echo "  $TSW_ROW: PASS (rc 0)"
+    if [ "$TSW_RC" = 0 ] && { [ -n "$TSW_FL" ] || [ "$TSW_GOT" = "$TSW_WANT" ]; }; then PASS=$((PASS + 1)); echo "  $TSW_ROW: PASS (rc 0)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $TSW_ROW (got '$(printf '%s' "$TSW_GOT" | head -c 80)' rc=$TSW_RC, want '$TSW_WANT' rc=0)"; fi
 done
 # Windows arm64 (no host to run it): time_basic.mlr builds as an arm64 PE,
