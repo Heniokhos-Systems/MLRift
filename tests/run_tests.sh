@@ -104,6 +104,27 @@ echo "scratch root: $SUITE_TMP ($MLRT_SRC: $MLRT_GIBS GiB, $MLRT_INODES inodes f
 # writing for a moment (re-creating a file, or the directory, after the rm),
 # so suite_abort looks again 0.2 s later and removes SUITE_TMP again, up to 5
 # times (row suite_abort_removes_scratch).
+# mlr_wine_prefix_stop WINE PREFIX: stop PREFIX's wineserver (-k) and wait until it has gone (-w),
+# for a row to call before it removes its private Wine prefix. Removed under a live server, the
+# prefix races the server's registry save (KernRift #534), and a server whose wineboot hangs stays
+# up after the suite has ended, holding the fds the suite inherited -- run_in_slot's slot lock
+# among them, so the slot stayed taken (measured: wineboot / rundll32 Wow64Install of a removed
+# prefix, 30 minutes on). wineserver is looked for beside WINE (KernRift's tests/helpers/wine has
+# one), beside the file WINE links to, on PATH, then in Debian's and Fedora's lib directories.
+mlr_wine_prefix_stop() {
+    local w="$1" p="$2" ws=""
+    [ -n "$w" ] && [ -d "$p" ] || return 0
+    for ws in "$(dirname "$w")/wineserver" "$(dirname "$(readlink -f "$w")")/wineserver" \
+              "$(command -v wineserver 2> /dev/null)" /usr/lib/x86_64-linux-gnu/wine/wineserver \
+              /usr/lib/wine/wineserver /usr/lib64/wine/wineserver; do
+        [ -n "$ws" ] && [ -f "$ws" ] && [ -x "$ws" ] && break
+        ws=""
+    done
+    [ -n "$ws" ] || return 0
+    WINEPREFIX="$p" timeout -k 2 30 "$ws" -k > /dev/null 2>&1
+    WINEPREFIX="$p" timeout -k 2 30 "$ws" -w > /dev/null 2>&1
+    return 0
+}
 SUITE_ABORT_HOOK=""
 suite_abort() {
     [ -z "$SUITE_ABORT_HOOK" ] || eval "$SUITE_ABORT_HOOK"
@@ -3848,6 +3869,7 @@ rws_row() {   # <row>
                 [ -n "$RWS_BG" ] || return 0
                 while [ $t -lt 20 ] && kill -0 $RWS_BG 2> /dev/null; do sleep 0.1; t=$((t + 1)); done
                 kill -0 $RWS_BG 2> /dev/null && kill -TERM $RWS_BG 2> /dev/null
+                mlr_wine_prefix_stop "$RWS_WINE" "$RWS_D/wpfx"
             }
             # The run's own Wine prefix (#659: these launches used to set no
             # WINEPREFIX, so Wine used ~/.wine), made by a first foreground
@@ -3890,6 +3912,7 @@ rws_row() {   # <row>
         else
             FAIL=$((FAIL + 1)); echo "FAIL: $1$RWS_WHY"
         fi
+        mlr_wine_prefix_stop "$RWS_WINE" "$RWS_D/wpfx"
         rm -rf "$RWS_D"
     fi
 }
@@ -3902,9 +3925,30 @@ rws_row runner_windows_slots_are_claimed
 TOTAL=$((TOTAL + 1))
 WPX_RE='timeout[^"]*"[$][A-Z0-9_]*WINE"'
 WPX_N=$(grep -v '^[[:space:]]*#' "$DIR/run_tests.sh" | grep -c -E "$WPX_RE")
-WPX_BAD=$(grep -n -E "$WPX_RE" "$DIR/run_tests.sh" | grep -v '^[0-9]*:[[:space:]]*#' | grep -v -E 'WINEPREFIX="[$](RWS_D|IO655_D|SUITE_TMP)/' | cut -d: -f1 | tr '\n' ' ')
+WPX_BAD=$(grep -n -E "$WPX_RE" "$DIR/run_tests.sh" | grep -v '^[0-9]*:[[:space:]]*#' | grep -v -E 'WINEPREFIX="[$](RWS_D|IO655_D|TSW_D|SUITE_TMP)/' | cut -d: -f1 | tr '\n' ' ')
 if [ "$WPX_N" -ge 4 ] && [ -z "$WPX_BAD" ]; then PASS=$((PASS + 1)); echo "  wine_launches_use_a_private_prefix: PASS ($WPX_N launches)"
 else FAIL=$((FAIL + 1)); echo "FAIL: wine_launches_use_a_private_prefix (launches found: $WPX_N, want >= 4; without a private WINEPREFIX at lines: ${WPX_BAD:-none})"; fi
+
+# Every private prefix is stopped (mlr_wine_prefix_stop) before its row removes it, and the
+# helper runs wineserver -k, then -w, with WINEPREFIX set (a stand-in wineserver beside a stand-in
+# wine records its calls; no Wine needed). Red before: the rows removed their prefixes under a
+# live wineserver, which could outlive the suite holding its slot lock.
+TOTAL=$((TOTAL + 1)); WPS_W=""
+for WPS_V in $(grep -oE 'WINEPREFIX="[$][A-Z0-9_]+_D/wpfx"' "$DIR/run_tests.sh" | sort -u | sed -E 's/WINEPREFIX="[$]([A-Z0-9_]+)_D.*/\1/'); do
+    grep -qE "^[[:space:]]*mlr_wine_prefix_stop \"[$]${WPS_V}_WINE\" \"[$]${WPS_V}_D/wpfx\"$" "$DIR/run_tests.sh" || WPS_W="$WPS_W [${WPS_V}_D/wpfx is never stopped]"
+done
+WPS_D=$(mktemp -d "$SUITE_TMP/mlrc_wps.XXXXXX"); mkdir -p "$WPS_D/bin" "$WPS_D/pfx"
+printf '#!/bin/sh\nexit 0\n' > "$WPS_D/bin/wine"
+printf '#!/bin/sh\necho "$WINEPREFIX $*" >> "%s/calls"\n' "$WPS_D" > "$WPS_D/bin/wineserver"
+chmod +x "$WPS_D/bin/wine" "$WPS_D/bin/wineserver"
+mlr_wine_prefix_stop "$WPS_D/bin/wine" "$WPS_D/pfx"
+WPS_G=$(tr '\n' ';' < "$WPS_D/calls" 2> /dev/null)
+[ "$WPS_G" = "$WPS_D/pfx -k;$WPS_D/pfx -w;" ] || WPS_W="$WPS_W [the helper called: '$WPS_G', want -k then -w with the prefix]"
+rm -f "$WPS_D/calls"; mlr_wine_prefix_stop "$WPS_D/bin/wine" "$WPS_D/gone"
+[ ! -e "$WPS_D/calls" ] || WPS_W="$WPS_W [the helper ran wineserver for a prefix that does not exist]"
+rm -rf "$WPS_D"
+if [ -z "$WPS_W" ]; then PASS=$((PASS + 1)); echo "  wine_prefixes_stopped_before_removal: PASS (every private prefix; the helper runs -k then -w)"
+else FAIL=$((FAIL + 1)); echo "FAIL: wine_prefixes_stopped_before_removal ($WPS_W)"; fi
 
 echo ""
 echo "--- float types ---"
@@ -7051,6 +7095,7 @@ else
     mkdir -p "$IO655_D/wpfx"
     io655_wine() { (cd "$IO655_D" && WINEPREFIX="$IO655_D/wpfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all exec timeout -k 5 300 "$IO655_WINE" p.exe); }
     io655_check io_read_line_eof_cr_windows_wine 2 io655_wine
+    mlr_wine_prefix_stop "$IO655_WINE" "$IO655_D/wpfx"
 fi
 rm -rf "$IO655_D"
 
@@ -7218,6 +7263,7 @@ TSW_G=$(tsw_ops "$TSW_D/warm64.ir"); [ "$TSW_G" = "call_ind:1 time_ns:2 " ] || T
 TSW_G=$(tsw_ops "$TSW_D/wx86_64.ir"); [ "$TSW_G" = "call_ind:1 time_ns:2 win_loadlib:1 win_procaddr:1 " ] || TSW_W="$TSW_W [x86_64: '$TSW_G', want 'call_ind:1 time_ns:2 win_loadlib:1 win_procaddr:1 ']"
 if [ -z "$TSW_W" ]; then PASS=$((PASS + 1)); echo "  time_sleep_windows_arm64_spins: PASS (arm64 PE builds; its os_sleep has no Sleep lookup, x86_64's looks Sleep up and calls it; unwitnessed on Windows arm64)"
 else FAIL=$((FAIL + 1)); echo "FAIL: time_sleep_windows_arm64_spins ($TSW_W)"; fi
+mlr_wine_prefix_stop "$TSW_WINE" "$TSW_D/wpfx"
 rm -rf "$TSW_D"
 
 # KernRift #620 / #646, mirrored: the three syscall-number tables

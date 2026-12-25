@@ -36,7 +36,7 @@ All notable changes to `mlrc` are documented in this file.
   cases), `time_monotonic_and_sleep_windows_wine`,
   `time_sleep_next_windows_wine` and `time_sleep_windows_arm64_spins` (the
   arm64 PE builds; the IR shows which slice looks `Sleep` up). Counts
-  1003 -> 1009.
+  1003 -> 1009 (1010 with `wine_prefixes_stopped_before_removal`).
 
 - **`std/time.mlr` sleeps on macOS and resumes after a signal (KernRift
   #619, #642).** `time_now()` passed Linux's `clock_gettime` number and the
@@ -192,7 +192,12 @@ All notable changes to `mlrc` are documented in this file.
 - **The Windows runner row uses a private Wine prefix (#659).**
   `runner_windows_slots_are_claimed` ran plain `wine` in the user's
   `~/.wine`; it now runs in its own prefix under the suite's scratch
-  directory. Row `wine_launches_use_a_private_prefix`.
+  directory. Row `wine_launches_use_a_private_prefix`. Each row that has a
+  private prefix now stops its wineserver (`-k`, then `-w`) before it removes
+  the prefix: removed under a live server, a prefix whose wineboot hung kept
+  its wineserver, wineboot and services running after the suite ended,
+  holding the suite's inherited fds, so a `run_in_slot` slot stayed taken.
+  Row `wine_prefixes_stopped_before_removal`.
 
 - **`--emit=ir` names both targets of a `br_cond` and the callee of a
   `call` (KernRift C5).** A `br_cond` line showed only the block taken when
