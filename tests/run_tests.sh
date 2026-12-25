@@ -7132,7 +7132,7 @@ fi
 #     reach syscall_raw, from `--emit=ir` (a constant pass over the dump), for macOS and for Linux
 #     / Android x86_64 and arm64. Both helpers are the same files as KernRift's.
 # The build set: the diff corpus, io_read_line_eof.mlr, ir_dump_cfg.mlr, std_together.mlr (the
-# std modules a host program uses), examples/bpe_train_cli.mlr, the runner (src/runner.mlr +
+# std modules a host program uses), the real-macOS probes (tests/macos_errno/), examples/bpe_train_cli.mlr, the runner (src/runner.mlr +
 # src/bcj.mlr, as the Makefile builds it) and mlrc itself.
 SN_D=$SUITE_TMP/sysnums; rm -rf $SN_D; mkdir -p $SN_D
 SN_DT="$DIR/data/darwin_sysnums.txt"; SN_LT="$DIR/data/linux_sysnums.txt"
@@ -7148,9 +7148,9 @@ sn_row() {     # sn_row NAME WHY WHAT -- WHY empty = pass
     else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
 }
 cat "$DIR/../src/runner.mlr" "$DIR/../src/bcj.mlr" > $SN_D/mlr-runner.mlr
-SN_SET="$(ls "$DIR"/diff/corpus/*.mlr) $DIR/fixtures/io_read_line_eof.mlr $DIR/fixtures/ir_dump_cfg.mlr $DIR/fixtures/std_together.mlr $DIR/../examples/bpe_train_cli.mlr $SN_D/mlr-runner.mlr $DIR/../build/mlrc.mlr"
+SN_SET="$(ls "$DIR"/diff/corpus/*.mlr) $DIR/fixtures/io_read_line_eof.mlr $DIR/fixtures/ir_dump_cfg.mlr $DIR/fixtures/std_together.mlr $DIR/macos_errno/darwin_nums.mlr $DIR/macos_errno/gtod.mlr $DIR/macos_errno/time_basic.mlr $DIR/../examples/bpe_train_cli.mlr $SN_D/mlr-runner.mlr $DIR/../build/mlrc.mlr"
 SN_SRC=""
-for SN_F in "$DIR"/../std/*.mlr "$DIR"/../src/*.mlr "$DIR"/fixtures/*.mlr "$DIR"/diff/corpus/*.mlr "$DIR"/../examples/bpe_train_cli.mlr; do
+for SN_F in "$DIR"/../std/*.mlr "$DIR"/../src/*.mlr "$DIR"/fixtures/*.mlr "$DIR"/macos_errno/*.mlr "$DIR"/diff/corpus/*.mlr "$DIR"/../examples/bpe_train_cli.mlr; do
     SN_SRC="$SN_SRC --src $SN_F"
 done
 sn_build() {   # sn_build OUTDIR FLAGS...: one dump per program in OUTDIR; SN_E lists what failed
@@ -7281,6 +7281,56 @@ PYEOF
 fi
 sn_row linux_sysnums_agree_with_compiler "$SN_W" "every compiler row, linux and android, x86_64 and arm64"
 rm -rf $SN_D
+
+# --- #651: MLRift's real-macOS probes (tests/macos_errno/), checked on the host ---------------
+# build.sh builds every probe for both macOS arches, IR and --legacy, and run_macos.sh parses;
+# run_macos.sh's own judge reports a probe that exits 41 as FAIL (stub binaries: perl and the
+# shell are all it needs); time_basic.mlr passes on Linux x86_64, so its macOS exit 2 / SIGSYS
+# (the #619 row) is std/time.mlr's macOS numbers, not the probe. The macOS rows themselves are
+# UNWITNESSED: no MLRift CI run has happened since ci.yml's test-macos job gained them.
+ME_D=$SUITE_TMP/macos_errno; rm -rf $ME_D; mkdir -p $ME_D
+TOTAL=$((TOTAL + 1)); ME_W=""
+if ! ( ulimit -v 4000000; bash "$DIR/macos_errno/build.sh" "$MLRC" $ME_D/bins/macos-errno > $ME_D/build.log 2>&1 ); then
+    ME_W="build.sh: $(grep -m1 -i error $ME_D/build.log | cut -c1-160)"
+else
+    for ME_A in x86_64 arm64; do for ME_B in ir legacy; do for ME_P in darwin_nums gtod time_basic io_read_line_eof; do
+        [ -s $ME_D/bins/macos-errno/$ME_P-$ME_A-$ME_B ] || ME_W="$ME_W [$ME_P-$ME_A-$ME_B missing]"
+    done; done; done
+    [ -s $ME_D/bins/macos-errno/run_macos.sh ] || ME_W="$ME_W [run_macos.sh not copied]"
+fi
+bash -n "$DIR/macos_errno/run_macos.sh" 2> $ME_D/n.err || ME_W="$ME_W [bash -n: $(head -1 $ME_D/n.err)]"
+if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  macos_probes_build_and_runner_parses: PASS (16 probes, both arches, IR and --legacy)"
+else FAIL=$((FAIL + 1)); echo "FAIL: macos_probes_build_and_runner_parses ($ME_W)"; fi
+TOTAL=$((TOTAL + 1)); ME_W=""
+if ! command -v perl > /dev/null 2>&1; then ME_W="no perl (run_macos.sh's go needs it)"
+else
+    mkdir -p $ME_D/fake/macos-errno
+    printf '#!/bin/sh\necho "probe line ok"\nexit 42\n' > $ME_D/fake/macos-errno/darwin_nums-x86_64-legacy
+    printf '#!/bin/sh\necho "probe line FAIL"\nexit 41\n' > $ME_D/fake/macos-errno/darwin_nums-x86_64-ir
+    ME_O=$( timeout -k 2 60 bash "$DIR/macos_errno/run_macos.sh" $ME_D/fake x86_64 darwin_nums 2>&1 ); ME_RC=$?
+    { [ $ME_RC = 1 ] && printf '%s\n' "$ME_O" | grep -q '^FAIL: mac_darwin_nums_ir (rc=41' \
+        && printf '%s\n' "$ME_O" | grep -q '^PASS: mac_darwin_nums_legacy'; } \
+        || ME_W="$ME_W [exit 41: rc $ME_RC, $(printf '%s\n' "$ME_O" | grep -E 'PASS|FAIL|===' | tr '\n' ';' | cut -c1-200)]"
+    cp $ME_D/fake/macos-errno/darwin_nums-x86_64-legacy $ME_D/fake/macos-errno/darwin_nums-x86_64-ir
+    ME_O=$( timeout -k 2 60 bash "$DIR/macos_errno/run_macos.sh" $ME_D/fake x86_64 darwin_nums 2>&1 ); ME_RC=$?
+    { [ $ME_RC = 0 ] && printf '%s\n' "$ME_O" | grep -q '2 rows (want 2), 0 failed'; } \
+        || ME_W="$ME_W [both 42: rc $ME_RC, $(printf '%s\n' "$ME_O" | tail -1)]"
+fi
+if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  run_macos_judge_reports_probe_fail: PASS (a probe exiting 41 is FAIL, exit 1; both 42 pass)"
+else FAIL=$((FAIL + 1)); echo "FAIL: run_macos_judge_reports_probe_fail ($ME_W)"; fi
+TOTAL=$((TOTAL + 1)); ME_W=""
+if [ "$(uname -m)" != x86_64 ]; then PASS=$((PASS + 1)); echo "  macos_time_basic_probe_passes_on_linux: SKIP (not an x86_64 host)"
+else
+    if ! ( cd "$DIR/macos_errno" && $MLRC --arch=x86_64 time_basic.mlr -o $ME_D/tb > $ME_D/tb.log 2>&1 ); then
+        ME_W="build: $(grep -m1 -i error $ME_D/tb.log | cut -c1-160)"
+    else
+        ME_O=$( timeout -k 2 60 $ME_D/tb 2>&1 ); ME_RC=$?
+        [ $ME_RC = 0 ] && [ "$ME_O" = OK ] || ME_W="rc $ME_RC, output '$(printf '%s' "$ME_O" | head -c 80)'"
+    fi
+    if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  macos_time_basic_probe_passes_on_linux: PASS"
+    else FAIL=$((FAIL + 1)); echo "FAIL: macos_time_basic_probe_passes_on_linux ($ME_W)"; fi
+fi
+rm -rf $ME_D
 
 echo ""
 echo "--- call-argument capacity ---"

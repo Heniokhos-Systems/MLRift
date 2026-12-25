@@ -141,6 +141,18 @@ All notable changes to `mlrc` are documented in this file.
   device API (register #5). New fixture tests/fixtures/std_together.mlr.
   12 rows, `syscall_nums_*` and `linux_sysnums_agree_with_compiler`.
 
+- **Real-macOS probes and their runner (#651).** tests/macos_errno/ gains
+  darwin_nums.mlr (the Darwin numbers, by `syscall_raw`; MLRift's copy of
+  KernRift's, judging the positive errno MLRift returns until #622),
+  gtod.mlr (#618), time_basic.mlr (the #619 row), build.sh and
+  run_macos.sh (12 rows per arch, also x86_64 under Rosetta; the
+  io_read_line_eof cases too). ci.yml's Linux job builds them and the
+  macOS job runs them last. UNWITNESSED on real macOS: no MLRift CI run
+  since. Host rows `macos_probes_build_and_runner_parses`,
+  `run_macos_judge_reports_probe_fail`,
+  `macos_time_basic_probe_passes_on_linux`; the probes join the
+  syscall-number rows' build set.
+
 ### Breaking
 
 - **CLI flag values (`--arch=`, `--emit=`, `--target=`, `--target-arch=`) now
