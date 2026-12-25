@@ -1172,7 +1172,7 @@ signed_le(a, b)    signed_ge(a, b)
 | `get_arch_id()` | Compile-time arch ID: `1` Linux x86_64, `2` Linux arm64, `3` Win x86_64, `4` Win arm64, `5` macOS x86_64, `6` macOS arm64, `7` Android arm64, `8` Android x86_64. |
 | `exec_process(path)` | Spawn and wait for a process. Returns exit code. |
 | `set_executable(path)` | `chmod +x` equivalent. |
-| `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC` on Linux and Android, `QueryPerformanceCounter` on Windows). On macOS it is the wall clock (`gettimeofday`, microsecond resolution), not monotonic, and it returns 0 if that call fails. |
+| `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC` on Linux and Android, `QueryPerformanceCounter` on Windows). On macOS: `mach_absolute_time` scaled by the timebase (KernRift #621), so it also stops while the machine sleeps, like `CLOCK_MONOTONIC`; it needs macOS 10.12 or later (an older kernel does not report `mach_absolute_time`, and time_ns returns 0), and it returns 0 if either trap fails. |
 | `get_module_path(buf, size)` | Write the current binary's path into `buf`. |
 | `fmt_uint(buf, val)` | Format `val` as decimal into `buf`. Returns length. |
 | `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. |
@@ -1760,7 +1760,12 @@ in `rax`; arguments go in `rdi rsi rdx rcx r8 r9` like Linux.
 | `write`    | `0x2000004` | `write`  |
 | `read`     | `0x2000003` | `read`   |
 | `alloc`    | `0x20000C5` | `mmap`   |
-| `time_ns`  | `0x2000074` | `gettimeofday` |
+| `time_ns`  | `0x2000074`, then `0x1000059` | `gettimeofday(NULL, NULL, &mach_absolute_time)`, then Mach trap 89 `mach_timebase_info_trap` |
+
+A Mach trap is class 1 (`0x1000000 | n`) and reports failure as a non-zero
+`kern_return_t` in `rax`, without the carry flag. (MLRift adds no errno
+fix-up after any macOS trap yet, KernRift #622; none will ever follow a Mach
+trap.)
 
 ### macOS arm64
 
@@ -1773,7 +1778,9 @@ Linux). Numbers are the plain Darwin numbers, not the class-tagged form.
 | `write`    | 4   |
 | `read`     | 3   |
 | `alloc`    | 197 |
-| `time_ns`  | 116 |
+| `time_ns`  | 116 (`gettimeofday`), then -89 (Mach trap 89, `mach_timebase_info_trap`) |
+
+A Mach trap's number is negative in `x16` (`movn x16, #88` is -89).
 
 Darwin syscall table (both arches): xnu
 [`bsd/kern/syscalls.master`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master).

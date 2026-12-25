@@ -120,7 +120,7 @@ float path.
 and the `ss`/`s` forms for f32.
 
 **Why subtraction and not a sign-bit flip**, which would be one instruction:
-`src/ir.mlr:2016-2024` lowers float negate as `IR_FSUB(float_zero, src)`, with
+`src/ir.mlr:2020-2028` lowers float negate as `IR_FSUB(float_zero, src)`, with
 an explicit comment that `IR_NEG` would corrupt IEEE bits. A sign-bit flip
 disagrees with that on `-0.0` (`0.0 - 0.0` is `+0.0`; a flip gives `-0.0`) and
 on NaN payloads. Backend *agreement* is the property under test, so the legacy
@@ -291,9 +291,9 @@ println(v)     // IR: -10.500000        legacy: 10
 println(10.5)  // IR:  10.500000        legacy: 10
 ```
 
-The legacy `print`/`println` handler (`src/codegen.mlr:6245`) has exactly two
+The legacy `print`/`println` handler (`src/codegen.mlr:6331`) has exactly two
 paths, string and integer; the integer path formats whatever is in `rax`. The IR
-backend routes floats through `IR_FMT_F64` (`src/ir.mlr:2789`), a lowered
+backend routes floats through `IR_FMT_F64` (`src/ir.mlr:2832`), a lowered
 runtime routine that the legacy backends have no equivalent of.
 
 **Why elsewhere:** this is not a missing register crossing, it is a missing
@@ -319,7 +319,7 @@ f32 a = 1.5           // IR: 1069547520      legacy: 0
 f32 a = 1.5f          // both: 1069547520
 ```
 
-`src/codegen.mlr:4001` produces an **f64** in `xmm0` for a literal without the
+`src/codegen.mlr:4087` produces an **f64** in `xmm0` for a literal without the
 `f` suffix (only the suffix emits `cvtsd2ss`), and the `f32` declaration then
 stores with `movss`, which writes the **low 32 bits of the f64** — zero for any
 ordinary value. The legacy backends never insert an f64→f32 narrowing (or an

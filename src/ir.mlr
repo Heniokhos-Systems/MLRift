@@ -256,6 +256,9 @@ static uint64 IR_ARR_CHECK = 131    // bounds check: trap if s1_v (idx) >= imm (
 // (src/format_pe.mlr), which is why that table had to grow 16 -> 18.
 static uint64 IR_WIN_LOADLIB = 151   // dest = LoadLibraryA(src1)
 static uint64 IR_WIN_PROCADDR = 152  // dest = GetProcAddress(src1, src2)
+static uint64 IR_DARWIN_TICKS = 153  // dest = floor(src1 * lo32(src2) / hi32(src2)) mod 2^64: the hidden
+                                     // __mlr_darwin_ticks_to_ns (--test-darwin-ticks-to-ns, KernRift #621);
+                                     // x86_64/arm64 only (KernRift numbers it 155)
 
 // ---------------------------------------------------------------------------
 // Instruction arena
@@ -1087,6 +1090,7 @@ fn ir_bi_filter_init() {
     ir_bi_add(99, 14)   // call_ptr_win64
     ir_bi_add(119, 16)   // win_load_library
     ir_bi_add(119, 20)   // win_get_proc_address
+    ir_bi_add(95, 24)   // __mlr_darwin_ticks_to_ns (hidden, --test-darwin-ticks-to-ns)
 }
 
 // Is the slice being emitted right now one where the Microsoft x64 ABI is the
@@ -2341,6 +2345,45 @@ fn ir_lower_expr(uint64 node) -> uint64 {
             uint64 dest = ir_new_vreg()
             ir_emit(IR_FSQRT32, dest, src_v, 0, 0, ir_current_bb)
             ir_vreg_fkind_set(dest, 2)
+            return dest
+        }
+        // __mlr_darwin_ticks_to_ns(ticks, numer, denom) → IR_DARWIN_TICKS
+        // (KernRift #621). Hidden: a builtin only under
+        // --test-darwin-ticks-to-ns (MLRC_TEST__DARWIN_TICKS=1), else an
+        // ordinary name. It runs the arithmetic tail of macOS time_ns,
+        // emit_*_darwin_ticks_to_ns, so tests/fixtures/darwin_ticks_to_ns.mlr
+        // can check those bytes on Linux. numer and denom are u32s, packed
+        // into one operand as denom << 32 | numer so the op has two sources
+        // (the backends split them into the helper's ecx/r8d, w10/w11). The
+        // helper exists for x86_64 and arm64 only; elsewhere a located
+        // refusal, never a 0.
+        if cg_test_darwin_ticks != 0 && tok_matches(wct, "__mlr_darwin_ticks_to_ns", 24) != 0 {
+            if target_arch != 0 && target_arch != 1 {
+                if target_arch == 2 {
+                    report_error_at(wct, "`__mlr_darwin_ticks_to_ns` is not available on riscv32 (the macOS time_ns arithmetic exists for x86_64 and arm64 only)")
+                } else {
+                    report_error_at(wct, "`__mlr_darwin_ticks_to_ns` is not available on xtensa (the macOS time_ns arithmetic exists for x86_64 and arm64 only)")
+                }
+                exit(1)
+            }
+            uint32 dta1 = ast_child(node)
+            uint64 dt_m = ir_lower_expr(dta1)
+            uint32 dta2 = ast_next(dta1)
+            uint64 dt_n = ir_lower_expr(dta2)
+            uint32 dta3 = ast_next(dta2)
+            uint64 dt_d = ir_lower_expr(dta3)
+            uint64 dt_lo = ir_new_vreg()
+            ir_emit(IR_CONST, dt_lo, 0, 0, 0xFFFFFFFF, ir_current_bb)
+            uint64 dt_nl = ir_new_vreg()
+            ir_emit(IR_AND, dt_nl, dt_n, dt_lo, 0, ir_current_bb)
+            uint64 dt_32 = ir_new_vreg()
+            ir_emit(IR_CONST, dt_32, 0, 0, 32, ir_current_bb)
+            uint64 dt_dh = ir_new_vreg()
+            ir_emit(IR_SHL, dt_dh, dt_d, dt_32, 0, ir_current_bb)
+            uint64 dt_t = ir_new_vreg()
+            ir_emit(IR_OR, dt_t, dt_dh, dt_nl, 0, ir_current_bb)
+            uint64 dest = ir_new_vreg()
+            ir_emit(IR_DARWIN_TICKS, dest, dt_m, dt_t, 0, ir_current_bb)
             return dest
         }
         // time_ns() → IR_TIME_NS
@@ -5223,6 +5266,7 @@ fn ir_opcode_name(uint64 op) -> uint64 {
     if op == 134 { return "sar" }
     if op == 151 { return "win_loadlib" }
     if op == 152 { return "win_procaddr" }
+    if op == 153 { return "darwin_ticks_to_ns" }
     return "???"
 }
 
@@ -11468,6 +11512,30 @@ fn ir_emit_x86_insn(uint64 ii) {
         return
     }
 
+    if op == 153 {
+        // IR_DARWIN_TICKS (KernRift #621, the hidden __mlr_darwin_ticks_to_ns):
+        // the macOS time_ns helper on rax = ticks, ecx = numer, r8d = denom.
+        // The ticks go to rax first: rax is never allocated, so resolving the
+        // packed operand into r8 after it cannot disturb it, and a spilled
+        // operand is reloaded straight into its own register. Neither operand
+        // lives in r8 or rcx: op 153 is not in ir_x86_op_widesafe, so its
+        // operands are capped to the callee-saved prefix.
+        uint64 dk_m = ir_resolve_src(s1_v, 0)
+        if dk_m != 0 { ir_emit_mov_r64_r64(0, dk_m) }
+        uint64 dk_t = ir_resolve_src(s2_v, 8)
+        if dk_t != 8 { ir_emit_mov_r64_r64(8, dk_t) }
+        emit_byte(0x44); emit_byte(0x89); emit_byte(0xC1)                  // mov ecx, r8d (numer)
+        emit_byte(0x49); emit_byte(0xC1); emit_byte(0xE8); emit_byte(32)   // shr r8, 32  (denom)
+        emit_x86_darwin_ticks_to_ns()
+        if dst_r != 0xFFFFFFFF && dst_r != 0 {
+            ir_emit_mov_r64_r64(dst_r, 0)
+        }
+        if dst_r == 0xFFFFFFFF {
+            ir_emit_store_spill(0, dest_v)
+        }
+        return
+    }
+
     if op == 152 {
         // IR_WIN_PROCADDR: dest = GetProcAddress(src1, src2)
         //
@@ -11504,7 +11572,7 @@ fn ir_emit_x86_insn(uint64 ii) {
     if op == 119 {
         // IR_TIME_NS: monotonic nanosecond counter.
         //   Linux/Android x86_64: clock_gettime(CLOCK_MONOTONIC, &ts) syscall 228
-        //   macOS         x86_64: gettimeofday, syscall 0x2000074 (#618)
+        //   macOS         x86_64: mach_absolute_time ticks x timebase (KernRift #621)
         //   Windows       x86_64: QueryPerformanceCounter + QueryPerformanceFrequency
         //                         via IAT, combined as counter*1e9/freq using a
         //                         64-bit-overflow-safe split-and-recombine.
@@ -11546,43 +11614,15 @@ fn ir_emit_x86_insn(uint64 ii) {
             // add rsp, 0x30
             emit_byte(0x48); emit_byte(0x83); emit_byte(0xC4); emit_byte(0x30)
         } else if target_os == 1 {
-            // macOS x86_64: gettimeofday(rdi=&tv, rsi=NULL) via syscall
-            // 0x2000074. Darwin's clock_gettime isn't 228 the way Linux's
-            // is — syscall 228 on macOS dispatches to some unrelated BSD
-            // entry point that silently returns 0 in rax, which is what
-            // made time_ns() come back zero on every arm64 and x86_64
-            // macOS build until today.
-            //
-            // Darwin's gettimeofday takes a third argument (#618):
-            // gettimeofday(tp, tzp, uint64_t *mach_absolute_time). XNU
-            // copies the time into tp and then, if arg 3 is non-NULL,
-            // mach_absolute_time into *arg3, so a stale rdx is an 8-byte
-            // write through whatever pointer was last in it. Zero rdx,
-            // zero the timeval so a failed call leaves no stack garbage,
-            // and mask the result to 0 when the call fails (rax != 0:
-            // MLRift has no Darwin errno fixup, so a failure leaves
-            // +errno in rax; success leaves 0 either way).
-            emit_byte(0x48); emit_byte(0x83); emit_byte(0xEC); emit_byte(16)       // sub rsp, 16
-            emit_byte(0x48); emit_byte(0x89); emit_byte(0xE7)                      // mov rdi, rsp
-            emit_byte(0x48); emit_byte(0xC7); emit_byte(0x07); emit_u32_le(0)      // mov qword [rdi], 0
-            emit_byte(0x48); emit_byte(0xC7); emit_byte(0x47); emit_byte(8)        // mov qword [rdi+8], 0
-            emit_u32_le(0)
-            emit_byte(0x31); emit_byte(0xF6)                                       // xor esi, esi
-            emit_byte(0x31); emit_byte(0xD2)                                       // xor edx, edx (arg 3 = NULL)
-            ir_emit_mov_r64_imm64(0, 0x2000074)                                    // mov eax, gettimeofday (B8 imm32)
-            emit_byte(0x0F); emit_byte(0x05)                                       // syscall
-            emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD8)                      // neg rax (CF = rax != 0)
-            emit_byte(0x48); emit_byte(0x19); emit_byte(0xD2)                      // sbb rdx, rdx
-            emit_byte(0x48); emit_byte(0xF7); emit_byte(0xD2)                      // not rdx (-1 on success)
-            emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(0x24)     // mov rax, [rsp]
-            emit_byte(0x48); emit_byte(0x69); emit_byte(0xC0)                      // imul rax, rax, 1e9
-            emit_u32_le(1000000000)
-            // macOS x86_64 tv_usec is i32 — load 32-bit and zero-extend
-            emit_byte(0x8B); emit_byte(0x4C); emit_byte(0x24); emit_byte(8)        // mov ecx, [rsp+8]
-            emit_byte(0x48); emit_byte(0x69); emit_byte(0xC9)                      // imul rcx, rcx, 1000
-            emit_u32_le(1000)
-            emit_byte(0x48); emit_byte(0x01); emit_byte(0xC8)                      // add rax, rcx
-            emit_byte(0x48); emit_byte(0x21); emit_byte(0xD0)                      // and rax, rdx (0 on failure)
+            // macOS x86_64 (KernRift #621): monotonic -- mach_absolute_time
+            // (written by gettimeofday's third argument) scaled by the
+            // timebase from Mach trap 89, through the sequence the legacy
+            // backend emits too (emit_x86_darwin_time_ns, codegen.mlr).
+            // Darwin's clock_gettime is not 228: that number dispatches to
+            // an unrelated BSD entry and returned 0 (the old bug), and
+            // gettimeofday alone (#618) is a wall clock that jumps.
+            emit_byte(0x48); emit_byte(0x83); emit_byte(0xEC); emit_byte(16)       // sub rsp, 16: [rsp] = mabs, [rsp+8] = timebase
+            emit_x86_darwin_time_ns()
             emit_byte(0x48); emit_byte(0x83); emit_byte(0xC4); emit_byte(16)       // add rsp, 16
         } else {
             // Linux / Android x86_64: clock_gettime(CLOCK_MONOTONIC, &ts)

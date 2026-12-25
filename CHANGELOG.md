@@ -21,6 +21,36 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **`time_ns()` on macOS is monotonic (KernRift #621).** It was
+  `gettimeofday`, a wall clock that jumps when the clock is set. It is now
+  `mach_absolute_time` scaled by the timebase, on all four backends (IR and
+  `--legacy`, x86_64 and arm64), with two raw traps:
+  `gettimeofday(NULL, NULL, &mabs)`, which writes `mach_absolute_time`
+  through its third argument, and Mach trap 89 `mach_timebase_info_trap`.
+  The result is `(mabs / denom) * numer + ((mabs % denom) * numer) / denom`,
+  unsigned, so it cannot overflow before the true value does. It returns 0
+  when either trap fails or the denominator is 0, and on kernels before
+  macOS 10.12, which do not report `mach_absolute_time`. One helper per arch
+  emits the arithmetic (`emit_x86_darwin_ticks_to_ns`,
+  `emit_a64_darwin_ticks_to_ns`); the sequence is KernRift's, minus its
+  errno fix-up after gettimeofday (MLRift has none yet, KernRift #622).
+  Hidden test switch, not in `--help`: `--test-darwin-ticks-to-ns` (refused
+  without `MLRC_TEST__DARWIN_TICKS=1`) makes
+  `__mlr_darwin_ticks_to_ns(ticks, numer, denom)` a builtin (IR op 153;
+  KernRift's 155) that runs exactly that helper, on x86_64 and arm64 only
+  (riscv32 and xtensa: a located error). Rows: `macos_time_ns_*`
+  (`tests/helpers/macho_time_ns.py`, KernRift's file, decodes every field of
+  the sequence; 12 mutants, each red in its own field; selftest 105),
+  `macos_ticks_to_ns_*` (`tests/fixtures/darwin_ticks_to_ns.mlr` on Linux,
+  natively and under qemu, against Python's exact integers, with a
+  spilled-operand case; refusals; the env gate) and
+  `macos_time_ns_helper_link_*` (the fixture's helper bytes are the bytes at
+  every macOS site). `tests/macos_errno/gtod.mlr` checks on a real Mac that
+  time_ns is non-zero, does not go back, and moves within 10% of the wall
+  clock over a 200 ms `select()` sleep; `tests/smoke/gtod_sentinel.mlr` no
+  longer expects a wall-clock value on macOS. MLRift's macOS binaries are
+  unwitnessed on real macOS. Counts 981 -> 991.
+
 - **macOS `time_ns()` passes gettimeofday's third argument (KernRift
   #618).** Darwin's gettimeofday is `(tp, tzp, uint64_t
   *mach_absolute_time)` and XNU writes the third pointer when it is

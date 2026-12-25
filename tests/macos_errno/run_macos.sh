@@ -65,8 +65,9 @@ for be in ir legacy; do
     go "$P/time_basic-$A-$be"; row "mac_time_basic_prefix_619_$be" "$(is $T619)"
 done
 
-# --- 1. #618: time_ns passes gettimeofday's third argument (gtod.mlr: 42 correct, 11 implausible
-# time, 12 the sentinel that arg 3 pointed at was overwritten, 13 the raw call failed).
+# --- 1. #618 / #621: time_ns (gtod.mlr: 42 correct, 11 implausible time -- 0 or going backwards,
+# 12 the sentinel that arg 3 pointed at was overwritten, 13 a raw gettimeofday failed, 14 the 200 ms
+# select() slept under 150 ms of wall time, 15 the monotonic delta is 10% or more off the wall delta).
 for be in ir legacy; do
     for c in s:sentinel z:small_arg3 r:raw; do
         go "$P/gtod-$A-$be" "${c%%:*}"; SAW="$SAW $(tr '\n' ' ' < "$D/out" | cut -c1-200)"
