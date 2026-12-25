@@ -7286,18 +7286,68 @@ fn gen_expr(uint64 node) {
             return
         }
 
-        // win_load_library / win_get_proc_address are IR-backend only. Refuse
-        // here rather than letting them fall through to "undefined function",
-        // which names the wrong problem. Implementing them for --legacy means a
-        // second hand-written IAT-call emitter in a backend that is the opt-out
-        // path; the default backend has them.
+        // win_load_library(name) / win_get_proc_address(h, name): the IR
+        // lowering (ir.mlr), reproduced. The arguments are always evaluated,
+        // in order. On Windows the call goes through IAT slots 16 / 17
+        // (LoadLibraryA / GetProcAddress) with 32 bytes of shadow space; every
+        // other target gets 0, the "not found" value. Before #675 this backend
+        // refused both, even in an arm a constant OS test never takes, which
+        // broke every --legacy and --emit=obj build of std/time.mlr.
+        // A Windows COFF object (--emit=obj) gets the same unrelocated IAT
+        // call as every other IAT call in it (#678).
         if is_extern_call == 0 && tok_matches(wct, "win_load_library", 16) != 0 {
-            write(2, "error: win_load_library is not supported by --legacy (use the default IR backend)\n", 82)
-            exit(1)
+            uint32 wll_a0 = ast_child(node)
+            if wll_a0 == 0 {
+                write(2, "error: win_load_library takes 1 argument (dll name pointer)\n", 60)
+                exit(1)
+            }
+            uint64 wll_e0 = wll_a0
+            gen_expr(wll_e0)
+            if target_os == 2 {
+                emit_mov_rcx_rax()
+                emit_win_alloc_stack(0x20)
+                emit_win_call_iat(16)
+                emit_win_free_stack(0x20)
+            } else {
+                emit_mov_rax_imm(0)
+            }
+            rax_invalidate()
+            expr_is_float = 0
+            expr_is_struct = 0xFFFFFFFF
+            return
         }
         if is_extern_call == 0 && tok_matches(wct, "win_get_proc_address", 20) != 0 {
-            write(2, "error: win_get_proc_address is not supported by --legacy (use the default IR backend)\n", 86)
-            exit(1)
+            uint32 wgp_a0 = ast_child(node)
+            uint32 wgp_a1 = 0
+            if wgp_a0 != 0 { wgp_a1 = ast_next(wgp_a0) }
+            if wgp_a0 == 0 || wgp_a1 == 0 {
+                write(2, "error: win_get_proc_address takes 2 arguments (module handle, symbol name pointer)\n", 83)
+                exit(1)
+            }
+            // The handle waits in a private frame slot while the name is
+            // evaluated (no push: locals are rsp-relative, and the name may
+            // read them or make calls). A slot of its own per call site, so a
+            // win_get_proc_address nested in either argument cannot overwrite it.
+            uint64 wgp_slot = alloc_scratch_slot()
+            uint64 wgp_e0 = wgp_a0
+            gen_expr(wgp_e0)
+            emit_store_rax_to_stack(wgp_slot)
+            uint64 wgp_e1 = wgp_a1
+            gen_expr(wgp_e1)
+            emit_mov_rdx_rax()
+            emit_load_rax_from_stack(wgp_slot)
+            emit_mov_rcx_rax()
+            if target_os == 2 {
+                emit_win_alloc_stack(0x20)
+                emit_win_call_iat(17)
+                emit_win_free_stack(0x20)
+            } else {
+                emit_mov_rax_imm(0)
+            }
+            rax_invalidate()
+            expr_is_float = 0
+            expr_is_struct = 0xFFFFFFFF
+            return
         }
 
         // call_ptr(fn_ptr, args...) — indirect call through function pointer

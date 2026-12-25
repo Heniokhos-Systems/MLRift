@@ -11,7 +11,7 @@ DSO dependencies on Linux.
 **v1.1.0 highlights**
 
 - Self-hosted (`build/mlrc` is built from `src/*.mlr` by `build/mlrc`).
-- 1010/1010 tests pass, self-host fixed point holds.
+- 1024/1024 tests pass, self-host fixed point holds.
 - 8-target fat binary (`.mlrbo`) — Linux/macOS/Windows/Android × x86_64/arm64.
 - Native AMDGCN backend for gfx1100 + gfx1030; 31 LLM kernels reachable.
 - Four-platform benchmark report — see `benchmarks/BENCHMARKS.md`
@@ -565,7 +565,7 @@ Full runtime API reference: **[`docs/CUDA_API.md`](docs/CUDA_API.md)**.
 
 ```
 make build    # self-compiles build/mlrc (bootstrap committed)
-make test     # 1010/1010
+make test     # 1024/1024
 make bootstrap   # verify stage3 == stage4
 mlrc --version
 ```

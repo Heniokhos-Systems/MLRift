@@ -1199,12 +1199,14 @@ signed_le(a, b)    signed_ge(a, b)
 `call_ptr` does. A callee that returns `float`/`double` in xmm0 is therefore
 not supported by either builtin — the value read back is garbage.
 
-`win_load_library` / `win_get_proc_address` are implemented for **x86-64
-Windows (`--emit=pe`) on the default backend only**. Everywhere else — ELF,
-Mach-O, ARM64 Windows — they evaluate their arguments and return `0`, so a
-fat binary containing them still builds and the null check a caller must write
-anyway is the portable guard. Under `--legacy` they are refused at compile
-time. Off `--emit=pe` on x86-64, `call_ptr_win64` is exactly `call_ptr`.
+`win_load_library` / `win_get_proc_address` call `LoadLibraryA` /
+`GetProcAddress` on **x86-64 Windows (`--emit=pe`)**, on both backends (the
+default one and `--legacy`). Everywhere else — ELF, Mach-O, ARM64 Windows —
+they evaluate their arguments and return `0`, so a fat binary containing them
+still builds and the null check a caller must write anyway is the portable
+guard. A Windows COFF object (`--emit=obj --target=windows`) accepts them, but
+the import calls in such an object are not relocated yet (#678), so it does
+not run. Off `--emit=pe` on x86-64, `call_ptr_win64` is exactly `call_ptr`.
 
 Example — passing a comparator to a generic sort-ish loop:
 

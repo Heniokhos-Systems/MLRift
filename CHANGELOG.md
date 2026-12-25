@@ -21,6 +21,31 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **`--legacy` and `--emit=obj` build programs that use `win_load_library` /
+  `win_get_proc_address` (#675).** Both legacy backends refused the two
+  builtins anywhere in a program, even in an arm a constant OS test never
+  takes. `--emit=obj` always goes through the legacy backends, so after the
+  Windows sleep below every `--legacy` or `-c` build of a `std/time.mlr`
+  importer failed. The legacy backends now do what the default backend does:
+  the arguments are evaluated, in order; x86-64 Windows calls `LoadLibraryA` /
+  `GetProcAddress` (the handle waits in a frame slot of its own while the
+  name is evaluated, so names held in locals and nested calls work); every
+  other target, Windows arm64 included, gets 0. A Windows COFF object
+  (`--emit=obj --target=windows`) is accepted, but its import calls carry no
+  relocation yet (#678), so such an object does not run. Rows:
+  `legacy_win_builtins_off_windows_{x86_64,arm64}`,
+  `legacy_win_builtins_evaluate_args_{x86_64,arm64}`,
+  `win_builtins_obj_off_windows_{x86_64,arm64}`,
+  `win_builtins_coff_obj_windows_{x86_64,arm64}`,
+  `legacy_win_builtins_pe_wine` (eight checks under Wine: literals, locals,
+  nested calls), `legacy_win_builtins_arm64_pe_and_macho_build`,
+  `legacy_win_builtins_arm64_lower_to_zero`, `legacy_win_builtins_fat_windows`,
+  `legacy_win_builtins_user_extern_wins` and
+  `time_monotonic_and_sleep_windows_wine_legacy`
+  (`tests/fixtures/win_builtins_*.mlr`). The two rows that pinned the
+  refusal, `win_load_library_legacy_refused_{x86_64,arm64}`, now build and run
+  the same program as `win_load_library_legacy_builds_{x86_64,arm64}`.
+  Counts 1010 -> 1024.
 - **`std/time.mlr` sleeps on Windows (KernRift #643a).** On Windows the
   sleep made no call at all and returned at once (and before the #619
   mirror below, `time_now()` read a zeroed buffer). Windows x86_64 now calls

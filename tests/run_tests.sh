@@ -3925,7 +3925,7 @@ rws_row runner_windows_slots_are_claimed
 TOTAL=$((TOTAL + 1))
 WPX_RE='timeout[^"]*"[$][A-Z0-9_]*WINE"'
 WPX_N=$(grep -v '^[[:space:]]*#' "$DIR/run_tests.sh" | grep -c -E "$WPX_RE")
-WPX_BAD=$(grep -n -E "$WPX_RE" "$DIR/run_tests.sh" | grep -v '^[0-9]*:[[:space:]]*#' | grep -v -E 'WINEPREFIX="[$](RWS_D|IO655_D|TSW_D|SUITE_TMP)/' | cut -d: -f1 | tr '\n' ' ')
+WPX_BAD=$(grep -n -E "$WPX_RE" "$DIR/run_tests.sh" | grep -v '^[0-9]*:[[:space:]]*#' | grep -v -E 'WINEPREFIX="[$](RWS_D|IO655_D|TSW_D|LWB_D|SUITE_TMP)/' | cut -d: -f1 | tr '\n' ' ')
 if [ "$WPX_N" -ge 4 ] && [ -z "$WPX_BAD" ]; then PASS=$((PASS + 1)); echo "  wine_launches_use_a_private_prefix: PASS ($WPX_N launches)"
 else FAIL=$((FAIL + 1)); echo "FAIL: wine_launches_use_a_private_prefix (launches found: $WPX_N, want >= 4; without a private WINEPREFIX at lines: ${WPX_BAD:-none})"; fi
 
@@ -7222,24 +7222,32 @@ for TSW_A in x86_64 arm64; do
 done
 # The same programs as Windows x86_64 executables under Wine ($MLR_WINE when
 # set -- set but not an executable file is a FAIL -- else `wine` from PATH;
-# none is a SKIP, counted as a pass). The prefix is the run's own.
+# none is a SKIP, counted as a pass). The prefix is the run's own. The last
+# row builds time_basic.mlr with --legacy, so the legacy backend's
+# win_load_library / win_get_proc_address (#675) look Sleep up and call it.
+# That row checks the exit code alone: time_basic returns 0 only after every
+# check passed (each failure returns its own code before the print), and a
+# legacy Windows file_write(1, ...) prints nothing (it hands fd 1 to WriteFile
+# as the handle; a separate legacy-PE defect), so its "OK" never shows.
 TSW_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
 mkdir -p "$TSW_D/wpfx"
 for TSW_V in "time_monotonic_and_sleep_windows_wine:macos_errno/time_basic:OK" \
              "time_sleep_next_windows_wine:fixtures/time_sleep_next:0 0 0 0 0 0 7 9223372036854775808 60 0 0 0 1 1 1 1 1 1 1 " \
-             "time_ms_of_ns_windows_wine:fixtures/time_ms_of_ns:"; do
-    IFS=: read -r TSW_ROW TSW_F TSW_WANT <<< "$TSW_V"; TSW_N=$(basename $TSW_F)
+             "time_ms_of_ns_windows_wine:fixtures/time_ms_of_ns:" \
+             "time_monotonic_and_sleep_windows_wine_legacy:macos_errno/time_basic:(exit code only):--legacy"; do
+    IFS=: read -r TSW_ROW TSW_F TSW_WANT TSW_FL <<< "$TSW_V"; TSW_N=$(basename $TSW_F)$TSW_FL
     TOTAL=$((TOTAL + 1))
     if [ -n "${MLR_WINE+set}" ] && { [ -z "$MLR_WINE" ] || [ ! -f "$MLR_WINE" ] || [ ! -x "$MLR_WINE" ]; }; then
         FAIL=$((FAIL + 1)); echo "FAIL: $TSW_ROW (MLR_WINE='$MLR_WINE' is not an executable regular file)"; continue
     elif [ -z "$TSW_WINE" ]; then
         PASS=$((PASS + 1)); echo "  $TSW_ROW: SKIP (no wine; set MLR_WINE=<path to wine>)"; continue
     fi
-    if ! (cd "$DIR/$(dirname $TSW_F)" && $MLRC --arch=x86_64 --emit=pe $TSW_N.mlr -o "$TSW_D/$TSW_N.exe" > "$TSW_D/log" 2>&1); then
+    if ! (cd "$DIR/$(dirname $TSW_F)" && $MLRC --arch=x86_64 --emit=pe $TSW_FL $(basename $TSW_F).mlr -o "$TSW_D/$TSW_N.exe" > "$TSW_D/log" 2>&1); then
         FAIL=$((FAIL + 1)); echo "FAIL: $TSW_ROW (build failed: $(grep -m1 'error' "$TSW_D/log" | cut -c1-140))"; continue
     fi
     (cd "$TSW_D" && WINEPREFIX="$TSW_D/wpfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all exec timeout -k 5 300 "$TSW_WINE" $TSW_N.exe > "$TSW_D/out" 2> /dev/null); TSW_RC=$?
     if [ $TSW_N = time_sleep_next ]; then TSW_GOT=$(tr -d '\r' < "$TSW_D/out" | tr '\n' ' '); else TSW_GOT=$(tr -d '\r' < "$TSW_D/out"); fi
+    [ -n "$TSW_FL" ] && TSW_GOT=$TSW_WANT
     if [ "$TSW_RC" = 0 ] && [ "$TSW_GOT" = "$TSW_WANT" ]; then PASS=$((PASS + 1)); echo "  $TSW_ROW: PASS (rc 0)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $TSW_ROW (got '$(printf '%s' "$TSW_GOT" | head -c 80)' rc=$TSW_RC, want '$TSW_WANT' rc=0)"; fi
 done
@@ -7265,6 +7273,184 @@ if [ -z "$TSW_W" ]; then PASS=$((PASS + 1)); echo "  time_sleep_windows_arm64_sp
 else FAIL=$((FAIL + 1)); echo "FAIL: time_sleep_windows_arm64_spins ($TSW_W)"; fi
 mlr_wine_prefix_stop "$TSW_WINE" "$TSW_D/wpfx"
 rm -rf "$TSW_D"
+
+# MLRift #675: --legacy (and --emit=obj, which always goes through the legacy
+# backends) lowers win_load_library / win_get_proc_address as the IR backend
+# does: the arguments are evaluated, in order; x86-64 Windows calls
+# LoadLibraryA / GetProcAddress through IAT slots 16 / 17; every other target,
+# Windows arm64 included, gets 0. Red before: both legacy backends refused the
+# builtins anywhere in a program, even in an arm a constant OS test never takes
+# (std/time.mlr's Windows sleep), so every --legacy or -c build of a time.mlr
+# importer failed. Fixtures: tests/fixtures/win_builtins_*.mlr.
+LWB_D=$(mktemp -d "$SUITE_TMP/mlrc_lwb.XXXXXX")
+LWB_HOST=$ARCH; [ "$ARCH" = aarch64 ] && LWB_HOST=arm64
+LWB_FX="$DIR/fixtures"
+# lwb_run ARCH BIN: run BIN natively or under qemu-aarch64; prints its stdout
+# on one line. Returns 125 when there is no runner for ARCH.
+lwb_run() {
+    local r=""
+    if [ "$1" != "$LWB_HOST" ]; then
+        if [ "$1" = arm64 ] && [ -n "$QEMU_A64" ]; then r=$QEMU_A64; else return 125; fi
+    fi
+    chmod +x "$2"; timeout 60 $r "$2" > "$LWB_D/out" 2> /dev/null; local rc=$?
+    tr '\n' ' ' < "$LWB_D/out"; return $rc
+}
+for LWB_A in x86_64 arm64; do
+    # 1. Off Windows (ELF): both results are 0, the program runs.
+    LWB_ROW=legacy_win_builtins_off_windows_$LWB_A; TOTAL=$((TOTAL + 1))
+    if ! $MLRC --legacy --arch=$LWB_A "$LWB_FX/win_builtins_off.mlr" -o "$LWB_D/off-$LWB_A" > "$LWB_D/log" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (build failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-140))"
+    else
+        LWB_GOT=$(lwb_run $LWB_A "$LWB_D/off-$LWB_A"); LWB_RC=$?
+        if [ $LWB_RC = 125 ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (no runner for $LWB_A on $LWB_HOST)"
+        elif [ $LWB_RC = 0 ] && [ "$LWB_GOT" = "0 0 " ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (got '$LWB_GOT' rc=$LWB_RC, want '0 0 ' rc=0)"; fi
+    fi
+    # 2. Every argument is evaluated (a counter bumped by each one reads 3),
+    #    an f64 argument still gives the integer 0, and the IR build prints
+    #    the same.
+    LWB_ROW=legacy_win_builtins_evaluate_args_$LWB_A; TOTAL=$((TOTAL + 1)); LWB_W=""
+    for LWB_M in legacy ir; do
+        LWB_FL=""; [ $LWB_M = legacy ] && LWB_FL=--legacy
+        if ! $MLRC $LWB_FL --arch=$LWB_A "$LWB_FX/win_builtins_args.mlr" -o "$LWB_D/args-$LWB_M" > "$LWB_D/log" 2>&1; then
+            LWB_W="$LWB_W [$LWB_M build failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-100)]"; continue
+        fi
+        LWB_GOT=$(lwb_run $LWB_A "$LWB_D/args-$LWB_M"); LWB_RC=$?
+        [ $LWB_RC = 125 ] && { LWB_W=skip; break; }
+        [ $LWB_RC = 0 ] && [ "$LWB_GOT" = "3 0 0 0 0 " ] || LWB_W="$LWB_W [$LWB_M: got '$LWB_GOT' rc=$LWB_RC, want '3 0 0 0 0 ' rc=0]"
+    done
+    if [ "$LWB_W" = skip ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (no runner for $LWB_A on $LWB_HOST)"
+    elif [ -z "$LWB_W" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS (legacy and IR)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"; fi
+    # 5. --emit=obj (legacy by construction) of the same program: an ELF
+    #    relocatable of the right machine.
+    LWB_ROW=win_builtins_obj_off_windows_$LWB_A; TOTAL=$((TOTAL + 1))
+    LWB_MACH="x86-64"; [ $LWB_A = arm64 ] && LWB_MACH="ARM aarch64"
+    if ! $MLRC --emit=obj --arch=$LWB_A "$LWB_FX/win_builtins_off.mlr" -o "$LWB_D/off-$LWB_A.o" > "$LWB_D/log" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (build failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-140))"
+    elif ! command -v file > /dev/null 2>&1; then
+        PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (no file(1) to check the object)"
+    elif file "$LWB_D/off-$LWB_A.o" | grep -q "ELF 64-bit LSB relocatable, $LWB_MACH"; then
+        PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (not an ELF $LWB_MACH relocatable: $(file -b "$LWB_D/off-$LWB_A.o" | cut -c1-80))"; fi
+    # 7. A Windows COFF object (--emit=obj --target=windows) is accepted:
+    #    x86_64 has exactly two more import calls (call *0x0(%rip) in objdump)
+    #    than the same program with the two builtin calls replaced by 0;
+    #    arm64 has no more indirect branches (blr) than that program. Those
+    #    import calls carry no relocation yet (#678); this row does not pin
+    #    that, so it stays green when #678 is fixed.
+    LWB_ROW=win_builtins_coff_obj_windows_$LWB_A; TOTAL=$((TOTAL + 1)); LWB_W=""
+    sed -e 's/win_load_library("kernel32.dll")/0/' -e 's/win_get_proc_address(0, "Sleep")/0/' "$LWB_FX/win_builtins_off.mlr" > "$LWB_D/twin.mlr"
+    grep -qE 'win_(load_library|get_proc_address)\(' "$LWB_D/twin.mlr" && LWB_W="twin still calls a builtin"
+    for LWB_P in win_builtins_off twin; do
+        LWB_S="$LWB_FX/win_builtins_off.mlr"; [ $LWB_P = twin ] && LWB_S="$LWB_D/twin.mlr"
+        $MLRC --emit=obj --target=windows --arch=$LWB_A "$LWB_S" -o "$LWB_D/$LWB_P-$LWB_A.obj" > "$LWB_D/log" 2>&1 \
+            || LWB_W="$LWB_W [$LWB_P build failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-100)]"
+    done
+    LWB_COFF="x86-64 COFF object"; [ $LWB_A = arm64 ] && LWB_COFF="ARM64 COFF object"
+    if [ -n "$LWB_W" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"
+    elif ! command -v file > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1 || { [ $LWB_A = x86_64 ] && ! command -v objdump > /dev/null 2>&1; }; then
+        PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (needs file, objdump and llvm-objdump)"
+    else
+        file "$LWB_D/win_builtins_off-$LWB_A.obj" | grep -q "$LWB_COFF" || LWB_W="not a $LWB_COFF: $(file -b "$LWB_D/win_builtins_off-$LWB_A.obj" | cut -c1-60)"
+        if [ $LWB_A = x86_64 ]; then
+            LWB_N1=$(objdump -d "$LWB_D/win_builtins_off-$LWB_A.obj" | grep -cE 'call +\*0x0\(%rip\)')
+            LWB_N0=$(objdump -d "$LWB_D/twin-$LWB_A.obj" | grep -cE 'call +\*0x0\(%rip\)')
+            [ "$LWB_N1" = $((LWB_N0 + 2)) ] && [ "$LWB_N0" -gt 0 ] || LWB_W="$LWB_W [import calls: $LWB_N1 with the builtins, $LWB_N0 without, want +2]"
+        else
+            LWB_N1=$(llvm-objdump -d "$LWB_D/win_builtins_off-$LWB_A.obj" | grep -cE '[[:space:]]blr[[:space:]]')
+            LWB_N0=$(llvm-objdump -d "$LWB_D/twin-$LWB_A.obj" | grep -cE '[[:space:]]blr[[:space:]]')
+            [ "$LWB_N1" = "$LWB_N0" ] && [ "$LWB_N0" -gt 0 ] || LWB_W="$LWB_W [blr: $LWB_N1 with the builtins, $LWB_N0 without, want equal]"
+        fi
+        if [ -z "$LWB_W" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS ($LWB_COFF; IAT calls unrelocated, #678)"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"; fi
+    fi
+done
+# 3. Windows x86_64 --legacy PE under Wine: real handles and addresses, with
+#    arguments that are literals, locals, a nested builtin, a user call, and a
+#    nested win_get_proc_address with a different module (see the fixture's
+#    header for the eight checks). Wine as in the rows above: $MLR_WINE when
+#    set (set but not an executable file is a FAIL), else `wine` from PATH,
+#    none is a SKIP counted as a pass; the prefix is the run's own.
+LWB_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
+mkdir -p "$LWB_D/wpfx"
+LWB_ROW=legacy_win_builtins_pe_wine; TOTAL=$((TOTAL + 1))
+LWB_WANT="a OK b OK c OK d OK e OK f OK g OK h OK "
+if [ -n "${MLR_WINE+set}" ] && { [ -z "$MLR_WINE" ] || [ ! -f "$MLR_WINE" ] || [ ! -x "$MLR_WINE" ]; }; then
+    FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (MLR_WINE='$MLR_WINE' is not an executable regular file)"
+elif [ -z "$LWB_WINE" ]; then
+    PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (no wine; set MLR_WINE=<path to wine>)"
+elif ! $MLRC --legacy --arch=x86_64 --emit=pe "$LWB_FX/win_builtins_pe.mlr" -o "$LWB_D/wbpe.exe" > "$LWB_D/log" 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (build failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-140))"
+else
+    (cd "$LWB_D" && WINEPREFIX="$LWB_D/wpfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all exec timeout -k 5 300 "$LWB_WINE" wbpe.exe > "$LWB_D/out" 2> /dev/null); LWB_RC=$?
+    LWB_GOT=$(tr -d '\r' < "$LWB_D/out" | tr '\n' ' ')
+    if [ $LWB_RC = 0 ] && [ "$LWB_GOT" = "$LWB_WANT" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS (8 checks)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (got '$LWB_GOT' rc=$LWB_RC, want '$LWB_WANT' rc=0)"; fi
+fi
+mlr_wine_prefix_stop "$LWB_WINE" "$LWB_D/wpfx"
+# 4. The remaining legacy paths build: Windows arm64 PE (row-3 program) and
+#    Mach-O x86_64 / arm64 (row-1 program).
+LWB_ROW=legacy_win_builtins_arm64_pe_and_macho_build; TOTAL=$((TOTAL + 1)); LWB_W=""
+$MLRC --legacy --arch=arm64 --emit=pe "$LWB_FX/win_builtins_pe.mlr" -o "$LWB_D/wbpe-a64.exe" > "$LWB_D/log" 2>&1 && [ -s "$LWB_D/wbpe-a64.exe" ] \
+    || LWB_W="[arm64 PE: $(grep -m1 'error' "$LWB_D/log" | cut -c1-100)]"
+for LWB_A in x86_64 arm64; do
+    $MLRC --legacy --arch=$LWB_A --emit=macho "$LWB_FX/win_builtins_off.mlr" -o "$LWB_D/off-$LWB_A.macho" > "$LWB_D/log" 2>&1 && [ -s "$LWB_D/off-$LWB_A.macho" ] \
+        || LWB_W="$LWB_W [$LWB_A Mach-O: $(grep -m1 'error' "$LWB_D/log" | cut -c1-100)]"
+done
+if [ -z "$LWB_W" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS (arm64 PE, Mach-O x86_64 + arm64)"
+else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"; fi
+# 8. arm64, ELF and Windows PE: between the marker stores (#0x6751 .. #0x6752)
+#    the code is the argument's call, then `mov x0, #0x0` right after it, and
+#    no indirect branch or x16 load (no a64 IAT call).
+LWB_ROW=legacy_win_builtins_arm64_lower_to_zero; TOTAL=$((TOTAL + 1)); LWB_W=""
+if ! command -v llvm-objdump > /dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (no llvm-objdump)"
+else
+    for LWB_K in elf pe; do
+        LWB_FL=""; [ $LWB_K = pe ] && LWB_FL="--target=windows --emit=pe"
+        if ! $MLRC --legacy --arch=arm64 $LWB_FL "$LWB_FX/win_builtins_a64_zero.mlr" -o "$LWB_D/z.$LWB_K" > "$LWB_D/log" 2>&1; then
+            LWB_W="$LWB_W [$LWB_K build failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-100)]"; continue
+        fi
+        llvm-objdump -d "$LWB_D/z.$LWB_K" | awk '/#0x6751/{p=1; next} /#0x6752/{exit} p' > "$LWB_D/z.$LWB_K.s"
+        LWB_BL=$(grep -cE '[[:space:]]bl[[:space:]]' "$LWB_D/z.$LWB_K.s")
+        LWB_AFTER=$(awk '/[[:space:]]bl[[:space:]]/{getline; print $2; exit}' "$LWB_D/z.$LWB_K.s")
+        LWB_IND=$(grep -cE '[[:space:]](blr|br)[[:space:]]|ldr[[:space:]]+x16' "$LWB_D/z.$LWB_K.s")
+        [ "$LWB_BL" = 1 ] && [ "$LWB_AFTER" = d2800000 ] && [ "$LWB_IND" = 0 ] \
+            || LWB_W="$LWB_W [$LWB_K: bl=$LWB_BL (want 1), after it '$LWB_AFTER' (want d2800000), indirect=$LWB_IND (want 0)]"
+    done
+    if [ -z "$LWB_W" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS (ELF and PE: call, then mov x0, #0)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"; fi
+fi
+# 9. A fat --legacy --target=windows build of the row-3 program: every slice.
+#    build/mlrc itself, as the fat rows above: $MLRC (make test's
+#    build/mlrc-test) adds --arch=x86_64, which makes a single slice.
+LWB_ROW=legacy_win_builtins_fat_windows; TOTAL=$((TOTAL + 1))
+if ! "$DIR/../build/mlrc" --legacy --target=windows "$LWB_FX/win_builtins_pe.mlr" -o "$LWB_D/fat" > "$LWB_D/log" 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (build failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-140))"
+else
+    LWB_SL=$(grep -m1 '^fat binary:' "$LWB_D/log" | sed 's/ -> .*//' | grep -oE '[a-z0-9-]+\([0-9]+\)' | wc -l)
+    if [ "$LWB_SL" = 8 ] && [ -s "$LWB_D/fat" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS (8 slices)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_SL slices, want 8: $(grep -m1 '^fat binary:' "$LWB_D/log" | cut -c1-120))"; fi
+fi
+# 10. A user `extern fn win_load_library` still wins over the builtin (the
+#     is_extern_call guard): the object calls the C function, which returns
+#     0x675. Green before #675 too; it pins the guard.
+LWB_ROW=legacy_win_builtins_user_extern_wins; TOTAL=$((TOTAL + 1))
+if [ "$LWB_HOST" != x86_64 ] || ! command -v gcc > /dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (needs an x86_64 host with gcc)"
+else
+    printf 'extern fn win_load_library(u64 p) -> u64\n\nfn main() {\n    println(win_load_library("kernel32.dll"))\n    exit(0)\n}\n' > "$LWB_D/ue.mlr"
+    printf 'unsigned long win_load_library(const char *p) { (void)p; return 0x675; }\n' > "$LWB_D/ue_stub.c"
+    if $MLRC --emit=obj --arch=x86_64 "$LWB_D/ue.mlr" -o "$LWB_D/ue.o" > "$LWB_D/log" 2>&1 \
+       && gcc -c "$LWB_D/ue_stub.c" -o "$LWB_D/ue_stub.o" > /dev/null 2>&1 \
+       && gcc "$LWB_D/ue.o" "$LWB_D/ue_stub.o" -o "$LWB_D/ue" -no-pie > /dev/null 2>&1; then
+        LWB_GOT=$(timeout 20 "$LWB_D/ue" 2> /dev/null); LWB_RC=$?
+        if [ $LWB_RC = 0 ] && [ "$LWB_GOT" = 1653 ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (got '$LWB_GOT' rc=$LWB_RC, want 1653 rc=0)"; fi
+    else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (compile/link failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-120))"; fi
+fi
+rm -rf "$LWB_D"
 
 # KernRift #620 / #646, mirrored: the three syscall-number tables
 # (ir_x86_syscall_nr, ir_a64_syscall_nr, ir_rv32_syscall_nr). Fed only by the
@@ -9105,17 +9291,27 @@ fn main() {
     exit(42)
 }' 42
 
-# --legacy has no implementation and must say so, not report the wrong problem.
+# --legacy lowers it too (#675; it used to refuse it): the local's value is
+# evaluated and the result is 0 off Windows, so the exit code is 0.
 WINLEG_SRC="$SUITE_TMP/mlr_winleg_$$.mlr"
 printf 'fn main() {\n    uint64 n = "kernel32.dll"\n    exit(win_load_library(n) & 255)\n}\n' > "$WINLEG_SRC"
 for WL_ARCH in "x86_64" "arm64"; do
-    TOTAL=$((TOTAL + 1))
+    TOTAL=$((TOTAL + 1)); WL_R=""; WL_SKIP=""
+    case "$WL_ARCH:$ARCH" in
+        x86_64:x86_64|arm64:aarch64|arm64:arm64) ;;
+        arm64:*) if [ -n "$QEMU_A64" ]; then WL_R=$QEMU_A64; else WL_SKIP=1; fi ;;
+        *) WL_SKIP=1 ;;
+    esac
     WL_ERR=$($MLRC --arch=$WL_ARCH --legacy "$WINLEG_SRC" -o "$MA_BIN" 2>&1); WL_ST=$?
-    if [ "$WL_ST" != "0" ] && echo "$WL_ERR" | grep -q "win_load_library is not supported by --legacy"; then
-        PASS=$((PASS + 1)); echo "  win_load_library_legacy_refused_$WL_ARCH: PASS"
-    else
-        echo "FAIL: win_load_library_legacy_refused_$WL_ARCH (expected a --legacy refusal, got exit $WL_ST: '$WL_ERR')"
+    if [ "$WL_ST" != 0 ]; then
+        echo "FAIL: win_load_library_legacy_builds_$WL_ARCH (build failed, exit $WL_ST: '$(echo "$WL_ERR" | grep -m1 error)')"
         FAIL=$((FAIL + 1))
+    elif [ -n "$WL_SKIP" ]; then
+        PASS=$((PASS + 1)); echo "  win_load_library_legacy_builds_$WL_ARCH: SKIP (built; no runner for $WL_ARCH on $ARCH)"
+    else
+        chmod +x "$MA_BIN"; timeout 30 $WL_R "$MA_BIN" > /dev/null 2>&1; WL_ST=$?
+        if [ "$WL_ST" = 0 ]; then PASS=$((PASS + 1)); echo "  win_load_library_legacy_builds_$WL_ARCH: PASS"
+        else FAIL=$((FAIL + 1)); echo "FAIL: win_load_library_legacy_builds_$WL_ARCH (exit $WL_ST, want 0)"; fi
     fi
 done
 rm -f "$WINLEG_SRC"

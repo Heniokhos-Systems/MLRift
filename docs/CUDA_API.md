@@ -34,8 +34,9 @@ no separate library to name and the emitted ELF's only `DT_NEEDED` is libc.
 Those declarations cost a PE build nothing: its import table carries kernel32
 only.
 
-`call_ptr_win64` is **default-backend only**; `--legacy` refuses
-`win_get_proc_address`.
+The module builds on both backends: `--legacy` lowers `win_load_library` /
+`win_get_proc_address` the same way as the default backend (it refused them
+before #675), and takes `call_ptr_win64` as an alias of its `call_ptr`.
 
 ### The platform seam is three functions
 
