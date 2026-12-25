@@ -7054,6 +7054,54 @@ else
 fi
 rm -rf "$IO655_D"
 
+# KernRift #620 / #646, mirrored: the three syscall-number tables
+# (ir_x86_syscall_nr, ir_a64_syscall_nr, ir_rv32_syscall_nr). Fed only by the
+# compiler's own lowerings, so no program reaches one with a number it lacks;
+# the hidden --selftest-syscall-nr does. Before: every table passed an unknown
+# number through (macOS: with the class bit), and the macOS arms mapped 228 to
+# Darwin 228 (fgetattrlist) and 257 to open with shifted arguments. Red before
+# this change: the flag does not exist, and the source pin.
+TOTAL=$((TOTAL + 1))
+SNR_O=$($MLRC --selftest-syscall-nr 2>&1); SNR_RC=$?
+if [ "$SNR_RC" = 0 ] && [ "$SNR_O" = "$(cat "$DIR/data/syscall_nr_selftest.txt")" ]; then
+    PASS=$((PASS + 1)); echo "  syscall_nr_selftest_matches: PASS ($(printf '%s\n' "$SNR_O" | wc -l) table/OS/number lines)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_selftest_matches (rc=$SNR_RC; first difference: $(diff <(printf '%s\n' "$SNR_O") "$DIR/data/syscall_nr_selftest.txt" | sed -n 2p | cut -c1-120))"
+fi
+for SNR_T in "x86_64 ir_x86_syscall_nr linux:999:Linux android:999:Android macos:999:macOS macos:228:macOS macos:257:macOS macos:15:macOS" \
+             "arm64 ir_a64_syscall_nr linux:999:Linux android:999:Android macos:999:macOS macos:228:macOS macos:257:macOS macos:15:macOS" \
+             "riscv32 ir_rv32_syscall_nr linux:9:Linux linux:228:Linux linux:999:Linux"; do
+    set -- $SNR_T
+    SNR_A=$1; SNR_F=$2; shift 2
+    TOTAL=$((TOTAL + 1)); SNR_W=""; SNR_N=0
+    for SNR_C in "$@"; do
+        SNR_OS=${SNR_C%%:*}; SNR_R=${SNR_C#*:}; SNR_NR=${SNR_R%%:*}; SNR_ON=${SNR_R#*:}
+        SNR_O=$($MLRC --selftest-syscall-nr=$SNR_A:$SNR_OS:$SNR_NR 2>&1); SNR_RC=$?
+        SNR_N=$((SNR_N + 1))
+        [ "$SNR_RC" = 1 ] && [ "$SNR_O" = "internal error: $SNR_F has no $SNR_ON number for Linux syscall $SNR_NR" ] \
+            || SNR_W="$SNR_W $SNR_OS:$SNR_NR: rc=$SNR_RC '$(printf '%s' "$SNR_O" | head -1 | cut -c1-80)';"
+    done
+    if [ -z "$SNR_W" ]; then PASS=$((PASS + 1)); echo "  syscall_nr_unmapped_is_internal_error_$SNR_A: PASS ($SNR_N numbers)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_unmapped_is_internal_error_$SNR_A ($SNR_W)"; fi
+done
+TOTAL=$((TOTAL + 1)); SNR_W=""
+for SNR_P in "ir.mlr:ir_x86_syscall_nr" "ir_aarch64.mlr:ir_a64_syscall_nr" "ir_riscv.mlr:ir_rv32_syscall_nr"; do
+    SNR_FILE=${SNR_P%%:*}; SNR_FN=${SNR_P#*:}
+    SNR_BODY=$(sed -n "/^fn $SNR_FN(/,/^}/p" "$DIR/../src/$SNR_FILE")
+    [ -n "$SNR_BODY" ] || { SNR_W="$SNR_W $SNR_FN: not found;"; continue; }
+    printf '%s\n' "$SNR_BODY" | grep -q 'return abstract_nr *$\|return 0x2000000 | abstract_nr' && SNR_W="$SNR_W $SNR_FN: pass-through return;"
+    case $SNR_FN in ir_x86_syscall_nr|ir_a64_syscall_nr)
+        printf '%s\n' "$SNR_BODY" | sed -n '/if target_os == 1 {/,/^    }/p' | grep -qE 'abstract_nr == (228|257|15) ' && SNR_W="$SNR_W $SNR_FN: macOS arm maps 228, 257 or 15;" ;;
+    esac
+done
+if [ -z "$SNR_W" ]; then PASS=$((PASS + 1)); echo "  syscall_nr_tables_source_pin: PASS (3 tables)"
+else FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_tables_source_pin ($SNR_W)"; fi
+TOTAL=$((TOTAL + 1))
+SNR_H=$( { $MLRC --help; $MLRC -h; } 2>&1)
+if printf '%s' "$SNR_H" | grep -q 'selftest-syscall-nr'; then FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_selftest_hidden (--help or -h names --selftest-syscall-nr)"
+elif [ -z "$SNR_H" ]; then FAIL=$((FAIL + 1)); echo "FAIL: syscall_nr_selftest_hidden (no --help output)"
+else PASS=$((PASS + 1)); echo "  syscall_nr_selftest_hidden: PASS"; fi
+
 echo ""
 echo "--- call-argument capacity ---"
 # call_arg_vregs holds 32 slots. The arg-collection loop stops at 32; without
