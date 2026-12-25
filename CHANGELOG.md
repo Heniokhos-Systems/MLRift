@@ -136,8 +136,8 @@ All notable changes to `mlrc` are documented in this file.
   `syscall_raw` (a constant pass over `--emit=ir`), for macOS and Linux /
   Android x86_64 and arm64. Both helpers are KernRift's files. Known wrong
   numbers are on `allow` / `trap` lines naming their bug: #619 (std/time.mlr
-  on macOS), #662 (`save_proposal_override`), std/thread.mlr and
-  src/format_hip.mlr's Linux x86_64 numbers off that target, std/sys.mlr's
+  on macOS), #662 (`save_proposal_override`), #663 (std/thread.mlr) and
+  #664 (src/format_hip.mlr): Linux x86_64 numbers off that target; std/sys.mlr's
   device API (register #5). New fixture tests/fixtures/std_together.mlr.
   12 rows, `syscall_nums_*` and `linux_sysnums_agree_with_compiler`.
 
