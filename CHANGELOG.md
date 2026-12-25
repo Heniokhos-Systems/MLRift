@@ -97,6 +97,30 @@ All notable changes to `mlrc` are documented in this file.
     silent miscompile: the callee left f32 bits in `xmm0` and a non-inlined
     caller read them as `f64` (returned `0.0` for `1.5f`).
 
+- **`read_line` and `scan_int` follow one CRLF rule; `read_line` returns 0
+  on a failed allocation (KernRift #637, #644, #645, #655).** `read_line`
+  drops one CR when it is the last byte before LF or end of input (other
+  CRs are kept, a line cut at `max_len` keeps its CR), and returns 0 when
+  `max_len + 1` wraps or `alloc` returns 0 instead of storing through
+  address 0. `scan_int` reads through LF, so a CRLF line leaves nothing for
+  the next read, into a stack `u8[65]` (no allocation to fail or leak).
+  docs/getting-started.md states the rules and the 64-byte `scan_int`
+  limit (#660). Rows `io_read_line_eof_cr_*`, Windows under Wine included.
+
+- **Syscall-number tables stop on a number they have no entry for
+  (KernRift #620, #646).** The macOS arms mapped 228 to Darwin 228
+  (fgetattrlist) and 257 (openat) to open with the arguments shifted, and
+  every table passed an unknown number through. Those entries, abstract 15
+  and the riscv32 entries no caller passes are gone; a missing number is
+  "internal error: <table> has no <OS> number for Linux syscall <n>".
+  Output is byte-identical for every program tried. Hidden test switch,
+  not in `--help`: `--selftest-syscall-nr[=<table>:<os>:<nr>]`.
+
+- **The Windows runner row uses a private Wine prefix (#659).**
+  `runner_windows_slots_are_claimed` ran plain `wine` in the user's
+  `~/.wine`; it now runs in its own prefix under the suite's scratch
+  directory. Row `wine_launches_use_a_private_prefix`.
+
 - **`--emit=ir` names both targets of a `br_cond` and the callee of a
   `call` (KernRift C5).** A `br_cond` line showed only the block taken when
   the condition is non-zero; the other one (the block's `succ0`) was not
