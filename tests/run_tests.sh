@@ -7330,6 +7330,39 @@ else
     if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  macos_time_basic_probe_passes_on_linux: PASS"
     else FAIL=$((FAIL + 1)); echo "FAIL: macos_time_basic_probe_passes_on_linux ($ME_W)"; fi
 fi
+# KernRift C6b, mirrored (C7b): tests/data/darwin_probe/via-kr/ holds KernRift's darwin_nums.kr
+# transcripts from real macOS -- KR binaries, not ML. They check MLRift's darwin_sysnums.txt
+# numbers against KernRift's Darwin facts, which is what can be checked without an MLRift macOS
+# run; MLRift's own binaries stay UNWITNESSED on real macOS.
+ME_C="$DIR/helpers/darwin_probe_check.py"; ME_NA=""
+command -v python3 > /dev/null 2>&1 || ME_NA="needs python3"
+me_row() {     # me_row NAME WHY WHAT -- WHY empty = pass
+    if [ -n "$ME_NA" ] && [ "${CI:-}" != true ]; then echo "  $1: SKIP (not counted: $ME_NA)"; return; fi
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$ME_NA" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($ME_NA; CI=true)"
+    elif [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+ME_W=""; ME_O=""
+[ -n "$ME_NA" ] || ME_O=$( timeout -k 2 60 python3 -I "$ME_C" --selftest 2>&1 ) || ME_W="selftest: $ME_O"
+me_row darwin_probe_check_selftest "$ME_W" "$ME_O"
+ME_W=""; ME_O=""
+if [ -z "$ME_NA" ]; then
+    ME_O=$( timeout -k 2 60 python3 -I "$ME_C" --table "$DIR/data/darwin_sysnums.txt" --probe darwin_nums.mlr "$DIR"/data/darwin_probe/via-kr/macos-26-*.txt 2>&1 ) \
+        || ME_W="$(printf '%s\n' "$ME_O" | grep -E '^BAD|^entries|^darwin_probe_check:' | head -4 | cut -c1-200 | tr '\n' ';')"
+    [ "$(ls "$DIR"/data/darwin_probe/via-kr/macos-26-*.txt 2> /dev/null | wc -l)" = 3 ] || ME_W="$ME_W [want the 3 transcripts]"
+    grep -L '^# KR binaries, not ML' "$DIR"/data/darwin_probe/via-kr/*.txt | grep -q . && ME_W="$ME_W [a via-kr transcript lacks its 'KR binaries, not ML' line]"
+fi
+me_row darwin_probe_kr_transcripts_back_the_pins "$ME_W" "$(printf '%s\n' "$ME_O" | tail -1); KR binaries, ML UNWITNESSED"
+ME_W=""
+if [ -z "$ME_NA" ]; then
+    mkdir -p $ME_D/dp; cp "$DIR"/data/darwin_probe/via-kr/macos-26-*.txt $ME_D/dp/
+    sed -i '/^    select_93 /{x;s/^/x/;/^x$/{x;d};x}' $ME_D/dp/macos-26-intel.txt
+    [ "$(grep -c '^    select_93 ' $ME_D/dp/macos-26-intel.txt)" = 1 ] || ME_W="[the mutant did not apply]"
+    ME_O=$( timeout -k 2 60 python3 -I "$ME_C" --table "$DIR/data/darwin_sysnums.txt" --probe darwin_nums.mlr $ME_D/dp/*.txt 2>&1 ); ME_RC=$?
+    { [ $ME_RC = 1 ] && printf '%s\n' "$ME_O" | grep -q '^BAD .* in macos-26-intel.txt'; } || ME_W="$ME_W [rc $ME_RC: $(printf '%s\n' "$ME_O" | tail -1)]"
+fi
+me_row darwin_probe_transcript_mutant_red "$ME_W" "a deleted transcript line is refused"
 rm -rf $ME_D
 
 echo ""

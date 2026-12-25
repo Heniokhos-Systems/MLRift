@@ -152,6 +152,10 @@ All notable changes to `mlrc` are documented in this file.
   `run_macos_judge_reports_probe_fail`,
   `macos_time_basic_probe_passes_on_linux`; the probes join the
   syscall-number rows' build set.
+  The Darwin table's entries the probe uses are pinned to KernRift's
+  real-macOS transcripts (tests/data/darwin_probe/via-kr/, KernRift CI run
+  51704561526; KR binaries, not ML), checked by the shared
+  tests/helpers/darwin_probe_check.py (rows `darwin_probe_*`).
 
 ### Breaking
 
