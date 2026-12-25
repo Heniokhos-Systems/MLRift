@@ -7125,6 +7125,163 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: ir_dump_names_both_targets_and_callee$IRD_WHY"
 fi
 
+# --- KernRift #620 L1/L2 (mirror): the syscall numbers checked against tests/data/{darwin,linux}_sysnums.txt ---
+# (a) tests/helpers/macho_trap_numbers.py: every trap the compiler emits in a macOS image takes an
+#     immediate number that is one of the table's compiler entries (or is on a `trap` line), and
+#     every compiler entry is seen; (b) tests/helpers/ir_syscall_raw_nums.py: the numbers that
+#     reach syscall_raw, from `--emit=ir` (a constant pass over the dump), for macOS and for Linux
+#     / Android x86_64 and arm64. Both helpers are the same files as KernRift's.
+# The build set: the diff corpus, io_read_line_eof.mlr, ir_dump_cfg.mlr, std_together.mlr (the
+# std modules a host program uses), examples/bpe_train_cli.mlr, the runner (src/runner.mlr +
+# src/bcj.mlr, as the Makefile builds it) and mlrc itself.
+SN_D=$SUITE_TMP/sysnums; rm -rf $SN_D; mkdir -p $SN_D
+SN_DT="$DIR/data/darwin_sysnums.txt"; SN_LT="$DIR/data/linux_sysnums.txt"
+SN_A="$DIR/helpers/macho_trap_numbers.py"; SN_B="$DIR/helpers/ir_syscall_raw_nums.py"
+SN_NA=""
+command -v python3 > /dev/null 2>&1 && command -v llvm-objdump > /dev/null 2>&1 && command -v llvm-mc > /dev/null 2>&1 \
+    || SN_NA="needs python3, llvm-objdump and llvm-mc"
+sn_row() {     # sn_row NAME WHY WHAT -- WHY empty = pass
+    if [ -n "$SN_NA" ] && [ "${CI:-}" != true ]; then echo "  $1: SKIP (not counted: $SN_NA)"; return; fi
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$SN_NA" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $1 ($SN_NA; CI=true)"
+    elif [ -z "$2" ]; then PASS=$((PASS + 1)); echo "  $1: PASS ($3)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1 ($2)"; fi
+}
+cat "$DIR/../src/runner.mlr" "$DIR/../src/bcj.mlr" > $SN_D/mlr-runner.mlr
+SN_SET="$(ls "$DIR"/diff/corpus/*.mlr) $DIR/fixtures/io_read_line_eof.mlr $DIR/fixtures/ir_dump_cfg.mlr $DIR/fixtures/std_together.mlr $DIR/../examples/bpe_train_cli.mlr $SN_D/mlr-runner.mlr $DIR/../build/mlrc.mlr"
+SN_SRC=""
+for SN_F in "$DIR"/../std/*.mlr "$DIR"/../src/*.mlr "$DIR"/fixtures/*.mlr "$DIR"/diff/corpus/*.mlr "$DIR"/../examples/bpe_train_cli.mlr; do
+    SN_SRC="$SN_SRC --src $SN_F"
+done
+sn_build() {   # sn_build OUTDIR FLAGS...: one dump per program in OUTDIR; SN_E lists what failed
+    local o=$1 f n; shift
+    mkdir -p "$o"; SN_E=""
+    for f in $SN_SET; do
+        n=$(basename "$f" .mlr)
+        ( cd "$(dirname "$f")" && ulimit -v 4000000 && timeout -k 5 120 $MLRC "$@" "$(basename "$f")" > "$o/$n.out" 2> "$o/$n.err" ) \
+            || SN_E="$SN_E $n"
+    done
+}
+sn_why() {     # the helper's verdict lines, short
+    printf '%s\n' "$1" | grep -E '^BAD|^sites=|^files=|^ir_syscall_raw_nums:|^macho_trap_numbers:' | head -4 | cut -c1-200 | tr '\n' ';'
+}
+
+# (a) the compiler's traps, both macOS arches
+SN_W=""; SN_O=""
+if [ -z "$SN_NA" ]; then
+    SN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$SN_A" --selftest 2>&1 ) || SN_W="selftest: $SN_O"
+fi
+sn_row syscall_nums_traps_selftest "$SN_W" "$SN_O"
+SN_W=""; SN_O=""; SN_BINS=""
+if [ -z "$SN_NA" ]; then
+    for SN_ARCH in x86_64 arm64; do
+        mkdir -p $SN_D/mac-$SN_ARCH
+        for SN_F in $SN_SET; do
+            SN_N=$(basename "$SN_F" .mlr)
+            ( cd "$(dirname "$SN_F")" && ulimit -v 4000000 && timeout -k 5 120 $MLRC --arch=$SN_ARCH --emit=macho \
+                "$(basename "$SN_F")" -o $SN_D/mac-$SN_ARCH/$SN_N > /dev/null 2>&1 ) || SN_W="$SN_W [$SN_N $SN_ARCH does not build]"
+            SN_BINS="$SN_BINS $SN_D/mac-$SN_ARCH/$SN_N"
+        done
+    done
+    if [ -z "$SN_W" ]; then
+        SN_O=$( ulimit -v 4000000; timeout -k 2 300 python3 -I "$SN_A" --table "$SN_DT" --all $SN_BINS 2>&1 ) || SN_W="$(sn_why "$SN_O")"
+    fi
+fi
+sn_row syscall_nums_compiler_traps_in_table "$SN_W" "$(printf '%s\n' "$SN_O" | tail -1)"
+# mutant: write's number + 1000 in a copy of a corpus image -> red
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    for SN_V in x86_64:33554436 arm64:4; do
+        SN_ARCH=${SN_V%%:*}
+        if ! python3 -I "$SN_A" --mutate ${SN_V#*:} $SN_D/mac-$SN_ARCH/string_ops $SN_D/mut-$SN_ARCH > $SN_D/merr 2>&1; then
+            SN_W="$SN_W [$SN_ARCH: --mutate failed: $(head -c 120 $SN_D/merr)]"
+        else
+            SN_O=$( timeout -k 2 60 python3 -I "$SN_A" --table "$SN_DT" $SN_D/mut-$SN_ARCH 2>&1 ); SN_RC=$?
+            { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q "^BAD mut-$SN_ARCH: trap number $(( ${SN_V#*:} + 1000 ))"; } \
+                || SN_W="$SN_W [$SN_ARCH mutant: rc $SN_RC, $(sn_why "$SN_O")]"
+        fi
+    done
+fi
+sn_row syscall_nums_traps_mutant_red "$SN_W" "write's number + 1000 is refused on both arches"
+
+# (b) the numbers syscall_raw is handed
+SN_W=""; SN_O=""
+if [ -z "$SN_NA" ]; then
+    SN_O=$( ulimit -v 2000000; timeout -k 2 60 python3 -I "$SN_B" --selftest 2>&1 ) || SN_W="selftest: $SN_O"
+fi
+sn_row syscall_nums_raw_selftest "$SN_W" "$SN_O"
+for SN_V in macos:x86_64:darwin macos:arm64:darwin linux:x86_64:linux android:x86_64:linux linux:arm64:linux android:arm64:linux; do
+    IFS=: read -r SN_OS SN_ARCH SN_TAB <<< "$SN_V"
+    SN_W=""; SN_O=""
+    if [ -z "$SN_NA" ]; then
+        sn_build $SN_D/ir-$SN_OS-$SN_ARCH --target=$SN_OS --arch=$SN_ARCH --emit=ir
+        if [ -n "$SN_E" ]; then SN_W="no IR dump for:$SN_E"
+        else
+            SN_T=$SN_LT; [ $SN_TAB = darwin ] && SN_T=$SN_DT
+            SN_O=$( ulimit -v 4000000; timeout -k 2 300 python3 -I "$SN_B" --table "$SN_T" --os $SN_TAB --arch $SN_ARCH $SN_SRC \
+                $SN_D/ir-$SN_OS-$SN_ARCH/*.out 2>&1 ) || SN_W="$(sn_why "$SN_O")"
+        fi
+    fi
+    sn_row syscall_nums_raw_in_table_${SN_OS}_$SN_ARCH "$SN_W" "$(printf '%s\n' "$SN_O" | tail -1)"
+done
+# mutants: (1) a scratch std/time.mlr whose clock_gettime is 229, not the allowed 228; (2) a number
+# the pass cannot resolve, in a function no allow line names; (3) an old-format dump is refused.
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    mkdir -p $SN_D/m1/tests/fixtures; cp -rL "$DIR/../std" $SN_D/m1/std
+    printf 'import "../../std/time.mlr"\nfn main() {\n    exit(time_now() & 1)\n}\n' > $SN_D/m1/tests/fixtures/tn.mlr
+    sed -i 's/u64 nr = 228  \/\/ clock_gettime on x86_64/u64 nr = 229  \/\/ clock_gettime on x86_64/' $SN_D/m1/std/time.mlr
+    grep -q 'u64 nr = 229' $SN_D/m1/std/time.mlr || SN_W="$SN_W [the time.mlr mutant did not apply]"
+    ( cd $SN_D/m1/tests/fixtures && $MLRC --target=macos --arch=arm64 --emit=ir tn.mlr > $SN_D/m1.ir 2> /dev/null )
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 --src $SN_D/m1/std/time.mlr $SN_D/m1.ir 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .*time_now.*229'; } || SN_W="$SN_W [time.mlr 229: rc $SN_RC, $(sn_why "$SN_O")]"
+    printf 'fn sn_mut() {\n    uint64 p = alloc(8)\n    store64(p, 4)\n    syscall_raw(load64(p), 1, 0, 0, 0, 0, 0)\n}\nfn main() {\n    sn_mut()\n    exit(0)\n}\n' > $SN_D/m2.mlr
+    $MLRC --target=macos --arch=arm64 --emit=ir $SN_D/m2.mlr > $SN_D/m2.ir 2> /dev/null
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 $SN_D/m2.ir 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .*sn_mut.*not resolved'; } || SN_W="$SN_W [unresolved: rc $SN_RC, $(sn_why "$SN_O")]"
+    sed -E 's/^(    br_cond v[0-9]+, bb[0-9]+), bb[0-9]+$/\1/' $SN_D/m1.ir > $SN_D/m3.ir
+    SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 $SN_D/m3.ir 2>&1 ); SN_RC=$?
+    { [ $SN_RC = 2 ] && printf '%s\n' "$SN_O" | grep -q 'dump format too old'; } || SN_W="$SN_W [old dump: rc $SN_RC, $(sn_why "$SN_O")]"
+fi
+sn_row syscall_nums_raw_mutants_red "$SN_W" "time.mlr 229, an unresolved number and an old-format dump are refused"
+
+# linux_sysnums.txt's compiler rows agree with the compiler's own tables (--selftest-syscall-nr)
+SN_W=""
+if [ -z "$SN_NA" ]; then
+    $MLRC --selftest-syscall-nr > $SN_D/snr.txt 2>&1 || SN_W="--selftest-syscall-nr failed"
+    SN_W="$SN_W$(python3 -I - "$SN_LT" $SN_D/snr.txt <<'PYEOF'
+import sys
+rows = [l.split() for l in open(sys.argv[1]) if l.strip() and not l.lstrip().startswith('#') and not l.startswith(('allow', 'floor', 'trap'))]
+st = {}
+for l in open(sys.argv[2]):
+    f = l.split()
+    if len(f) == 5 and f[3] == '->':
+        st[(f[0], f[1], int(f[2]))] = int(f[4], 16)
+bad, n = [], 0
+for r in rows:
+    if 'compiler' not in r[5].split(','):
+        continue
+    src = int(r[1])
+    for col, v in zip(('x86_64', 'arm64'), r[1:3]):
+        for os_ in ('linux', 'android'):
+            got = st.get((col, os_, src))
+            want = None if v == '-' else int(v)
+            n += 1
+            if got != want:
+                bad.append('%s %s %s: table %s, compiler %s' % (r[0], col, os_, v, got))
+mine = {k for k in st if k[0] in ('x86_64', 'arm64') and k[1] in ('linux', 'android')}
+listed = {(c, o, int(r[1])) for r in rows if 'compiler' in r[5].split(',') for c in ('x86_64', 'arm64') for o in ('linux', 'android')}
+for k in sorted(mine - listed):
+    bad.append('%s %s %d: the compiler maps it, the table has no compiler row' % k)
+print(' [' + '; '.join(bad[:4]) + ']' if bad else '', end='')
+if not bad and n < 40:
+    print(' [only %d comparisons]' % n, end='')
+PYEOF
+)"
+fi
+sn_row linux_sysnums_agree_with_compiler "$SN_W" "every compiler row, linux and android, x86_64 and arm64"
+rm -rf $SN_D
+
 echo ""
 echo "--- call-argument capacity ---"
 # call_arg_vregs holds 32 slots. The arg-collection loop stops at 32; without

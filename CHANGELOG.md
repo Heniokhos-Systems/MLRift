@@ -128,6 +128,19 @@ All notable changes to `mlrc` are documented in this file.
   instead of `call @62`. Row `ir_dump_names_both_targets_and_callee`
   (`tests/fixtures/ir_dump_cfg.mlr`).
 
+- **The syscall numbers are checked against tables (KernRift #620 L1/L2
+  mirror).** tests/data/darwin_sysnums.txt and linux_sysnums.txt list every
+  number the compiler, std, the runner and mlrc use, with who uses each;
+  tests/helpers/macho_trap_numbers.py checks the trap immediates of macOS
+  images, tests/helpers/ir_syscall_raw_nums.py the numbers that reach
+  `syscall_raw` (a constant pass over `--emit=ir`), for macOS and Linux /
+  Android x86_64 and arm64. Both helpers are KernRift's files. Known wrong
+  numbers are on `allow` / `trap` lines naming their bug: #619 (std/time.mlr
+  on macOS), #662 (`save_proposal_override`), std/thread.mlr and
+  src/format_hip.mlr's Linux x86_64 numbers off that target, std/sys.mlr's
+  device API (register #5). New fixture tests/fixtures/std_together.mlr.
+  12 rows, `syscall_nums_*` and `linux_sysnums_agree_with_compiler`.
+
 ### Breaking
 
 - **CLI flag values (`--arch=`, `--emit=`, `--target=`, `--target-arch=`) now
