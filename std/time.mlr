@@ -22,7 +22,19 @@
 //     select on a signal; the loop does. MLRift's macOS syscall_raw hands a
 //     failed call's errno back POSITIVE (#622), so a select cut short by a
 //     signal returns +4; _mlr_time_sleep_status takes +4 as EINTR too.
-//   - Windows: no sleep call yet (#643a): the sleep returns at once.
+//   - Windows x86_64 (#643a): kernel32's Sleep(ms), looked up once through
+//     win_load_library / win_get_proc_address and called with
+//     call_ptr_win64. Sleep takes a DWORD of MILLISECONDS: the request is
+//     rounded UP and clamped to 0xFFFFFFFE, because 0xFFFFFFFF is INFINITE
+//     (_mlr_time_ms_of_ns). Its granularity is the timer tick (~15.6 ms by
+//     default) and it may wake up to a tick early; the loop sleeps the rest.
+//     Expect up to ~one tick more than asked. If kernel32 or its Sleep
+//     cannot be found, the sleep returns at once.
+//   - Windows arm64 (#643a): win_load_library is a constant 0 off the x86-64
+//     PE slice, so there is no Sleep to call: the sleep SPINS on time_ns
+//     until the time has passed. It lasts as long as asked but keeps a CPU
+//     core busy the whole time. If time_ns reads 0 it returns at once.
+//     Unwitnessed: MLRift has no Windows arm64 run.
 // Two ways a sleep can end early, both by design and documented:
 //   - A sleep that can't sleep returns early: when the OS call fails with
 //     anything but EINTR, the sleep stops at once rather than spin.
@@ -36,6 +48,19 @@
 // Buffers are stack arrays: the GPU watchdogs that import this file
 // (hip_kfd.mlr, kfd_phase1.mlr, kfd_pm4.mlr) call time_now in their polling
 // loops, and it no longer allocates.
+
+// Nanoseconds -> a DWORD of milliseconds for Sleep(): rounded UP, clamped to
+// 0xFFFFFFFE (0xFFFFFFFF would be INFINITE). No overflow: the division
+// happens before the +1.
+fn _mlr_time_ms_of_ns(u64 ns) -> u64 {
+    u64 ms = ns / 1000000
+    if (ns % 1000000) != 0 { ms = ms + 1 }
+    if ms > 0xFFFFFFFE { return 0xFFFFFFFE }
+    return ms
+}
+
+// kernel32!Sleep, looked up on the first Windows x86_64 sleep; 0 until then.
+static u64 _mlr_time_w32_sleep = 0
 
 // Returns monotonic time in nanoseconds (the time_ns builtin).
 fn time_now() -> u64 {
@@ -66,7 +91,19 @@ fn _mlr_time_sleep_status(u64 rc) -> u64 {
 // _mlr_time_sleep_status of the call, 1 = no sleep available.
 fn _mlr_time_os_sleep(u64 rem) -> u64 {
     if get_target_os() == 2 {
-        return 1
+        if get_arch_id() == 3 {
+            if _mlr_time_w32_sleep == 0 {
+                u64 k32 = win_load_library("kernel32.dll")
+                if k32 != 0 { _mlr_time_w32_sleep = win_get_proc_address(k32, "Sleep") }
+            }
+            if _mlr_time_w32_sleep == 0 { return 1 }
+            call_ptr_win64(_mlr_time_w32_sleep, _mlr_time_ms_of_ns(rem))
+            return 0
+        }
+        u64 s = time_ns()                                  // Windows arm64: spin
+        if s == 0 { return 1 }
+        while time_ns() - s < rem { }
+        return 0
     } else if get_target_os() == 1 {
         u64 us = rem / 1000
         if (rem % 1000) != 0 { us = us + 1 }

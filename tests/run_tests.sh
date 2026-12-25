@@ -7151,6 +7151,75 @@ for TSM_E in EINTR EINVAL; do
 done
 rm -rf "$TSM_D"
 
+# std/time.mlr on Windows (KernRift #643a, MLRift side): x86_64 sleeps with
+# kernel32's Sleep(ms), found through win_load_library / win_get_proc_address
+# and called with call_ptr_win64, the request rounded UP to ms and clamped to
+# 0xFFFFFFFE (0xFFFFFFFF is INFINITE); arm64, where win_load_library is a
+# constant 0, spins on time_ns. Red before: the Windows sleep returned at once
+# (time_basic.mlr exit 4; before the #619 mirror time_now read a zeroed buffer
+# too, exit 2), and _mlr_time_ms_of_ns did not exist.
+TSW_D=$(mktemp -d "$SUITE_TMP/mlrc_tsw.XXXXXX")
+TSW_HOST=$ARCH; [ "$ARCH" = aarch64 ] && TSW_HOST=arm64
+# tests/fixtures/time_ms_of_ns.mlr: the ms conversion, pure arithmetic, on Linux.
+for TSW_A in x86_64 arm64; do
+    TSW_ROW=time_ms_of_ns_$TSW_A; TOTAL=$((TOTAL + 1)); TSW_R=""
+    if [ "$TSW_A" != "$TSW_HOST" ]; then
+        if [ "$TSW_A" = arm64 ] && [ -n "$QEMU_A64" ]; then TSW_R=$QEMU_A64
+        else PASS=$((PASS + 1)); echo "  $TSW_ROW: SKIP (no runner for $TSW_A on $TSW_HOST)"; continue; fi
+    fi
+    if ! $MLRC --arch=$TSW_A "$DIR/fixtures/time_ms_of_ns.mlr" -o "$TSW_D/msn-$TSW_A" > "$TSW_D/log" 2>&1; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $TSW_ROW (build failed: $(grep -m1 'error' "$TSW_D/log" | cut -c1-140))"; continue
+    fi
+    chmod +x "$TSW_D/msn-$TSW_A"
+    timeout 60 $TSW_R "$TSW_D/msn-$TSW_A" > /dev/null 2>&1; TSW_RC=$?
+    if [ $TSW_RC = 0 ]; then PASS=$((PASS + 1)); echo "  $TSW_ROW: PASS (11 cases)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TSW_ROW (exit $TSW_RC: the case of that number in the fixture failed)"; fi
+done
+# The same programs as Windows x86_64 executables under Wine ($MLR_WINE when
+# set -- set but not an executable file is a FAIL -- else `wine` from PATH;
+# none is a SKIP, counted as a pass). The prefix is the run's own.
+TSW_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
+mkdir -p "$TSW_D/wpfx"
+for TSW_V in "time_monotonic_and_sleep_windows_wine:macos_errno/time_basic:OK" \
+             "time_sleep_next_windows_wine:fixtures/time_sleep_next:0 0 0 0 0 0 7 9223372036854775808 60 0 0 0 1 1 1 1 1 1 1 " \
+             "time_ms_of_ns_windows_wine:fixtures/time_ms_of_ns:"; do
+    IFS=: read -r TSW_ROW TSW_F TSW_WANT <<< "$TSW_V"; TSW_N=$(basename $TSW_F)
+    TOTAL=$((TOTAL + 1))
+    if [ -n "${MLR_WINE+set}" ] && { [ -z "$MLR_WINE" ] || [ ! -f "$MLR_WINE" ] || [ ! -x "$MLR_WINE" ]; }; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $TSW_ROW (MLR_WINE='$MLR_WINE' is not an executable regular file)"; continue
+    elif [ -z "$TSW_WINE" ]; then
+        PASS=$((PASS + 1)); echo "  $TSW_ROW: SKIP (no wine; set MLR_WINE=<path to wine>)"; continue
+    fi
+    if ! (cd "$DIR/$(dirname $TSW_F)" && $MLRC --arch=x86_64 --emit=pe $TSW_N.mlr -o "$TSW_D/$TSW_N.exe" > "$TSW_D/log" 2>&1); then
+        FAIL=$((FAIL + 1)); echo "FAIL: $TSW_ROW (build failed: $(grep -m1 'error' "$TSW_D/log" | cut -c1-140))"; continue
+    fi
+    (cd "$TSW_D" && WINEPREFIX="$TSW_D/wpfx" WINEDLLOVERRIDES=winedbg.exe=d WINEDEBUG=-all exec timeout -k 5 300 "$TSW_WINE" $TSW_N.exe > "$TSW_D/out" 2> /dev/null); TSW_RC=$?
+    if [ $TSW_N = time_sleep_next ]; then TSW_GOT=$(tr -d '\r' < "$TSW_D/out" | tr '\n' ' '); else TSW_GOT=$(tr -d '\r' < "$TSW_D/out"); fi
+    if [ "$TSW_RC" = 0 ] && [ "$TSW_GOT" = "$TSW_WANT" ]; then PASS=$((PASS + 1)); echo "  $TSW_ROW: PASS (rc 0)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TSW_ROW (got '$(printf '%s' "$TSW_GOT" | head -c 80)' rc=$TSW_RC, want '$TSW_WANT' rc=0)"; fi
+done
+# Windows arm64 (no host to run it): time_basic.mlr builds as an arm64 PE,
+# and in the arm64 Windows IR _mlr_time_os_sleep has no win_loadlib /
+# win_procaddr (win_load_library is a constant 0 there) and both time_ns
+# reads of the spin; its one indirect call is the Sleep call of the
+# get_arch_id() == 3 arm, which compares the constants 4 and 3 and never
+# runs. The x86_64 Windows IR has the lookup and that indirect call, the Sleep
+# (the Wine rows cannot see a missing Sleep: the loop then spins and still
+# lasts long enough). Unwitnessed on a real Windows arm64 machine.
+TOTAL=$((TOTAL + 1)); TSW_W=""
+(cd "$DIR/macos_errno" && $MLRC --arch=arm64 --emit=pe time_basic.mlr -o "$TSW_D/tb-a64.exe" > "$TSW_D/log" 2>&1) && [ -s "$TSW_D/tb-a64.exe" ] \
+    || TSW_W="arm64 PE build failed: $(grep -m1 error "$TSW_D/log" | cut -c1-120)"
+tsw_ops() { awk '/^function _mlr_time_os_sleep:/{p=1; next} p && /^function /{exit} p' "$1" | grep -oE '= (win_loadlib|win_procaddr|call_ind|time_ns) ' | sort | uniq -c | awk '{printf "%s:%s ", $3, $1}'; }
+for TSW_A in arm64 x86_64; do
+    (cd "$DIR/macos_errno" && $MLRC --target=windows --arch=$TSW_A --emit=ir time_basic.mlr > "$TSW_D/w$TSW_A.ir" 2> /dev/null) \
+        || TSW_W="$TSW_W [$TSW_A Windows IR dump failed]"
+done
+TSW_G=$(tsw_ops "$TSW_D/warm64.ir"); [ "$TSW_G" = "call_ind:1 time_ns:2 " ] || TSW_W="$TSW_W [arm64: '$TSW_G', want 'call_ind:1 time_ns:2 ']"
+TSW_G=$(tsw_ops "$TSW_D/wx86_64.ir"); [ "$TSW_G" = "call_ind:1 time_ns:2 win_loadlib:1 win_procaddr:1 " ] || TSW_W="$TSW_W [x86_64: '$TSW_G', want 'call_ind:1 time_ns:2 win_loadlib:1 win_procaddr:1 ']"
+if [ -z "$TSW_W" ]; then PASS=$((PASS + 1)); echo "  time_sleep_windows_arm64_spins: PASS (arm64 PE builds; its os_sleep has no Sleep lookup, x86_64's looks Sleep up and calls it; unwitnessed on Windows arm64)"
+else FAIL=$((FAIL + 1)); echo "FAIL: time_sleep_windows_arm64_spins ($TSW_W)"; fi
+rm -rf "$TSW_D"
+
 # KernRift #620 / #646, mirrored: the three syscall-number tables
 # (ir_x86_syscall_nr, ir_a64_syscall_nr, ir_rv32_syscall_nr). Fed only by the
 # compiler's own lowerings, so no program reaches one with a number it lacks;

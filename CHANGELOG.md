@@ -21,6 +21,23 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **`std/time.mlr` sleeps on Windows (KernRift #643a).** On Windows the
+  sleep made no call at all and returned at once (and before the #619
+  mirror below, `time_now()` read a zeroed buffer). Windows x86_64 now calls
+  kernel32's `Sleep(ms)`, looked up once through `win_load_library` /
+  `win_get_proc_address` and called with `call_ptr_win64`; the request is
+  rounded up to milliseconds and clamped to `0xFFFFFFFE` (`0xFFFFFFFF` is
+  INFINITE), and the loop sleeps whatever an early wake-up left. Windows
+  arm64, where `win_load_library` is a constant 0, busy-waits on
+  `time_ns()`: the sleep lasts as long as asked but keeps a CPU core busy,
+  and returns at once if the clock reads 0 (unwitnessed: no Windows arm64
+  run). docs/getting-started.md says so. Rows: `time_ms_of_ns_{x86_64,arm64}`
+  and `_windows_wine` (`tests/fixtures/time_ms_of_ns.mlr`, KernRift's
+  cases), `time_monotonic_and_sleep_windows_wine`,
+  `time_sleep_next_windows_wine` and `time_sleep_windows_arm64_spins` (the
+  arm64 PE builds; the IR shows which slice looks `Sleep` up). Counts
+  1003 -> 1009.
+
 - **`std/time.mlr` sleeps on macOS and resumes after a signal (KernRift
   #619, #642).** `time_now()` passed Linux's `clock_gettime` number and the
   sleeps Linux's `nanosleep` on every target; on macOS 228 is another call
@@ -33,8 +50,8 @@ All notable changes to `mlrc` are documented in this file.
   `nanosleep` on Linux and Android, `select` with a timeout in
   microseconds, rounded up, on macOS. A sleep that can't sleep returns
   early: when the call fails with anything but `EINTR` the sleep returns at
-  once instead of spinning. Windows has no sleep call yet (#643a): there a
-  sleep returns at once. If the clock reads 0 or goes backwards, the sleep
+  once instead of spinning (Windows: the entry above). If the clock reads 0
+  or goes backwards, the sleep
   makes one full-length call and stops. `time_sleep_ms` of a count whose
   nanoseconds do not fit in 64 bits sleeps 2^64-1 ns instead of a wrapped
   count. Rows: `time_monotonic_and_sleep_*` and `time_sleep_next_*`
