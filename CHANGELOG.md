@@ -21,6 +21,32 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **`std/time.mlr` sleeps on macOS and resumes after a signal (KernRift
+  #619, #642).** `time_now()` passed Linux's `clock_gettime` number and the
+  sleeps Linux's `nanosleep` on every target; on macOS 228 is another call
+  (arm64: `time_now()` was always 0; x86_64: SIGSYS) and 35 is not a sleep,
+  so sleeps returned at once. `time_now()` is now the `time_ns()` builtin
+  on every target (no allocation; on Linux the same CLOCK_MONOTONIC the GPU
+  watchdogs in `std/hip_kfd.mlr`, `kfd_phase1.mlr` and `kfd_pm4.mlr` had).
+  A sleep makes one OS call per pass and asks the clock what is left, so a
+  sleep cut short by a signal sleeps the rest (it used to return early):
+  `nanosleep` on Linux and Android, `select` with a timeout in
+  microseconds, rounded up, on macOS. A sleep that can't sleep returns
+  early: when the call fails with anything but `EINTR` the sleep returns at
+  once instead of spinning. Windows has no sleep call yet (#643a): there a
+  sleep returns at once. If the clock reads 0 or goes backwards, the sleep
+  makes one full-length call and stops. `time_sleep_ms` of a count whose
+  nanoseconds do not fit in 64 bits sleeps 2^64-1 ns instead of a wrapped
+  count. Rows: `time_monotonic_and_sleep_*` and `time_sleep_next_*`
+  (`tests/fixtures/time_sleep_next.mlr`: the loop's two decisions) on
+  x86_64 and arm64, IR and `--legacy`; `time_now_is_time_ns_in_hip_kfd_build`
+  (IR and listing, no GPU run); `time_sleep_eintr_resumes_x86_64` and
+  `time_sleep_einval_stops_x86_64` (strace injects the error; CI installs
+  strace); `syscall_nums_time_mlr_per_target`; the allow-list entries for
+  the old numbers are gone. `tests/macos_errno/run_macos.sh` runs
+  `mac_time_basic_*` and `mac_w_sleep_*` (unwitnessed on real macOS).
+  Counts 991 -> 1003.
+
 - **`time_ns()` on macOS is monotonic (KernRift #621).** It was
   `gettimeofday`, a wall clock that jumps when the clock is set. It is now
   `mach_absolute_time` scaled by the timebase, on all four backends (IR and

@@ -1,43 +1,115 @@
-// KernRift Standard Library — Time Operations
+// MLRift Standard Library — Time Operations
 //
-// Monotonic clock and sleep using raw syscalls (Linux only).
-// Uses get_arch_id() to select the correct syscall numbers:
-//   1 = x86_64 Linux, 2 = ARM64 Linux, 7 = Android ARM64
+// Monotonic clock and sleeps. MLRift's copy of KernRift's std/time.kr
+// (#619, #642), minus the 32-bit arms (MLRift has no hosted 32-bit target
+// with u64: riscv32 refuses it). The OS split is the literal chain
+//     if get_target_os() == 2 { windows } else if get_target_os() == 1 { macos } else ...
+// on compile-time constants, so a build keeps only its own arm.
+//
+// time_now() is the time_ns builtin on every target: the same clock by
+// contract (tests/macos_errno/time_basic.mlr checks it). CLOCK_MONOTONIC on
+// Linux and Android, mach_absolute_time on macOS (KernRift #621), the
+// QueryPerformanceCounter on Windows.
+//
+// time_sleep_ns(ns) sleeps until ns have passed on that clock: one OS sleep
+// call per pass (_mlr_time_os_sleep), then the clock decides what is left
+// (#642: a sleep interrupted by a signal sleeps the rest). The sleep call per
+// target, numbers by get_arch_id():
+//   - Linux / Android x86_64 and arm64: nanosleep 35 / 101.
+//   - macOS (#619): select(0, 0, 0, 0, &timeval), Darwin 93 (x86_64
+//     0x200005D); the timeval is microseconds, rounded UP, at most 1e8 s per
+//     call (Darwin's bound; the loop does the rest). Darwin does not restart
+//     select on a signal; the loop does. MLRift's macOS syscall_raw hands a
+//     failed call's errno back POSITIVE (#622), so a select cut short by a
+//     signal returns +4; _mlr_time_sleep_status takes +4 as EINTR too.
+//   - Windows: no sleep call yet (#643a): the sleep returns at once.
+// Two ways a sleep can end early, both by design and documented:
+//   - A sleep that can't sleep returns early: when the OS call fails with
+//     anything but EINTR, the sleep stops at once rather than spin.
+//   - A failed clock (time_ns reads 0, or goes backwards) gives one
+//     full-length pass and no more, so ">= ns" is then best-effort.
+// The loop's two decisions are the std-private pure functions
+// _mlr_time_sleep_next and _mlr_time_sleep_status, separate so that
+// tests/fixtures/time_sleep_next.mlr can test them directly. The library
+// docs list only public functions, so they are not in them.
+//
+// Buffers are stack arrays: the GPU watchdogs that import this file
+// (hip_kfd.mlr, kfd_phase1.mlr, kfd_pm4.mlr) call time_now in their polling
+// loops, and it no longer allocates.
 
-// Returns monotonic time in nanoseconds
+// Returns monotonic time in nanoseconds (the time_ns builtin).
 fn time_now() -> u64 {
-    u64 buf = alloc(16)  // timespec: {tv_sec: u64, tv_nsec: u64}
-    u64 nr = 228  // clock_gettime on x86_64
-    u64 aid = get_arch_id()
-    if aid == 2 || aid == 7 { nr = 113 }  // ARM64
-    syscall_raw(nr, 1, buf, 0, 0, 0, 0)  // CLOCK_MONOTONIC = 1
-    u64 sec = 0
-    sec = load64(buf)
-    u64 nsec = 0
-    u64 bp8 = buf + 8
-    nsec = load64(bp8)
-    dealloc(buf)
-    return sec * 1000000000 + nsec
+    return time_ns()
 }
 
-// Sleep for ns nanoseconds
+// The next chunk to sleep, or 0 = stop. No usable clock (start or now reads
+// 0, or now is before start) stops: that one pass was the whole sleep.
+fn _mlr_time_sleep_next(u64 ns, u64 start, u64 now) -> u64 {
+    if start == 0 || now == 0 || now < start { return 0 }
+    u64 el = now - start
+    if el >= ns { return 0 }
+    return ns - el
+}
+
+// A sleep call's raw result -> 0 = slept or interrupted, 1 = no sleep
+// available. 0 and EINTR (-4 as Linux reports it; +4 as MLRift's macOS does
+// before its errno fix-up, #622) are success; everything else is
+// "unavailable" (ENOSYS, EPERM, EINVAL, EFAULT, ...). nanosleep and
+// select(nfds = 0) never return any other positive value, so +4 means EINTR
+// everywhere.
+fn _mlr_time_sleep_status(u64 rc) -> u64 {
+    if rc == 0 || rc == 4 || rc == 0xFFFFFFFFFFFFFFFC { return 0 }
+    return 1
+}
+
+// One OS sleep of rem nanoseconds (it may end early); returns
+// _mlr_time_sleep_status of the call, 1 = no sleep available.
+fn _mlr_time_os_sleep(u64 rem) -> u64 {
+    if get_target_os() == 2 {
+        return 1
+    } else if get_target_os() == 1 {
+        u64 us = rem / 1000
+        if (rem % 1000) != 0 { us = us + 1 }
+        u64 sec = us / 1000000
+        if sec > 100000000 { sec = 100000000 }
+        u64[2] tv                                          // struct timeval: i64 sec, i32 usec + pad
+        store64(tv, sec)
+        store64(tv + 8, 0)
+        store32(tv + 8, us % 1000000)
+        u64 snr = 93
+        if get_arch_id() == 5 { snr = 0x200005D }
+        return _mlr_time_sleep_status(syscall_raw(snr, 0, 0, 0, 0, tv, 0))
+    } else {
+        u64[2] ts
+        store64(ts, rem / 1000000000)
+        store64(ts + 8, rem % 1000000000)
+        u64 nr = 35                                        // nanosleep, x86_64
+        if get_arch_id() == 2 { nr = 101 }                 // arm64
+        if get_arch_id() == 7 { nr = 101 }                 // Android arm64
+        return _mlr_time_sleep_status(syscall_raw(nr, ts, 0, 0, 0, 0, 0))
+    }
+}
+
+// Sleep for ns nanoseconds: at least ns on the time_ns clock, except as the
+// header says (no sleep available; a failed clock).
 fn time_sleep_ns(u64 ns) {
-    u64 buf = alloc(16)  // timespec: {tv_sec: u64, tv_nsec: u64}
-    u64 sec = ns / 1000000000
-    u64 nsec = ns - sec * 1000000000
-    store64(buf, sec)
-    u64 bp8 = buf + 8
-    store64(bp8, nsec)
-    u64 nr = 35  // nanosleep on x86_64
-    u64 aid = get_arch_id()
-    if aid == 2 || aid == 7 { nr = 101 }  // ARM64
-    syscall_raw(nr, buf, 0, 0, 0, 0, 0)
-    dealloc(buf)
+    if ns == 0 { return }
+    u64 start = time_ns()
+    u64 rem = ns
+    while rem != 0 {
+        if _mlr_time_os_sleep(rem) != 0 { break }
+        rem = _mlr_time_sleep_next(ns, start, time_ns())
+    }
 }
 
-// Sleep for ms milliseconds
+// Sleep for ms milliseconds (saturating: a request past 2^64 - 1 ns sleeps
+// 2^64 - 1 ns).
 fn time_sleep_ms(u64 ms) {
-    time_sleep_ns(ms * 1000000)
+    if ms > 0xFFFFFFFFFFFFFFFF / 1000000 {
+        time_sleep_ns(0xFFFFFFFFFFFFFFFF)
+    } else {
+        time_sleep_ns(ms * 1000000)
+    }
 }
 
 // Returns nanoseconds elapsed since start (from time_now)

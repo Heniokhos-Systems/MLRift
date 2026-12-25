@@ -13,7 +13,7 @@
 set -u
 BINS=$(cd "$1" && pwd); ARCH=$2; ONLY=${3:-}
 P=$BINS/macos-errno
-RUNP=; A=$ARCH; WANT=12
+RUNP=; A=$ARCH; WANT=14
 case $ARCH in
     x86_64|arm64) ;;
     x86_64-rosetta) RUNP="arch -x86_64"; A=x86_64 ;;
@@ -56,13 +56,17 @@ if [ "$ONLY" = darwin_nums ]; then
     [ $BAD = 0 ] && [ $N = $WANT ]; exit
 fi
 
-# --- 0b. #619 (mirror), before its fix: std/time.mlr's time_now() passes Linux's clock_gettime,
-# 228. On arm64 that is fgetattrlist, which fails, so time_now() returns 0 and time_basic.mlr
-# exits 2. On x86_64 228 has no class bit: XNU rejects a class-0 syscall with SIGSYS (rc 140 =
-# 128 + 12; KernRift's CI run 51700717778 saw it for the same code). The fix flips this to 0.
-T619=2; [ "$A" = x86_64 ] && T619=140
+# --- 0b. #619 (mirror): std/time.mlr on macOS. Before the fix time_now() passed Linux's
+# clock_gettime, 228 (arm64: fgetattrlist, which fails, so time_now() was 0 and time_basic.mlr
+# exited 2; x86_64: no class bit, SIGSYS, rc 140 -- KernRift's CI run 51700717778 saw it for the
+# same code), and the sleeps passed Linux's nanosleep, 35 (fchflags: the sleep returned at once).
+# time_basic.mlr: OK and exit 0 (time_now is time_ns, the sleeps last at least what was asked).
+# w_sleep.mlr: a 200 ms sleep, timed by the wall clock and by time_ns (42 correct, 21 / 22 short by
+# the wall clock / time_ns, 23 2 s or more, 13 a raw gettimeofday failed).
 for be in ir legacy; do
-    go "$P/time_basic-$A-$be"; row "mac_time_basic_prefix_619_$be" "$(is $T619)"
+    go "$P/time_basic-$A-$be"; row "mac_time_basic_$be" "$(is 0)"
+    go "$P/w_sleep-$A-$be"; SAW="$SAW $(tr '\n' ' ' < "$D/out" | cut -c1-120)"
+    row "mac_w_sleep_$be" "$(is 42)"
 done
 
 # --- 1. #618 / #621: time_ns (gtod.mlr: 42 correct, 11 implausible time -- 0 or going backwards,

@@ -1172,7 +1172,7 @@ signed_le(a, b)    signed_ge(a, b)
 | `get_arch_id()` | Compile-time arch ID: `1` Linux x86_64, `2` Linux arm64, `3` Win x86_64, `4` Win arm64, `5` macOS x86_64, `6` macOS arm64, `7` Android arm64, `8` Android x86_64. |
 | `exec_process(path)` | Spawn and wait for a process. Returns exit code. |
 | `set_executable(path)` | `chmod +x` equivalent. |
-| `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC` on Linux and Android, `QueryPerformanceCounter` on Windows). On macOS: `mach_absolute_time` scaled by the timebase (KernRift #621), so it also stops while the machine sleeps, like `CLOCK_MONOTONIC`; it needs macOS 10.12 or later (an older kernel does not report `mach_absolute_time`, and time_ns returns 0), and it returns 0 if either trap fails. |
+| `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC` on Linux and Android, `QueryPerformanceCounter` on Windows). On macOS: `mach_absolute_time` scaled by the timebase (KernRift #621), so it also stops while the machine sleeps, like `CLOCK_MONOTONIC`; it needs macOS 10.12 or later (an older kernel does not report `mach_absolute_time`, and time_ns returns 0), and it returns 0 if either trap fails. `std/time.mlr`'s `time_now()` is this same clock. |
 | `get_module_path(buf, size)` | Write the current binary's path into `buf`. |
 | `fmt_uint(buf, val)` | Format `val` as decimal into `buf`. Returns length. |
 | `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. |

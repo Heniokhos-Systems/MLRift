@@ -7054,6 +7054,103 @@ else
 fi
 rm -rf "$IO655_D"
 
+# std/time.mlr (KernRift #619 / #642, mirrored): time_now is the time_ns
+# builtin; the sleep makes one OS call per pass and asks the clock what is
+# left, so a sleep cut short by a signal sleeps the rest; a sleep call that
+# fails (not EINTR) ends the sleep at once. Red before: time_now made its own
+# clock_gettime into an alloc'd buffer, one nanosleep was the whole sleep, and
+# the helpers below did not exist.
+TSM_D=$(mktemp -d "$SUITE_TMP/mlrc_tsm.XXXXXX")
+TSM_HOST=$ARCH; [ "$ARCH" = aarch64 ] && TSM_HOST=arm64   # (uname -m spells it aarch64)
+# tsm_runner A: TSM_R = the prefix that runs an --arch=A Linux binary here
+# ("" natively); 1 when there is none.
+tsm_runner() {
+    TSM_R=""
+    [ "$1" = "$TSM_HOST" ] && return 0
+    [ "$1" = arm64 ] && [ -n "$QEMU_A64" ] && { TSM_R=$QEMU_A64; return 0; }
+    return 1
+}
+# tests/macos_errno/time_basic.mlr on Linux (monotonic, non-zero time_now
+# that agrees with time_ns; a 20 ms and a 1.5 ms sleep last at least that),
+# and tests/fixtures/time_sleep_next.mlr (the loop's two decisions, 9 + 10
+# cases). x86_64 and arm64 only: MLRift has no 32-bit target with u64.
+TSM_NEXT="0 0 0 0 0 0 7 9223372036854775808 60 0 0 0 1 1 1 1 1 1 1 "
+for TSM_V in "x86_64 IR" "x86_64 --legacy" "arm64 IR" "arm64 --legacy"; do
+    set -- $TSM_V
+    TSM_A=$1; TSM_FL=""; TSM_S=$1
+    [ "$2" = --legacy ] && { TSM_FL=--legacy; TSM_S=${1}_legacy; }
+    for TSM_P in time_basic time_sleep_next; do
+        if [ $TSM_P = time_basic ]; then TSM_ROW=time_monotonic_and_sleep_$TSM_S; TSM_SRC="$DIR/macos_errno/time_basic.mlr"
+        else TSM_ROW=time_sleep_next_$TSM_S; TSM_SRC="$DIR/fixtures/time_sleep_next.mlr"; fi
+        TOTAL=$((TOTAL + 1))
+        if ! tsm_runner $TSM_A; then PASS=$((PASS + 1)); echo "  $TSM_ROW: SKIP (no runner for $TSM_A on $TSM_HOST)"; continue; fi
+        if ! $MLRC --arch=$TSM_A $TSM_FL "$TSM_SRC" -o "$TSM_D/$TSM_P-$TSM_S" > "$TSM_D/log" 2>&1; then
+            FAIL=$((FAIL + 1)); echo "FAIL: $TSM_ROW (build failed: $(grep -m1 'error' "$TSM_D/log" | cut -c1-140))"; continue
+        fi
+        chmod +x "$TSM_D/$TSM_P-$TSM_S"
+        timeout 60 $TSM_R "$TSM_D/$TSM_P-$TSM_S" > "$TSM_D/out" 2> /dev/null; TSM_RC=$?
+        if [ $TSM_P = time_basic ]; then TSM_GOT=$(cat "$TSM_D/out"); TSM_WANT=OK
+        else TSM_GOT=$(tr '\n' ' ' < "$TSM_D/out"); TSM_WANT=$TSM_NEXT; fi
+        if [ "$TSM_RC" = 0 ] && [ "$TSM_GOT" = "$TSM_WANT" ]; then PASS=$((PASS + 1)); echo "  $TSM_ROW: PASS (rc 0; x86_64/arm64, MLRift has no 32-bit u64 target)"
+        else FAIL=$((FAIL + 1)); echo "FAIL: $TSM_ROW (got '$(printf '%s' "$TSM_GOT" | head -c 80)' rc=$TSM_RC, want '$TSM_WANT' rc=0)"; fi
+    done
+done
+
+# The GPU watchdogs (std/hip_kfd.mlr, kfd_phase1.mlr, kfd_pm4.mlr) time their
+# polls with time_now: in an x86_64 build of examples/kfd_sdma_stress.mlr
+# (hip_kfd) time_now's IR is the time_ns builtin and nothing else, and that
+# builtin's x86_64 code is clock_gettime (228) with CLOCK_MONOTONIC (1) in edi
+# -- the clock the watchdogs had, without the alloc. A listing, no GPU run.
+TOTAL=$((TOTAL + 1)); TSM_W=""
+if ! (cd "$DIR/../examples" && $MLRC --arch=x86_64 --emit=ir kfd_sdma_stress.mlr > "$TSM_D/hk.ir" 2> "$TSM_D/log"); then
+    TSM_W="the IR dump failed: $(grep -m1 error "$TSM_D/log" | cut -c1-120)"
+else
+    TSM_B=$(awk '/^function time_now:/{p=1; next} p && /^function /{exit} p && NF' "$TSM_D/hk.ir" | sed 's/^ *//' | tr '\n' ';')
+    [ "$TSM_B" = "bb0:;v1 = time_ns v0, v0;v0 = ret v1;" ] || TSM_W="time_now in the hip_kfd build is '$(printf '%s' "$TSM_B" | head -c 120)', want the time_ns builtin alone"
+fi
+mkdir -p "$TSM_D/l/tests/fixtures"; ln -s "$(cd "$DIR/.." && pwd)/std" "$TSM_D/l/std"
+printf 'import "../../std/time.mlr"\nfn main() {\n    exit(time_now() & 1)\n}\n' > "$TSM_D/l/tests/fixtures/t.mlr"
+for TSM_FL in "" --legacy; do
+    if ! (cd "$TSM_D/l/tests/fixtures" && $MLRC --arch=x86_64 $TSM_FL --emit=asm t.mlr -o "$TSM_D/t.s" > "$TSM_D/log" 2>&1); then
+        TSM_W="$TSM_W [${TSM_FL:-IR} listing failed]"; continue
+    fi
+    TSM_H=$(awk '/^time_now:/{p=1; next} p && /^[A-Za-z_][A-Za-z_0-9]*:$/{exit} p' "$TSM_D/t.s" \
+        | sed -E 's/^ *[0-9a-f]{8}: //; s/^(([0-9a-f]{2} )*[0-9a-f]{2}).*/\1/' | tr -d ' \n')
+    case "$TSM_H" in *bf01000000*b8e40000000f05*) : ;; *) TSM_W="$TSM_W [${TSM_FL:-IR}: no 'mov edi, 1; ...; mov eax, 228; syscall' in time_now]" ;; esac
+    [ "$(grep -o 0f05 <<< "$TSM_H" | wc -l)" = 1 ] || TSM_W="$TSM_W [${TSM_FL:-IR}: not exactly one syscall in time_now]"
+done
+if [ -z "$TSM_W" ]; then PASS=$((PASS + 1)); echo "  time_now_is_time_ns_in_hip_kfd_build: PASS (IR: time_ns alone; x86_64 IR and --legacy: clock_gettime 228, CLOCK_MONOTONIC)"
+else FAIL=$((FAIL + 1)); echo "FAIL: time_now_is_time_ns_in_hip_kfd_build ($TSM_W)"; fi
+
+# KernRift #642 under strace on x86_64 (an error injected into nanosleep):
+# EINTR on the first call -> a second call for the rest, >= 200 ms in all;
+# EINVAL -> one call, back at once. Each needs strace's "(INJECTED)". On an
+# x86_64 host a missing strace is a FAIL; elsewhere a SKIP.
+for TSM_E in EINTR EINVAL; do
+    if [ $TSM_E = EINTR ]; then TSM_ROW=time_sleep_eintr_resumes_x86_64; TSM_INJ=nanosleep:error=EINTR:when=1
+    else TSM_ROW=time_sleep_einval_stops_x86_64; TSM_INJ=nanosleep:error=EINVAL; fi
+    TOTAL=$((TOTAL + 1))
+    if [ "$TSM_HOST" != x86_64 ]; then PASS=$((PASS + 1)); echo "  $TSM_ROW: SKIP (not an x86_64 host)"; continue; fi
+    if ! command -v strace > /dev/null 2>&1; then FAIL=$((FAIL + 1)); echo "FAIL: $TSM_ROW (no strace)"; continue; fi
+    if [ ! -x "$TSM_D/s200" ] && ! { $MLRC --arch=x86_64 "$DIR/fixtures/time_sleep_200.mlr" -o "$TSM_D/s200" > "$TSM_D/log" 2>&1 && chmod +x "$TSM_D/s200"; }; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $TSM_ROW (build failed: $(grep -m1 'error' "$TSM_D/log" | cut -c1-140))"; continue
+    fi
+    rm -f "$TSM_D/st.log"; TSM_T0=$(date +%s%N)
+    timeout -k 5 20 strace -f -o "$TSM_D/st.log" -e trace=nanosleep -e inject=$TSM_INJ "$TSM_D/s200" > "$TSM_D/out" 2> /dev/null; TSM_RC=$?
+    TSM_MS=$(( ($(date +%s%N) - TSM_T0) / 1000000 ))
+    TSM_N=$(grep -cE '^([0-9]+ +)?nanosleep\(' "$TSM_D/st.log"); TSM_I=$(grep -c INJECTED "$TSM_D/st.log"); TSM_O=$(head -1 "$TSM_D/out")
+    if [ $TSM_E = EINTR ]; then
+        [ "$TSM_RC" = 0 ] && [ "$TSM_I" = 1 ] && [ "$TSM_N" = 2 ] && [ "${TSM_O:-0}" -ge 200 ] 2> /dev/null; TSM_OK=$?
+        TSM_WHAT="want 1 injected EINTR, 2 calls, >= 200 ms"
+    else
+        [ "$TSM_RC" = 0 ] && [ "$TSM_I" = 1 ] && [ "$TSM_N" = 1 ] && [ $TSM_MS -lt 1000 ]; TSM_OK=$?
+        TSM_WHAT="want 1 injected EINVAL, 1 call, < 1000 ms"
+    fi
+    if [ $TSM_OK = 0 ]; then PASS=$((PASS + 1)); echo "  $TSM_ROW: PASS (rc=$TSM_RC injected=$TSM_I calls=$TSM_N slept=$TSM_O ms, ${TSM_MS} ms wall)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $TSM_ROW (rc=$TSM_RC injected=$TSM_I calls=$TSM_N slept=$TSM_O ms, ${TSM_MS} ms wall; $TSM_WHAT)"; fi
+done
+rm -rf "$TSM_D"
+
 # KernRift #620 / #646, mirrored: the three syscall-number tables
 # (ir_x86_syscall_nr, ir_a64_syscall_nr, ir_rv32_syscall_nr). Fed only by the
 # compiler's own lowerings, so no program reaches one with a number it lacks;
@@ -7224,17 +7321,17 @@ for SN_V in macos:x86_64:darwin macos:arm64:darwin linux:x86_64:linux android:x8
     fi
     sn_row syscall_nums_raw_in_table_${SN_OS}_$SN_ARCH "$SN_W" "$(printf '%s\n' "$SN_O" | tail -1)"
 done
-# mutants: (1) a scratch std/time.mlr whose clock_gettime is 229, not the allowed 228; (2) a number
+# mutants: (1) a scratch std/time.mlr whose macOS select is 94, not 93; (2) a number
 # the pass cannot resolve, in a function no allow line names; (3) an old-format dump is refused.
 SN_W=""
 if [ -z "$SN_NA" ]; then
     mkdir -p $SN_D/m1/tests/fixtures; cp -rL "$DIR/../std" $SN_D/m1/std
-    printf 'import "../../std/time.mlr"\nfn main() {\n    exit(time_now() & 1)\n}\n' > $SN_D/m1/tests/fixtures/tn.mlr
-    sed -i 's/u64 nr = 228  \/\/ clock_gettime on x86_64/u64 nr = 229  \/\/ clock_gettime on x86_64/' $SN_D/m1/std/time.mlr
-    grep -q 'u64 nr = 229' $SN_D/m1/std/time.mlr || SN_W="$SN_W [the time.mlr mutant did not apply]"
+    printf 'import "../../std/time.mlr"\nfn main() {\n    time_sleep_ns(1)\n    exit(0)\n}\n' > $SN_D/m1/tests/fixtures/tn.mlr
+    sed -i 's/^        u64 snr = 93$/        u64 snr = 94/' $SN_D/m1/std/time.mlr
+    grep -q '^        u64 snr = 94$' $SN_D/m1/std/time.mlr || SN_W="$SN_W [the time.mlr mutant did not apply]"
     ( cd $SN_D/m1/tests/fixtures && $MLRC --target=macos --arch=arm64 --emit=ir tn.mlr > $SN_D/m1.ir 2> /dev/null )
     SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 --src $SN_D/m1/std/time.mlr $SN_D/m1.ir 2>&1 ); SN_RC=$?
-    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .*time_now.*229'; } || SN_W="$SN_W [time.mlr 229: rc $SN_RC, $(sn_why "$SN_O")]"
+    { [ $SN_RC = 1 ] && printf '%s\n' "$SN_O" | grep -q '^BAD .*_mlr_time_os_sleep.*94'; } || SN_W="$SN_W [time.mlr 94: rc $SN_RC, $(sn_why "$SN_O")]"
     printf 'fn sn_mut() {\n    uint64 p = alloc(8)\n    store64(p, 4)\n    syscall_raw(load64(p), 1, 0, 0, 0, 0, 0)\n}\nfn main() {\n    sn_mut()\n    exit(0)\n}\n' > $SN_D/m2.mlr
     $MLRC --target=macos --arch=arm64 --emit=ir $SN_D/m2.mlr > $SN_D/m2.ir 2> /dev/null
     SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 $SN_D/m2.ir 2>&1 ); SN_RC=$?
@@ -7243,7 +7340,27 @@ if [ -z "$SN_NA" ]; then
     SN_O=$( timeout -k 2 60 python3 -I "$SN_B" --table "$SN_DT" --os darwin --arch arm64 $SN_D/m3.ir 2>&1 ); SN_RC=$?
     { [ $SN_RC = 2 ] && printf '%s\n' "$SN_O" | grep -q 'dump format too old'; } || SN_W="$SN_W [old dump: rc $SN_RC, $(sn_why "$SN_O")]"
 fi
-sn_row syscall_nums_raw_mutants_red "$SN_W" "time.mlr 229, an unresolved number and an old-format dump are refused"
+sn_row syscall_nums_raw_mutants_red "$SN_W" "time.mlr 94, an unresolved number and an old-format dump are refused"
+
+# std/time.mlr's sleep numbers per target (time_basic.mlr's dumps above): macOS select (93; x86_64
+# 0x200005D), Linux/Android nanosleep (35 x86_64, 101 arm64); nothing else of time.mlr reaches
+# syscall_raw (time_now is the time_ns builtin). Exactly these, function by function.
+sn_time_nums() {   # sn_time_nums DUMP TABLE OS ARCH -> "function:number ..." for std/time.mlr
+    python3 -I "$SN_B" --table "$2" --os "$3" --arch "$4" "$1" 2>/dev/null \
+        | awk '$1 == "ok" { split($2, a, ":"); if (a[2] ~ /^(_mlr_time|time_)/) print a[2] ":" $NF }' | sort -u | tr '\n' ' '
+}
+SN_W=""; SN_S=""
+if [ -z "$SN_NA" ]; then
+    for SN_V in "macos:arm64:darwin:_mlr_time_os_sleep:93 " "macos:x86_64:darwin:_mlr_time_os_sleep:33554525 " \
+                "linux:x86_64:linux:_mlr_time_os_sleep:35 " "android:x86_64:linux:_mlr_time_os_sleep:35 " \
+                "linux:arm64:linux:_mlr_time_os_sleep:101 " "android:arm64:linux:_mlr_time_os_sleep:101 "; do
+        IFS=: read -r SN_OS SN_ARCH SN_TAB SN_X <<< "$SN_V"
+        SN_T=$SN_LT; [ $SN_TAB = darwin ] && SN_T=$SN_DT
+        SN_G=$(sn_time_nums $SN_D/ir-$SN_OS-$SN_ARCH/time_basic.out $SN_T $SN_TAB $SN_ARCH)
+        [ "$SN_G" = "$SN_X" ] && SN_S="$SN_S $SN_OS-$SN_ARCH" || SN_W="$SN_W [$SN_OS $SN_ARCH: '$SN_G', want '$SN_X']"
+    done
+fi
+sn_row syscall_nums_time_mlr_per_target "$SN_W" "std/time.mlr's sleep numbers, exactly, on:$SN_S"
 
 # linux_sysnums.txt's compiler rows agree with the compiler's own tables (--selftest-syscall-nr)
 SN_W=""
@@ -7285,21 +7402,21 @@ rm -rf $SN_D
 # --- #651: MLRift's real-macOS probes (tests/macos_errno/), checked on the host ---------------
 # build.sh builds every probe for both macOS arches, IR and --legacy, and run_macos.sh parses;
 # run_macos.sh's own judge reports a probe that exits 41 as FAIL (stub binaries: perl and the
-# shell are all it needs); time_basic.mlr passes on Linux x86_64, so its macOS exit 2 / SIGSYS
-# (the #619 row) is std/time.mlr's macOS numbers, not the probe. The macOS rows themselves are
+# shell are all it needs); time_basic.mlr passes on Linux x86_64, so a macOS failure of it is
+# std/time.mlr's macOS arm (#619), not the probe. The macOS rows themselves are
 # UNWITNESSED: no MLRift CI run has happened since ci.yml's test-macos job gained them.
 ME_D=$SUITE_TMP/macos_errno; rm -rf $ME_D; mkdir -p $ME_D
 TOTAL=$((TOTAL + 1)); ME_W=""
 if ! ( ulimit -v 4000000; bash "$DIR/macos_errno/build.sh" "$MLRC" $ME_D/bins/macos-errno > $ME_D/build.log 2>&1 ); then
     ME_W="build.sh: $(grep -m1 -i error $ME_D/build.log | cut -c1-160)"
 else
-    for ME_A in x86_64 arm64; do for ME_B in ir legacy; do for ME_P in darwin_nums gtod time_basic io_read_line_eof; do
+    for ME_A in x86_64 arm64; do for ME_B in ir legacy; do for ME_P in darwin_nums gtod time_basic w_sleep io_read_line_eof; do
         [ -s $ME_D/bins/macos-errno/$ME_P-$ME_A-$ME_B ] || ME_W="$ME_W [$ME_P-$ME_A-$ME_B missing]"
     done; done; done
     [ -s $ME_D/bins/macos-errno/run_macos.sh ] || ME_W="$ME_W [run_macos.sh not copied]"
 fi
 bash -n "$DIR/macos_errno/run_macos.sh" 2> $ME_D/n.err || ME_W="$ME_W [bash -n: $(head -1 $ME_D/n.err)]"
-if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  macos_probes_build_and_runner_parses: PASS (16 probes, both arches, IR and --legacy)"
+if [ -z "$ME_W" ]; then PASS=$((PASS + 1)); echo "  macos_probes_build_and_runner_parses: PASS (20 probes, both arches, IR and --legacy)"
 else FAIL=$((FAIL + 1)); echo "FAIL: macos_probes_build_and_runner_parses ($ME_W)"; fi
 TOTAL=$((TOTAL + 1)); ME_W=""
 if ! command -v perl > /dev/null 2>&1; then ME_W="no perl (run_macos.sh's go needs it)"
