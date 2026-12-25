@@ -97,6 +97,13 @@ All notable changes to `mlrc` are documented in this file.
     silent miscompile: the callee left f32 bits in `xmm0` and a non-inlined
     caller read them as `f64` (returned `0.0` for `1.5f`).
 
+- **`--emit=ir` names both targets of a `br_cond` and the callee of a
+  `call` (KernRift C5).** A `br_cond` line showed only the block taken when
+  the condition is non-zero; the other one (the block's `succ0`) was not
+  printed. It is now `br_cond vC, bbT, bbE`, and a call is `call @62 nr_x`
+  instead of `call @62`. Row `ir_dump_names_both_targets_and_callee`
+  (`tests/fixtures/ir_dump_cfg.mlr`).
+
 ### Breaking
 
 - **CLI flag values (`--arch=`, `--emit=`, `--target=`, `--target-arch=`) now
