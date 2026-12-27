@@ -13257,6 +13257,105 @@ fi
 rm -f "$GUARD_SRC" "$GUARD_BIN"
 SUITE_EXIT_TRAP=$GUARD_SAVED_EXIT_TRAP
 
+# --- #711 / #714 / #715 (KernRift mirror): the 32-bit rotate peephole -------
+# ir_opt_recognize_rotate (src/ir.mlr) turns `(x >> n) | (x << (32 - n))`,
+# each side masked to 32 bits (or the SHR side bare), into one IR_ROR. That is
+# only a rotate when x fits in 32 bits (#711: x86_64/arm64 rotated the low
+# half of a wider x) and, on x86_64/arm64, n <= 32 (#714: `32 - n` < 0 is
+# undefined behaviour, so those rows pin only that the optimizer does not
+# change the answer). xtensa has no IR_ROR (#715: "IR op 137 not yet
+# implemented"). Every rot711_* value row builds its fixture with the default
+# pipeline and with --O0 (which never runs the peephole) and wants identical
+# output, plus the correct value where the input is defined. The
+# rot711_ror_* rows count IR_ROR lowerings (tests/helpers/ror_sites.py) in
+# the default build against its --O0 build: the rotate must still fire where
+# it is sound, and not where it is not. riscv32 fixtures are uint32-only.
+R711_F="$DIR/rot711"
+R711_T="$SUITE_TMP/rot711"
+mkdir -p "$R711_T"
+R711_RV="$(command -v qemu-riscv32-static || command -v qemu-riscv32 || true)"
+# r711_runner ARCH -> R711_R; returns 1 (row not run, not counted) when the
+# qemu for ARCH is missing.
+r711_runner() {
+    R711_R=""
+    case $1 in
+        x86_64) [ "$ARCH" = x86_64 ] || return 1 ;;
+        arm64) [ "$ARCH" = x86_64 ] && [ -n "$QEMU_A64" ] || return 1; R711_R="$QEMU_A64" ;;
+        riscv32) [ -n "$R711_RV" ] || return 1; R711_R="$R711_RV -R 0x20000000" ;;
+    esac
+    return 0
+}
+r711_build() {
+    rm -f "$4"
+    timeout -k 5 60 "$MLRC" --arch=$1 $2 "$3" -o "$4" > "$4.err" 2>&1 && [ -s "$4" ] && chmod +x "$4"
+}
+r711_out() {
+    local b="$R711_T/b$$"
+    if ! r711_build $1 "$2" "$3" "$b"; then printf 'CE(%s)' "$(grep -m1 -i error "$b.err" | cut -c1-120)"; return; fi
+    ( ulimit -c 0; timeout -k 5 60 $R711_R "$b" < /dev/null 2> /dev/null | tr '\n' ','; echo "rc${PIPESTATUS[0]}" ) 2> /dev/null
+    rm -f "$b" "$b.err"
+}
+# r711_val_row FIXTURE WANT ARCH...: WANT "" = undefined input, only
+# default == --O0 is checked.
+r711_val_row() {
+    local fx=$1 want=$2 a row d o
+    shift 2
+    for a in "$@"; do
+        row="rot711_${fx}_$a"
+        r711_runner $a || continue
+        TOTAL=$((TOTAL + 1))
+        d=$(r711_out $a "" "$R711_F/$fx.mlr")
+        o=$(r711_out $a --O0 "$R711_F/$fx.mlr")
+        if [ "$d" != "$o" ]; then
+            FAIL=$((FAIL + 1)); echo "FAIL: $row (default printed '$d', --O0 printed '$o': the optimizer changed the result)"
+        elif [ -n "$want" ] && [ "$d" != "$want" ]; then
+            FAIL=$((FAIL + 1)); echo "FAIL: $row (printed '$d' with and without --O0, want '$want')"
+        else
+            PASS=$((PASS + 1)); echo "  $row: PASS (default == --O0: $d)"
+        fi
+    done
+}
+R711_W=4263386654
+r711_val_row wide "$R711_W,$R711_W,$R711_W,rc0" x86_64 arm64
+r711_val_row nbig "" x86_64 arm64 riscv32
+r711_val_row formb_wide "$R711_W,$R711_W,rc0" x86_64 arm64
+r711_val_row shl_bare "1017283684025114142,1017283684025114142,1017283684025114142,1017283684025114142,rc0" x86_64 arm64
+r711_val_row diffx "2384338462,2384338462,2384338462,2384338462,rc0" x86_64 arm64
+r711_val_row pos_formb "3720594371,3720594371,3720594371,3720594371,rc0" x86_64 arm64 riscv32
+r711_val_row pos_param "3720594371,rc0" x86_64 arm64 riscv32
+r711_val_row pos_varn "3720594371,rc0" x86_64 arm64 riscv32
+# rot711_ror_<fixture>_<arch>: compile-only, needs python3 (not counted
+# without it, like the qemu-gated rows).
+r711_ror_row() {
+    local fx=$1 a=$2 want=$3 row="rot711_ror_${1}_$2" nd no got
+    command -v python3 > /dev/null 2>&1 || return
+    TOTAL=$((TOTAL + 1))
+    if ! r711_build $a "" "$R711_F/$fx.mlr" "$R711_T/d" || ! r711_build $a --O0 "$R711_F/$fx.mlr" "$R711_T/o"; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $row (does not build: $(cat "$R711_T/d.err" "$R711_T/o.err" 2> /dev/null | grep -m1 -i error | cut -c1-120))"; return
+    fi
+    nd=$(python3 -I -B "$DIR/helpers/ror_sites.py" $a "$R711_T/d" 2>&1)
+    no=$(python3 -I -B "$DIR/helpers/ror_sites.py" $a "$R711_T/o" 2>&1)
+    case "$nd:$no" in *[!0-9:]*|:*|*:) FAIL=$((FAIL + 1)); echo "FAIL: $row (ror_sites.py: $nd / $no)"; return ;; esac
+    got=no; [ "$nd" -gt "$no" ] && got=yes
+    if [ $got = $want ]; then PASS=$((PASS + 1)); echo "  $row: PASS (ROR: $want; $nd sites vs $no at --O0)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $row (want ROR: $want; $nd sites vs $no at --O0)"; fi
+    rm -f "$R711_T/d" "$R711_T/o" "$R711_T/d.err" "$R711_T/o.err"
+}
+for R711_A in x86_64 arm64 riscv32; do r711_ror_row pos_formb $R711_A yes; done
+for R711_V in x86_64:no arm64:no riscv32:yes; do r711_ror_row pos_param ${R711_V%%:*} ${R711_V#*:}; done
+for R711_V in x86_64:no arm64:no riscv32:yes; do r711_ror_row pos_varn ${R711_V%%:*} ${R711_V#*:}; done
+# rot711_xtensa_builds: #715, default and --O0.
+TOTAL=$((TOTAL + 1))
+R711_X=""
+for R711_C in "" --O0; do
+    rm -f "$R711_T/x.elf"
+    timeout -k 5 60 "$MLRC" --arch=xtensa --freestanding $R711_C "$R711_F/xtensa.mlr" -o "$R711_T/x.elf" > "$R711_T/x.err" 2>&1
+    [ -s "$R711_T/x.elf" ] || R711_X="$R711_X ${R711_C:-default}: $(grep -m1 -i error "$R711_T/x.err" | cut -c1-100);"
+done
+if [ -z "$R711_X" ]; then PASS=$((PASS + 1)); echo "  rot711_xtensa_builds: PASS (the rotate idiom builds for xtensa, default and --O0)"
+else FAIL=$((FAIL + 1)); echo "FAIL: rot711_xtensa_builds ($R711_X)"; fi
+rm -rf "$R711_T"
+
 # --- One scratch root: rows (T0-ML; KernRift #250 #262 #264 mirror) ----------
 # MLRift's suite writes every scratch file under ONE private directory,
 # SUITE_TMP, created under the root tests/helpers/test_tmp.sh resolves

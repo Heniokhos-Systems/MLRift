@@ -21,6 +21,21 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **The 32-bit rotate rewrite: wrong results on x86_64 and arm64, an optimizer-dependent answer, and an
+  xtensa build failure (KernRift #711, #714, #715 mirror).** The IR optimizer turns `((x >> n) & 0xFFFFFFFF) |
+  ((x << (32 - n)) & 0xFFFFFFFF)` into one 32-bit rotate without checking that x fits in 32 bits: x86_64 and
+  arm64 rotate x's low half, so `x = 0x1E1E1E1EE, n = 4` printed 3994951198 instead of 4263386654 (`--legacy` and
+  `--O0` were right). For n > 32 (`32 - n` negative, undefined) the rewrite made the result depend on the
+  optimizer on x86_64 and arm64, and on xtensa any program with the idiom failed to build ("IR op 137 not yet
+  implemented"). The rewrite now needs x proven 32-bit (the optimizer's 32-bit-clean flag; riscv32 values are
+  always 32-bit) and, on x86_64 and arm64, n proven <= 32 (a constant, or `n & c` with c <= 32); riscv32 shifts
+  take the count mod 32 exactly as its rotate sequence does. It also accepts the exact bare-SHR form when x is
+  proven 32-bit, and no longer runs on xtensa. A rotate over a value not provably 32-bit, or by an unbounded
+  count, is no longer one instruction on x86_64/arm64. 30 new suite rows: fixtures in `tests/rot711/`, built
+  with and without `--O0` (x86_64, arm64, riscv32) and required to print the same, plus the correct value where
+  the input is defined; `tests/helpers/ror_sites.py` checks the rewrite still fires where it is sound and not
+  where it is not; xtensa builds the idiom with and without `--O0`.
+
 - **`--target=amdgpu-native` no longer compiles a kernel into a different
   one.** Several shape recognisers accepted a kernel on its outline and
   ignored its body: any kernel with six parameters and a `while` became
