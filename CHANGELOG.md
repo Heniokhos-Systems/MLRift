@@ -31,7 +31,7 @@ All notable changes to `mlrc` are documented in this file.
   always 32-bit) and, on x86_64 and arm64, n proven <= 32 (a constant, or `n & c` with c <= 32); riscv32 shifts
   take the count mod 32 exactly as its rotate sequence does. It also accepts the exact bare-SHR form when x is
   proven 32-bit, and no longer runs on xtensa. A rotate over a value not provably 32-bit, or by an unbounded
-  count, is no longer one instruction on x86_64/arm64. 30 new suite rows: fixtures in `tests/rot711/`, built
+  count, is no longer one instruction on x86_64/arm64. 36 new suite rows: fixtures in `tests/rot711/`, built
   with and without `--O0` (x86_64, arm64, riscv32) and required to print the same, plus the correct value where
   the input is defined; `tests/helpers/ror_sites.py` checks the rewrite still fires where it is sound and not
   where it is not; xtensa builds the idiom with and without `--O0`.

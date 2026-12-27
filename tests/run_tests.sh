@@ -13324,6 +13324,7 @@ r711_val_row diffx "2384338462,2384338462,2384338462,2384338462,rc0" x86_64 arm6
 r711_val_row pos_formb "3720594371,3720594371,3720594371,3720594371,rc0" x86_64 arm64 riscv32
 r711_val_row pos_param "3720594371,rc0" x86_64 arm64 riscv32
 r711_val_row pos_varn "3720594371,rc0" x86_64 arm64 riscv32
+r711_val_row pos_andl "3720594371,rc0" x86_64 arm64 riscv32
 # rot711_ror_<fixture>_<arch>: compile-only, needs python3 (not counted
 # without it, like the qemu-gated rows).
 r711_ror_row() {
@@ -13344,6 +13345,7 @@ r711_ror_row() {
 for R711_A in x86_64 arm64 riscv32; do r711_ror_row pos_formb $R711_A yes; done
 for R711_V in x86_64:no arm64:no riscv32:yes; do r711_ror_row pos_param ${R711_V%%:*} ${R711_V#*:}; done
 for R711_V in x86_64:no arm64:no riscv32:yes; do r711_ror_row pos_varn ${R711_V%%:*} ${R711_V#*:}; done
+for R711_A in x86_64 arm64 riscv32; do r711_ror_row pos_andl $R711_A yes; done
 # rot711_xtensa_builds: #715, default and --O0.
 TOTAL=$((TOTAL + 1))
 R711_X=""
