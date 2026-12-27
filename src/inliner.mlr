@@ -494,11 +494,54 @@ fn inline_coerce(uint64 expr, uint64 kind, uint64 type_tok) -> uint64 {
     if kind == 1 && struct_lookup(type_tok) != 0xFFFFFFFF { return expr }
     if kind == 1 {
         if inline_value_scalar(expr) == 0 { return expr }
+        if inline_skip_ok(expr, 0) != 0 { return expr }
         return inline_wrap(expr, 0)
     }
     uint64 signed = type_tok_signed(type_tok)
     if inline_maybe_struct(expr) != 0 { return expr }
+    if inline_skip_ok(expr, signed) != 0 { return expr }
     return inline_wrap(expr, signed)
+}
+
+// A wrapper only changes the signedness (nothing narrows in MLRift, on any
+// target), so one around a value that already has the target's signedness is
+// a no-op in every back end. Leave it out where that is provable -- not for
+// the IR, which keeps the vreg of such a value anyway, but for the legacy back
+// ends, whose bytes then stay those of an unwrapped site (their constant and
+// Ident fast paths see the shapes they know). KernRift's twin is fix-670
+// 6b046512 (F4). 1 = skip:
+//   (a) an integer literal (not a char literal, whose print hint the wrapper
+//       must strip, #683) into an unsigned target;
+//   (b) an Ident whose one binding in the caller (inline_ident_class) is a
+//       declared integer scalar, not bool/char, of the target's signedness,
+//       or an integer static into an unsigned target (both back ends load an
+//       integer static unsigned) -- a variable's signedness is fixed by its
+//       declaration, except that an asm out() may rebind it, so a name an asm
+//       block writes is declined.
+// Two of KernRift's rules are left out on purpose. Its rule for a Compare or
+// a `!` would change no byte here: no MLRift back end has a fast path for
+// either under a wrapper (checked as operands, conditions and constant
+// folds). And KernRift never skips into a bool/char target, since it narrows
+// there; MLRift narrows nowhere, so a literal into bool or char is skipped
+// like any other unsigned target and keeps the legacy immediate form.
+fn inline_skip_ok(uint64 expr, uint64 signed) -> uint64 {
+    if expr == 0 { return 0 }
+    uint64 k = ast_kind(expr)
+    if k == 30 {
+        if signed != 0 { return 0 }
+        uint32 lt = ast_data4(expr)
+        if lt == 98 || lt == 99 { return 0 }
+        return 1
+    }
+    if k == 32 {
+        uint32 nt = ast_data1(expr)
+        uint64 c = inline_ident_class(nt)
+        if iic_asm_out != 0 { return 0 }
+        if c == 1 && signed == 0 { return 1 }
+        if c == 2 && signed != 0 { return 1 }
+        if c == 6 && signed == 0 { return 1 }
+    }
+    return 0
 }
 
 // 1 when `expr` may be a struct value: an Ident one of whose bindings in the

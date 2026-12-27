@@ -13845,8 +13845,9 @@ ivc_end() {   # <row> <legs wanted> <pass text>
 # an integer parameter segfaults, the #688 mirror) and the loop-variable
 # programs loopvar, lv, lv2 and lv4 (--legacy types a loop variable unsigned
 # and runs a negative range zero times, the #687 mirror; lv4 also has a `-> w`
-# target nothing declares, which --legacy refuses). riscv32: sig32 (MLRift
-# refuses 64-bit integers there).
+# target nothing declares, which --legacy refuses: #708). x86_64 only: asmout
+# (an asm out() target keeps its wrapper; MLRift's asm constraints are x86_64
+# registers). riscv32: sig32 (MLRift refuses 64-bit integers there).
 TOTAL=$((TOTAL + 1))
 IVC_WHY=""; IVC_RAN=0; IVC_NORUN=""
 IVC_ST="$(printf '4294967295 4294967295\n4294967295 4294967295\n4294967295 4294967295')"
@@ -13855,7 +13856,7 @@ for IVC_A in x86_64 arm64; do
         ivc_want $IVC_A "$IVC_M" sig.mlr "$(cat "$IVC_FX/sig.expected")"
         ivc_want $IVC_A "$IVC_M" float.mlr "$(cat "$IVC_FX/float.expected")"
         ivc_want $IVC_A "$IVC_M" store.mlr "$IVC_ST"
-        ivc_want $IVC_A "$IVC_M" lv3.mlr "$(printf '1 1\n1 1\n1 1 1 1\n1 1\n1 1\n1 1\n1 1')"
+        ivc_want $IVC_A "$IVC_M" lv3.mlr "$(printf '1 1\n1 1\n1 1 1 1\n1 1\n1 1\n1 1\n1 1\n1 1')"
         ivc_want $IVC_A "$IVC_M" hint.mlr "$(printf '1 1\n65 65\n1 1\n66 66\n66 66')"
         ivc_want $IVC_A "$IVC_M" cmp.mlr "$(printf '1\n1\n0\n0\n1\n1\n1')"
         ivc_want $IVC_A "$IVC_M" struct_int.mlr "10"
@@ -13868,9 +13869,10 @@ for IVC_A in x86_64 arm64; do
         ivc_want $IVC_A "$IVC_M" lv4.mlr "$(printf '0\n1 1\n1 1')"
     done
 done
+for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do ivc_want x86_64 "$IVC_M" asmout.mlr "1 1"; done
 ivc_want riscv32 "" sig32.mlr "$(cat "$IVC_FX/sig32.expected")"
-# 2 x (4 x 8 + 3 x 5) + 1
-ivc_end inliner_param_signedness 95 "x86_64 and arm64 x IR, --legacy, --O0, --no-coalesce; riscv32"
+# 2 x (4 x 8 + 3 x 5) + 4 + 1
+ivc_end inliner_param_signedness 99 "x86_64 and arm64 x IR, --legacy, --O0, --no-coalesce; riscv32"
 
 # R2. A struct reaching a type parameter, an integer parameter or a static
 # through an inlined call is left as before #670 (#690), and so are an array,
@@ -13893,6 +13895,26 @@ if [ -z "$IVC_WHY" ] && [ "$IVC_N" = 40 ]; then
     PASS=$((PASS + 1)); echo "  inliner_struct_unchanged: PASS ($IVC_N builds byte-identical to the hand-inlined twins)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: inliner_struct_unchanged ($IVC_N builds)$IVC_WHY"
+fi
+
+# R2b. The skip rules (inline_skip_ok): a wrapper that provably changes
+# nothing is left out, so skip.mlr builds to the bytes of skip_manual.mlr (the
+# same, inlined by hand) on x86_64 and arm64, IR and every --legacy/--O0/
+# --no-coalesce build.
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""; IVC_N=0
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
+        rm -f "$IVC_D/m1" "$IVC_D/m2"; IVC_N=$((IVC_N + 1))
+        timeout -k 5 60 $MLRC --arch=$IVC_A $IVC_M "$IVC_FX/skip.mlr" -o "$IVC_D/m1" > /dev/null 2>&1
+        timeout -k 5 60 $MLRC --arch=$IVC_A $IVC_M "$IVC_FX/skip_manual.mlr" -o "$IVC_D/m2" > /dev/null 2>&1
+        { [ -s "$IVC_D/m1" ] && cmp -s "$IVC_D/m1" "$IVC_D/m2"; } || IVC_WHY="$IVC_WHY [skip.mlr $IVC_A ${IVC_M:-IR}: differs from skip_manual.mlr]"
+    done
+done
+if [ -z "$IVC_WHY" ] && [ "$IVC_N" = 8 ]; then
+    PASS=$((PASS + 1)); echo "  inliner_skip_bytes: PASS ($IVC_N builds byte-identical to the hand-inlined twin)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_skip_bytes ($IVC_N builds)$IVC_WHY"
 fi
 
 # R3. xtensa (--emit=ir; nothing runs it here): `hi(n)` and `gt(n)` with an
