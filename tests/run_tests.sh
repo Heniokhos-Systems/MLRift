@@ -25,6 +25,52 @@ PASS=0
 FAIL=0
 TOTAL=0
 
+# mlr_git_tree_why ROOT [GITFN] (#609, KernRift's kr_git_tree_why): nothing when
+# ROOT is the top of a git work tree (ROOT/.git exists -- a worktree's is a
+# file -- and git's --show-toplevel is ROOT); otherwise the one line a row that
+# needs `git ls-files` FAILs with. GITFN (default mlr_git) is the command to
+# run; row git_checkout_guard passes an isolated wrapper. No environment switch.
+# This suite has no GIT_* unset header (KernRift's has), so mlr_git runs git
+# with the location and pathspec variables unset inline: an inherited GIT_DIR
+# (a hook's) would otherwise name another repository, and GIT_LITERAL_PATHSPECS
+# would change what every pathspec means. Rows that call git themselves drop
+# the same two lists (suite_tmp_single_root's python gets them as argv[1]).
+# The location list is KernRift's kr_git_location_vars: the fixed list (git
+# 2.43/2.53's `git rev-parse --local-env-vars`, so it holds with no git at all)
+# plus whatever the git on PATH names today, asked with the fixed list unset
+# and from /, minus GIT_CONFIG* (config from the environment is kept). So a
+# newer git's new location variable is dropped too, with no tree change.
+MLR_GIT_LOCATION_FIXED="GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY GIT_DIR
+    GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_INDEX_FILE
+    GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_PREFIX GIT_SHALLOW_FILE
+    GIT_COMMON_DIR GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM"
+MLR_GIT_PATHSPEC_VARS="GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS"
+mlr_git_location_vars() {   # the fixed list, then what the git on PATH names
+    printf '%s\n' $MLR_GIT_LOCATION_FIXED
+    ( unset $MLR_GIT_LOCATION_FIXED; cd / && git rev-parse --local-env-vars ) 2> /dev/null \
+        | grep '^GIT_[A-Za-z0-9_]*$' | grep -v '^GIT_CONFIG'
+}
+MLR_GIT_LOCATION_VARS=$(mlr_git_location_vars | tr '\n' ' ')
+mlr_git() {
+    local v u=()
+    for v in $MLR_GIT_LOCATION_VARS $MLR_GIT_PATHSPEC_VARS; do u+=(-u "$v"); done
+    env "${u[@]}" git "$@"
+}
+mlr_git_tree_why() {
+    local g="${2:-mlr_git}" rr top err
+    rr=$(cd "$1" 2> /dev/null && pwd -P) || { echo "needs a git checkout (git ls-files): $1 is not a directory"; return 1; }
+    if [ ! -e "$rr/.git" ] && [ ! -L "$rr/.git" ]; then
+        echo "needs a git checkout (git ls-files): not inside a git work tree: $rr has no .git"; return 1
+    fi
+    if ! top=$("$g" -C "$rr" rev-parse --show-toplevel 2> /dev/null); then
+        err=$("$g" -C "$rr" rev-parse --show-toplevel 2>&1 > /dev/null | head -1)
+        echo "needs a git checkout (git ls-files): not inside a git work tree: git says: ${err:-rev-parse failed}"; return 1
+    fi
+    top=$(realpath -- "$top" 2> /dev/null || printf '%s' "$top")
+    [ "$top" = "$rr" ] && return 0
+    echo "needs a git checkout (git ls-files): git says the top of its work tree is $top, not $rr"; return 1
+}
+
 # --- One scratch root (T0-ML; KernRift #250, #262) ---------------------------
 # Every scratch file of the run lives in ONE private directory, SUITE_TMP,
 # created under the scratch root tests/helpers/test_tmp.sh resolves:
@@ -13308,6 +13354,73 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_exit_trap_chain ($SETC_WHY )"
 fi
 
+# git_checkout_guard (#609, KernRift's row): suite_tmp_single_root lists its
+# files with `git ls-files`. Outside a git checkout (a `git archive` copy) that
+# list was empty and the row scanned next to nothing and passed. It now asks
+# mlr_git_tree_why ROOT first, which prints nothing when ROOT is the top of a
+# git work tree and otherwise the one line the row FAILs with. ML's suite has
+# no GIT_* unset header, so the helper runs git with the location and pathspec
+# variables unset inline (MLR_GIT_LOCATION_VARS, MLR_GIT_PATHSPEC_VARS), and
+# the row's python ls-files gets env= without them, so a hook's GIT_DIR can
+# neither make the guard accept the tree nor point ls-files at another repo.
+# Legs, every git call through gcg_git (no location or pathspec variable, no
+# global or system config, a scratch HOME, discovery stopped at the scratch
+# dir): a plain directory is refused for having no .git; a fresh `git init` is
+# accepted; a subdirectory of it holding a stray empty .git directory is
+# refused (git finds the repo above, whose top is not ROOT); a .git FILE
+# pointing nowhere is refused with git's own message. Static: the row calls
+# mlr_git_tree_why before its ls-files, and its python passes env= built from
+# the two variable lists. And the location list holds the fixed list and every
+# variable the git on PATH names (minus GIT_CONFIG*), as KernRift's does.
+TOTAL=$((TOTAL + 1)); GCG_WHY=""
+GCG_D=$(mktemp -d "$SUITE_TMP/gcg.XXXXXX"); mkdir -p "$GCG_D/home" "$GCG_D/plain" "$GCG_D/repo" "$GCG_D/dang"
+gcg_git() {
+    local v u=()
+    for v in $MLR_GIT_LOCATION_VARS $MLR_GIT_PATHSPEC_VARS; do u+=(-u "$v"); done
+    env "${u[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 HOME="$GCG_D/home" GIT_CEILING_DIRECTORIES="$GCG_D" git "$@"
+}
+if ! declare -F mlr_git_tree_why > /dev/null || [ -z "${MLR_GIT_LOCATION_VARS:-}" ] || [ -z "${MLR_GIT_PATHSPEC_VARS:-}" ]; then
+    GCG_WHY="$GCG_WHY [mlr_git_tree_why is not defined, or MLR_GIT_LOCATION_VARS / MLR_GIT_PATHSPEC_VARS is empty]"
+else
+    for GCG_V in $MLR_GIT_LOCATION_FIXED $( (unset $MLR_GIT_LOCATION_VARS; cd / && git rev-parse --local-env-vars) 2> /dev/null | grep '^GIT_[A-Za-z0-9_]*$' | grep -v '^GIT_CONFIG'); do
+        case " $MLR_GIT_LOCATION_VARS " in *" $GCG_V "*) ;; *) GCG_WHY="$GCG_WHY [$GCG_V is not in MLR_GIT_LOCATION_VARS]" ;; esac
+    done
+    gcg_leg() {   # <tag> <root> <want: empty or a grep -F text>
+        local got; got=$(mlr_git_tree_why "$2" gcg_git)
+        if [ -z "$3" ]; then [ -z "$got" ] || GCG_WHY="$GCG_WHY [$1: refused: $got]"
+        else [[ $got == "needs a git checkout (git ls-files): "* ]] && grep -qF -- "$3" <<< "$got" \
+                 || GCG_WHY="$GCG_WHY [$1: said '$got', want 'needs a git checkout (git ls-files): ...$3...']"; fi
+    }
+    GCG_R=$(cd "$GCG_D" && pwd -P)
+    gcg_leg plain "$GCG_D/plain" "not inside a git work tree: $GCG_R/plain has no .git"
+    if gcg_git -C "$GCG_D/repo" init -q > /dev/null 2>&1; then
+        mkdir -p "$GCG_D/repo/sub/.git"
+        gcg_leg repo "$GCG_D/repo" ""
+        gcg_leg subdir "$GCG_D/repo/sub" "git says the top of its work tree is $GCG_R/repo, not $GCG_R/repo/sub"
+    else GCG_WHY="$GCG_WHY [git init failed in $GCG_D/repo]"; fi
+    printf 'gitdir: %s/nowhere\n' "$GCG_R" > "$GCG_D/dang/.git"
+    gcg_leg dangling "$GCG_D/dang" "not inside a git work tree: git says: fatal: not a git repository: $GCG_R/nowhere"
+fi
+# Static legs, read from suite_tmp_single_root's own block (its header comment to its PASS line).
+GCG_B=$(awk 'index($0, "# suite_tmp_single_root: no test script") == 1 { st = 1 } st { print } st && /suite_tmp_single_root: PASS/ { exit }' "$DIR/run_tests.sh")
+GCG_O=$(awk '!g && !/^[[:space:]]*#/ && /mlr_git_tree_why "\$DIR\/\.\."/ { g = NR } index($0, "subprocess.run([\x27git\x27, \x27ls-files\x27") { print (g ? g : 0) " " NR; exit }' <<< "$GCG_B")
+case "$GCG_O" in
+    "") GCG_WHY="$GCG_WHY [suite_tmp_single_root: its header or its ls-files call was not found]" ;;
+    "0 "*) GCG_WHY="$GCG_WHY [suite_tmp_single_root: no mlr_git_tree_why before its ls-files]" ;;
+esac
+grep -qxF 'STR_OUT=$(cd "$DIR/.." && python3 -I - "$MLR_GIT_LOCATION_VARS $MLR_GIT_PATHSPEC_VARS" <<'"'"'STR_PYEOF'"'"' 2>&1' <<< "$GCG_B" \
+    || GCG_WHY="$GCG_WHY [suite_tmp_single_root: its python is not given the two variable lists as argv[1]]"
+grep -qxF "GENV = {k: v for k, v in os.environ.items() if k not in set(sys.argv[1].split())}" <<< "$GCG_B" \
+    || GCG_WHY="$GCG_WHY [suite_tmp_single_root: no GENV built from argv[1]'s list]"
+[ "$(grep -c "subprocess.run(\['git', 'ls-files'" <<< "$GCG_B")" = 1 ] && grep -A2 "subprocess.run(\['git', 'ls-files'" <<< "$GCG_B" | grep -qF 'env=GENV' \
+    || GCG_WHY="$GCG_WHY [suite_tmp_single_root: its ls-files call does not pass env=GENV]"
+rm -rf "$GCG_D"
+if [ -z "$GCG_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  git_checkout_guard: PASS (no .git, a subdirectory with a stray .git and a dangling .git file are refused with the reason, git's own message included; a fresh repo is accepted; suite_tmp_single_root asks it first and its ls-files runs without the location and pathspec variables)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: git_checkout_guard$GCG_WHY"
+fi
+
 # suite_tmp_single_root: no test script writes under a literal /tmp any more.
 # Scope by DISCOVERY: every tracked tests/**/*.sh and tests/**/*.py, the
 # Makefile, and every tests/... or tools/... script that run_tests.sh names
@@ -13321,13 +13434,21 @@ fi
 # the tools the suite runs follow TMPDIR, not literal paths); and a
 # standalone test script that does not source helpers/test_tmp.sh and export
 # its root as TMPDIR (its plain mktemp would land outside the root).
+# Outside a git checkout (#609) the row FAILs with mlr_git_tree_why's line
+# instead of scanning an empty list; its ls-files runs without the location
+# and pathspec variables (row git_checkout_guard).
 TOTAL=$((TOTAL + 1))
-STR_OUT=$(cd "$DIR/.." && python3 -I - <<'STR_PYEOF' 2>&1
-import re, subprocess
+STR_GIT=$(mlr_git_tree_why "$DIR/..")
+if [ -n "$STR_GIT" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($STR_GIT)"
+else
+STR_OUT=$(cd "$DIR/.." && python3 -I - "$MLR_GIT_LOCATION_VARS $MLR_GIT_PATHSPEC_VARS" <<'STR_PYEOF' 2>&1
+import os, re, subprocess, sys
 T = '/' + 'tmp'   # spelled apart: this row's own text must not match itself
+GENV = {k: v for k, v in os.environ.items() if k not in set(sys.argv[1].split())}
 files = subprocess.run(['git', 'ls-files', ':(glob)tests/**/*.sh', ':(glob)tests/**/*.py',
                         'Makefile'],
-                       capture_output=True, text=True).stdout.split()
+                       capture_output=True, text=True, env=GENV).stdout.split()
 src = open('tests/run_tests.sh', encoding='utf-8', errors='replace').read()
 for m in sorted(set(re.findall(r'(?<![A-Za-z0-9_.-])((?:tests|tools)/[A-Za-z0-9_./-]+\.(?:sh|py))', src))):
     files.append(m)
@@ -13405,6 +13526,7 @@ if printf '%s\n' "$STR_OUT" | grep -q '^SCANNED' && ! printf '%s\n' "$STR_OUT" |
     PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); TMPDIR exported; every standalone script sources test_tmp.sh)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($(printf '%s\n' "$STR_OUT" | tr '\n' '|' | cut -c1-900))"
+fi
 fi
 
 # suite_tmp_root_rule: tests/helpers/test_tmp.sh's rule, under bash AND dash
