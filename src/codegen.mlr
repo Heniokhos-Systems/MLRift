@@ -3207,6 +3207,9 @@ fn legacy_node_is_signed(uint64 node) -> uint64 {
     if node == 0 { return 0 }
     uint32 kind_u32 = ast_kind(node)
     uint64 nk = kind_u32
+    // IntCoerce (58, #670): the inliner's wrapper carries the declared type's
+    // signedness in data2.
+    if nk == 58 { return ast_data2(node) }
     if nk == 32 {
         // Ident — check declared type
         uint32 tok = ast_data1(node)
@@ -3846,6 +3849,37 @@ fn gen_expr(uint64 node) {
         uint32 feh_c = ast_child(node)
         uint64 wfeh_c = feh_c
         gen_expr(wfeh_c)
+        return
+    }
+
+    // IntCoerce (58): the inliner's wrapper where a call would have taken the
+    // declared type (#670). Nothing narrows; the signedness lives in data2 and
+    // is read by legacy_node_is_signed. A float child becomes its bits in rax,
+    // as a float passed to an integer parameter of an @export function does:
+    // expr_is_float 1 = f64 in xmm0, 2 = f32 in xmm0.
+    if kind == 58 {
+        uint32 ic_c = ast_child(node)
+        uint64 wic_c = ic_c
+        gen_expr(wic_c)
+        if expr_is_float == 1 {
+            // movq rax, xmm0: 66 48 0F 7E C0
+            emit_byte(0x66)
+            emit_byte(0x48)
+            emit_byte(0x0F)
+            emit_byte(0x7E)
+            emit_byte(0xC0)
+            rax_invalidate()
+        }
+        if expr_is_float == 2 {
+            // movd eax, xmm0: 66 0F 7E C0 (zero-extends into rax)
+            emit_byte(0x66)
+            emit_byte(0x0F)
+            emit_byte(0x7E)
+            emit_byte(0xC0)
+            rax_invalidate()
+        }
+        expr_is_float = 0
+        expr_is_struct = 0xFFFFFFFF
         return
     }
 

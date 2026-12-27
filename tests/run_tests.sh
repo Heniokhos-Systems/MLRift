@@ -13785,6 +13785,185 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_no_nested_suite ($SNN_WHY )"
 fi
 
+# --- inliner: an inlined call keeps the declared types (#670, #683) ---------
+# The AST inliner replaces a call of a one-expression function with the body,
+# substituting the arguments. The copy used to compute with the ARGUMENT's
+# type: an int32 -1 passed to `fn hi(uint64 x) -> uint64 { return x >> 32 }`
+# shifted arithmetically (18446744073709551615 where the call gives
+# 4294967295), and the same for <, /, %, a declared result type, an alias or a
+# type parameter; a float argument stayed a float; a bool or char printed as
+# true / A where the call prints 1 / 65 (#683). The programs are in
+# tests/inline_types/: each prints the inlined call next to a recursive twin
+# (never inlined). A leg with no runner (no qemu for the other 64-bit arch or
+# riscv32, no wine) is named; a row with one is a SKIP (counted as a pass,
+# this suite's convention), never a PASS.
+echo ""
+echo "--- inliner: an inlined call keeps the declared types (#670, #683) ---"
+IVC_FX="$DIR/inline_types"
+IVC_D=$(mktemp -d "$SUITE_TMP/ivc.XXXXXX")
+IVC_QX=""; IVC_QA=""; IVC_QRV=""
+for IVC_Q in qemu-x86_64-static qemu-x86_64; do [ -z "$IVC_QX" ] && command -v $IVC_Q > /dev/null 2>&1 && IVC_QX=$IVC_Q; done
+for IVC_Q in qemu-aarch64-static qemu-aarch64; do [ -z "$IVC_QA" ] && command -v $IVC_Q > /dev/null 2>&1 && IVC_QA=$IVC_Q; done
+for IVC_Q in qemu-riscv32-static qemu-riscv32; do [ -z "$IVC_QRV" ] && command -v $IVC_Q > /dev/null 2>&1 && IVC_QRV=$IVC_Q; done
+ivc_runner() {   # <arch>: sets IVC_R (runner prefix, empty = native); 1 when nothing runs it
+    IVC_R=""
+    case $1 in
+        x86_64) [ "$RUN_ARCH" = x86_64 ] && return 0; [ -n "$IVC_QX" ] || return 1; IVC_R=$IVC_QX ;;
+        arm64) [ "$RUN_ARCH" = arm64 ] && return 0; [ -n "$IVC_QA" ] || return 1; IVC_R=$IVC_QA ;;
+        riscv32) [ -n "$IVC_QRV" ] || return 1; IVC_R=$IVC_QRV ;;
+    esac
+    return 0
+}
+ivc_want() {   # <arch> <flags> <program> <expected text>: one leg
+    rm -f "$IVC_D/b"
+    if ! timeout -k 5 60 $MLRC --arch=$1 $2 "$IVC_FX/$3" -o "$IVC_D/b" > "$IVC_D/err" 2>&1; then
+        IVC_RAN=$((IVC_RAN + 1)); IVC_WHY="$IVC_WHY [$3 $1 ${2:-IR}: build failed: $(grep -m1 error "$IVC_D/err" | cut -c1-100)]"; return
+    fi
+    ivc_runner $1 || { IVC_NORUN="$IVC_NORUN $1"; return; }
+    IVC_RAN=$((IVC_RAN + 1))
+    IVC_GOT=$(timeout -k 5 60 $IVC_R "$IVC_D/b" 2>&1)
+    [ "$IVC_GOT" = "$4" ] || IVC_WHY="$IVC_WHY [$3 $1 ${2:-IR}: got '$(printf '%s' "$IVC_GOT" | tr '\n' '|' | cut -c1-160)']"
+}
+ivc_end() {   # <row> <legs wanted> <pass text>
+    IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
+    [ $((IVC_RAN + IVC_SKIPPED)) = "$2" ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want $2]"
+    if [ -n "$IVC_WHY" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $1$IVC_WHY"
+    elif [ -n "$IVC_NORUN" ]; then
+        PASS=$((PASS + 1)); echo "  $1: SKIP ($IVC_RAN legs ran and agreed; no runner for:$IVC_NORUN)"
+    else
+        PASS=$((PASS + 1)); echo "  $1: PASS (all $IVC_RAN legs ran; $3)"
+    fi
+}
+
+# R1. Every back end of both 64-bit arches: signedness (sig), a float
+# argument (float), callers that store through an index or a field (store),
+# names whose signedness is not provable through a type parameter (lv3), the
+# bool/char hint (hint), compares into an unsigned parameter (cmp) and a
+# struct given to an integer parameter (struct_int, struct_pass: as before
+# #670, #690). IR back ends only: float_twin (a --legacy call of a float into
+# an integer parameter segfaults, the #688 mirror) and the loop-variable
+# programs loopvar, lv, lv2 and lv4 (--legacy types a loop variable unsigned
+# and runs a negative range zero times, the #687 mirror; lv4 also has a `-> w`
+# target nothing declares, which --legacy refuses). riscv32: sig32 (MLRift
+# refuses 64-bit integers there).
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""; IVC_RAN=0; IVC_NORUN=""
+IVC_ST="$(printf '4294967295 4294967295\n4294967295 4294967295\n4294967295 4294967295')"
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
+        ivc_want $IVC_A "$IVC_M" sig.mlr "$(cat "$IVC_FX/sig.expected")"
+        ivc_want $IVC_A "$IVC_M" float.mlr "$(cat "$IVC_FX/float.expected")"
+        ivc_want $IVC_A "$IVC_M" store.mlr "$IVC_ST"
+        ivc_want $IVC_A "$IVC_M" lv3.mlr "$(printf '1 1\n1 1\n1 1 1 1\n1 1\n1 1\n1 1\n1 1')"
+        ivc_want $IVC_A "$IVC_M" hint.mlr "$(printf '1 1\n65 65\n1 1\n66 66\n66 66')"
+        ivc_want $IVC_A "$IVC_M" cmp.mlr "$(printf '1\n1\n0\n0\n1\n1\n1')"
+        ivc_want $IVC_A "$IVC_M" struct_int.mlr "10"
+        ivc_want $IVC_A "$IVC_M" struct_pass.mlr "$(printf '9\n9')"
+        [ "$IVC_M" = "--legacy" ] && continue
+        ivc_want $IVC_A "$IVC_M" float_twin.mlr "$(cat "$IVC_FX/float_twin.expected")"
+        ivc_want $IVC_A "$IVC_M" loopvar.mlr "2 2"
+        ivc_want $IVC_A "$IVC_M" lv.mlr "$(printf '1 1 0 0\n1 1 0 0\n1 1')"
+        ivc_want $IVC_A "$IVC_M" lv2.mlr "1 1 1 1"
+        ivc_want $IVC_A "$IVC_M" lv4.mlr "$(printf '0\n1 1\n1 1')"
+    done
+done
+ivc_want riscv32 "" sig32.mlr "$(cat "$IVC_FX/sig32.expected")"
+# 2 x (4 x 8 + 3 x 5) + 1
+ivc_end inliner_param_signedness 95 "x86_64 and arm64 x IR, --legacy, --O0, --no-coalesce; riscv32"
+
+# R2. A struct reaching a type parameter, an integer parameter or a static
+# through an inlined call is left as before #670 (#690), and so are an array,
+# a slice parameter and a struct static given to a type parameter (nsc): each
+# program and its hand-inlined twin (_manual) build to the same bytes, every
+# back end.
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""; IVC_N=0
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
+        for IVC_F in gs3 rs sparam sstatic nsc; do
+            rm -f "$IVC_D/m1" "$IVC_D/m2"; IVC_N=$((IVC_N + 1))
+            timeout -k 5 60 $MLRC --arch=$IVC_A $IVC_M "$IVC_FX/$IVC_F.mlr" -o "$IVC_D/m1" > /dev/null 2>&1
+            timeout -k 5 60 $MLRC --arch=$IVC_A $IVC_M "$IVC_FX/${IVC_F}_manual.mlr" -o "$IVC_D/m2" > /dev/null 2>&1
+            { [ -s "$IVC_D/m1" ] && cmp -s "$IVC_D/m1" "$IVC_D/m2"; } || IVC_WHY="$IVC_WHY [$IVC_F.mlr $IVC_A ${IVC_M:-IR}: differs from ${IVC_F}_manual.mlr]"
+        done
+    done
+done
+if [ -z "$IVC_WHY" ] && [ "$IVC_N" = 40 ]; then
+    PASS=$((PASS + 1)); echo "  inliner_struct_unchanged: PASS ($IVC_N builds byte-identical to the hand-inlined twins)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_struct_unchanged ($IVC_N builds)$IVC_WHY"
+fi
+
+# R3. xtensa (--emit=ir; nothing runs it here): `hi(n)` and `gt(n)` with an
+# int32 -1 shift logically (2 shr, no sar in main).
+TOTAL=$((TOTAL + 1))
+if ! timeout -k 5 60 $MLRC --arch=xtensa --emit=ir "$IVC_FX/xtensa.mlr" > "$IVC_D/xt.ir" 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_xtensa_shape (--emit=ir failed: $(grep -m1 error "$IVC_D/xt.ir" | cut -c1-100))"
+else
+    IVC_MAIN=$(awk '/^function main:/{f=1} /^function /&&!/^function main:/{f=0} f' "$IVC_D/xt.ir")
+    IVC_SAR=$(grep -cE ' = sar ' <<< "$IVC_MAIN"); IVC_SHR=$(grep -cE ' = shr ' <<< "$IVC_MAIN")
+    if [ "$IVC_SAR" = 0 ] && [ "$IVC_SHR" = 2 ]; then
+        PASS=$((PASS + 1)); echo "  inliner_xtensa_shape: PASS (main: 2 shr, no sar)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: inliner_xtensa_shape (main: $IVC_SAR sar, $IVC_SHR shr; want 0, 2)"
+    fi
+fi
+
+# R4. An --emit=obj object (the legacy back end), read with objdump: t_shr's
+# inlined `shr_u(n)` shifts logically and t_lts's `lt_s(b)` compares signed.
+# (A C caller cannot link it yet: @export functions are local in MLRift
+# objects, #300.)
+TOTAL=$((TOTAL + 1))
+if ! command -v objdump > /dev/null 2>&1; then
+    PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: SKIP (no objdump)"
+elif ! timeout -k 5 60 $MLRC --arch=x86_64 --emit=obj "$IVC_FX/obj.mlr" -o "$IVC_D/o.o" > /dev/null 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_obj (--emit=obj failed)"
+else
+    objdump -d --no-show-raw-insn "$IVC_D/o.o" > "$IVC_D/o.dis" 2>&1
+    IVC_F1=$(awk '/<t_shr>:/{f=1;next} /^$/{f=0} f' "$IVC_D/o.dis" | grep -oE '\b(sar|shr)\b' | tr '\n' ' ')
+    IVC_F2=$(awk '/<t_lts>:/{f=1;next} /^$/{f=0} f' "$IVC_D/o.dis" | grep -oE '\bset[a-z]+\b' | tr '\n' ' ')
+    if [ "$IVC_F1" = "shr " ] && [ "$IVC_F2" = "setl " ]; then
+        PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: PASS (t_shr: shr; t_lts: setl)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_obj (t_shr: '$IVC_F1', want 'shr '; t_lts: '$IVC_F2', want 'setl ')"
+    fi
+fi
+
+# R5. The same programs as Win64 PE under Wine (sig + hint, IR and --legacy).
+# Wine is $MLR_WINE when it is set (set but not an executable file is a
+# FAIL), else `wine` from PATH; none is a SKIP. The prefix is private to the
+# row (never ~/.wine) and its wineserver is stopped before it is removed.
+TOTAL=$((TOTAL + 1))
+IVC_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
+if [ -n "${MLR_WINE+set}" ] && { [ -z "$MLR_WINE" ] || [ ! -f "$MLR_WINE" ] || [ ! -x "$MLR_WINE" ]; }; then
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_windows_wine (MLR_WINE='$MLR_WINE' is not an executable regular file)"
+elif [ -z "$IVC_WINE" ]; then
+    PASS=$((PASS + 1)); echo "  inliner_param_signedness_windows_wine: SKIP (no wine; set MLR_WINE=<path to wine>)"
+else
+    IVC_WHY=""
+    for IVC_M in "" "--legacy"; do
+        for IVC_P in "sig.mlr|$(cat "$IVC_FX/sig.expected")" "hint.mlr|$(printf '1 1\n65 65\n1 1\n66 66\n66 66')"; do
+            IVC_F=${IVC_P%%|*}; IVC_E=${IVC_P#*|}
+            rm -f "$IVC_D/w.exe"
+            if ! timeout -k 5 60 $MLRC --arch=x86_64 --emit=pe $IVC_M "$IVC_FX/$IVC_F" -o "$IVC_D/w.exe" > /dev/null 2>&1; then
+                IVC_WHY="$IVC_WHY [$IVC_F ${IVC_M:-IR}: --emit=pe failed]"; continue
+            fi
+            IVC_GOT=$(cd "$IVC_D" && WINEPREFIX="$IVC_D/pfx" WINEDEBUG=-all timeout -k 5 120 "$IVC_WINE" ./w.exe 2> /dev/null | tr -d '\r')
+            [ "$IVC_GOT" = "$IVC_E" ] || IVC_WHY="$IVC_WHY [$IVC_F ${IVC_M:-IR}: got '$(printf '%s' "$IVC_GOT" | tr '\n' '|' | cut -c1-120)']"
+        done
+    done
+    # the private prefix's wineserver ends before the prefix is removed
+    IVC_WS="$(dirname "$IVC_WINE")/wineserver"; [ -x "$IVC_WS" ] || IVC_WS=$(command -v wineserver 2> /dev/null || true)
+    [ -n "$IVC_WS" ] && [ -d "$IVC_D/pfx" ] && { WINEPREFIX="$IVC_D/pfx" "$IVC_WS" -k > /dev/null 2>&1; WINEPREFIX="$IVC_D/pfx" "$IVC_WS" -w > /dev/null 2>&1; }
+    if [ -z "$IVC_WHY" ]; then
+        PASS=$((PASS + 1)); echo "  inliner_param_signedness_windows_wine: PASS (sig + hint, IR and --legacy)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_windows_wine$IVC_WHY"
+    fi
+fi
+rm -rf "$IVC_D"
+
 # suite_refuses_inner_suite: run_tests.sh refuses to start inside another run
 # of itself (KernRift's TC shape, ML names). Its first statement refuses with
 # FATAL + exit 2 when MLR_SUITE_ACTIVE is already set; its second exports
