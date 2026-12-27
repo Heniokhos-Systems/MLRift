@@ -130,6 +130,22 @@ so this entry rests on the encoding, not on an observed wrong answer. Consequenc
 nvptx launchers (which run kernels on the host) could disagree with a correct device result next to live
 NaNs; no launcher in the tree has shown it.
 
+## N7. `std/hip_kfd.mlr`: after a GPU wedge, `hipDeviceSynchronize()` and the copies return success (OPEN, runtime; found from Noesis)
+
+Once `_kfd_wedge_mark` sets the wedge flag (MES not responding, `[KFD-WEDGE]` on stderr),
+`hipDeviceSynchronize()` returns 0 at its `if kfd_wedge_seen() != 0 { return 0 }` check, and later
+work short-circuits. A caller that checks only return codes cannot tell a wedged run from a good one.
+
+Seen on 2026-12-25 in Noesis `n13_net` at 122,880 neurons. The GPU wedged while training one seed. The
+program then "trained" four more seeds on the dead GPU, saved them as checkpoints, printed
+zero-accuracy results, and exited 0. The job queue treats exit 0 as success, so it never stopped.
+
+Workaround in Noesis (`dd256d8`): call `kfd_wedge_seen()` after every step sync, around checkpoint
+saves, and before the normal exit, and abort with a nonzero code.
+
+Suggested fix: return a nonzero error from `hipDeviceSynchronize()` (and the copy entry points) once a
+wedge has been seen. Short-circuiting the GPU work can stay, so teardown still skips REMOVE_QUEUE.
+
 ## Not bugs (recorded so nobody re-investigates)
 
 - check.py reporting "access to 0x1000000040, which the reference never touched" on nd-nav's kernel
