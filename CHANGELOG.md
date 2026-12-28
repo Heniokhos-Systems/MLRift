@@ -40,6 +40,9 @@ All notable changes to `mlrc` are documented in this file.
   with `error: @dynamic extern is not supported for arm64 yet (known defect #770; the arm64 PLT/GOT emitter is
   #772)`, after codegen and call-fixup resolution, so their errors still come first. Other formats and fat builds
   are unchanged; their unresolved `@dynamic` calls are #774 (docs/LANGUAGE.md section 24).
+- **Tests: one qemu-user resolver (#769).** `tests/helpers/qemu_bin.sh` (KernRift #227) picks
+  `qemu-NAME-static` or plain `qemu-NAME`; every test script and the CI qemu steps use it, and the row
+  `qemu_resolver_single_site` keeps it that way.
 - **The 32-bit rotate rewrite: wrong results on x86_64 and arm64, an optimizer-dependent answer, and an
   xtensa build failure (KernRift #711, #714, #715 mirror).** The IR optimizer turns `((x >> n) & 0xFFFFFFFF) |
   ((x << (32 - n)) & 0xFFFFFFFF)` into one 32-bit rotate without checking that x fits in 32 bits: x86_64 and
