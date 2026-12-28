@@ -74,28 +74,28 @@ right answer from running it.
 [cuda] std/cuda.mlr supports x86-64 Windows and x86-64 Linux only; this build's get_arch_id() is 2
 ```
 
-- **2, arm64 Linux** — refused, and **arm64 dynamic builds currently mis-emit**.
-  `dlopen`, `dlsym` and the indirect call are all live on that slice, so on the
-  merits this may need nothing but deleting the refusal — but no arm64 host
-  with an NVIDIA driver has ever run it, and today it cannot even be built.
+- **2, arm64 Linux** — refused, and **arm64 builds of it are refused by the
+  compiler** (#770). `dlopen`, `dlsym` and the indirect call are all live on
+  that slice, so on the merits this may need nothing but deleting the refusal —
+  but no arm64 host with an NVIDIA driver has ever run it, and today it cannot
+  even be built.
 
-  Any unit containing a `@dynamic extern` routes through the x86-64-only
-  `src/format_elf_dyn.mlr`, so `--arch=arm64` produces an ELF whose `e_machine`
-  is x86-64 (62) and `qemu-aarch64` answers "Invalid ELF image for this
-  architecture". `src/main.mlr`'s dynamic-ELF gate is
-  `dyn_sym_count_get() > 0 && emit_mode == 0 && arch != 2`, and nothing in it
-  excludes arm64: **that `arch` is `main.mlr`'s own `--arch=` enum**
-  (`x86_64 = 0, arm64 = 1, riscv32 = 2, xtensa = 3`), not `get_arch_id()`'s, so
-  `!= 2` excludes *riscv32* and lets arm64 through into the x86-64 emitter. The
-  two numbering schemes collide exactly here and the gate reads backwards at a
-  glance.
-
-  This is a **pre-existing compiler defect**, not fixed on this branch —
-  closing it needs an AArch64 dynamic-ELF emitter (PLT/GOT). It is reproduced
-  in `REPORT.md` section 10 (F1) and pinned by the suite row
-  `cuda_shim_arch_guard_text_and_known_arm64_defect`, which goes **red when the
-  defect closes**, as the signal to execute the guard under QEMU instead of
-  grepping for its message.
+  `std/cuda.mlr` uses `@dynamic extern`, and the only writer that links
+  `@dynamic` calls is the x86-64-only `src/format_elf_dyn.mlr`. Until #770,
+  `--arch=arm64` went through it anyway and produced an ELF whose `e_machine`
+  is x86-64 (62): `src/main.mlr`'s dynamic-ELF gate was
+  `dyn_sym_count_get() > 0 && emit_mode == 0 && arch != 2`, and **that `arch`
+  is `main.mlr`'s own `--arch=` enum** (`x86_64 = 0, arm64 = 1, riscv32 = 2,
+  xtensa = 3`), not `get_arch_id()`'s, so `!= 2` excluded *riscv32* and let
+  arm64 through. Now the build stops with `error: @dynamic extern is not
+  supported for arm64 yet (known defect #770; the arm64 PLT/GOT emitter is
+  #772)`. The mechanism is in `REPORT.md` section 10 (F1). The suite row
+  `cuda_shim_arch_guard_text_and_known_arm64_defect` pins the refusal and goes
+  **red when an arm64 image is produced again**: e_machine 62 means the silent
+  mis-emit is back, 183 means #772 landed and the guard should be executed
+  under QEMU instead of grepped for. (The comments in `std/cuda.mlr` and
+  `std/exe_path.mlr` still say "mis-emit": both files are pinned by the
+  hardware-run manifest, so their text changes with the next GPU re-seed.)
 - **4, arm64 Windows** — `win_load_library` lowers to constant 0 there.
 - **5, 6, macOS** — NVIDIA ships no CUDA driver for it.
 - **7, 8, Android** — no `libcuda.so.1` on the platform.

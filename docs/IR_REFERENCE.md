@@ -177,8 +177,8 @@ any program that prints an `f64` or a `bool`. *(Identical gap in KernRift.)*
 
 ## 3. The per-OS dispatch shape, and where a new case goes
 
-`target_os` values (assigned around `src/main.mlr:6672`–`6684`; defaults at
-`3953`/`4180`/`4440`/`4694`/`4822`/`4951`):
+`target_os` values (assigned around `src/main.mlr:7313`–`7331`; defaults at
+`4554`/`4781`/`5041`/`5295`/`5423`/`5552`):
 
 | Value | OS |
 |---|---|
@@ -776,9 +776,9 @@ The driver is `ir_optimize()` (`src/ir.mlr:12650`). **There is no
 `ir_opt_run()`** — that name appears only in older revisions of this
 document. It runs once per function, after lowering and before liveness.
 
-`--O0` sets `ir_opt_level = 0` (`src/ir.mlr:11557`, written only at
-`src/main.mlr:6810`) and each backend skips the whole call
-(`src/ir.mlr:13242`, `src/ir_aarch64.mlr:3221`, `src/ir_riscv.mlr:2328`,
+`--O0` sets `ir_opt_level = 0` (`src/ir.mlr:12662`, written only at
+`src/main.mlr:7508`) and each backend skips the whole call
+(`src/ir.mlr:14485`, `src/ir_aarch64.mlr:3363`, `src/ir_riscv.mlr:2343`,
 `src/ir_xtensa.mlr:2891`). Note the spelling: **`--O0`**, two dashes.
 *(Earlier revisions of this file said `-O0`. There is no such flag, and no
 `-O1`/`-O2` either — no other write to `ir_opt_level` exists.)*

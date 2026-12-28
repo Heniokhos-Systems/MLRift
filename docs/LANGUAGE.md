@@ -127,6 +127,42 @@ char bad = 97              // compile error — int literal not assignable
 - f-string: `f"pi = {3.14}, answer = {x}"` — `{expr}` interpolates with type-directed
   formatting (integers, floats, bools, chars, `@string` slots), `{{`/`}}` escape.
 
+### Type aliases
+
+```kr
+type Size = uint64         // an alias of a type keyword
+type Real = f64            // a float alias carries the float type
+type Fwd = Later           // may name an alias declared further down
+type Later = uint64
+type PA = P                // an alias of a struct (declared before or after)
+```
+
+- `type NAME = TARGET` is a top-level declaration; its name is visible in
+  the whole program, imported modules included. TARGET is a type keyword,
+  another alias, or a struct name; an alias may name one declared later in
+  the program, through any number of aliases. Any other name is accepted
+  silently and taken as a 64-bit word (`type J = Nope` compiles).
+- A struct's name ends a chain, so `struct P { ... }` followed by
+  `type P = P` names the struct.
+- A cycle of aliases (`type S = S`, or `type A = B` with `type B = A`) names
+  no type and is a compile error at the declaration that closes the cycle:
+  `file.mlr:3: error: type alias 'B' is defined in terms of itself`.
+- A name is declared once across the program, including imported modules: a
+  second `type A = ...` is a compile error that names the first declaration
+  (`type alias 'A' is already defined at other.mlr:1`). Before this rule the
+  second declaration was silently ignored.
+- At most 64 aliases per program (`type_alias_table overflow (max 64)`).
+- Known defects:
+  - An integer alias is a 64-bit word whatever its target: `sizeof` gives 8
+    and nothing narrows, so `type W = uint32` does not wrap at 2^32 (the
+    MLRift twin of KernRift #132).
+  - A function parameter typed by a struct alias reads its fields as 0
+    (#753).
+  - A plain (not inlined) call passes a float-alias argument as the float's
+    bits (#727).
+
+  Use the struct, float or sized integer type directly where these matter.
+
 ---
 
 ## 3. Variables and assignment
@@ -1257,7 +1293,9 @@ Places the function in a named section for kernel / bare-metal
 layouts. Under `--emit=asm` the listing emits a gas-style directive
 (`.section .text.init,"ax",@progbits`) before the function's label,
 so the output round-trips through GNU as + ld with a user-supplied
-linker script.
+linker script. The name is a string literal, escapes decoded
+(`".text.a\x62c"` is `.text.abc`); a NUL, line feed or carriage
+return in it is refused, since it is written on one line of the listing.
 
 ```kr
 @section(".text.init")
@@ -1647,6 +1685,32 @@ fn main() {
     exit(0)
 }
 ```
+
+### `@dynamic extern fn`
+
+`@dynamic extern fn name(...)` declares a function that the produced
+executable binds at load time from a shared library (libc, libm, libcuda,
+libamdhip64 ...): `mlrc --arch=x86_64` writes a dynamically linked Linux ELF
+with a PLT, a `DT_NEEDED` entry per library and a glibc start stub. No
+external linker is involved.
+
+- Known defects:
+  - `@dynamic extern` is not supported for arm64 yet (#770; the arm64
+    PLT/GOT emitter is #772). An `--arch=arm64` Linux build of a program that
+    declares one, directly or through an import, is refused with
+    `error: @dynamic extern is not supported for arm64 yet (known defect #770;
+    the arm64 PLT/GOT emitter is #772)`. Before the refusal it silently wrote
+    an x86-64 executable.
+  - Only the x86-64 Linux ELF executable links the calls (#774). Every
+    other output -- `--emit=pe`, `--emit=macho`, `--emit=android` and
+    `--emit=obj` on either arch, and every slice of a fat build -- compiles,
+    and a `@dynamic extern` call in it is left unresolved: the program runs
+    and gets a wrong value or crashes when it reaches the call (an x86-64
+    `--emit=pe` or fat build of `examples/libm_smoke.mlr` prints
+    `tanhf(0.5) = 0.5000000`). These are not refused, because a program that
+    reaches its `@dynamic` calls only on x86-64 Linux (`std/exe_path.mlr`
+    guards `readlink` by `get_arch_id()`) works in the other formats. Use
+    `--arch=x86_64` for any program that calls one.
 
 ---
 
