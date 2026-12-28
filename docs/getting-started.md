@@ -402,18 +402,6 @@ Available modules:
 | `std/color.mlr` | `rgb`, `rgba`, `color_r/g/b/a`, `alpha_blend`, `color_lerp`, `color_darken`, `color_lighten` |
 | `std/fixedpoint.mlr` | 16.16 fixed-point math: `fp_from_int`, `fp_mul`, `fp_div`, `fp_sqrt`, `fp_lerp` |
 
-`read_line(max_len)` returns one line from stdin without its line ending, as a fresh string, or `0` if it
-cannot allocate (also for `max_len` = `0xFFFFFFFFFFFFFFFF`, where `max_len + 1` wraps). The line ends at
-`\n`, at end of input, or after `max_len` bytes. A `\r` directly before the `\n` (CRLF), or at end of
-input, is removed; other `\r`s are kept, and bare-`\r` (old Mac) line endings are not recognised. A line
-longer than `max_len` stops at `max_len`; the rest of it, including its `\r\n`, is read by the next call,
-so a `\r` in the last stored byte is returned and the next call returns `""` for the `\n`. At end of
-input it returns `""`, the same as an empty line: to detect end of input, read with `file_read`, which
-returns 0 there. `scan_int()` reads a line (up to its `\n` or end of input; only its first 64 bytes: the
-rest of a longer line is left for the next read) and parses it as an integer (optional leading
-spaces/tabs and `-`; 0 if there are no digits); a CRLF line is read through its `\n`, and it does not
-allocate. `scan_str()` is `read_line(1024)`.
-
 ## Examples
 
 Every runnable example lives in the top-level [`examples/`](../examples/)

@@ -569,7 +569,7 @@ Full runtime API reference: **[`docs/CUDA_API.md`](docs/CUDA_API.md)**.
 
 ```
 make build    # self-compiles build/mlrc (bootstrap committed)
-make test     # 1105/1109
+make test     # 1100/1104
 make bootstrap   # verify stage3 == stage4
 mlrc --version
 ```

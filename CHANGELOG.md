@@ -311,16 +311,6 @@ All notable changes to `mlrc` are documented in this file.
     silent miscompile: the callee left f32 bits in `xmm0` and a non-inlined
     caller read them as `f64` (returned `0.0` for `1.5f`).
 
-- **`read_line` and `scan_int` follow one CRLF rule; `read_line` returns 0
-  on a failed allocation (KernRift #637, #644, #645, #655).** `read_line`
-  drops one CR when it is the last byte before LF or end of input (other
-  CRs are kept, a line cut at `max_len` keeps its CR), and returns 0 when
-  `max_len + 1` wraps or `alloc` returns 0 instead of storing through
-  address 0. `scan_int` reads through LF, so a CRLF line leaves nothing for
-  the next read, into a stack `u8[65]` (no allocation to fail or leak).
-  docs/getting-started.md states the rules and the 64-byte `scan_int`
-  limit (#660). Rows `io_read_line_eof_cr_*`, Windows under Wine included.
-
 - **Syscall-number tables stop on a number they have no entry for
   (KernRift #620, #646).** The macOS arms mapped 228 to Darwin 228
   (fgetattrlist) and 257 (openat) to open with the arguments shifted, and
@@ -364,8 +354,7 @@ All notable changes to `mlrc` are documented in this file.
   darwin_nums.mlr (the Darwin numbers, by `syscall_raw`; MLRift's copy of
   KernRift's, judging the positive errno MLRift returns until #622),
   gtod.mlr (#618), time_basic.mlr (the #619 row), build.sh and
-  run_macos.sh (12 rows per arch, also x86_64 under Rosetta; the
-  io_read_line_eof cases too). ci.yml's Linux job builds them and the
+  run_macos.sh (12 rows per arch, also x86_64 under Rosetta). ci.yml's Linux job builds them and the
   macOS job runs them last. UNWITNESSED on real macOS: no MLRift CI run
   since. Host rows `macos_probes_build_and_runner_parses`,
   `run_macos_judge_reports_probe_fail`,

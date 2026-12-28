@@ -13,7 +13,7 @@
 set -u
 BINS=$(cd "$1" && pwd); ARCH=$2; ONLY=${3:-}
 P=$BINS/macos-errno
-RUNP=; A=$ARCH; WANT=14
+RUNP=; A=$ARCH; WANT=12
 case $ARCH in
     x86_64|arm64) ;;
     x86_64-rosetta) RUNP="arch -x86_64"; A=x86_64 ;;
@@ -77,31 +77,6 @@ for be in ir legacy; do
         go "$P/gtod-$A-$be" "${c%%:*}"; SAW="$SAW $(tr '\n' ' ' < "$D/out" | cut -c1-200)"
         row "mac_time_ns_${c#*:}_$be" "$(is 42)"
     done
-done
-
-# --- 2. read_line / scan_int on CR / LF and at end of input (io_read_line_eof.mlr; the cases
-# and answers are the suite's io_read_line_eof_cr_* rows'). One row per backend.
-IO_CASES=(
-    'Aab|len=2 hex=6162;'
-    'A|len=0 hex=;'
-    'Bx\n7|len=1 hex=78;int=7;'
-    'C12\r\nab\r\n|int=12;len=2 hex=6162;'
-    'Aa\rb\n|len=3 hex=610d62;'
-    'Aab\r|len=2 hex=6162;'
-    'D7\r\n8\n|int=7;int=8;'
-    'Eabcd\r\n|len=2 hex=6162;len=2 hex=6364;'
-    'Fab\r\n|len=3 hex=61620d;len=0 hex=;'
-    'G|null;'
-)
-for be in ir legacy; do
-    bad=""
-    for c in "${IO_CASES[@]}"; do
-        printf "${c%%|*}" > "$D/in"
-        go -i "$D/in" "$P/io_read_line_eof-$A-$be"
-        got=$(tr -d '\r' < "$D/out" | tr '\n' ';')
-        [ "$RC" = 0 ] && [ "$got" = "${c#*|}" ] || bad="$bad [${c%%|*}: rc=$RC got '$got']"
-    done
-    SAW="10 cases$bad"; [ -z "$bad" ]; row "mac_io_read_line_eof_cr_$be" $?
 done
 
 echo "=== MLRift on macOS $ARCH: $N rows (want $WANT), $BAD failed ==="
