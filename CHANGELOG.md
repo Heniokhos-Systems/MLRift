@@ -34,6 +34,12 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **`--arch=arm64` with `@dynamic extern` silently wrote an x86-64 executable (#770).** An arm64 Linux build of
+  any program that declared a `@dynamic extern` (directly or through an import such as `std/cuda.mlr`) went
+  through the x86-64-only dynamic-ELF writer: exit 0, no diagnostic, an image arm64 cannot run. It is now refused
+  with `error: @dynamic extern is not supported for arm64 yet (known defect #770; the arm64 PLT/GOT emitter is
+  #772)`, after codegen and call-fixup resolution, so their errors still come first. Other formats and fat builds
+  are unchanged; their unresolved `@dynamic` calls are #774 (docs/LANGUAGE.md section 24).
 - **The 32-bit rotate rewrite: wrong results on x86_64 and arm64, an optimizer-dependent answer, and an
   xtensa build failure (KernRift #711, #714, #715 mirror).** The IR optimizer turns `((x >> n) & 0xFFFFFFFF) |
   ((x << (32 - n)) & 0xFFFFFFFF)` into one 32-bit rotate without checking that x fits in 32 bits: x86_64 and
