@@ -4173,13 +4173,13 @@ rws_row() {   # <row>
 rws_row runner_windows_slots_are_claimed
 
 # #659: every Wine launch in this file names a WINEPREFIX of the run's own (a
-# directory under $SUITE_TMP or a row's mktemp dir), never the default
+# directory under $SUITE_TMP or a row's mktemp dir, e.g. IVC_D), never the default
 # ~/.wine. A launch is a line that runs "$<NAME>WINE" under timeout; red when
 # runner_windows_slots_are_claimed's three launches set no prefix.
 TOTAL=$((TOTAL + 1))
 WPX_RE='timeout[^"]*"[$][A-Z0-9_]*WINE"'
 WPX_N=$(grep -v '^[[:space:]]*#' "$DIR/run_tests.sh" | grep -c -E "$WPX_RE")
-WPX_BAD=$(grep -n -E "$WPX_RE" "$DIR/run_tests.sh" | grep -v '^[0-9]*:[[:space:]]*#' | grep -v -E 'WINEPREFIX="[$](RWS_D|IO655_D|TSW_D|LWB_D|SUITE_TMP)/' | cut -d: -f1 | tr '\n' ' ')
+WPX_BAD=$(grep -n -E "$WPX_RE" "$DIR/run_tests.sh" | grep -v '^[0-9]*:[[:space:]]*#' | grep -v -E 'WINEPREFIX="[$](RWS_D|IO655_D|TSW_D|LWB_D|IVC_D|SUITE_TMP)/' | cut -d: -f1 | tr '\n' ' ')
 if [ "$WPX_N" -ge 4 ] && [ -z "$WPX_BAD" ]; then PASS=$((PASS + 1)); echo "  wine_launches_use_a_private_prefix: PASS ($WPX_N launches)"
 else FAIL=$((FAIL + 1)); echo "FAIL: wine_launches_use_a_private_prefix (launches found: $WPX_N, want >= 4; without a private WINEPREFIX at lines: ${WPX_BAD:-none})"; fi
 
@@ -7677,7 +7677,7 @@ for LWB_A in x86_64 arm64; do
         PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS"
     else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (not an ELF $LWB_MACH relocatable: $(file -b "$LWB_D/off-$LWB_A.o" | cut -c1-80))"; fi
     # 7. A Windows COFF object (--emit=obj --target=windows) is accepted:
-    #    x86_64 has exactly two more import calls (call *0x0(%rip) in objdump)
+    #    x86_64 has exactly two more import calls (call *0x0(%rip), llvm-objdump)
     #    than the same program with the two builtin calls replaced by 0;
     #    arm64 has no more indirect branches (blr) than that program. Those
     #    import calls carry no relocation yet (#678); this row does not pin
@@ -7692,13 +7692,16 @@ for LWB_A in x86_64 arm64; do
     done
     LWB_COFF="x86-64 COFF object"; [ $LWB_A = arm64 ] && LWB_COFF="ARM64 COFF object"
     if [ -n "$LWB_W" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"
-    elif ! command -v file > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1 || { [ $LWB_A = x86_64 ] && ! command -v objdump > /dev/null 2>&1; }; then
-        SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (needs file, objdump and llvm-objdump)"
+    elif ! command -v file > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1; then
+        SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (needs file and llvm-objdump)"
     else
         file "$LWB_D/win_builtins_off-$LWB_A.obj" | grep -q "$LWB_COFF" || LWB_W="not a $LWB_COFF: $(file -b "$LWB_D/win_builtins_off-$LWB_A.obj" | cut -c1-60)"
         if [ $LWB_A = x86_64 ]; then
-            LWB_N1=$(objdump -d "$LWB_D/win_builtins_off-$LWB_A.obj" | grep -cE 'call +\*0x0\(%rip\)')
-            LWB_N0=$(objdump -d "$LWB_D/twin-$LWB_A.obj" | grep -cE 'call +\*0x0\(%rip\)')
+            # llvm-objdump, not the host objdump: an arm64 host's GNU objdump
+            # cannot disassemble an x86-64 COFF object and counts 0. The match
+            # is the encoding of call *0x0(%rip), ff 15 + a zero rel32.
+            LWB_N1=$(llvm-objdump -d "$LWB_D/win_builtins_off-$LWB_A.obj" | grep -cE ':[[:space:]]+ff 15 00 00 00 00[[:space:]]')
+            LWB_N0=$(llvm-objdump -d "$LWB_D/twin-$LWB_A.obj" | grep -cE ':[[:space:]]+ff 15 00 00 00 00[[:space:]]')
             [ "$LWB_N1" = $((LWB_N0 + 2)) ] && [ "$LWB_N0" -gt 0 ] || LWB_W="$LWB_W [import calls: $LWB_N1 with the builtins, $LWB_N0 without, want +2]"
         else
             LWB_N1=$(llvm-objdump -d "$LWB_D/win_builtins_off-$LWB_A.obj" | grep -cE '[[:space:]]blr[[:space:]]')
