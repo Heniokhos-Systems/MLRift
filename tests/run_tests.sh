@@ -2703,10 +2703,11 @@ SX_WHY=""
 for SX_C in '.text.a\x62c:.text.abc' '.text.a\x62:.text.ab'; do
     printf '@section("%s")\nfn h() -> uint64 { return 2 }\nfn main() { exit(h()) }\n' "${SX_C%%:*}" > $SUITE_TMP/sx_ok.mlr
     rm -f $SUITE_TMP/sx_ok.s
+    SX_RE=${SX_C#*:}; SX_RE=${SX_RE//./\\.}   # the name as a regex: dots escaped
     if ! $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sx_ok.mlr -o $SUITE_TMP/sx_ok.s > $SUITE_TMP/sx.err 2>&1; then
         SX_WHY="$SX_WHY [${SX_C%%:*}: $(grep -m1 "error" $SUITE_TMP/sx.err | cut -c1-120)]"
-    elif ! grep -qxF ".section ${SX_C#*:},\"ax\",@progbits" $SUITE_TMP/sx_ok.s; then
-        SX_WHY="$SX_WHY [${SX_C%%:*}: no '.section ${SX_C#*:},\"ax\",@progbits' line; got: $(grep -m1 '^\.section' $SUITE_TMP/sx_ok.s)]"
+    elif ! grep -qx "\\.section $SX_RE,\"ax\",[@%]progbits" $SUITE_TMP/sx_ok.s; then
+        SX_WHY="$SX_WHY [${SX_C%%:*}: no '.section ${SX_C#*:},\"ax\",@progbits' (x86) or %progbits (arm64) line; got: $(grep -m1 '^\.section' $SUITE_TMP/sx_ok.s)]"
     fi
 done
 for SX_S in 'a\nb' 'a\rb' 'a\x00b' 'a\0b'; do
@@ -2739,9 +2740,9 @@ rm -f $SUITE_TMP/sp.s
 if ! $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sp.mlr -o $SUITE_TMP/sp.s > $SUITE_TMP/sp.err 2>&1; then
     FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 (did not build: $(grep -m1 "error" $SUITE_TMP/sp.err | cut -c1-120))"
 else
-    SP_N=$(grep -c '^\.section \.text\.s[0-9]*,"ax",@progbits$' $SUITE_TMP/sp.s)
-    SP_U=$(grep '^\.section \.text\.s[0-9]*,"ax",@progbits$' $SUITE_TMP/sp.s | sort -u | wc -l)
-    if [ "$SP_N" = 1100 ] && [ "$SP_U" = 1100 ] && grep -qxF '.section .text.s1099,"ax",@progbits' $SUITE_TMP/sp.s; then
+    SP_N=$(grep -c '^\.section \.text\.s[0-9]*,"ax",[@%]progbits$' $SUITE_TMP/sp.s)
+    SP_U=$(grep '^\.section \.text\.s[0-9]*,"ax",[@%]progbits$' $SUITE_TMP/sp.s | sort -u | wc -l)
+    if [ "$SP_N" = 1100 ] && [ "$SP_U" = 1100 ] && grep -qx '\.section \.text\.s1099,"ax",[@%]progbits' $SUITE_TMP/sp.s; then
         PASS=$((PASS + 1)); echo "  asm_listing_section_past_1024: PASS (1100 distinct .section lines)"
     else
         FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 ($SP_N .section lines, $SP_U distinct, want 1100 each)"
@@ -14492,14 +14493,27 @@ fi
 # inlined `shr_u(n)` shifts logically and t_lts's `lt_s(b)` compares signed.
 # (A C caller cannot link it yet: @export functions are local in MLRift
 # objects, #300.)
+# The disassembler is asked whether it reads this x86-64 object, as in
+# many_args_emit_obj_x86: an ARM64 host's objdump is present but cannot, and
+# printed nothing for t_shr and t_lts. A host with none that can is a SKIP.
 TOTAL=$((TOTAL + 1))
-if ! command -v objdump > /dev/null 2>&1; then
-    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: SKIP (no objdump)"
-elif ! timeout -k 5 60 $MLRC --arch=x86_64 --emit=obj "$IVC_FX/obj.mlr" -o "$IVC_D/o.o" > /dev/null 2>&1; then
+IVC_OD=""; IVC_OBJ=""
+rm -f "$IVC_D/o.o"
+if timeout -k 5 60 $MLRC --arch=x86_64 --emit=obj "$IVC_FX/obj.mlr" -o "$IVC_D/o.o" > /dev/null 2>&1; then
+    IVC_OBJ=1
+    for IVC_C in x86_64-linux-gnu-objdump objdump llvm-objdump; do
+        command -v $IVC_C > /dev/null 2>&1 || continue
+        if $IVC_C -d "$IVC_D/o.o" 2>/dev/null | grep -q 'Disassembly of section .text'; then IVC_OD=$IVC_C; break; fi
+    done
+fi
+if [ -z "$IVC_OBJ" ]; then
     FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_obj (--emit=obj failed)"
+elif [ -z "$IVC_OD" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: SKIP (no objdump here reads x86-64)"
 else
-    objdump -d --no-show-raw-insn "$IVC_D/o.o" > "$IVC_D/o.dis" 2>&1
-    IVC_F1=$(awk '/<t_shr>:/{f=1;next} /^$/{f=0} f' "$IVC_D/o.dis" | grep -oE '\b(sar|shr)\b' | tr '\n' ' ')
+    $IVC_OD -d --no-show-raw-insn "$IVC_D/o.o" > "$IVC_D/o.dis" 2>&1
+    # GNU objdump writes `shr`, llvm-objdump `shrq`: the size suffix is dropped.
+    IVC_F1=$(awk '/<t_shr>:/{f=1;next} /^$/{f=0} f' "$IVC_D/o.dis" | grep -oE '\b(sar|shr)[bwlq]?\b' | cut -c1-3 | tr '\n' ' ')
     IVC_F2=$(awk '/<t_lts>:/{f=1;next} /^$/{f=0} f' "$IVC_D/o.dis" | grep -oE '\bset[a-z]+\b' | tr '\n' ' ')
     if [ "$IVC_F1" = "shr " ] && [ "$IVC_F2" = "setl " ]; then
         PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: PASS (t_shr: shr; t_lts: setl)"
@@ -14552,20 +14566,30 @@ done
 # same3's inlined fq passes the struct through Q, an alias chain that ends at
 # struct P: type_alias_kind must stop there (P is also the alias P = P). Its
 # value is the #690 address on every compiler; the row needs only the build.
+# same2's x86_64 binary runs through ivc_runner (natively on x86_64, else
+# qemu), from inside $IVC_D; with no runner its two runs are not made and the
+# row is a SKIP once everything else agreed. (It used to run the binary
+# directly: on an ARM64 host the shell read the ELF as a script and wrote a
+# stray file into the current directory.)
+IVC_NORUN=""
+ivc_runner x86_64 || IVC_NORUN=" x86_64 (same2 not run)"
 for IVC_M in "" "--legacy"; do
     for IVC_F in same2 same3; do
         rm -f "$IVC_D/r"
         if ! timeout -k 5 60 $MLRC --arch=x86_64 $IVC_M "$IVC_D/$IVC_F.mlr" -o "$IVC_D/r" > /dev/null 2> "$IVC_D/rerr"; then
             IVC_WHY="$IVC_WHY [$IVC_F.mlr ${IVC_M:-IR}: refused: '$(grep -m1 error "$IVC_D/rerr" | cut -c1-120)']"
-        elif [ "$IVC_F" = same2 ] && [ "$(timeout -k 5 60 "$IVC_D/r" 2>&1)" != "$(printf '7\n16')" ]; then
-            IVC_WHY="$IVC_WHY [same2.mlr ${IVC_M:-IR}: got '$(timeout -k 5 60 "$IVC_D/r" 2>&1 | tr '\n' '|')']"
+        elif [ "$IVC_F" = same2 ] && [ -z "$IVC_NORUN" ]; then
+            IVC_GOT=$(cd "$IVC_D" && timeout -k 5 60 $IVC_R ./r 2>&1)
+            [ "$IVC_GOT" = "$(printf '7\n16')" ] || IVC_WHY="$IVC_WHY [same2.mlr ${IVC_M:-IR}: got '$(printf '%s' "$IVC_GOT" | tr '\n' '|' | cut -c1-160)']"
         fi
     done
 done
-if [ -z "$IVC_WHY" ]; then
-    PASS=$((PASS + 1)); echo "  type_alias_cycle_refused: PASS (6 cycles and a 65th alias refused; a struct ends a chain, IR and --legacy)"
-else
+if [ -n "$IVC_WHY" ]; then
     FAIL=$((FAIL + 1)); echo "FAIL: type_alias_cycle_refused$IVC_WHY"
+elif [ -n "$IVC_NORUN" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  type_alias_cycle_refused: SKIP (6 cycles and a 65th alias refused, same2/same3 built; no runner for:$IVC_NORUN)"
+else
+    PASS=$((PASS + 1)); echo "  type_alias_cycle_refused: PASS (6 cycles and a 65th alias refused; a struct ends a chain, IR and --legacy)"
 fi
 
 # R7. A type alias name is declared once (#670): `type A = uint64` then
