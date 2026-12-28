@@ -37,6 +37,10 @@ check). The standalone harnesses (`tests/smoke`, `tests/diff`, `tests/fuzz`,
 `tests/nn`) and `make bootstrap` use the same root. One full suite never runs
 inside another (`MLR_SUITE_ACTIVE`).
 
+For a compiler change, `scripts/compiler-identity.sh ml CHECKOUT BASE_COMPILER NEW_COMPILER OUTDIR` builds
+the corpus with both compilers and runs, in a sandbox, every program whose bytes differ (`OUTDIR` outside the
+checkout; the header lists the outcomes). It is a review aid, not part of the suite.
+
 ## Install
 
 ```sh

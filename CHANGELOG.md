@@ -6,6 +6,15 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Added
 
+- **`scripts/compiler-identity.sh`: does a compiler change move any program?** It builds every `.mlr` under
+  `tests/`, `std/` and `examples/` with two compilers on x86_64, arm64 and riscv32. Each pair whose bytes differ
+  is reported with its rotate-instruction count, and both binaries are run in a bwrap sandbox: no network, no
+  `/sys`, no GPU device nodes, and a self-test that must pass before anything runs. Sources that touch KFD,
+  amdgpu, MMIO or PCI are compared but never run. Sources neither compiler builds are retried with
+  `--freestanding`, `--target=amdgpu-native` (compile only) and `--target=esp32`; the summary says how many
+  were rescued and how many are not covered. It exits non-zero when a run differs or only one compiler builds a
+  source. Used for the KernRift #711 mirror; the suite does not run it.
+
 - **`--target=amdgpu-native` compiles ordinary kernels, not only recognised
   ones.** The native AMD backend matched a kernel against a fixed set of
   shapes and refused everything else. `src/format_amdgpu_general.mlr` lowers
