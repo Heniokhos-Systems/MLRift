@@ -7571,20 +7571,22 @@ for LWB_A in x86_64 arm64; do
     # 2. Every argument is evaluated (a counter bumped by each one reads 3),
     #    an f64 argument still gives the integer 0, and the IR build prints
     #    the same.
-    LWB_ROW=legacy_win_builtins_evaluate_args_$LWB_A; TOTAL=$((TOTAL + 1)); LWB_W=""
+    #    A failure in either build or run is a FAIL even when the other leg
+    #    has no runner (LWB_SK only turns an otherwise clean row into a SKIP).
+    LWB_ROW=legacy_win_builtins_evaluate_args_$LWB_A; TOTAL=$((TOTAL + 1)); LWB_W=""; LWB_SK=""
     for LWB_M in legacy ir; do
         LWB_FL=""; [ $LWB_M = legacy ] && LWB_FL=--legacy
         if ! $MLRC $LWB_FL --arch=$LWB_A "$LWB_FX/win_builtins_args.mlr" -o "$LWB_D/args-$LWB_M" > "$LWB_D/log" 2>&1; then
             LWB_W="$LWB_W [$LWB_M build failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-100)]"
-        elif [ "$LWB_W" != skip ]; then
+        elif [ -z "$LWB_SK" ]; then
             LWB_GOT=$(lwb_run $LWB_A "$LWB_D/args-$LWB_M"); LWB_RC=$?
-            if [ $LWB_RC = 125 ]; then LWB_W=skip
+            if [ $LWB_RC = 125 ]; then LWB_SK=1
             elif [ $LWB_RC != 0 ] || [ "$LWB_GOT" != "3 0 0 0 0 " ]; then LWB_W="$LWB_W [$LWB_M: got '$LWB_GOT' rc=$LWB_RC, want '3 0 0 0 0 ' rc=0]"; fi
         fi
     done
-    if [ "$LWB_W" = skip ]; then SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (no runner for $LWB_A on $LWB_HOST)"
-    elif [ -z "$LWB_W" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS (legacy and IR)"
-    else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"; fi
+    if [ -n "$LWB_W" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"
+    elif [ -n "$LWB_SK" ]; then SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (no runner for $LWB_A on $LWB_HOST)"
+    else PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS (legacy and IR)"; fi
     # 5. --emit=obj (legacy by construction) of the same program: an ELF
     #    relocatable of the right machine.
     LWB_ROW=win_builtins_obj_off_windows_$LWB_A; TOTAL=$((TOTAL + 1))

@@ -1,8 +1,8 @@
 #!/bin/bash
 # build.sh MLRC OUT -- cross-build MLRift's real-macOS probes (#651) into OUT for run_macos.sh:
 # darwin_nums.mlr (KernRift #620 L3), gtod.mlr (#618), time_basic.mlr and w_sleep.mlr (#619),
-# for both macOS arches, IR and --legacy. MLRC is a Linux mlrc. Names: OUT/<program>-<arch>-<ir|legacy>; OUT/run_macos.sh
-# is copied beside them.
+# for both macOS arches, IR and --legacy. MLRC is a Linux mlrc. Names:
+# OUT/<program>-<arch>-<ir|legacy>; OUT/run_macos.sh is copied beside them.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 MLRC=$(realpath "$1"); mkdir -p "$2"; OUT=$(cd "$2" && pwd)

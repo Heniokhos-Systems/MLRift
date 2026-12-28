@@ -354,9 +354,10 @@ All notable changes to `mlrc` are documented in this file.
   darwin_nums.mlr (the Darwin numbers, by `syscall_raw`; MLRift's copy of
   KernRift's, judging the positive errno MLRift returns until #622),
   gtod.mlr (#618), time_basic.mlr (the #619 row), build.sh and
-  run_macos.sh (12 rows per arch, also x86_64 under Rosetta). ci.yml's Linux job builds them and the
-  macOS job runs them last. UNWITNESSED on real macOS: no MLRift CI run
-  since. Host rows `macos_probes_build_and_runner_parses`,
+  run_macos.sh (12 rows per arch, also x86_64 under Rosetta). ci.yml's
+  Linux job builds them and the macOS job runs them last. UNWITNESSED on
+  real macOS: no MLRift CI run since. Host rows
+  `macos_probes_build_and_runner_parses`,
   `run_macos_judge_reports_probe_fail`,
   `macos_time_basic_probe_passes_on_linux`; the probes join the
   syscall-number rows' build set.
