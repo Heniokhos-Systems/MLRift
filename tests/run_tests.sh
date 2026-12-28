@@ -7373,7 +7373,7 @@ fi
 # Compile success alone proves nothing here -- the pre-fix compiler compiled
 # this happily and returned the wrong answer. The qemu run is the check that
 # actually discriminates.
-CA_QEMU="$(command -v qemu-aarch64-static || true)"
+CA_QEMU="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"   # #743
 TOTAL=$((TOTAL + 1))
 if [ -n "$CA_QEMU" ] && [ -s "$CA_BIN" ]; then
     chmod +x "$CA_BIN"; "$CA_QEMU" "$CA_BIN" >/dev/null 2>&1; CA_RUN=$?
@@ -7383,7 +7383,7 @@ if [ -n "$CA_QEMU" ] && [ -s "$CA_BIN" ]; then
         echo "FAIL: call_args_64_runs_arm64 (returned $CA_RUN, want 65)"; FAIL=$((FAIL + 1))
     fi
 else
-    if [ -z "$CA_QEMU" ]; then CA_WHY="no qemu-aarch64-static"; else CA_WHY="no arm64 binary: call_args_64_accepted_arm64 did not build one"; fi
+    if [ -z "$CA_QEMU" ]; then CA_WHY="no qemu-aarch64-static or qemu-aarch64"; else CA_WHY="no arm64 binary: call_args_64_accepted_arm64 did not build one"; fi
     echo "  call_args_64_runs_arm64: SKIP ($CA_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 # Boundary: 25 args = the first count that needs a 17th stack slot, i.e. the
@@ -8361,7 +8361,7 @@ fi
 # Cross-compile the same program to arm64 and run it under qemu. Without this
 # the whole defect is invisible to an x86_64 runner -- the host check above
 # only ever exercises one backend.
-FCO_QEMU="$(command -v qemu-aarch64-static || true)"
+FCO_QEMU="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"   # #743
 TOTAL=$((TOTAL + 1))
 if [ -n "$FCO_QEMU" ]; then
     rm -f "$FCO_BIN"
@@ -8377,7 +8377,7 @@ if [ -n "$FCO_QEMU" ]; then
         echo "FAIL: float_call_operand_position_arm64 (should cross-compile)"; FAIL=$((FAIL + 1))
     fi
 else
-    echo "  float_call_operand_position_arm64: SKIP (no qemu-aarch64-static)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+    echo "  float_call_operand_position_arm64: SKIP (no qemu-aarch64-static or qemu-aarch64)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 # Forward reference: the callee is defined AFTER main. Registering the return
 # kind during lowering only caught callees defined earlier, so this form was
@@ -11289,8 +11289,8 @@ rm -f "$CUDL_BIN"
 #   1. the --arch=arm64 build still mis-emits e_machine 62. Green here means
 #      "the known-broken state is still the state". THE DAY THE COMPILER DEFECT
 #      CLOSES THIS ROW GOES RED, on purpose, with a message saying to replace
-#      the grep with a real execution -- qemu-aarch64-static is installed on
-#      this box and the suite already binds it as $QEMU_A64, so the moment the
+#      the grep with a real execution -- the suite already binds qemu-aarch64
+#      (or qemu-aarch64-static) as $QEMU_A64, so the moment the
 #      image is genuinely AArch64 the guard can be EXECUTED rather than
 #      inspected. That is the signal, and it is the only reason this half of
 #      the row exists.
@@ -11360,7 +11360,7 @@ elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "183" ]; then
     FAIL=$((FAIL + 1))
     echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (e_machine=183 -- THE ARM64 DYNAMIC-ELF DEFECT IS FIXED)"
     echo "      This row is red BY DESIGN when that happens, and the fix is to stop grepping."
-    echo "      Build the probe with --arch=arm64, run it under \$QEMU_A64 (qemu-aarch64-static,"
+    echo "      Build the probe with --arch=arm64, run it under \$QEMU_A64 (qemu-aarch64[-static],"
     echo "      already bound near the ARM64 cross-compilation section), and require a non-zero"
     echo "      exit plus 'supports x86-64 Windows and x86-64 Linux only' -- the arch guard's"
     echo "      REFUSE decision executed for the first time. FIVE prose sites assert the"
@@ -13285,8 +13285,8 @@ rm -f "$FSB_BIN"
 # than a manual tool. Wiring it in matters: the sweep previously existed only
 # in a review session's scratch directory, so its "zero inert" result was a
 # claim nobody could re-check. Requires python3 and, for the arm64 half,
-# qemu-aarch64-static; the script says so rather than quietly halving its
-# coverage, and SKIPs here if python3 is absent.
+# qemu-aarch64-static or qemu-aarch64; the script says so rather than
+# quietly halving its coverage, and SKIPs here if python3 is absent.
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then
     PASS=$((PASS + 1)); SKIP=$((SKIP + 1)); echo "  float_static_bits_perturb: SKIP (no python3)"

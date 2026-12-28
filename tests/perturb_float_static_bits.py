@@ -32,9 +32,9 @@ that was already broken.
 Usage:  python3 tests/perturb_float_static_bits.py [path-to-mlrc]
 Default mlrc is ./build/mlrc relative to the repository root.
 
-Requires qemu-aarch64-static for the two arm64 configurations; if it is
-missing, those two are skipped and the script says so rather than quietly
-halving its own coverage.
+Requires qemu-aarch64-static or qemu-aarch64 for the two arm64
+configurations; if neither is present, those two are skipped and the script
+says so rather than quietly halving its own coverage.
 """
 import os
 import re
@@ -53,13 +53,14 @@ MARKER_FAIL = b"FLOAT_STATIC_BITS FAIL"
 def configs():
     out = [("x86_64 ir", ["--arch=x86_64"], []),
            ("x86_64 legacy", ["--arch=x86_64", "--legacy"], [])]
-    qemu = shutil.which("qemu-aarch64-static")
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
     if qemu:
         out += [("arm64 ir", ["--arch=arm64"], [qemu]),
                 ("arm64 legacy", ["--arch=arm64", "--legacy"], [qemu])]
     else:
-        print("WARNING: qemu-aarch64-static not found -- the two arm64 "
-              "configurations are NOT covered by this run.", file=sys.stderr)
+        print("WARNING: neither qemu-aarch64-static nor qemu-aarch64 found "
+              "-- the two arm64 configurations are NOT covered by this run.",
+              file=sys.stderr)
     return out
 
 
