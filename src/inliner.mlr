@@ -477,11 +477,13 @@ fn inline_param_index(uint64 fn_node, uint64 pname_tok) -> uint64 {
 //     64-bit integer is refused on riscv32/xtensa, and an 8/16-bit parameter
 //     is not cut). data1 = 0; data2 = type_tok_signed.
 //   * Floats and structs are not integers and pass through unchanged.
-//   * Any other name (an alias, which MLRift records by size only, or a type
-//     parameter, which is purely syntactic) is one unsigned word through the
-//     call, so it is wrapped unsigned -- but only when the value is a scalar
-//     (inline_value_scalar): a struct passed there stays as it is today
-//     (#690).
+//   * An alias of a float type passes through too, as the float type does
+//     (type_alias_kind; an alias of an alias records its target's kind).
+//   * Any other name (an integer alias, which the call treats as one
+//     unsigned word whatever its target's signedness, or a type parameter,
+//     which is purely syntactic) is wrapped unsigned -- but only when the
+//     value is a scalar (inline_value_scalar): a struct passed there stays as
+//     it is today (#690).
 //   * A struct reaching an integer parameter or result is left as it is too
 //     (inline_maybe_struct, #690/#696); every other value is wrapped, whether
 //     or not its own signedness is provable (a loop variable, a name bound
@@ -493,6 +495,8 @@ fn inline_coerce(uint64 expr, uint64 kind, uint64 type_tok) -> uint64 {
     if kind >= 94 && kind <= 96 { return expr }
     if kind == 1 && struct_lookup(type_tok) != 0xFFFFFFFF { return expr }
     if kind == 1 {
+        uint64 ak = type_alias_kind(type_tok)
+        if ak >= 94 && ak <= 96 { return expr }
         if inline_value_scalar(expr) == 0 { return expr }
         if inline_skip_ok(expr, 0) != 0 { return expr }
         return inline_wrap(expr, 0)
@@ -781,25 +785,77 @@ fn inline_ident_class(uint64 name_tok) -> uint64 {
     return 0
 }
 
+// 1 when a field named `field_tok` is a scalar in every struct that has a
+// field of that name (the inliner does not track which struct the base
+// expression is, so a name that some struct declares as a struct or with an
+// unresolved type is not provable); 0 when no struct has it.
+fn inline_field_scalar(uint64 field_tok) -> uint64 {
+    uint64 seen = 0
+    uint64 si = 0
+    while si < struct_count {
+        if struct_field_size(si, field_tok) != 0 {
+            seen = 1
+            uint64 ftk = struct_field_type_kind_by_tok(si, field_tok)
+            if iic_kind_class(ftk) == 0 { return 0 }
+        }
+        si = si + 1
+    }
+    return seen
+}
+
+// 1 when indexing the array `name_tok` gives a scalar: its one binding in the
+// caller is an array VarDecl or a slice parameter of a scalar element type
+// (a struct array's element type token is the struct's name, not a scalar
+// keyword), or it has none and is a static array that is not a struct array.
+fn inline_index_scalar(uint64 name_tok) -> uint64 {
+    inline_ident_class(name_tok)
+    if iic_count == 1 && iic_node != 0 {
+        uint32 et = ast_data1(iic_node)
+        uint64 wet = et
+        if wet == 0 { return 0 }
+        if iic_kind_class(tok_kind_at_raw(wet)) != 0 { return 1 }
+        return 0
+    }
+    if iic_count != 0 { return 0 }
+    if static_lookup(name_tok) == 0xFFFFFFFF { return 0 }
+    if static_struct_lookup(name_tok) != 0xFFFFFFFF { return 0 }
+    uint64 sasz = static_array_size_of(name_tok)
+    if sasz == 0 || sasz == 0xFFFFFFFF { return 0 }
+    return 1
+}
+
 // 1 when `expr` (already substituted, in the caller's terms) is a scalar
-// value: a literal, an operator result, a wrapper, a call of a function
-// declared to return a scalar, or an Ident that has a binding in the caller or
-// is a static, and none of whose bindings is a struct, an array or a slice
-// (nor is it a struct or array static). Whether its SIGNEDNESS is provable
-// (inline_ident_class's 1/2) does not matter here: a loop variable or a
-// twice-bound name is a scalar the call converts all the same.
+// value: a literal, an operator result, a wrapper, a builtin call or a call
+// of a function declared to return a scalar, a field that is a scalar in
+// every struct declaring it, an element of an array of scalars, or an Ident
+// that has a binding in the caller or is a static, and none of whose bindings
+// is a struct, an array or a slice (nor is it a struct or array static).
+// Whether its SIGNEDNESS is provable (inline_ident_class's 1/2) does not
+// matter here: a loop variable or a twice-bound name is a scalar the call
+// converts all the same.
 fn inline_value_scalar(uint64 expr) -> uint64 {
     if expr == 0 { return 0 }
     uint64 k = ast_kind(expr)
     if k == 30 || k == 46 || k == 49 || k == 58 { return 1 }
     if k == 33 || k == 34 || k == 38 || k == 39 || k == 40 { return 1 }
+    if k == 36 {
+        uint32 ft = ast_data2(expr)
+        uint64 wft = ft
+        return inline_field_scalar(wft)
+    }
+    if k == 37 {
+        uint32 ixt = ast_data1(expr)
+        uint64 wat = ixt
+        return inline_index_scalar(wat)
+    }
     if k == 35 {
         // a call of a function declared to return a scalar (MLRift has no
-        // argument-effect guard, so a call can be an argument here)
+        // argument-effect guard, so a call can be an argument here), or of a
+        // builtin (none returns a struct)
         uint32 ct = ast_data1(expr)
         uint64 wct = ct
         uint64 cfn = inline_find_fn(inline_root, wct)
-        if cfn == 0 { return 0 }
+        if cfn == 0 { return 1 }
         uint32 crt = ast_data2(cfn)
         uint64 wcrt = crt
         if wcrt == 0 { return 0 }

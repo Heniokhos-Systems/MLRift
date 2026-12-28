@@ -1771,8 +1771,13 @@ fn static_lookup_by_name(uint64 name_str, uint64 name_len) -> uint64 {
 // Type alias table
 // ---------------------------------------------------------------------------
 
+// An entry is 8 bytes: the alias's name token (u32), then a u32 whose low 16
+// bits are the target's size and high 16 bits the target's token kind (80..87
+// integers, 94..96 floats, 98/99 bool/char, 1 any other name). The kind lets
+// the inliner tell a float alias from an integer one (#670); the size is all
+// the rest of the compiler reads.
 @export
-fn type_alias_register(uint64 name_tok, uint64 target_size) {
+fn type_alias_register(uint64 name_tok, uint64 target_size, uint64 target_kind) {
     if type_alias_count >= 64 {
         write(2, "error: type_alias_table overflow (max 64)\n", 42)
         exit(1)
@@ -1781,7 +1786,7 @@ fn type_alias_register(uint64 name_tok, uint64 target_size) {
     uint32 nt = name_tok
     unsafe { *(entry as uint32) = nt }
     uint64 e4 = entry + 4
-    uint32 ts = target_size
+    uint32 ts = (target_size & 0xFFFF) | ((target_kind & 0xFFFF) << 16)
     unsafe { *(e4 as uint32) = ts }
     type_alias_count = type_alias_count + 1
 }
@@ -1798,7 +1803,27 @@ fn type_alias_lookup(uint64 name_tok) -> uint64 {
             uint64 e4 = entry + 4
             uint32 ts = 0
             unsafe { *(e4 as uint32) -> ts }
-            return ts
+            return ts & 0xFFFF
+        }
+        i = i + 1
+    }
+    return 0xFFFFFFFF
+}
+
+// The token kind of the alias's target (see type_alias_register), or
+// 0xFFFFFFFF when `name_tok` is not an alias.
+fn type_alias_kind(uint64 name_tok) -> uint64 {
+    uint64 i = 0
+    while i < type_alias_count {
+        uint64 entry = type_alias_table + i * 8
+        uint32 stored_tok = 0
+        unsafe { *(entry as uint32) -> stored_tok }
+        uint64 ws = stored_tok
+        if tok_text_eq(ws, name_tok) != 0 {
+            uint64 e4 = entry + 4
+            uint32 ts = 0
+            unsafe { *(e4 as uint32) -> ts }
+            return ts >> 16
         }
         i = i + 1
     }

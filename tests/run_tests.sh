@@ -13839,13 +13839,18 @@ ivc_end() {   # <row> <legs wanted> <pass text>
 # R1. Every back end of both 64-bit arches: signedness (sig), a float
 # argument (float), callers that store through an index or a field (store),
 # names whose signedness is not provable through a type parameter (lv3), the
-# bool/char hint (hint), compares into an unsigned parameter (cmp) and a
-# struct given to an integer parameter (struct_int, struct_pass: as before
-# #670, #690). IR back ends only: float_twin (a --legacy call of a float into
-# an integer parameter segfaults, the #688 mirror) and the loop-variable
+# bool/char hint (hint), compares into an unsigned parameter (cmp), a struct
+# given to an integer parameter (struct_int, struct_pass: as before #670,
+# #690), a float alias (falias: the value passes through) and an int64 struct
+# field and a builtin's result through a type or alias parameter (shapes). IR
+# back ends only: float_twin (a --legacy call of a float into an integer
+# parameter segfaults, the #688 mirror), shapesf (an f64 struct field and
+# array element through a type parameter; a --legacy call with an f64 argument
+# after a print segfaults, #729) and the loop-variable
 # programs loopvar, lv, lv2 and lv4 (--legacy types a loop variable unsigned
 # and runs a negative range zero times, the #687 mirror; lv4 also has a `-> w`
-# target nothing declares, which --legacy refuses: #708). x86_64 only: asmout
+# target nothing declares, which --legacy refuses: #708, and float `->`,
+# destructure and static values). x86_64 only: asmout
 # (an asm out() target keeps its wrapper; MLRift's asm constraints are x86_64
 # registers). riscv32: sig32 (MLRift refuses 64-bit integers there).
 TOTAL=$((TOTAL + 1))
@@ -13861,29 +13866,34 @@ for IVC_A in x86_64 arm64; do
         ivc_want $IVC_A "$IVC_M" cmp.mlr "$(printf '1\n1\n0\n0\n1\n1\n1')"
         ivc_want $IVC_A "$IVC_M" struct_int.mlr "10"
         ivc_want $IVC_A "$IVC_M" struct_pass.mlr "$(printf '9\n9')"
+        ivc_want $IVC_A "$IVC_M" falias.mlr "$(printf '25\n25\n30\n35\n25')"
+        ivc_want $IVC_A "$IVC_M" shapes.mlr "$(printf '1 1\n1 1\n1 1\n1 1')"
         [ "$IVC_M" = "--legacy" ] && continue
+        ivc_want $IVC_A "$IVC_M" shapesf.mlr "$(printf '1 1\n1 1\n1 1')"
         ivc_want $IVC_A "$IVC_M" float_twin.mlr "$(cat "$IVC_FX/float_twin.expected")"
         ivc_want $IVC_A "$IVC_M" loopvar.mlr "2 2"
         ivc_want $IVC_A "$IVC_M" lv.mlr "$(printf '1 1 0 0\n1 1 0 0\n1 1')"
         ivc_want $IVC_A "$IVC_M" lv2.mlr "1 1 1 1"
-        ivc_want $IVC_A "$IVC_M" lv4.mlr "$(printf '0\n1 1\n1 1')"
+        ivc_want $IVC_A "$IVC_M" lv4.mlr "$(printf '0\n1 1\n1 1\n1 1\n1 1 1 1\n1 1\n1 1')"
     done
 done
 for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do ivc_want x86_64 "$IVC_M" asmout.mlr "1 1"; done
 ivc_want riscv32 "" sig32.mlr "$(cat "$IVC_FX/sig32.expected")"
-# 2 x (4 x 8 + 3 x 5) + 4 + 1
-ivc_end inliner_param_signedness 99 "x86_64 and arm64 x IR, --legacy, --O0, --no-coalesce; riscv32"
+# 2 x (4 x 10 + 3 x 6) + 4 + 1
+ivc_end inliner_param_signedness 121 "x86_64 and arm64 x IR, --legacy, --O0, --no-coalesce; riscv32"
 
 # R2. A struct reaching a type parameter, an integer parameter or a static
 # through an inlined call is left as before #670 (#690), and so are an array,
-# a slice parameter and a struct static given to a type parameter (nsc): each
-# program and its hand-inlined twin (_manual) build to the same bytes, every
-# back end.
+# a slice parameter and a struct static given to a type parameter (nsc), and a
+# struct-returning call and a struct literal given to an int64 parameter
+# (scall): each
+# program and its twin (_manual: hand-inlined, or for scall the same calls
+# with uint64 parameters) build to the same bytes, every back end.
 TOTAL=$((TOTAL + 1))
 IVC_WHY=""; IVC_N=0
 for IVC_A in x86_64 arm64; do
     for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
-        for IVC_F in gs3 rs sparam sstatic nsc; do
+        for IVC_F in gs3 rs sparam sstatic nsc scall; do
             rm -f "$IVC_D/m1" "$IVC_D/m2"; IVC_N=$((IVC_N + 1))
             timeout -k 5 60 $MLRC --arch=$IVC_A $IVC_M "$IVC_FX/$IVC_F.mlr" -o "$IVC_D/m1" > /dev/null 2>&1
             timeout -k 5 60 $MLRC --arch=$IVC_A $IVC_M "$IVC_FX/${IVC_F}_manual.mlr" -o "$IVC_D/m2" > /dev/null 2>&1
@@ -13891,8 +13901,8 @@ for IVC_A in x86_64 arm64; do
         done
     done
 done
-if [ -z "$IVC_WHY" ] && [ "$IVC_N" = 40 ]; then
-    PASS=$((PASS + 1)); echo "  inliner_struct_unchanged: PASS ($IVC_N builds byte-identical to the hand-inlined twins)"
+if [ -z "$IVC_WHY" ] && [ "$IVC_N" = 48 ]; then
+    PASS=$((PASS + 1)); echo "  inliner_struct_unchanged: PASS ($IVC_N builds byte-identical to their twins)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: inliner_struct_unchanged ($IVC_N builds)$IVC_WHY"
 fi
