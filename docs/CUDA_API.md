@@ -73,28 +73,28 @@ right answer from running it.
 [cuda] std/cuda.mlr supports x86-64 Windows and x86-64 Linux only; this build's get_arch_id() is 2
 ```
 
-- **2, arm64 Linux** — refused, and **arm64 dynamic builds currently mis-emit**.
-  `dlopen`, `dlsym` and the indirect call are all live on that slice, so on the
-  merits this may need nothing but deleting the refusal — but no arm64 host
-  with an NVIDIA driver has ever run it, and today it cannot even be built.
+- **2, arm64 Linux** — refused, and **arm64 builds of it are refused by the
+  compiler** (#770). `dlopen`, `dlsym` and the indirect call are all live on
+  that slice, so on the merits this may need nothing but deleting the refusal —
+  but no arm64 host with an NVIDIA driver has ever run it, and today it cannot
+  even be built.
 
-  Any unit containing a `@dynamic extern` routes through the x86-64-only
-  `src/format_elf_dyn.mlr`, so `--arch=arm64` produces an ELF whose `e_machine`
-  is x86-64 (62) and `qemu-aarch64` answers "Invalid ELF image for this
-  architecture". `src/main.mlr`'s dynamic-ELF gate is
-  `dyn_sym_count_get() > 0 && emit_mode == 0 && arch != 2`, and nothing in it
-  excludes arm64: **that `arch` is `main.mlr`'s own `--arch=` enum**
-  (`x86_64 = 0, arm64 = 1, riscv32 = 2, xtensa = 3`), not `get_arch_id()`'s, so
-  `!= 2` excludes *riscv32* and lets arm64 through into the x86-64 emitter. The
-  two numbering schemes collide exactly here and the gate reads backwards at a
-  glance.
-
-  This is a **pre-existing compiler defect**, not fixed on this branch —
-  closing it needs an AArch64 dynamic-ELF emitter (PLT/GOT). It is reproduced
-  in `REPORT.md` section 10 (F1) and pinned by the suite row
-  `cuda_shim_arch_guard_text_and_known_arm64_defect`, which goes **red when the
-  defect closes**, as the signal to execute the guard under QEMU instead of
-  grepping for its message.
+  `std/cuda.mlr` uses `@dynamic extern`, and the only writer that links
+  `@dynamic` calls is the x86-64-only `src/format_elf_dyn.mlr`. Until #770,
+  `--arch=arm64` went through it anyway and produced an ELF whose `e_machine`
+  is x86-64 (62): `src/main.mlr`'s dynamic-ELF gate was
+  `dyn_sym_count_get() > 0 && emit_mode == 0 && arch != 2`, and **that `arch`
+  is `main.mlr`'s own `--arch=` enum** (`x86_64 = 0, arm64 = 1, riscv32 = 2,
+  xtensa = 3`), not `get_arch_id()`'s, so `!= 2` excluded *riscv32* and let
+  arm64 through. Now the build stops with `error: @dynamic extern is not
+  supported for arm64 yet (known defect #770; the arm64 PLT/GOT emitter is
+  #772)`. The mechanism is in `REPORT.md` section 10 (F1). The suite row
+  `cuda_shim_arch_guard_text_and_known_arm64_defect` pins the refusal and goes
+  **red when an arm64 image is produced again**: e_machine 62 means the silent
+  mis-emit is back, 183 means #772 landed and the guard should be executed
+  under QEMU instead of grepped for. (The comments in `std/cuda.mlr` and
+  `std/exe_path.mlr` still say "mis-emit": both files are pinned by the
+  hardware-run manifest, so their text changes with the next GPU re-seed.)
 - **4, arm64 Windows** — `win_load_library` lowers to constant 0 there.
 - **5, 6, macOS** — NVIDIA ships no CUDA driver for it.
 - **7, 8, Android** — no `libcuda.so.1` on the platform.
@@ -203,6 +203,19 @@ u64 pp = cuda_params_new(2)
 cuda_params_set(pp, 0, s0)    // the ADDRESS of the slot
 cuda_params_set(pp, 1, s1)
 ```
+
+**An f64 parameter** (slice 2 emits `.param .f64` for an `f64` kernel
+parameter) goes in its slot the same way, as the double's 64 bits — every slot
+is 8 bytes and the driver copies the declared width:
+
+```mlr
+unsafe { *(s2 as f64) = dt }  // the VALUE of an f64 argument: its bits
+```
+
+There is no count limit of the shim's own; slice 2's launchers pass 30
+and 31 parameters (`examples/nvptx_slice2_exec.mlr`,
+`examples/nvptx_slice2_csr_lif_exec.mlr`) from one buffer of that many slots,
+pointing `kernelParams[i]` at `buf + i*8`.
 
 ### `fn cuda_params_new(u64 n) -> u64`
 
@@ -373,12 +386,60 @@ kernel is also a host function.
 All seven are dual-platform, and the sidecar discovery is the only part of them that
 had to learn a second OS — `std/exe_path.mlr` owns it.
 
+### Slice 2: f64, control flow and `tid_x()`
+
+Slice 2 of the emitter (`src/format_ptx.mlr`, header section WHAT SLICE 2 ADDS)
+lowers what a scientific kernel written for the CPU and AMD paths typically
+uses, with the host's semantics reproduced operation by operation:
+
+| construct | PTX | host semantics it matches |
+|---|---|---|
+| `f64` locals, parameters, `+ - * /` | `%fd` registers, `.param .f64`, `add/sub/mul/div.rn.f64` | one SSE op each, rounded to nearest; `a*b + c` is never fused |
+| `unsafe { *(p as f64) }`, `*(p as uint64)` | `ld/st.global.f64`, `.u64` | a load rebinds to the pointer's class, so a load into a local of another class is refused |
+| `int_to_f64(u)` | `cvt.rn.f64.s64` | `cvtsi2sd` is SIGNED: `0x8000000000000001` -> -2^63 |
+| `f64_to_int(x)` | `cvt.rzi.s64.f64` + `setp`/`selp` | truncation; NaN -> 0, >= 2^63 -> 2^63-1, < -2^63 -> -2^63; admitted only as the whole value of a uint64 local (its host result is signed) |
+| `if`/`else`, `else if` | branch-if-false + join label | — |
+| `while`, `break`, `continue`, `return` | loop head/exit labels, `ret;` | — |
+| f64/f32 compares, `&&`, `\|\|` | `setp.<op>.f64`, `and.pred`/`or.pred` | ordered compares; `!=` is `setp.neu` (true on NaN, as `ucomisd` + `setne`) |
+| `tid_x()` | `mad.lo.u32 ctaid.x, ntid.x, tid.x` + `cvt.u64.u32` | the global index, as the AMD and HIP backends compute it |
+
+Refused by name: a compare or arithmetic mix of a uint64 with a float (the host
+compares or reinterprets raw bits there), `f64 x = <uint64 expr>`, a typed
+store of the other class, `for` ranges, f32 and narrow-integer parameters, a
+declaration that reuses the name of a local or parameter still in scope (the
+host gives locals function scope, so it rebinds the outer variable where PTX
+would shadow it), a constant shift amount above 63 (x86 masks the count to 6
+bits, PTX clamps it), and a barrier-bearing intrinsic in a kernel that also
+uses `while`, `break`, `continue` or `return`. Not refused, and different:
+an integer `/` or `%` by zero traps on the host (`#DE`) but yields a value on
+the device, so a kernel that can divide by zero has no CPU result to agree
+with. Both slice-2 launchers check every output against the
+CPU: NaN results compare by NaN-ness (the device returns the canonical NaN
+where x86 keeps a payload) and everything else bitwise.
+
+Build either launcher exactly like the others:
+
+```
+./build/mlrc --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_slice2_exec.mlr -o nvptx_slice2_exec.exe   # Windows
+./build/mlrc --arch=x86_64           --target=nvptx examples/nvptx_slice2_exec.mlr -o nvptx_slice2_exec       # Linux / WSL2
+./build/mlrc --arch=x86_64 --emit=pe --target=nvptx examples/nvptx_slice2_csr_lif_exec.mlr -o nvptx_slice2_csr_lif_exec.exe   # Windows
+./build/mlrc --arch=x86_64           --target=nvptx examples/nvptx_slice2_csr_lif_exec.mlr -o nvptx_slice2_csr_lif_exec       # Linux / WSL2
+```
+
+They print `NVPTX SLICE2 EXEC: GREEN` / `NVPTX CSR LIF EXEC: GREEN` and exit 0,
+or `... RED` and exit 1. Both have run GREEN on the RTX 5080 Laptop GPU
+(sm_120), Windows native and WSL2: `NVPTX SLICE2 EXEC: GREEN` (91520 words
+compared) and `NVPTX CSR LIF EXEC: GREEN` (108378 words compared, driver
+621.47). Their sidecars, kernel blocks and sources are pinned in
+`tests/golden/nvptx_hw_validated.md5` like the launchers in the table below.
+
 ### What has actually been run
 
 | | GPU / driver | library | status |
 |---|---|---|---|
 | **Windows 11**, native | RTX 5080 Laptop (sm_120), 610.62, no toolkit | `nvcuda.dll` | ✅ `NVPTX ADD: GREEN (65535/65535)`, `NVPTX GOLDEN EXEC: GREEN (9/9)`, `NVPTX STAGE1 EXEC: GREEN (10/10 kernels + exp fixture)`, `NVPTX STAGE1 SILU_MUL EXEC: GREEN (1/1 kernels)`, `NVPTX STAGE2 NORM EXEC: GREEN (5/5 kernels at 7 width runs + 3 fixtures)`, `NVPTX STAGE2 N128 EXEC: GREEN (5/5 kernels + the out-of-range staging fixture)`, `NVPTX STAGE2 QKNORM EXEC: GREEN (1/1 kernel)` |
 | **Ubuntu 24.04 under WSL2**, same machine | same GPU, same driver | `libcuda.so.1` | ✅ same seven lines, same exit 0 |
+| both of the above, slice 2 | same GPU; 621.47 for the CSR LIF run | as above | ✅ `NVPTX SLICE2 EXEC: GREEN`, `NVPTX CSR LIF EXEC: GREEN` |
 | **Native Linux** | — | — | ❌ **not run** |
 
 > ⚠️ **WSL2 is not native Linux.** Its `libcuda.so.1` is a passthrough shim

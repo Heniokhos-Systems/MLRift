@@ -498,6 +498,14 @@ left to disagree with this one.
 
 ## F1 — the "arm64 image" was an x86-64 ELF
 
+> **Update (#770).** The mis-emit described below is now a refusal: an arm64
+> build of a unit with a `@dynamic extern` stops with `error: @dynamic extern
+> is not supported for arm64 yet (known defect #770; the arm64 PLT/GOT emitter
+> is #772)` and writes no file. `cuda_shim_arch_guard_text_and_known_arm64_defect`
+> now asserts the refusal (and the four strings in the probe's x86-64 image);
+> it goes red on e_machine 62 (the mis-emit is back) or 183 (#772 landed). The
+> text below is the record of what was found at the time.
+
 **Reproduced independently before changing anything**, with the reviewer's own
 program plus the real subject:
 
@@ -730,7 +738,7 @@ Green, under a compiler that was ignoring the flag the row exists to exercise.
 
 The comment did read backwards and is rewritten. **But the review's own fix is
 slightly off, and the shipped text follows the source, not the note.** Read at
-`src/main.mlr:5842-5866`:
+`src/main.mlr:5851-5875`:
 
 ```
 --arch=arm64 / aarch64  -> arch = 1

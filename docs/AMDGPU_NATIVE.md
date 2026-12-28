@@ -92,6 +92,50 @@ this collides. The semantic analyser now silently dedupes when **both**
 declarations have flag bits 3 + 5 set (`extern` + `@dynamic`) — they
 name the same `dlopen` symbol, so dropping one is correct.
 
+## Which kernels compile
+
+A `@kernel` function goes through three stages, first match wins:
+
+1. **By name.** A few names (`decay_step`, `lif_step`, `csr_build`, ...)
+   select a hand-written emitter whose argument layout its launcher knows.
+2. **General lowering** (`src/format_amdgpu_general.mlr`). Compiles the
+   body as written, for any kernel made of `uint64`/`uint32`/`uint16`/
+   `uint8`/`f64` values, arithmetic, comparisons, `unsafe` loads and
+   stores, `if`/`else`, `while`, `for a..b`, `break`, `continue`,
+   `return`, and the thread-geometry intrinsics (`tid_x()`,
+   `tid_local_x()`, `block_idx_x()`, `block_dim_x()`, `grid_dim_x()` and
+   their `y`/`z` forms). Up to 38 parameters. gfx1100 and gfx1101.
+3. **Structural recognisers** with hand-tuned output, for the `f32`,
+   `f16` and shared-memory kernels of the LLM path. They are only offered
+   kernels that contain an `f32`/`f16` value or one of their marker calls.
+
+The general lowering does not cover `f32`/`f16`, shared memory, barriers,
+atomics, signed integers, arrays, or conversions between integers and
+floats. It also refuses a value that may not fit its `uint8`/`uint16`/
+`uint32` local, a declaration that shadows another name, and two adjacent
+`uint32` parameters: the CPU build or the launcher would read those
+differently. When nothing accepts a kernel, the error names the construct it
+stopped at.
+
+Float semantics: each `f64` operation rounds once and `a*b + c` is not
+fused, so results equal the CPU compilation of the same source. A HIP
+build fuses by default; compile it with `-ffp-contract=off` to compare.
+
+Kernels that use `tid_x()`, `block_dim_x()` or `grid_dim_x()` read the
+block size from the implicit arguments, as HIP-compiled kernels do. The
+argument-pointer table given to `hipModuleLaunchKernel` must therefore end
+with a null entry.
+
+`tests/amdgpu_general/check.py MLRC SOURCE.mlr` checks any kernel in this
+subset against the CPU without a GPU: it simulates the generated machine
+code and compares every byte written.
+
+Checked on hardware (RX 7800 XT, 14 December 2026): a 51,200-neuron
+simulation built on one 48-kernel module (it runs some of them, not all)
+printed exactly the same 3 MB of output with the native build as with two builds by AMD's
+compiler, one fusing `a*b + c` and one not. The native build took about
+20% longer (1249 s against 1033 s and 1048 s).
+
 ## Supported launchers
 
 Verified GREEN under `--target=amdgpu-native` with zero ROCm linkage:
@@ -241,6 +285,8 @@ hold VRAM the cap it reports drops accordingly.
 * `std/kfd_raw.mlr` — bare AMDKFD ioctl wrappers.
 * `src/main.mlr` — `_maybe_redirect_hip_to_kfd`, the
   `--target=amdgpu-native` flag handler.
+* `src/format_amdgpu_general.mlr` — general `@kernel` lowering;
+  `src/format_amdgpu.mlr` — encoders, code-object writer, recognisers.
 * `src/analysis.mlr` — duplicate `@dynamic extern` dedup.
 * `examples/b5a_*.mlr`, `examples/b5b_*.mlr`, `examples/b5c_*.mlr`,
   `examples/b5d_kfd_vram_stress.mlr` — KFD-native launchers (import
@@ -279,14 +325,14 @@ KFD-via-shim on the same code.
   |---|---|---|
   | `gpu_decay.mlr` | **builds, rc=0** | emits `decay_step`; no longer needs hipcc |
   | `gpu_lif.mlr` | **builds, rc=0** | emits `lif_step`; no longer needs hipcc |
-  | `gpu_atomic.mlr` | fails | `tid shape: second stmt must be PtrStore` |
-  | `gpu_ring.mlr` | fails | `tid shape: second stmt must be PtrStore` |
-  | `gpu_csr_i.mlr` | fails | `lowering supports 1-5 params (got 7)` |
-  | `gpu_csr.mlr` | fails | `lowering supports 1-5 params (got 11)` |
-  | `gpu_stage13.mlr` | fails | `lowering supports 1-5 params (got 16)` |
+  | `gpu_atomic.mlr` | fails | atomics |
+  | `gpu_ring.mlr` | **builds, rc=0** | general lowering |
+  | `gpu_csr_i.mlr` | fails | atomics |
+  | `gpu_csr.mlr` | fails | atomics |
+  | `gpu_stage13.mlr` | fails | atomics (one of its three kernels) |
 
-  The five failures are real emitter limits (arity cap, and a prologue
-  shape the recognizers reject), not preference. `gpu_decay` and
+  The four failures are real emitter limits, not preference (updated
+  2026-12-13). `gpu_decay` and
   `gpu_lif` should move off hipcc; that is a separate change because
   their paired launchers (`gpu_*_launch.mlr`) still link `libamdhip64`
   and load the `.co` through the HIP runtime, so flipping the kernel
@@ -301,7 +347,7 @@ KFD-via-shim on the same code.
 
 ```
 make build && make bootstrap        # rebuild compiler + verify fixed point
-make test                            # 832/832
+make test                            # 1003/1007
 
 # Per-launcher gate (under shim):
 ./build/mlrc --emit-amdgpu-atomic-demo=/tmp/m1o.co

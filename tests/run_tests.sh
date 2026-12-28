@@ -1,6 +1,14 @@
 #!/bin/bash
 # No set -e: test binaries return non-zero exit codes intentionally
 
+# A full suite never runs inside another one (KernRift TC shape): the outer run
+# exports MLR_SUITE_ACTIVE=<its pid>, and a run that finds it set stops here,
+# before anything else (row suite_refuses_inner_suite). Sub-harnesses a row
+# runs inherit the marker and are not refused; the rows that start this file
+# on purpose clear it for their child (env -u MLR_SUITE_ACTIVE).
+if [ -n "${MLR_SUITE_ACTIVE:-}" ]; then echo "FATAL: tests/run_tests.sh started inside another run of itself (MLR_SUITE_ACTIVE=$MLR_SUITE_ACTIVE); an inner full suite never runs" >&2; exit 2; fi
+export MLR_SUITE_ACTIVE=$$
+
 DIR="$(cd "$(dirname "$0")" && pwd)"
 MLRC="${MLRC:-$DIR/../build/mlrc3}"
 ARCH=$(uname -m)
@@ -15,51 +23,234 @@ RUN_ARCH="x86_64"
 if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then RUN_ARCH="arm64"; fi
 PASS=0
 FAIL=0
+SKIP=0
 TOTAL=0
 
-run_test() {
+# mlr_git_tree_why ROOT [GITFN] (#609, KernRift's kr_git_tree_why): nothing when
+# ROOT is the top of a git work tree (ROOT/.git exists -- a worktree's is a
+# file -- and git's --show-toplevel is ROOT); otherwise the one line a row that
+# needs `git ls-files` FAILs with. GITFN (default mlr_git) is the command to
+# run; row git_checkout_guard passes an isolated wrapper. No environment switch.
+# This suite has no GIT_* unset header (KernRift's has), so mlr_git runs git
+# with the location and pathspec variables unset inline: an inherited GIT_DIR
+# (a hook's) would otherwise name another repository, and GIT_LITERAL_PATHSPECS
+# would change what every pathspec means. Rows that call git themselves drop
+# the same two lists (suite_tmp_single_root's python gets them as argv[1]).
+# The location list is KernRift's kr_git_location_vars: the fixed list (git
+# 2.43/2.53's `git rev-parse --local-env-vars`, so it holds with no git at all)
+# plus whatever the git on PATH names today, asked with the fixed list unset
+# and from /, minus GIT_CONFIG* (config from the environment is kept). So a
+# newer git's new location variable is dropped too, with no tree change.
+MLR_GIT_LOCATION_FIXED="GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY GIT_DIR
+    GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_INDEX_FILE
+    GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_PREFIX GIT_SHALLOW_FILE
+    GIT_COMMON_DIR GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM"
+MLR_GIT_PATHSPEC_VARS="GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS"
+mlr_git_location_vars() {   # the fixed list, then what the git on PATH names
+    printf '%s\n' $MLR_GIT_LOCATION_FIXED
+    ( unset $MLR_GIT_LOCATION_FIXED; cd / && git rev-parse --local-env-vars ) 2> /dev/null \
+        | grep '^GIT_[A-Za-z0-9_]*$' | grep -v '^GIT_CONFIG'
+}
+MLR_GIT_LOCATION_VARS=$(mlr_git_location_vars | tr '\n' ' ')
+mlr_git() {
+    local v u=()
+    for v in $MLR_GIT_LOCATION_VARS $MLR_GIT_PATHSPEC_VARS; do u+=(-u "$v"); done
+    env "${u[@]}" git "$@"
+}
+mlr_git_tree_why() {
+    local g="${2:-mlr_git}" rr top err
+    rr=$(cd "$1" 2> /dev/null && pwd -P) || { echo "needs a git checkout (git ls-files): $1 is not a directory"; return 1; }
+    if [ ! -e "$rr/.git" ] && [ ! -L "$rr/.git" ]; then
+        echo "needs a git checkout (git ls-files): not inside a git work tree: $rr has no .git"; return 1
+    fi
+    if ! top=$("$g" -C "$rr" rev-parse --show-toplevel 2> /dev/null); then
+        err=$("$g" -C "$rr" rev-parse --show-toplevel 2>&1 > /dev/null | head -1)
+        echo "needs a git checkout (git ls-files): not inside a git work tree: git says: ${err:-rev-parse failed}"; return 1
+    fi
+    top=$(realpath -- "$top" 2> /dev/null || printf '%s' "$top")
+    [ "$top" = "$rr" ] && return 0
+    echo "needs a git checkout (git ls-files): git says the top of its work tree is $top, not $rr"; return 1
+}
+
+# --- One scratch root (T0-ML; KernRift #250, #262) ---------------------------
+# Every scratch file of the run lives in ONE private directory, SUITE_TMP,
+# created under the scratch root tests/helpers/test_tmp.sh resolves:
+# $MLR_TEST_TMP, else $TMPDIR, else /tmp -- canonical, absolute, outside the
+# checkout, plain characters, exec-capable (mlr_test_root refuses anything
+# else, exit 2). SUITE_TMP is exported as TMPDIR (mktemp, Python tempfile,
+# clang/ld.lld, ptxas and the helper scripts follow it) and as SUITE_TMP, and
+# removed at exit. Row suite_tmp_single_root keeps any literal /tmp path from
+# coming back.
+#
+# Before anything is created the free space of the root is checked against
+# the floors in tests/helpers/tmp_headroom_floor.txt: tests/helpers/
+# tmp_headroom.py reads statvfs AND the per-user/group quota (on this
+# project's dev box /tmp is a tmpfs with a per-user quota that `df` cannot
+# see). MLR_TEST_MIN_FREE_GIB / MLR_TEST_MIN_FREE_INODES override the floors
+# (0 disables that check, with a WARN line). The check is a snapshot, not a
+# reservation. MLR_TEST_TMP, the two floors and MLR_TEST__EXEC_PROBE_MODE are
+# inputs: read here and unset, so no child inherits them.
+. "$DIR/helpers/test_tmp.sh"
+# qemu_bin: the one qemu-user resolver (#769; row qemu_resolver_single_site).
+. "$DIR/helpers/qemu_bin.sh"
+MLR_TEST_ROOT=$(mlr_test_root "$DIR/..") || exit 2
+MLRT_FLOOR_F="$DIR/helpers/tmp_headroom_floor.txt"
+MLRT_GIB=$(sed -n 's/^min_free_gib[[:space:]]\{1,\}\([0-9]\{1,\}\)[[:space:]]*$/\1/p' "$MLRT_FLOOR_F" 2> /dev/null)
+MLRT_INO=$(sed -n 's/^min_free_inodes[[:space:]]\{1,\}\([0-9]\{1,\}\)[[:space:]]*$/\1/p' "$MLRT_FLOOR_F" 2> /dev/null)
+case "$MLRT_GIB:$MLRT_INO" in
+    *[!0-9:]*|:*|*:) echo "FATAL: $MLRT_FLOOR_F has no 'min_free_gib N' / 'min_free_inodes N' lines" >&2; exit 2 ;;
+esac
+MLRT_GIB_FROM="tests/helpers/tmp_headroom_floor.txt"; MLRT_INO_FROM="$MLRT_GIB_FROM"
+if [ "${MLR_TEST_MIN_FREE_GIB+set}" = set ]; then MLRT_GIB=$MLR_TEST_MIN_FREE_GIB; MLRT_GIB_FROM=MLR_TEST_MIN_FREE_GIB; fi
+if [ "${MLR_TEST_MIN_FREE_INODES+set}" = set ]; then MLRT_INO=$MLR_TEST_MIN_FREE_INODES; MLRT_INO_FROM=MLR_TEST_MIN_FREE_INODES; fi
+case "$MLRT_GIB" in ''|*[!0-9]*) echo "FATAL: MLR_TEST_MIN_FREE_GIB='$MLRT_GIB' is not a non-negative integer" >&2; exit 2 ;; esac
+case "$MLRT_INO" in ''|*[!0-9]*) echo "FATAL: MLR_TEST_MIN_FREE_INODES='$MLRT_INO' is not a non-negative integer" >&2; exit 2 ;; esac
+unset MLR_TEST_TMP MLR_TEST_MIN_FREE_GIB MLR_TEST_MIN_FREE_INODES MLR_TEST__EXEC_PROBE_MODE
+if command -v python3 > /dev/null 2>&1; then
+    MLRT_HR=$(python3 -I "$DIR/helpers/tmp_headroom.py" "$MLR_TEST_ROOT") \
+        || { echo "FATAL: tests/helpers/tmp_headroom.py could not read $MLR_TEST_ROOT" >&2; exit 2; }
+else
+    MLRT_HR="bytes=$(( $(df -Pk "$MLR_TEST_ROOT" | awk 'NR==2 {print $4}') * 1024 )) inodes=- source=df note=no-python3-quota-not-read"
+fi
+MLRT_BYTES=$(printf '%s\n' "$MLRT_HR" | sed -n 's/.*bytes=\([0-9]*\).*/\1/p')
+MLRT_INODES=$(printf '%s\n' "$MLRT_HR" | sed -n 's/.*inodes=\([0-9-]*\).*/\1/p')
+MLRT_SRC=$(printf '%s\n' "$MLRT_HR" | sed -n 's/.*source=\([a-z]*\).*/\1/p')
+MLRT_NOTE=$(printf '%s\n' "$MLRT_HR" | sed -n 's/.*note=\(.*\)$/\1/p')
+MLRT_GIBS=$(awk -v b="$MLRT_BYTES" 'BEGIN { printf "%.2f", b / 1073741824 }')
+case "$MLRT_NOTE" in *quota-unreadable*) echo "WARN: the quota of $MLR_TEST_ROOT is not readable here ($MLRT_NOTE: quotactl_fd needs Linux 5.14); a user or group quota is not counted, so the headroom may be overstated" ;; esac
+case "$MLRT_NOTE" in *no-python3*) echo "WARN: no python3: the headroom of $MLR_TEST_ROOT comes from df and ignores any quota; it may be overstated" ;; esac
+MLRT_SHORT=""
+if [ "$MLRT_GIB" = 0 ]; then echo "WARN: headroom check for bytes disabled by MLR_TEST_MIN_FREE_GIB=0"
+elif [ "$MLRT_BYTES" -lt $((MLRT_GIB * 1073741824)) ]; then MLRT_SHORT="$MLRT_GIBS GiB free, the floor is $MLRT_GIB GiB ($MLRT_GIB_FROM)"; fi
+if [ "$MLRT_INO" = 0 ]; then echo "WARN: headroom check for inodes disabled by MLR_TEST_MIN_FREE_INODES=0"
+elif [ "$MLRT_INODES" != "-" ] && [ "$MLRT_INODES" -lt "$MLRT_INO" ]; then MLRT_SHORT="$MLRT_SHORT${MLRT_SHORT:+; }$MLRT_INODES inodes free, the floor is $MLRT_INO ($MLRT_INO_FROM)"; fi
+if [ -n "$MLRT_SHORT" ]; then
+    echo "FATAL: scratch root $MLR_TEST_ROOT is too full ($MLRT_SRC; $MLRT_NOTE): $MLRT_SHORT. Free space, point MLR_TEST_TMP at a roomier directory, or set MLR_TEST_MIN_FREE_GIB / MLR_TEST_MIN_FREE_INODES on a small host (the check is a snapshot, not a reservation)" >&2
+    exit 2
+fi
+SUITE_TMP=$(mktemp -d "$MLR_TEST_ROOT/mlrc_suite.XXXXXX") && [ -n "$SUITE_TMP" ] && [ -d "$SUITE_TMP" ] \
+    || { echo "FATAL: mktemp -d failed under $MLR_TEST_ROOT" >&2; exit 2; }
+export TMPDIR="$SUITE_TMP" SUITE_TMP
+
+# The suite owns the ONE EXIT trap (T0-ML, KernRift #250 discipline): it runs
+# SUITE_EXIT_TRAP, which starts by removing SUITE_TMP. A row that needs
+# cleanup at exit appends to it (SAVED=$SUITE_EXIT_TRAP;
+# SUITE_EXIT_TRAP="$SUITE_EXIT_TRAP; rm -f ...") and restores the saved value
+# when done; no row calls `trap ... EXIT` or `trap - EXIT`, which would drop
+# the suite's own cleanup (row suite_exit_trap_chain).
+SUITE_EXIT_TRAP="rm -rf '$SUITE_TMP'"
+trap 'eval "$SUITE_EXIT_TRAP"' EXIT
+: > "$SUITE_TMP/run_start.stamp"
+echo "scratch root: $SUITE_TMP ($MLRT_SRC: $MLRT_GIBS GiB, $MLRT_INODES inodes free; floor $MLRT_GIB GiB / $MLRT_INO inodes; $MLRT_NOTE)"
+
+# Interrupted (INT, TERM or HUP): stop what SUITE_ABORT_HOOK names, remove the
+# private SUITE_TMP -- every scratch file of the run is in it -- and the files
+# rows name after this shell's pid in the checkout (<repo>/*_<pid>[...], e.g.
+# run_test's test_tmp_<pid>.mlr), and stop. Nothing is counted; the run is not
+# a pass. A row that leaves a process running in the background sets
+# SUITE_ABORT_HOOK to a command that stops it, and clears it when the process
+# is gone; suite_abort runs it FIRST. A process stopped that way can still be
+# writing for a moment (re-creating a file, or the directory, after the rm),
+# so suite_abort looks again 0.2 s later and removes SUITE_TMP again, up to 5
+# times (row suite_abort_removes_scratch).
+SUITE_ABORT_HOOK=""
+suite_abort() {
+    [ -z "$SUITE_ABORT_HOOK" ] || eval "$SUITE_ABORT_HOOK"
+    local sa_i=0
+    while :; do
+        rm -rf "$SUITE_TMP" 2> /dev/null
+        [ "$sa_i" -ge 5 ] && break
+        sleep 0.2
+        [ -e "$SUITE_TMP" ] || break
+        sa_i=$((sa_i + 1))
+    done
+    rm -rf "$DIR"/../*_$$ "$DIR"/../*_$$.* "$DIR"/../*_$$_* 2>/dev/null
+    echo "FAIL: suite_interrupted (signal $1; the run stopped before its summary)"
+    exit "$1"
+}
+trap 'suite_abort 143' TERM
+trap 'suite_abort 129' HUP
+trap 'suite_abort 130' INT
+# A suite_tmp_headroom_refuses child (MLR_T0_CHILD set) must stop at the
+# headroom check; one that gets this far never runs a row (row
+# suite_no_nested_suite).
+if [ -n "${MLR_T0_CHILD:-}" ]; then echo "FATAL: MLR_T0_CHILD is set: a suite_tmp_headroom_refuses child got past the headroom check; a nested suite never runs rows" >&2; exit 3; fi
+
+# _run_test_check NAME INPUT EXPECTED compiles INPUT, runs it and compares the
+# exit code. It resolves nothing: RT_WHY is empty on a pass, else the failure
+# text, and RT_DIAG holds the compiler's first lines when compilation failed.
+_run_test_check() {
     local name="$1"
     local input="$2"
     local expected="$3"
-    TOTAL=$((TOTAL + 1))
+    RT_WHY=""
+    RT_DIAG=""
 
     local REPO_ROOT="$DIR/.."
     printf '%s\n' "$input" > "$REPO_ROOT/test_tmp_$$.mlr"
-    if $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ > /dev/null 2>&1; then
+    if $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; then
         rm -f "$REPO_ROOT/test_tmp_$$.mlr"
-        chmod +x /tmp/mlrc_test_$$
+        chmod +x $SUITE_TMP/mlrc_test_$$
         local got=0
-        /tmp/mlrc_test_$$ > /dev/null 2>&1 && got=0 || got=$?
-        if [ "$got" = "$expected" ]; then
-            PASS=$((PASS + 1))
-        else
-            echo "FAIL: $name (expected $expected, got $got)"
-            FAIL=$((FAIL + 1))
+        $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1 && got=0 || got=$?
+        if [ "$got" != "$expected" ]; then
+            RT_WHY="expected $expected, got $got"
         fi
     else
-        echo "FAIL: $name (compilation failed)"
-        $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ 2>&1 | head -3
+        RT_WHY="compilation failed"
+        RT_DIAG=$($MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ 2>&1 | head -3)
+    fi
+    rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$
+}
+
+run_test() {
+    TOTAL=$((TOTAL + 1))
+    _run_test_check "$1" "$2" "$3"
+    if [ -z "$RT_WHY" ]; then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: $1 ($RT_WHY)"
+        if [ -n "$RT_DIAG" ]; then printf '%s\n' "$RT_DIAG"; fi
         FAIL=$((FAIL + 1))
     fi
-    rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$
+}
+
+# run_test_gated WHY NAME INPUT EXPECTED: a run_test row that needs an arch or a
+# tool. It counts on every host; a non-empty WHY is the missing part and gives a
+# counted SKIP, and a pass prints its PASS line so the row prints on every host.
+run_test_gated() {
+    TOTAL=$((TOTAL + 1))
+    if [ -n "$1" ]; then
+        echo "  $2: SKIP ($1)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+        return 0
+    fi
+    _run_test_check "$2" "$3" "$4"
+    if [ -z "$RT_WHY" ]; then
+        PASS=$((PASS + 1))
+        echo "  $2: PASS"
+    else
+        echo "FAIL: $2 ($RT_WHY)"
+        if [ -n "$RT_DIAG" ]; then printf '%s\n' "$RT_DIAG"; fi
+        FAIL=$((FAIL + 1))
+    fi
 }
 
 # Like run_test, but bounds wall-clock time. A timeout is reported distinctly
 # from a wrong exit code, because "took too long" and "computed the wrong
 # answer" are different failures and conflating them hides regressions.
 run_test_timed() {
+    TOTAL=$((TOTAL + 1))
     local name="$1"
     local input="$2"
     local expected="$3"
     local secs="$4"
-    TOTAL=$((TOTAL + 1))
 
     local REPO_ROOT="$DIR/.."
     printf '%s\n' "$input" > "$REPO_ROOT/test_tmp_$$.mlr"
-    if $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ > /dev/null 2>&1; then
-        chmod +x /tmp/mlrc_test_$$
+    if $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; then
+        chmod +x $SUITE_TMP/mlrc_test_$$
         local got=0
-        timeout "$secs" /tmp/mlrc_test_$$ > /dev/null 2>&1 && got=0 || got=$?
+        timeout "$secs" $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1 && got=0 || got=$?
         if [ "$got" = "124" ]; then
             echo "FAIL: $name (exceeded ${secs}s wall clock)"
             FAIL=$((FAIL + 1))
@@ -73,23 +264,23 @@ run_test_timed() {
         echo "FAIL: $name (compilation failed)"
         FAIL=$((FAIL + 1))
     fi
-    rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$
+    rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$
 }
 
 run_test_output() {
+    TOTAL=$((TOTAL + 1))
     local name="$1"
     local input="$2"
     local expected_output="$3"
     local expected_exit="${4:-0}"
-    TOTAL=$((TOTAL + 1))
 
     local REPO_ROOT="$DIR/.."
     printf '%s\n' "$input" > "$REPO_ROOT/test_tmp_$$.mlr"
-    if $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ > /dev/null 2>&1; then
+    if $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; then
         rm -f "$REPO_ROOT/test_tmp_$$.mlr"
-        chmod +x /tmp/mlrc_test_$$
+        chmod +x $SUITE_TMP/mlrc_test_$$
         local got_output
-        got_output=$(/tmp/mlrc_test_$$ 2>/dev/null)
+        got_output=$($SUITE_TMP/mlrc_test_$$ 2>/dev/null)
         local got_exit=$?
         if [ "$got_output" = "$expected_output" ] && [ "$got_exit" = "$expected_exit" ]; then
             PASS=$((PASS + 1))
@@ -105,23 +296,23 @@ run_test_output() {
         echo "FAIL: $name (compilation failed)"
         FAIL=$((FAIL + 1))
     fi
-    rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$
+    rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$
 }
 
 # Same as run_test but forces the legacy direct-codegen path (--legacy).
 run_test_legacy() {
+    TOTAL=$((TOTAL + 1))
     local name="$1"
     local input="$2"
     local expected="$3"
-    TOTAL=$((TOTAL + 1))
 
     local REPO_ROOT="$DIR/.."
     printf '%s\n' "$input" > "$REPO_ROOT/test_tmp_$$.mlr"
-    if $MLRC $MLRC_FLAGS --legacy "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ > /dev/null 2>&1; then
+    if $MLRC $MLRC_FLAGS --legacy "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; then
         rm -f "$REPO_ROOT/test_tmp_$$.mlr"
-        chmod +x /tmp/mlrc_test_$$
+        chmod +x $SUITE_TMP/mlrc_test_$$
         local got=0
-        /tmp/mlrc_test_$$ > /dev/null 2>&1 && got=0 || got=$?
+        $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1 && got=0 || got=$?
         if [ "$got" = "$expected" ]; then
             PASS=$((PASS + 1))
         else
@@ -130,10 +321,10 @@ run_test_legacy() {
         fi
     else
         echo "FAIL: $name (compilation failed)"
-        $MLRC $MLRC_FLAGS --legacy "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ 2>&1 | head -3
+        $MLRC $MLRC_FLAGS --legacy "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ 2>&1 | head -3
         FAIL=$((FAIL + 1))
     fi
-    rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$
+    rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$
 }
 
 echo "=== MLRift Self-Hosted Compiler Test Suite ==="
@@ -919,17 +1110,17 @@ fn main() {
 
 # --- Bounds checks under --debug ---
 run_bchk_test() {
+    TOTAL=$((TOTAL + 1))
     local name="$1"
     local input="$2"
     local expected="$3"
-    TOTAL=$((TOTAL + 1))
     local REPO_ROOT="$DIR/.."
     printf '%s\n' "$input" > "$REPO_ROOT/test_tmp_$$.mlr"
-    if $MLRC --debug $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_bchk_$$ > /dev/null 2>&1; then
+    if $MLRC --debug $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_bchk_$$ > /dev/null 2>&1; then
         rm -f "$REPO_ROOT/test_tmp_$$.mlr"
-        chmod +x /tmp/mlrc_bchk_$$
+        chmod +x $SUITE_TMP/mlrc_bchk_$$
         local got=0
-        /tmp/mlrc_bchk_$$ > /dev/null 2>&1 && got=0 || got=$?
+        $SUITE_TMP/mlrc_bchk_$$ > /dev/null 2>&1 && got=0 || got=$?
         if [ "$got" = "$expected" ]; then
             PASS=$((PASS + 1))
         else
@@ -938,7 +1129,7 @@ run_bchk_test() {
     else
         echo "FAIL: $name (compilation failed)"; FAIL=$((FAIL + 1))
     fi
-    rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_bchk_$$
+    rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_bchk_$$
 }
 run_bchk_test "bchk_stack_in_range"    'fn main() { u64[4] a; a[0] = 1; a[3] = 4; exit(a[3]) }' 4
 run_bchk_test "bchk_stack_oob_write"   'fn main() { u64[4] a; a[4] = 99; exit(0) }' 1
@@ -949,95 +1140,95 @@ run_bchk_test "bchk_static_oob_write"  'static u64[8] s; fn main() { s[8] = 1; e
 # --- Literal-overflow warning ---
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { u8 b = 300; exit(b) }\n' > "$DIR/../test_tmp_trunc_$$.mlr"
-trunc_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_trunc_$$.mlr" -o /tmp/mlrc_trunc_$$ 2>&1)
+trunc_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_trunc_$$.mlr" -o $SUITE_TMP/mlrc_trunc_$$ 2>&1)
 if echo "$trunc_out" | grep -q "literal initializer does not fit"; then
     PASS=$((PASS + 1))
 else
     echo "FAIL: literal_overflow_warns (no warning emitted)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$DIR/../test_tmp_trunc_$$.mlr" /tmp/mlrc_trunc_$$
+rm -f "$DIR/../test_tmp_trunc_$$.mlr" $SUITE_TMP/mlrc_trunc_$$
 
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { u8 b = 200; exit(b) }\n' > "$DIR/../test_tmp_okw_$$.mlr"
-okw_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_okw_$$.mlr" -o /tmp/mlrc_okw_$$ 2>&1)
+okw_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_okw_$$.mlr" -o $SUITE_TMP/mlrc_okw_$$ 2>&1)
 if echo "$okw_out" | grep -q "literal initializer"; then
     echo "FAIL: literal_in_range_silent (false warning)"; FAIL=$((FAIL + 1))
 else
     PASS=$((PASS + 1))
 fi
-rm -f "$DIR/../test_tmp_okw_$$.mlr" /tmp/mlrc_okw_$$
+rm -f "$DIR/../test_tmp_okw_$$.mlr" $SUITE_TMP/mlrc_okw_$$
 
 # --- Unused-variable warning ---
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { u64 stale = 5; exit(0) }\n' > "$DIR/../test_tmp_uv_$$.mlr"
-uv_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_uv_$$.mlr" -o /tmp/mlrc_uv_$$ 2>&1)
+uv_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_uv_$$.mlr" -o $SUITE_TMP/mlrc_uv_$$ 2>&1)
 if echo "$uv_out" | grep -q "unused variable.*stale"; then
     PASS=$((PASS + 1))
 else
     echo "FAIL: unused_var_warns (no warning)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$DIR/../test_tmp_uv_$$.mlr" /tmp/mlrc_uv_$$
+rm -f "$DIR/../test_tmp_uv_$$.mlr" $SUITE_TMP/mlrc_uv_$$
 
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { u64 _skip = 5; exit(0) }\n' > "$DIR/../test_tmp_uvs_$$.mlr"
-uvs_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_uvs_$$.mlr" -o /tmp/mlrc_uvs_$$ 2>&1)
+uvs_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_uvs_$$.mlr" -o $SUITE_TMP/mlrc_uvs_$$ 2>&1)
 if echo "$uvs_out" | grep -q "unused variable"; then
     echo "FAIL: unused_underscore_silent (false warning)"; FAIL=$((FAIL + 1))
 else
     PASS=$((PASS + 1))
 fi
-rm -f "$DIR/../test_tmp_uvs_$$.mlr" /tmp/mlrc_uvs_$$
+rm -f "$DIR/../test_tmp_uvs_$$.mlr" $SUITE_TMP/mlrc_uvs_$$
 
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { u64 x = 5; exit(x) }\n' > "$DIR/../test_tmp_uvu_$$.mlr"
-uvu_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_uvu_$$.mlr" -o /tmp/mlrc_uvu_$$ 2>&1)
+uvu_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_uvu_$$.mlr" -o $SUITE_TMP/mlrc_uvu_$$ 2>&1)
 if echo "$uvu_out" | grep -q "unused variable"; then
     echo "FAIL: used_var_silent (false warning)"; FAIL=$((FAIL + 1))
 else
     PASS=$((PASS + 1))
 fi
-rm -f "$DIR/../test_tmp_uvu_$$.mlr" /tmp/mlrc_uvu_$$
+rm -f "$DIR/../test_tmp_uvu_$$.mlr" $SUITE_TMP/mlrc_uvu_$$
 
 # --- Uninitialized-read warning ---
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { u64 stale; exit(stale) }\n' > "$DIR/../test_tmp_ur_$$.mlr"
-ur_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_ur_$$.mlr" -o /tmp/mlrc_ur_$$ 2>&1)
+ur_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_ur_$$.mlr" -o $SUITE_TMP/mlrc_ur_$$ 2>&1)
 if echo "$ur_out" | grep -q "used before initialization.*stale"; then
     PASS=$((PASS + 1))
 else
     echo "FAIL: uninit_read_warns (no warning)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$DIR/../test_tmp_ur_$$.mlr" /tmp/mlrc_ur_$$
+rm -f "$DIR/../test_tmp_ur_$$.mlr" $SUITE_TMP/mlrc_ur_$$
 
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { u64 x = 0; exit(x) }\n' > "$DIR/../test_tmp_urs_$$.mlr"
-urs_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_urs_$$.mlr" -o /tmp/mlrc_urs_$$ 2>&1)
+urs_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_urs_$$.mlr" -o $SUITE_TMP/mlrc_urs_$$ 2>&1)
 if echo "$urs_out" | grep -q "used before initialization"; then
     echo "FAIL: init_read_silent (false warning)"; FAIL=$((FAIL + 1))
 else
     PASS=$((PASS + 1))
 fi
-rm -f "$DIR/../test_tmp_urs_$$.mlr" /tmp/mlrc_urs_$$
+rm -f "$DIR/../test_tmp_urs_$$.mlr" $SUITE_TMP/mlrc_urs_$$
 
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { u64 _x; exit(_x) }\n' > "$DIR/../test_tmp_urus_$$.mlr"
-urus_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_urus_$$.mlr" -o /tmp/mlrc_urus_$$ 2>&1)
+urus_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_urus_$$.mlr" -o $SUITE_TMP/mlrc_urus_$$ 2>&1)
 if echo "$urus_out" | grep -q "used before initialization"; then
     echo "FAIL: underscore_uninit_silent (false warning)"; FAIL=$((FAIL + 1))
 else
     PASS=$((PASS + 1))
 fi
-rm -f "$DIR/../test_tmp_urus_$$.mlr" /tmp/mlrc_urus_$$
+rm -f "$DIR/../test_tmp_urus_$$.mlr" $SUITE_TMP/mlrc_urus_$$
 
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { u8 b = 10; b = 300; exit(b) }\n' > "$DIR/../test_tmp_tas_$$.mlr"
-tas_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_tas_$$.mlr" -o /tmp/mlrc_tas_$$ 2>&1)
+tas_out=$($MLRC $MLRC_FLAGS "$DIR/../test_tmp_tas_$$.mlr" -o $SUITE_TMP/mlrc_tas_$$ 2>&1)
 if echo "$tas_out" | grep -q "literal assignment does not fit"; then
     PASS=$((PASS + 1))
 else
     echo "FAIL: literal_assign_warns (no warning emitted)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$DIR/../test_tmp_tas_$$.mlr" /tmp/mlrc_tas_$$
+rm -f "$DIR/../test_tmp_tas_$$.mlr" $SUITE_TMP/mlrc_tas_$$
 run_test "alloc_aligned_64" 'import "std/mem.mlr"
 fn main() {
     uint64 buf = alloc_aligned(100, 64)
@@ -1082,11 +1273,8 @@ run_test "asm_nop" 'fn main() { asm("nop"); exit(42) }' 42
 run_test "asm_block" 'fn main() { asm { "nop"; "nop"; "nop" }; exit(7) }' 7
 
 # Inline assembly: raw hex bytes (x86-only: 0x90 = nop)
-if [ "$ARCH" != "aarch64" ]; then
-    run_test "asm_hex" 'fn main() { asm("0x90"); exit(5) }' 5
-else
-    echo "  asm_hex: SKIP (x86-only)"; PASS=$((PASS+1)); TOTAL=$((TOTAL+1))
-fi
+if [ "$ARCH" != "aarch64" ]; then ASM_HEX_WHY=""; else ASM_HEX_WHY="x86-only"; fi
+run_test_gated "$ASM_HEX_WHY" "asm_hex" 'fn main() { asm("0x90"); exit(5) }' 5
 
 # Signed comparisons: signed_lt with negative-like values
 # Signedness must survive a CALL RESULT used directly as an operand.
@@ -1240,16 +1428,13 @@ run_test "bit_insert" 'fn main() {
 }' 240
 
 # @naked function (x86-only: uses raw x86 machine code bytes)
-if [ "$ARCH" != "aarch64" ]; then
-    run_test "naked_fn" '@naked fn raw_exit() {
+if [ "$ARCH" != "aarch64" ]; then NAKED_FN_WHY=""; else NAKED_FN_WHY="x86-only"; fi
+run_test_gated "$NAKED_FN_WHY" "naked_fn" '@naked fn raw_exit() {
         asm("0x48 0xC7 0xC7 0x2A 0x00 0x00 0x00")
         asm("0x48 0xC7 0xC0 0x3C 0x00 0x00 0x00")
         asm("0x0F 0x05")
     }
     fn main() { raw_exit() }' 42
-else
-    echo "  naked_fn: SKIP (x86-only)"; PASS=$((PASS+1)); TOTAL=$((TOTAL+1))
-fi
 
 # @noreturn annotation (should compile fine)
 run_test "noreturn_fn" '@noreturn fn die() { exit(99) }
@@ -1825,15 +2010,17 @@ run_test "volatile_uint8" 'fn main() {
 }' 42
 
 # --- MSR/MRS (compile-only, privileged instructions cannot run in userspace) ---
-if [ "$ARCH" != "aarch64" ]; then
-    # x86: rdmsr/wrmsr are ring-0 only; just verify the asm block compiles
-    TOTAL=$((TOTAL + 1))
-    printf 'fn main() { exit(42) }\n@naked fn msr_test() { asm("rdmsr") }\n' > /tmp/mlrc_test_$$.mlr
-    if $MLRC $MLRC_FLAGS /tmp/mlrc_test_$$.mlr -o /tmp/mlrc_test_$$ > /dev/null 2>&1; then
-        chmod +x /tmp/mlrc_test_$$
-        /tmp/mlrc_test_$$ > /dev/null 2>&1; got=$?
+if [ "$ARCH" != "aarch64" ]; then MSR_WHY=""; else MSR_WHY="x86-only"; fi
+# x86: rdmsr/wrmsr are ring-0 only; just verify the asm block compiles
+TOTAL=$((TOTAL + 1))
+if [ -z "$MSR_WHY" ]; then
+    printf 'fn main() { exit(42) }\n@naked fn msr_test() { asm("rdmsr") }\n' > $SUITE_TMP/mlrc_test_$$.mlr
+    if $MLRC $MLRC_FLAGS $SUITE_TMP/mlrc_test_$$.mlr -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; then
+        chmod +x $SUITE_TMP/mlrc_test_$$
+        $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; got=$?
         if [ "$got" = "42" ]; then
             PASS=$((PASS + 1))
+            echo "  msr_compile: PASS"
         else
             echo "FAIL: msr_compile (expected 42, got $got)"
             FAIL=$((FAIL + 1))
@@ -1842,15 +2029,20 @@ if [ "$ARCH" != "aarch64" ]; then
         echo "FAIL: msr_compile (compilation failed)"
         FAIL=$((FAIL + 1))
     fi
-    rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$
+    rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$
+else
+    echo "  msr_compile: SKIP ($MSR_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+fi
 
-    TOTAL=$((TOTAL + 1))
-    printf 'fn main() { exit(42) }\n@naked fn msr_test() { asm("wrmsr") }\n' > /tmp/mlrc_test_$$.mlr
-    if $MLRC $MLRC_FLAGS /tmp/mlrc_test_$$.mlr -o /tmp/mlrc_test_$$ > /dev/null 2>&1; then
-        chmod +x /tmp/mlrc_test_$$
-        /tmp/mlrc_test_$$ > /dev/null 2>&1; got=$?
+TOTAL=$((TOTAL + 1))
+if [ -z "$MSR_WHY" ]; then
+    printf 'fn main() { exit(42) }\n@naked fn msr_test() { asm("wrmsr") }\n' > $SUITE_TMP/mlrc_test_$$.mlr
+    if $MLRC $MLRC_FLAGS $SUITE_TMP/mlrc_test_$$.mlr -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; then
+        chmod +x $SUITE_TMP/mlrc_test_$$
+        $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; got=$?
         if [ "$got" = "42" ]; then
             PASS=$((PASS + 1))
+            echo "  msr_wrmsr_compile: PASS"
         else
             echo "FAIL: msr_wrmsr_compile (expected 42, got $got)"
             FAIL=$((FAIL + 1))
@@ -1859,10 +2051,9 @@ if [ "$ARCH" != "aarch64" ]; then
         echo "FAIL: msr_wrmsr_compile (compilation failed)"
         FAIL=$((FAIL + 1))
     fi
-    rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$
+    rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$
 else
-    echo "  msr_compile: SKIP (x86-only)"; PASS=$((PASS+1)); TOTAL=$((TOTAL+1))
-    echo "  msr_wrmsr_compile: SKIP (x86-only)"; PASS=$((PASS+1)); TOTAL=$((TOTAL+1))
+    echo "  msr_wrmsr_compile: SKIP ($MSR_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 
 # --- Dead Code Elimination test ---
@@ -1871,7 +2062,7 @@ echo "--- DCE test ---"
 TOTAL=$((TOTAL + 1))
 
 # Program with an unused function — DCE should eliminate it
-cat > /tmp/mlrc_dce_unused_$$.mlr << 'KRSRC'
+cat > $SUITE_TMP/mlrc_dce_unused_$$.mlr << 'KRSRC'
 fn unused_big() -> uint64 {
     uint64 a = 1
     uint64 b = 2
@@ -1915,7 +2106,7 @@ fn main() { exit(42) }
 KRSRC
 
 # Same program but all functions are called
-cat > /tmp/mlrc_dce_used_$$.mlr << 'KRSRC'
+cat > $SUITE_TMP/mlrc_dce_used_$$.mlr << 'KRSRC'
 fn used_big() -> uint64 {
     uint64 a = 1
     uint64 b = 2
@@ -1961,14 +2152,14 @@ fn main() {
 }
 KRSRC
 
-if $MLRC $MLRC_FLAGS /tmp/mlrc_dce_unused_$$.mlr -o /tmp/mlrc_dce_small_$$ > /dev/null 2>&1 && \
-   $MLRC $MLRC_FLAGS /tmp/mlrc_dce_used_$$.mlr -o /tmp/mlrc_dce_large_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_dce_small_$$ /tmp/mlrc_dce_large_$$
-    small_size=$(wc -c < /tmp/mlrc_dce_small_$$)
-    large_size=$(wc -c < /tmp/mlrc_dce_large_$$)
+if $MLRC $MLRC_FLAGS $SUITE_TMP/mlrc_dce_unused_$$.mlr -o $SUITE_TMP/mlrc_dce_small_$$ > /dev/null 2>&1 && \
+   $MLRC $MLRC_FLAGS $SUITE_TMP/mlrc_dce_used_$$.mlr -o $SUITE_TMP/mlrc_dce_large_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_dce_small_$$ $SUITE_TMP/mlrc_dce_large_$$
+    small_size=$(wc -c < $SUITE_TMP/mlrc_dce_small_$$)
+    large_size=$(wc -c < $SUITE_TMP/mlrc_dce_large_$$)
     # Verify the unused-function binary is smaller (DCE removed dead code)
     # Also verify the unused-function binary runs correctly
-    /tmp/mlrc_dce_small_$$ > /dev/null 2>&1; small_exit=$?
+    $SUITE_TMP/mlrc_dce_small_$$ > /dev/null 2>&1; small_exit=$?
     if [ "$small_size" -lt "$large_size" ] && [ "$small_exit" = "42" ]; then
         PASS=$((PASS + 1))
         echo "  dce_eliminates_unused: PASS (unused=$small_size < used=$large_size bytes, exit=$small_exit)"
@@ -1980,21 +2171,21 @@ else
     echo "  dce_eliminates_unused: FAIL (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_dce_unused_$$.mlr /tmp/mlrc_dce_used_$$.mlr /tmp/mlrc_dce_small_$$ /tmp/mlrc_dce_large_$$
+rm -f $SUITE_TMP/mlrc_dce_unused_$$.mlr $SUITE_TMP/mlrc_dce_used_$$.mlr $SUITE_TMP/mlrc_dce_small_$$ $SUITE_TMP/mlrc_dce_large_$$
 
 # --- ELF relocatable (.o) test ---
 echo ""
 echo "--- ELF relocatable (.o) test ---"
 TOTAL=$((TOTAL + 1))
-printf 'fn add(uint64 a, uint64 b) -> uint64 { return a + b }\nfn main() { exit(add(30, 12)) }\n' > /tmp/mlrc_obj_$$.mlr
-if $MLRC $MLRC_FLAGS --emit=obj /tmp/mlrc_obj_$$.mlr -o /tmp/mlrc_obj_$$.o > /dev/null 2>&1; then
+printf 'fn add(uint64 a, uint64 b) -> uint64 { return a + b }\nfn main() { exit(add(30, 12)) }\n' > $SUITE_TMP/mlrc_obj_$$.mlr
+if $MLRC $MLRC_FLAGS --emit=obj $SUITE_TMP/mlrc_obj_$$.mlr -o $SUITE_TMP/mlrc_obj_$$.o > /dev/null 2>&1; then
     # Check first 18 bytes: ELF magic (4) + class(1) + data(1) + version(1) + osabi(1) + padding(8) + e_type LE (2)
     # e_type at offset 16-17 should be 01 00 (ET_REL = 1, little-endian)
-    magic=$(xxd -l 4 -p /tmp/mlrc_obj_$$.o 2>/dev/null)
-    etype=$(xxd -s 16 -l 2 -p /tmp/mlrc_obj_$$.o 2>/dev/null)
+    magic=$(xxd -l 4 -p $SUITE_TMP/mlrc_obj_$$.o 2>/dev/null)
+    etype=$(xxd -s 16 -l 2 -p $SUITE_TMP/mlrc_obj_$$.o 2>/dev/null)
     if [ "$magic" = "7f454c46" ] && [ "$etype" = "0100" ]; then
         PASS=$((PASS + 1))
-        echo "  emit_obj: PASS (valid ELF relocatable, $(wc -c < /tmp/mlrc_obj_$$.o) bytes)"
+        echo "  emit_obj: PASS (valid ELF relocatable, $(wc -c < $SUITE_TMP/mlrc_obj_$$.o) bytes)"
     else
         FAIL=$((FAIL + 1))
         echo "  emit_obj: FAIL (bad ELF header: magic=$magic etype=$etype)"
@@ -2006,9 +2197,9 @@ fi
 
 # Also test -c flag produces same result
 TOTAL=$((TOTAL + 1))
-if $MLRC $MLRC_FLAGS -c /tmp/mlrc_obj_$$.mlr -o /tmp/mlrc_obj_c_$$.o > /dev/null 2>&1; then
-    c_magic=$(xxd -l 4 -p /tmp/mlrc_obj_c_$$.o 2>/dev/null)
-    c_etype=$(xxd -s 16 -l 2 -p /tmp/mlrc_obj_c_$$.o 2>/dev/null)
+if $MLRC $MLRC_FLAGS -c $SUITE_TMP/mlrc_obj_$$.mlr -o $SUITE_TMP/mlrc_obj_c_$$.o > /dev/null 2>&1; then
+    c_magic=$(xxd -l 4 -p $SUITE_TMP/mlrc_obj_c_$$.o 2>/dev/null)
+    c_etype=$(xxd -s 16 -l 2 -p $SUITE_TMP/mlrc_obj_c_$$.o 2>/dev/null)
     if [ "$c_magic" = "7f454c46" ] && [ "$c_etype" = "0100" ]; then
         PASS=$((PASS + 1))
         echo "  emit_obj_c_flag: PASS"
@@ -2028,12 +2219,13 @@ fi
 TOTAL=$((TOTAL + 1))
 if [ "$(uname -m)" != "x86_64" ] && [ "$(uname -m)" != "amd64" ]; then
     PASS=$((PASS + 1))
+    SKIP=$((SKIP + 1))
     echo "  emit_obj_readelf: SKIP (non-x86_64 host)"
-elif command -v readelf > /dev/null 2>&1 && [ -f /tmp/mlrc_obj_$$.o ]; then
-    sections=$(readelf -S /tmp/mlrc_obj_$$.o 2>/dev/null)
+elif command -v readelf > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_obj_$$.o ]; then
+    sections=$(readelf -S $SUITE_TMP/mlrc_obj_$$.o 2>/dev/null)
     has_text=$(echo "$sections" | grep -c '\.text')
     has_symtab=$(echo "$sections" | grep -c '\.symtab')
-    symbols=$(readelf -s /tmp/mlrc_obj_$$.o 2>/dev/null)
+    symbols=$(readelf -s $SUITE_TMP/mlrc_obj_$$.o 2>/dev/null)
     has_main=$(echo "$symbols" | grep -c 'FUNC.*GLOBAL.*main')
     has_add=$(echo "$symbols" | grep -c 'FUNC.*LOCAL.*add')
     if [ "$has_text" -ge 1 ] && [ "$has_symtab" -ge 1 ] && [ "$has_main" -ge 1 ] && [ "$has_add" -ge 1 ]; then
@@ -2045,9 +2237,10 @@ elif command -v readelf > /dev/null 2>&1 && [ -f /tmp/mlrc_obj_$$.o ]; then
     fi
 else
     PASS=$((PASS + 1))
+    SKIP=$((SKIP + 1))
     echo "  emit_obj_readelf: SKIP (readelf not found or .o missing)"
 fi
-rm -f /tmp/mlrc_obj_$$.mlr /tmp/mlrc_obj_$$.o /tmp/mlrc_obj_c_$$.o
+rm -f $SUITE_TMP/mlrc_obj_$$.mlr $SUITE_TMP/mlrc_obj_$$.o $SUITE_TMP/mlrc_obj_c_$$.o
 
 # --- Generics (monomorphization) ---
 run_test "generic_fn_single" 'fn max_gen<T>(T a, T b) -> T {
@@ -2102,12 +2295,12 @@ echo "--- Error detection tests ---"
 
 # Wrong argument count
 TOTAL=$((TOTAL + 1))
-printf 'fn add(uint64 a, uint64 b) -> uint64 { return a + b }\nfn main() { exit(add(1, 2, 3)) }\n' > /tmp/mlrc_err_$$.mlr
-if $MLRC $MLRC_FLAGS /tmp/mlrc_err_$$.mlr -o /tmp/mlrc_err_$$ 2>/tmp/mlrc_stderr_$$ ; then
+printf 'fn add(uint64 a, uint64 b) -> uint64 { return a + b }\nfn main() { exit(add(1, 2, 3)) }\n' > $SUITE_TMP/mlrc_err_$$.mlr
+if $MLRC $MLRC_FLAGS $SUITE_TMP/mlrc_err_$$.mlr -o $SUITE_TMP/mlrc_err_$$ 2>$SUITE_TMP/mlrc_stderr_$$ ; then
     echo "FAIL: wrong_arg_count (should not compile)"
     FAIL=$((FAIL + 1))
 else
-    if grep -q "wrong number of arguments" /tmp/mlrc_stderr_$$; then
+    if grep -q "wrong number of arguments" $SUITE_TMP/mlrc_stderr_$$; then
         PASS=$((PASS + 1))
         echo "  wrong_arg_count: PASS (error detected)"
     else
@@ -2115,16 +2308,16 @@ else
         FAIL=$((FAIL + 1))
     fi
 fi
-rm -f /tmp/mlrc_err_$$.mlr /tmp/mlrc_err_$$ /tmp/mlrc_stderr_$$
+rm -f $SUITE_TMP/mlrc_err_$$.mlr $SUITE_TMP/mlrc_err_$$ $SUITE_TMP/mlrc_stderr_$$
 
 # Missing return in non-void function
 TOTAL=$((TOTAL + 1))
-printf 'fn get_val() -> uint64 { uint64 x = 42 }\nfn main() { exit(get_val()) }\n' > /tmp/mlrc_err_$$.mlr
-if $MLRC $MLRC_FLAGS /tmp/mlrc_err_$$.mlr -o /tmp/mlrc_err_$$ 2>/tmp/mlrc_stderr_$$ ; then
+printf 'fn get_val() -> uint64 { uint64 x = 42 }\nfn main() { exit(get_val()) }\n' > $SUITE_TMP/mlrc_err_$$.mlr
+if $MLRC $MLRC_FLAGS $SUITE_TMP/mlrc_err_$$.mlr -o $SUITE_TMP/mlrc_err_$$ 2>$SUITE_TMP/mlrc_stderr_$$ ; then
     echo "FAIL: missing_return (should not compile)"
     FAIL=$((FAIL + 1))
 else
-    if grep -q "may not return" /tmp/mlrc_stderr_$$; then
+    if grep -q "may not return" $SUITE_TMP/mlrc_stderr_$$; then
         PASS=$((PASS + 1))
         echo "  missing_return: PASS (error detected)"
     else
@@ -2132,16 +2325,16 @@ else
         FAIL=$((FAIL + 1))
     fi
 fi
-rm -f /tmp/mlrc_err_$$.mlr /tmp/mlrc_err_$$ /tmp/mlrc_stderr_$$
+rm -f $SUITE_TMP/mlrc_err_$$.mlr $SUITE_TMP/mlrc_err_$$ $SUITE_TMP/mlrc_stderr_$$
 
 # Duplicate function definition
 TOTAL=$((TOTAL + 1))
-printf 'fn foo() { exit(1) }\nfn foo() { exit(2) }\nfn main() { foo() }\n' > /tmp/mlrc_err_$$.mlr
-if $MLRC $MLRC_FLAGS /tmp/mlrc_err_$$.mlr -o /tmp/mlrc_err_$$ 2>/tmp/mlrc_stderr_$$ ; then
+printf 'fn foo() { exit(1) }\nfn foo() { exit(2) }\nfn main() { foo() }\n' > $SUITE_TMP/mlrc_err_$$.mlr
+if $MLRC $MLRC_FLAGS $SUITE_TMP/mlrc_err_$$.mlr -o $SUITE_TMP/mlrc_err_$$ 2>$SUITE_TMP/mlrc_stderr_$$ ; then
     echo "FAIL: duplicate_fn (should not compile)"
     FAIL=$((FAIL + 1))
 else
-    if grep -q "redefinition" /tmp/mlrc_stderr_$$; then
+    if grep -q "redefinition" $SUITE_TMP/mlrc_stderr_$$; then
         PASS=$((PASS + 1))
         echo "  duplicate_fn: PASS (error detected)"
     else
@@ -2149,19 +2342,19 @@ else
         FAIL=$((FAIL + 1))
     fi
 fi
-rm -f /tmp/mlrc_err_$$.mlr /tmp/mlrc_err_$$ /tmp/mlrc_stderr_$$
+rm -f $SUITE_TMP/mlrc_err_$$.mlr $SUITE_TMP/mlrc_err_$$ $SUITE_TMP/mlrc_stderr_$$
 
 # --- Android emit test ---
 echo ""
 echo "--- Android emit test ---"
 TOTAL=$((TOTAL + 1))
-printf 'fn main() { exit(42) }\n' > /tmp/mlrc_android_$$.mlr
-if $MLRC $MLRC_FLAGS --emit=android /tmp/mlrc_android_$$.mlr -o /tmp/mlrc_android_$$ > /dev/null 2>&1; then
-    magic=$(xxd -l 4 -p /tmp/mlrc_android_$$ 2>/dev/null)
-    etype=$(xxd -s 16 -l 2 -p /tmp/mlrc_android_$$ 2>/dev/null)
+printf 'fn main() { exit(42) }\n' > $SUITE_TMP/mlrc_android_$$.mlr
+if $MLRC $MLRC_FLAGS --emit=android $SUITE_TMP/mlrc_android_$$.mlr -o $SUITE_TMP/mlrc_android_$$ > /dev/null 2>&1; then
+    magic=$(xxd -l 4 -p $SUITE_TMP/mlrc_android_$$ 2>/dev/null)
+    etype=$(xxd -s 16 -l 2 -p $SUITE_TMP/mlrc_android_$$ 2>/dev/null)
     if [ "$magic" = "7f454c46" ] && [ "$etype" = "0300" ]; then
         PASS=$((PASS + 1))
-        echo "  android_emit: PASS (valid PIE ELF, $(wc -c < /tmp/mlrc_android_$$) bytes)"
+        echo "  android_emit: PASS (valid PIE ELF, $(wc -c < $SUITE_TMP/mlrc_android_$$) bytes)"
     else
         FAIL=$((FAIL + 1))
         echo "  android_emit: FAIL (bad ELF: magic=$magic etype=$etype)"
@@ -2170,22 +2363,22 @@ else
     FAIL=$((FAIL + 1))
     echo "  android_emit: FAIL (compilation failed)"
 fi
-rm -f /tmp/mlrc_android_$$.mlr /tmp/mlrc_android_$$
+rm -f $SUITE_TMP/mlrc_android_$$.mlr $SUITE_TMP/mlrc_android_$$
 
 # --- Android x86_64 emit test ---
 echo ""
 echo "--- Android x86_64 emit test ---"
 TOTAL=$((TOTAL + 1))
-printf 'fn main() { exit(42) }\n' > /tmp/mlrc_androidx_$$.mlr
-if $MLRC --arch=x86_64 --emit=android /tmp/mlrc_androidx_$$.mlr -o /tmp/mlrc_androidx_$$ > /dev/null 2>&1; then
-    magic=$(xxd -l 4 -p /tmp/mlrc_androidx_$$ 2>/dev/null)
-    etype=$(xxd -s 16 -l 2 -p /tmp/mlrc_androidx_$$ 2>/dev/null)
-    emach=$(xxd -s 18 -l 2 -p /tmp/mlrc_androidx_$$ 2>/dev/null)
+printf 'fn main() { exit(42) }\n' > $SUITE_TMP/mlrc_androidx_$$.mlr
+if $MLRC --arch=x86_64 --emit=android $SUITE_TMP/mlrc_androidx_$$.mlr -o $SUITE_TMP/mlrc_androidx_$$ > /dev/null 2>&1; then
+    magic=$(xxd -l 4 -p $SUITE_TMP/mlrc_androidx_$$ 2>/dev/null)
+    etype=$(xxd -s 16 -l 2 -p $SUITE_TMP/mlrc_androidx_$$ 2>/dev/null)
+    emach=$(xxd -s 18 -l 2 -p $SUITE_TMP/mlrc_androidx_$$ 2>/dev/null)
     if [ "$magic" = "7f454c46" ] && [ "$etype" = "0300" ] && [ "$emach" = "3e00" ]; then
         # Execute via glibc loader (bypasses PT_INTERP=/system/bin/linker64)
         if [ -x /lib64/ld-linux-x86-64.so.2 ] && [ "$(uname -m)" = "x86_64" ]; then
             actual=0
-            /lib64/ld-linux-x86-64.so.2 /tmp/mlrc_androidx_$$ > /dev/null 2>&1
+            /lib64/ld-linux-x86-64.so.2 $SUITE_TMP/mlrc_androidx_$$ > /dev/null 2>&1
             actual=$?
             if [ "$actual" = "42" ]; then
                 PASS=$((PASS + 1))
@@ -2206,7 +2399,7 @@ else
     FAIL=$((FAIL + 1))
     echo "  android_emit_x86_64: FAIL (compilation failed)"
 fi
-rm -f /tmp/mlrc_androidx_$$.mlr /tmp/mlrc_androidx_$$
+rm -f $SUITE_TMP/mlrc_androidx_$$.mlr $SUITE_TMP/mlrc_androidx_$$
 
 # --- 2-tuple return and destructure ---
 run_test "tuple_basic" 'fn divmod(uint64 x, uint64 y) -> uint64 { return (x / y, x % y) }
@@ -2233,9 +2426,9 @@ fn main() { (u64 a, u64 b, u64 c) = split3(5); exit(c) }' 7
 
 # --- asm { } I/O constraints ---
 # x86_64-only asm constraint tests (rdtsc, shl are x86 instructions)
-if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; then
+if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; then ASM_IO_WHY=""; else ASM_IO_WHY="x86_64-only"; fi
 # rdtsc: no inputs, two outputs (low/high 32 bits of the TSC into rax/rdx).
-run_test "asm_rdtsc_out" 'fn main() {
+run_test_gated "$ASM_IO_WHY" "asm_rdtsc_out" 'fn main() {
     uint64 lo = 0
     uint64 hi = 0
     asm { "rdtsc" } out(rax -> lo, rdx -> hi)
@@ -2244,7 +2437,7 @@ run_test "asm_rdtsc_out" 'fn main() {
 }' 0
 
 # shl via asm with one input and one output, testing pinned-param loading.
-run_test "asm_shl_in_out" 'fn shl_by(uint64 v, uint64 n) -> uint64 {
+run_test_gated "$ASM_IO_WHY" "asm_shl_in_out" 'fn shl_by(uint64 v, uint64 n) -> uint64 {
     uint64 r = 0
     asm { "0x48 0xD3 0xE0" } in(v -> rax, n -> rcx) out(rax -> r)
     return r
@@ -2265,7 +2458,7 @@ fn main() { exit(shl_by(3, 4)) }' 48
 # whole-function "has asm -> save everything" rule catches it. That is
 # exactly the std/vec_f64_dispatch CPUID-writes-r13 shape, which did not
 # crash purely because r13 was dead at its call sites.
-run_test "asm_callee_saved_body_write" 'fn clobber(uint64 x) -> uint64 {
+run_test_gated "$ASM_IO_WHY" "asm_callee_saved_body_write" 'fn clobber(uint64 x) -> uint64 {
     uint64 r = 0
     asm { "0x49 0x89 0xC7" } in(x -> rax) out(rax -> r)
     return r
@@ -2282,7 +2475,7 @@ fn caller(uint64 seed) -> uint64 {
 }
 fn main() { exit(caller(1)) }' 28
 
-run_test "asm_callee_saved_in_constraint" 'fn clobber(uint64 x) -> uint64 {
+run_test_gated "$ASM_IO_WHY" "asm_callee_saved_in_constraint" 'fn clobber(uint64 x) -> uint64 {
     uint64 r = 0
     asm { "0x4C 0x89 0xF8" } in(x -> r15) out(rax -> r)
     return r
@@ -2298,7 +2491,6 @@ fn caller(uint64 seed) -> uint64 {
     return a + b + c + d + e + f + t
 }
 fn main() { exit(caller(1)) }' 28
-fi
 
 # nop with no constraints — ensures backward-compat with existing asm blocks.
 run_test "asm_nop_noconstraints" 'fn main() { asm { "nop" }; exit(5) }' 5
@@ -2307,46 +2499,59 @@ run_test "asm_nop_noconstraints" 'fn main() { asm { "nop" }; exit(5) }' 5
 # Requires: adb on PATH, one device online, and write access to
 # /data/local/tmp. Cross-compiles a handful of programs as
 # android-x86_64, pushes them, and executes under real bionic.
+# The section gate, computed once with the exact conditions that used to wrap
+# the section. Its rows now count on every host and SKIP when it is closed.
 if [ "${ANDROID_EMULATOR:-0}" = "1" ] && command -v adb > /dev/null 2>&1; then
     DEV=$(adb get-state 2>/dev/null | tr -d '\r')
     if [ "$DEV" = "device" ]; then
-        echo ""
-        echo "--- Android emulator (adb, x86_64) ---"
-        _adb_run() {
-            local name="$1" src="$2" expected="$3"
-            TOTAL=$((TOTAL + 1))
-            printf '%s\n' "$src" > /tmp/mlrc_adb_$$.mlr
-            if $MLRC --arch=x86_64 --emit=android /tmp/mlrc_adb_$$.mlr -o /tmp/mlrc_adb_$$ > /dev/null 2>&1; then
-                adb push /tmp/mlrc_adb_$$ /data/local/tmp/mlrc_adb_$$ > /dev/null 2>&1
-                adb shell chmod 755 /data/local/tmp/mlrc_adb_$$ > /dev/null 2>&1
-                got=$(adb shell "/data/local/tmp/mlrc_adb_$$ > /dev/null 2>&1; echo \$?" | tr -d '\r')
-                if [ "$got" = "$expected" ]; then
-                    PASS=$((PASS + 1))
-                    echo "  adb_$name: PASS"
-                else
-                    FAIL=$((FAIL + 1))
-                    echo "  adb_$name: FAIL (expected $expected, got $got)"
-                fi
-                adb shell rm -f /data/local/tmp/mlrc_adb_$$ > /dev/null 2>&1
-            else
-                FAIL=$((FAIL + 1))
-                echo "  adb_$name: FAIL (compile)"
-            fi
-            rm -f /tmp/mlrc_adb_$$.mlr /tmp/mlrc_adb_$$
-        }
-        _adb_run "exit42"   'fn main() { exit(42) }' 42
-        _adb_run "add"      'fn main() { exit(2 + 3) }' 5
-        _adb_run "loop"     'fn main() { uint64 s = 0; for i in 1..11 { s = s + i }; exit(s) }' 55
-        _adb_run "recurse"  'fn fib(uint64 n) -> uint64 { if n <= 1 { return n } return fib(n-1)+fib(n-2) }
+        ADB_SKIP_WHY=""
+    else
+        ADB_SKIP_WHY="ANDROID_EMULATOR=1 but no device online"
+    fi
+elif [ "${ANDROID_EMULATOR:-0}" != "1" ]; then
+    ADB_SKIP_WHY="ANDROID_EMULATOR is not 1"
+else
+    ADB_SKIP_WHY="ANDROID_EMULATOR=1 but no adb on PATH"
+fi
+
+_adb_run() {
+    TOTAL=$((TOTAL + 1))
+    local name="$1" src="$2" expected="$3"
+    if [ -n "$ADB_SKIP_WHY" ]; then
+        echo "  adb_$name: SKIP ($ADB_SKIP_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+        return 0
+    fi
+    printf '%s\n' "$src" > $SUITE_TMP/mlrc_adb_$$.mlr
+    if $MLRC --arch=x86_64 --emit=android $SUITE_TMP/mlrc_adb_$$.mlr -o $SUITE_TMP/mlrc_adb_$$ > /dev/null 2>&1; then
+        adb push $SUITE_TMP/mlrc_adb_$$ /data/local/tmp/mlrc_adb_$$ > /dev/null 2>&1
+        adb shell chmod 755 /data/local/tmp/mlrc_adb_$$ > /dev/null 2>&1
+        got=$(adb shell "/data/local/tmp/mlrc_adb_$$ > /dev/null 2>&1; echo \$?" | tr -d '\r')
+        if [ "$got" = "$expected" ]; then
+            PASS=$((PASS + 1))
+            echo "  adb_$name: PASS"
+        else
+            FAIL=$((FAIL + 1))
+            echo "  adb_$name: FAIL (expected $expected, got $got)"
+        fi
+        adb shell rm -f /data/local/tmp/mlrc_adb_$$ > /dev/null 2>&1
+    else
+        FAIL=$((FAIL + 1))
+        echo "  adb_$name: FAIL (compile)"
+    fi
+    rm -f $SUITE_TMP/mlrc_adb_$$.mlr $SUITE_TMP/mlrc_adb_$$
+}
+
+echo ""
+echo "--- Android emulator (adb, x86_64) ---"
+_adb_run "exit42"   'fn main() { exit(42) }' 42
+_adb_run "add"      'fn main() { exit(2 + 3) }' 5
+_adb_run "loop"     'fn main() { uint64 s = 0; for i in 1..11 { s = s + i }; exit(s) }' 55
+_adb_run "recurse"  'fn fib(uint64 n) -> uint64 { if n <= 1 { return n } return fib(n-1)+fib(n-2) }
 fn main() { exit(fib(10)) }' 55
-        _adb_run "statics"  'static uint64 c = 0
+_adb_run "statics"  'static uint64 c = 0
 fn inc() { c = c + 1 }
 fn main() { inc(); inc(); inc(); inc(); exit(c) }' 4
-        _adb_run "println"  'fn main() { println("android bionic"); exit(7) }' 7
-    else
-        echo "  android_emulator: SKIP (ANDROID_EMULATOR=1 but no device online)"
-    fi
-fi
+_adb_run "println"  'fn main() { println("android bionic"); exit(7) }' 7
 
 # --- For loop ---
 run_test "for_range" 'fn main() { uint64 s = 0; for i in 0..10 { s = s + i }; exit(s) }' 45
@@ -2471,23 +2676,165 @@ fn main() { inner(); exit(v) }' 42
 # --- @section annotation capture ---
 TOTAL=$((TOTAL + 1))
 printf '@section(".text.init")\nfn boot() -> u64 { return 0 }\nfn main() { exit(boot()) }\n' > "$DIR/../test_tmp_sect_$$.mlr"
-$MLRC --emit=asm $MLRC_FLAGS "$DIR/../test_tmp_sect_$$.mlr" -o /tmp/mlrc_sect_$$.s > /dev/null 2>&1
-if grep -q "^\\.section \\.text\\.init" /tmp/mlrc_sect_$$.s 2>/dev/null; then
+$MLRC --emit=asm $MLRC_FLAGS "$DIR/../test_tmp_sect_$$.mlr" -o $SUITE_TMP/mlrc_sect_$$.s > /dev/null 2>&1
+if grep -q "^\\.section \\.text\\.init" $SUITE_TMP/mlrc_sect_$$.s 2>/dev/null; then
     PASS=$((PASS + 1))
 else
     echo "FAIL: section_asm_directive (no .section emitted)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$DIR/../test_tmp_sect_$$.mlr" /tmp/mlrc_sect_$$.s
+rm -f "$DIR/../test_tmp_sect_$$.mlr" $SUITE_TMP/mlrc_sect_$$.s
 
 TOTAL=$((TOTAL + 1))
 printf 'fn boot() -> u64 { return 0 }\nfn main() { exit(boot()) }\n' > "$DIR/../test_tmp_nosect_$$.mlr"
-$MLRC --emit=asm $MLRC_FLAGS "$DIR/../test_tmp_nosect_$$.mlr" -o /tmp/mlrc_nosect_$$.s > /dev/null 2>&1
-if grep -q "^\\.section" /tmp/mlrc_nosect_$$.s 2>/dev/null; then
+$MLRC --emit=asm $MLRC_FLAGS "$DIR/../test_tmp_nosect_$$.mlr" -o $SUITE_TMP/mlrc_nosect_$$.s > /dev/null 2>&1
+if grep -q "^\\.section" $SUITE_TMP/mlrc_nosect_$$.s 2>/dev/null; then
     echo "FAIL: no_section_no_directive (spurious .section)"; FAIL=$((FAIL + 1))
 else
     PASS=$((PASS + 1))
 fi
-rm -f "$DIR/../test_tmp_nosect_$$.mlr" /tmp/mlrc_nosect_$$.s
+rm -f "$DIR/../test_tmp_nosect_$$.mlr" $SUITE_TMP/mlrc_nosect_$$.s
+
+# asm_listing_section_escapes (KernRift #701): an @section name is a string
+# literal, so its escapes are decoded like any other; it used to be listed as
+# written (`.section .text.a\x62c`). A NUL, line feed or carriage return
+# cannot be written on one line of the listing and is refused. Red: the
+# listing kept the raw escape and the four bad names built.
+TOTAL=$((TOTAL + 1))
+SX_WHY=""
+# \x62 inside the name and at its end (the decoder's \xHH bound).
+for SX_C in '.text.a\x62c:.text.abc' '.text.a\x62:.text.ab'; do
+    printf '@section("%s")\nfn h() -> uint64 { return 2 }\nfn main() { exit(h()) }\n' "${SX_C%%:*}" > $SUITE_TMP/sx_ok.mlr
+    rm -f $SUITE_TMP/sx_ok.s
+    SX_RE=${SX_C#*:}; SX_RE=${SX_RE//./\\.}   # the name as a regex: dots escaped
+    if ! $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sx_ok.mlr -o $SUITE_TMP/sx_ok.s > $SUITE_TMP/sx.err 2>&1; then
+        SX_WHY="$SX_WHY [${SX_C%%:*}: $(grep -m1 "error" $SUITE_TMP/sx.err | cut -c1-120)]"
+    elif ! grep -qx "\\.section $SX_RE,\"ax\",[@%]progbits" $SUITE_TMP/sx_ok.s; then
+        SX_WHY="$SX_WHY [${SX_C%%:*}: no '.section ${SX_C#*:},\"ax\",@progbits' (x86) or %progbits (arm64) line; got: $(grep -m1 '^\.section' $SUITE_TMP/sx_ok.s)]"
+    fi
+done
+for SX_S in 'a\nb' 'a\rb' 'a\x00b' 'a\0b'; do
+    printf '@section("%s")\nfn h() -> uint64 { return 2 }\nfn main() { exit(h()) }\n' "$SX_S" > $SUITE_TMP/sx_bad.mlr
+    rm -f $SUITE_TMP/sx_bad.s
+    $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sx_bad.mlr -o $SUITE_TMP/sx_bad.s > $SUITE_TMP/sx.err 2>&1; SX_RC=$?
+    SX_WANT="error at line 1: @section name contains a NUL, line feed or carriage return: it is written on one line of the assembler listing"
+    if [ $SX_RC != 1 ] || [ -e $SUITE_TMP/sx_bad.s ] || ! grep -qxF "$SX_WANT" $SUITE_TMP/sx.err; then
+        SX_WHY="$SX_WHY [$SX_S: exit $SX_RC, want 1, no output and the refusal at line 1; got: $(head -1 $SUITE_TMP/sx.err | cut -c1-120)]"
+    fi
+done
+if [ -z "$SX_WHY" ]; then PASS=$((PASS + 1)); echo "  asm_listing_section_escapes: PASS (\\x62 decoded inside and at the end; \\n \\r \\x00 \\0 refused)"
+else FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_escapes ($SX_WHY)"; fi
+rm -f $SUITE_TMP/sx_*
+
+# The python3-built rows below (obj_gen.py) are a SKIP without python3; each
+# is counted on every host.
+R697_PY=""; command -v python3 > /dev/null 2>&1 && R697_PY=1
+# asm_listing_section_past_1024 (KernRift #710): the @section table held 1024
+# entries and fn_section_set dropped every later one without a word, so
+# function 1025 on lost its .section line. The table grows now. 1100
+# functions, each in its own section, called from main: the listing has a
+# .section line for each. Red: 1024 lines.
+TOTAL=$((TOTAL + 1))
+if [ -z "$R697_PY" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  asm_listing_section_past_1024: SKIP (no python3)"
+else
+python3 -I "$DIR/helpers/obj_gen.py" sections 1100 > $SUITE_TMP/sp.mlr
+rm -f $SUITE_TMP/sp.s
+if ! $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sp.mlr -o $SUITE_TMP/sp.s > $SUITE_TMP/sp.err 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 (did not build: $(grep -m1 "error" $SUITE_TMP/sp.err | cut -c1-120))"
+else
+    SP_N=$(grep -c '^\.section \.text\.s[0-9]*,"ax",[@%]progbits$' $SUITE_TMP/sp.s)
+    SP_U=$(grep '^\.section \.text\.s[0-9]*,"ax",[@%]progbits$' $SUITE_TMP/sp.s | sort -u | wc -l)
+    if [ "$SP_N" = 1100 ] && [ "$SP_U" = 1100 ] && grep -qx '\.section \.text\.s1099,"ax",[@%]progbits' $SUITE_TMP/sp.s; then
+        PASS=$((PASS + 1)); echo "  asm_listing_section_past_1024: PASS (1100 distinct .section lines)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 ($SP_N .section lines, $SP_U distinct, want 1100 each)"
+    fi
+fi
+fi
+rm -f $SUITE_TMP/sp.mlr $SUITE_TMP/sp.s $SUITE_TMP/sp.err
+
+# fat_build_section_table_reset (KernRift #710 follow-up): the default fat
+# build parses the source once per slice, and nothing reset the @section
+# table between parses, so each parse added every @section again -- capped
+# at 1024 entries before #710, unbounded once the table grew. parser_init
+# resets the count now, for every parse. 20 @section functions, default fat
+# build with --debug, which prints the table's size after the last parse:
+# it must build and report exactly 20 entries (160 if the 8 parses
+# accumulated; fn_section_set's out-of-order internal error is the backstop).
+TOTAL=$((TOTAL + 1))
+if [ -z "$R697_PY" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  fat_build_section_table_reset: SKIP (no python3)"
+else
+python3 -I "$DIR/helpers/obj_gen.py" sections 20 > $SUITE_TMP/fs.mlr
+rm -f $SUITE_TMP/fs.out
+if "$DIR/../build/mlrc" --debug $SUITE_TMP/fs.mlr -o $SUITE_TMP/fs.out > $SUITE_TMP/fs.err 2>&1 && [ -s $SUITE_TMP/fs.out ] \
+   && ! grep -q "internal error" $SUITE_TMP/fs.err && grep -qx "debug: @section table: 20 entries" $SUITE_TMP/fs.err; then
+    PASS=$((PASS + 1)); echo "  fat_build_section_table_reset: PASS (20 @section functions, table holds 20 after the last slice)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: fat_build_section_table_reset (want a build and 'debug: @section table: 20 entries'; got: $(grep -m1 "error\|@section table" $SUITE_TMP/fs.err | cut -c1-140))"
+fi
+fi
+rm -f $SUITE_TMP/fs.mlr $SUITE_TMP/fs.out $SUITE_TMP/fs.err
+
+# lc_fix_migrates_with_section (KernRift #697 review X1): `mlrc lc --fix`
+# parses the unit, then the rewritten unit, in one process; with the
+# @section table never reset, the second parse tripped fn_section_set's
+# out-of-order internal error and the file was left unmigrated. The legacy
+# pointer read must be rewritten to load32 and the result must run (42).
+TOTAL=$((TOTAL + 1))
+printf '@section(".text.hot")\nfn h() -> u64 { return 2 }\nfn main() {\n    u64 buf = alloc(16)\n    u64 v = 0\n    store32(buf, 40)\n    unsafe { *(buf as u32) -> v }\n    exit(v + h())\n}\n' > $SUITE_TMP/lfs.mlr
+LFS_WHY=""
+if ! $MLRC lc --fix $SUITE_TMP/lfs.mlr > $SUITE_TMP/lfs.err 2>&1; then LFS_WHY="lc --fix failed: $(grep -m1 "error" $SUITE_TMP/lfs.err | cut -c1-140)"
+elif ! grep -q "v = load32(buf)" $SUITE_TMP/lfs.mlr; then LFS_WHY="file was not rewritten"
+elif ! $MLRC $MLRC_FLAGS $SUITE_TMP/lfs.mlr -o $SUITE_TMP/lfs.bin > $SUITE_TMP/lfs.err 2>&1; then LFS_WHY="rewritten file did not compile"
+else
+    chmod +x $SUITE_TMP/lfs.bin; $SUITE_TMP/lfs.bin > /dev/null 2>&1; LFS_X=$?
+    [ $LFS_X = 42 ] || LFS_WHY="rewritten binary exited $LFS_X, want 42"
+fi
+if [ -z "$LFS_WHY" ]; then PASS=$((PASS + 1)); echo "  lc_fix_migrates_with_section: PASS (@section file migrated to load32, runs 42)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lc_fix_migrates_with_section ($LFS_WHY)"; fi
+rm -f $SUITE_TMP/lfs.*
+
+# debug_footer_many_and_long_names (KernRift #709): -g's .symtab/.strtab
+# footer kept the name offsets in a 512-entry stack array and the names in
+# fn_count * 64 + 64 bytes, neither bounded. Leg 1: 3000 functions (past
+# 512; each runs a loop, so the inliner keeps it). Leg 2: 40 functions with
+# 200-character names (8 KB of names into 2.6 KB). Leg 3: 1500 functions
+# with 60-character names -- an offsets table of 512 entries on the heap
+# lets leg 1's overrun land harmlessly, but this one leaves malformed
+# .symtab names (default layout) or SIGSEGV (legacy). Each leg must build,
+# run (exit 0) and list every name, well-formed, in .symtab; under the
+# default mmap layout and, when setarch works here, the legacy one
+# (`setarch -L`; mind #739, which crashes at about 5500 functions there).
+# Red: legs 1 and 3 SIGSEGV in both layouts; leg 2 SIGSEGV under the legacy
+# layout -- under the default layout the overrun lands in buffers the footer
+# no longer reads and the output is right, so there leg 2 guards the hard
+# check (-g's internal error when the names outgrow name_buf).
+DF_LAYOUTS="default"
+setarch "$(uname -m)" -L true > /dev/null 2>&1 && DF_LAYOUTS="default legacy"
+TOTAL=$((TOTAL + 1))
+DF_WHY=""
+if [ -z "$R697_PY" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  debug_footer_many_and_long_names: SKIP (no python3)"
+else
+for DF_C in "3000 10" "40 200" "1500 60"; do
+    python3 -I "$DIR/helpers/obj_gen.py" loops $DF_C > $SUITE_TMP/df.mlr
+    for DF_L in $DF_LAYOUTS; do
+        DF_PFX=""; [ $DF_L = legacy ] && DF_PFX="setarch $(uname -m) -L"
+        rm -f $SUITE_TMP/df.bin
+        $DF_PFX $MLRC --arch=x86_64 -g $SUITE_TMP/df.mlr -o $SUITE_TMP/df.bin > $SUITE_TMP/df.err 2>&1; DF_RC=$?
+        if [ $DF_RC != 0 ]; then DF_WHY="$DF_WHY [$DF_C $DF_L: exit $DF_RC $(grep -m1 "error" $SUITE_TMP/df.err | cut -c1-100)]"
+        elif ! DF_O=$(python3 -I "$DIR/helpers/obj_check.py" names $SUITE_TMP/df.bin $DF_C 2>&1); then DF_WHY="$DF_WHY [$DF_C $DF_L: $(tail -1 <<< "$DF_O")]"
+        elif [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+            $SUITE_TMP/df.bin; DF_X=$?
+            [ $DF_X = 0 ] || DF_WHY="$DF_WHY [$DF_C $DF_L: the binary exited $DF_X, want 0]"
+        fi
+    done
+done
+if [ -z "$DF_WHY" ]; then PASS=$((PASS + 1)); echo "  debug_footer_many_and_long_names: PASS (3000 functions; 40 x 200-character names; 1500 x 60; layouts: $DF_LAYOUTS)"
+else FAIL=$((FAIL + 1)); echo "FAIL: debug_footer_many_and_long_names ($DF_WHY)"; fi
+fi
+rm -f $SUITE_TMP/df.*
 
 # --- Many-parameter functions ---
 run_test "fn_7args" 'fn sum7(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g) -> uint64 { return a + b + c + d + e + f + g }
@@ -2504,9 +2851,9 @@ fn main() { exit(Color.Blue) }' 2
 echo ""
 echo "--- ASM emit test ---"
 TOTAL=$((TOTAL + 1))
-printf 'fn main() { exit(42) }\n' > /tmp/mlrc_asm_$$.mlr
-if $MLRC $MLRC_FLAGS --emit=asm /tmp/mlrc_asm_$$.mlr -o /tmp/mlrc_asm_$$.s > /dev/null 2>&1; then
-    if file /tmp/mlrc_asm_$$.s | grep -qi 'text\|ascii' && grep -q 'main' /tmp/mlrc_asm_$$.s; then
+printf 'fn main() { exit(42) }\n' > $SUITE_TMP/mlrc_asm_$$.mlr
+if $MLRC $MLRC_FLAGS --emit=asm $SUITE_TMP/mlrc_asm_$$.mlr -o $SUITE_TMP/mlrc_asm_$$.s > /dev/null 2>&1; then
+    if file $SUITE_TMP/mlrc_asm_$$.s | grep -qi 'text\|ascii' && grep -q 'main' $SUITE_TMP/mlrc_asm_$$.s; then
         PASS=$((PASS + 1))
         echo "  emit_asm: PASS (text output with function labels)"
     else
@@ -2517,7 +2864,7 @@ else
     FAIL=$((FAIL + 1))
     echo "  emit_asm: FAIL (compilation with --emit=asm failed)"
 fi
-rm -f /tmp/mlrc_asm_$$.mlr /tmp/mlrc_asm_$$.s
+rm -f $SUITE_TMP/mlrc_asm_$$.mlr $SUITE_TMP/mlrc_asm_$$.s
 
 # --- emit=asm content tests ---
 echo ""
@@ -2526,9 +2873,9 @@ echo "--- emit=asm content tests ---"
 # Test asm output has function labels and mnemonics
 TOTAL=$((TOTAL + 1))
 echo 'fn add(uint64 a, uint64 b) -> uint64 { return a + b }
-fn main() { exit(add(1, 2)) }' > /tmp/mlrc_asm_test_$$.mlr
-if $MLRC $MLRC_FLAGS --emit=asm /tmp/mlrc_asm_test_$$.mlr -o /tmp/mlrc_asm_test_$$.s > /dev/null 2>&1; then
-    if grep -q "add:" /tmp/mlrc_asm_test_$$.s && grep -q "main:" /tmp/mlrc_asm_test_$$.s && grep -q "ret" /tmp/mlrc_asm_test_$$.s; then
+fn main() { exit(add(1, 2)) }' > $SUITE_TMP/mlrc_asm_test_$$.mlr
+if $MLRC $MLRC_FLAGS --emit=asm $SUITE_TMP/mlrc_asm_test_$$.mlr -o $SUITE_TMP/mlrc_asm_test_$$.s > /dev/null 2>&1; then
+    if grep -q "add:" $SUITE_TMP/mlrc_asm_test_$$.s && grep -q "main:" $SUITE_TMP/mlrc_asm_test_$$.s && grep -q "ret" $SUITE_TMP/mlrc_asm_test_$$.s; then
         echo "  emit_asm_content: PASS"
         PASS=$((PASS + 1))
     else
@@ -2539,94 +2886,108 @@ else
     echo "  emit_asm_content: FAIL (compilation error)"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_asm_test_$$.*
+rm -f $SUITE_TMP/mlrc_asm_test_$$.*
 
 # Test that --emit=xyz gives an error
 TOTAL=$((TOTAL + 1))
-echo 'fn main() { exit(0) }' > /tmp/mlrc_asm_err_$$.mlr
-if $MLRC --emit=xyz /tmp/mlrc_asm_err_$$.mlr -o /tmp/mlrc_asm_err_$$ 2>&1 | grep -q "unknown emit format"; then
+echo 'fn main() { exit(0) }' > $SUITE_TMP/mlrc_asm_err_$$.mlr
+if $MLRC --emit=xyz $SUITE_TMP/mlrc_asm_err_$$.mlr -o $SUITE_TMP/mlrc_asm_err_$$ 2>&1 | grep -q "unknown emit format"; then
     echo "  emit_unknown_error: PASS"
     PASS=$((PASS + 1))
 else
     echo "  emit_unknown_error: FAIL"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_asm_err_$$.mlr /tmp/mlrc_asm_err_$$
+rm -f $SUITE_TMP/mlrc_asm_err_$$.mlr $SUITE_TMP/mlrc_asm_err_$$
 
 # --- String escapes ---
 run_test_output "str_escape_newline" 'fn main() { print("a\nb"); exit(0) }' "a
 b"
 
 # --- ARM64 cross-compilation tests via QEMU ---
-QEMU_A64=""
-if command -v qemu-aarch64-static > /dev/null 2>&1; then
-    QEMU_A64="qemu-aarch64-static"
-elif command -v qemu-aarch64 > /dev/null 2>&1; then
-    QEMU_A64="qemu-aarch64"
+QEMU_A64=$(qemu_bin aarch64 || true)
+
+# The section gate, computed once with the exact condition that used to wrap
+# the whole section. Its rows now count on every host and SKIP when it is closed.
+if [ -n "$QEMU_A64" ] && [ "$ARCH" = "x86_64" ]; then
+    A64_SKIP_WHY=""
+elif [ -z "$QEMU_A64" ]; then
+    A64_SKIP_WHY="no qemu-aarch64[-static]"
+else
+    A64_SKIP_WHY="host arch $ARCH, not x86_64"
 fi
 
-if [ -n "$QEMU_A64" ] && [ "$ARCH" = "x86_64" ]; then
-    echo ""
-    echo "--- ARM64 cross-compilation tests (QEMU) ---"
+run_test_a64() {
+    TOTAL=$((TOTAL + 1))
+    local name="$1"
+    local input="$2"
+    local expected="$3"
+    if [ -n "$A64_SKIP_WHY" ]; then
+        echo "  $name: SKIP ($A64_SKIP_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+        return 0
+    fi
 
-    run_test_a64() {
-        local name="$1"
-        local input="$2"
-        local expected="$3"
-        TOTAL=$((TOTAL + 1))
-
-        printf '%s\n' "$input" > /tmp/mlrc_a64_$$.mlr
-        if $MLRC --arch=arm64 /tmp/mlrc_a64_$$.mlr -o /tmp/mlrc_a64_$$ > /dev/null 2>&1; then
-            chmod +x /tmp/mlrc_a64_$$
-            local got=0
-            $QEMU_A64 /tmp/mlrc_a64_$$ > /dev/null 2>&1 && got=0 || got=$?
-            if [ "$got" = "$expected" ]; then
-                PASS=$((PASS + 1))
-            else
-                echo "FAIL: $name (expected $expected, got $got)"
-                FAIL=$((FAIL + 1))
-            fi
+    printf '%s\n' "$input" > $SUITE_TMP/mlrc_a64_$$.mlr
+    if $MLRC --arch=arm64 $SUITE_TMP/mlrc_a64_$$.mlr -o $SUITE_TMP/mlrc_a64_$$ > /dev/null 2>&1; then
+        chmod +x $SUITE_TMP/mlrc_a64_$$
+        local got=0
+        $QEMU_A64 $SUITE_TMP/mlrc_a64_$$ > /dev/null 2>&1 && got=0 || got=$?
+        if [ "$got" = "$expected" ]; then
+            PASS=$((PASS + 1))
+            echo "  $name: PASS"
         else
-            echo "FAIL: $name (cross-compilation failed)"
+            echo "FAIL: $name (expected $expected, got $got)"
             FAIL=$((FAIL + 1))
         fi
-        rm -f /tmp/mlrc_a64_$$.mlr /tmp/mlrc_a64_$$
-    }
+    else
+        echo "FAIL: $name (cross-compilation failed)"
+        FAIL=$((FAIL + 1))
+    fi
+    rm -f $SUITE_TMP/mlrc_a64_$$.mlr $SUITE_TMP/mlrc_a64_$$
+}
 
-    run_test_a64 "a64_exit" 'fn main() { exit(42) }' 42
+# Same as run_test_a64 but forces the legacy direct-codegen path.
+run_test_a64_legacy() {
+    TOTAL=$((TOTAL + 1))
+    local name="$1"
+    local input="$2"
+    local expected="$3"
+    if [ -n "$A64_SKIP_WHY" ]; then
+        echo "  $name: SKIP ($A64_SKIP_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+        return 0
+    fi
 
-    # Same as run_test_a64 but forces the legacy direct-codegen path.
-    run_test_a64_legacy() {
-        local name="$1"
-        local input="$2"
-        local expected="$3"
-        TOTAL=$((TOTAL + 1))
-
-        printf '%s\n' "$input" > /tmp/mlrc_a64l_$$.mlr
-        if $MLRC --arch=arm64 --legacy /tmp/mlrc_a64l_$$.mlr -o /tmp/mlrc_a64l_$$ > /dev/null 2>&1; then
-            chmod +x /tmp/mlrc_a64l_$$
-            local got=0
-            $QEMU_A64 /tmp/mlrc_a64l_$$ > /dev/null 2>&1 && got=0 || got=$?
-            if [ "$got" = "$expected" ]; then
-                PASS=$((PASS + 1))
-            else
-                echo "FAIL: $name (expected $expected, got $got)"
-                FAIL=$((FAIL + 1))
-            fi
+    printf '%s\n' "$input" > $SUITE_TMP/mlrc_a64l_$$.mlr
+    if $MLRC --arch=arm64 --legacy $SUITE_TMP/mlrc_a64l_$$.mlr -o $SUITE_TMP/mlrc_a64l_$$ > /dev/null 2>&1; then
+        chmod +x $SUITE_TMP/mlrc_a64l_$$
+        local got=0
+        $QEMU_A64 $SUITE_TMP/mlrc_a64l_$$ > /dev/null 2>&1 && got=0 || got=$?
+        if [ "$got" = "$expected" ]; then
+            PASS=$((PASS + 1))
+            echo "  $name: PASS"
         else
-            echo "FAIL: $name (cross-compilation failed)"
+            echo "FAIL: $name (expected $expected, got $got)"
             FAIL=$((FAIL + 1))
         fi
-        rm -f /tmp/mlrc_a64l_$$.mlr /tmp/mlrc_a64l_$$
-    }
+    else
+        echo "FAIL: $name (cross-compilation failed)"
+        FAIL=$((FAIL + 1))
+    fi
+    rm -f $SUITE_TMP/mlrc_a64l_$$.mlr $SUITE_TMP/mlrc_a64l_$$
+}
 
-    # call_ptr argument ABI on AAPCS64. The legacy arm64 call_ptr pushed EVERY
-    # argument through x0-x7 positionally, so an f64 argument went into the
-    # wrong register file and shifted every later integer argument's register.
-    # Measured pre-fix under qemu: the 4-arg mixed call returned 4, the 8-float
-    # call returned 1, the 10-arg mixed call returned 2. The IR path dropped
-    # everything past six arguments (11-int returned 7).
-    run_test_a64 "a64_callptr_11_int_args" 'fn chk11(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
+echo ""
+echo "--- ARM64 cross-compilation tests (QEMU) ---"
+
+run_test_a64 "a64_exit" 'fn main() { exit(42) }' 42
+
+# call_ptr argument ABI on AAPCS64. The legacy arm64 call_ptr pushed EVERY
+# argument through x0-x7 positionally, so an f64 argument went into the
+# wrong register file and shifted every later integer argument's register.
+# Measured pre-fix under qemu: the 4-arg mixed call returned 4, the 8-float
+# call returned 1, the 10-arg mixed call returned 2. The IR path dropped
+# everything past six arguments (11-int returned 7).
+run_test_a64 "a64_callptr_11_int_args" 'fn chk11(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
     if a != 11 { return 1 }
     if b != 22 { return 2 }
     if c != 33 { return 3 }
@@ -2646,7 +3007,7 @@ fn main() {
     exit(r)
 }' 42
 
-    run_test_a64_legacy "a64_callptr_11_int_args_legacy" 'fn chk11(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
+run_test_a64_legacy "a64_callptr_11_int_args_legacy" 'fn chk11(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
     if a != 11 { return 1 }
     if b != 22 { return 2 }
     if c != 33 { return 3 }
@@ -2666,7 +3027,7 @@ fn main() {
     exit(r)
 }' 42
 
-    run_test_a64 "a64_callptr_mixed_int_float" 'fn chkmix(uint64 a, f64 b, uint64 c, f64 d, uint64 e, f64 f, uint64 g, f64 h, uint64 i, f64 j) -> uint64 {
+run_test_a64 "a64_callptr_mixed_int_float" 'fn chkmix(uint64 a, f64 b, uint64 c, f64 d, uint64 e, f64 f, uint64 g, f64 h, uint64 i, f64 j) -> uint64 {
     if a != 1 { return 1 }
     if b != 2.5 { return 2 }
     if c != 3 { return 3 }
@@ -2685,7 +3046,7 @@ fn main() {
     exit(r)
 }' 42
 
-    run_test_a64_legacy "a64_callptr_mixed_int_float_legacy" 'fn chkmix(uint64 a, f64 b, uint64 c, f64 d, uint64 e, f64 f, uint64 g, f64 h, uint64 i, f64 j) -> uint64 {
+run_test_a64_legacy "a64_callptr_mixed_int_float_legacy" 'fn chkmix(uint64 a, f64 b, uint64 c, f64 d, uint64 e, f64 f, uint64 g, f64 h, uint64 i, f64 j) -> uint64 {
     if a != 1 { return 1 }
     if b != 2.5 { return 2 }
     if c != 3 { return 3 }
@@ -2704,7 +3065,7 @@ fn main() {
     exit(r)
 }' 42
 
-    run_test_a64 "a64_callptr_4_args_shadow" 'fn chk4(uint64 a, uint64 b, f64 c, uint64 d) -> uint64 {
+run_test_a64 "a64_callptr_4_args_shadow" 'fn chk4(uint64 a, uint64 b, f64 c, uint64 d) -> uint64 {
     if a != 7 { return 1 }
     if b != 8 { return 2 }
     if c != 9.25 { return 3 }
@@ -2717,7 +3078,7 @@ fn main() {
     exit(r)
 }' 42
 
-    run_test_a64_legacy "a64_callptr_4_args_shadow_legacy" 'fn chk4(uint64 a, uint64 b, f64 c, uint64 d) -> uint64 {
+run_test_a64_legacy "a64_callptr_4_args_shadow_legacy" 'fn chk4(uint64 a, uint64 b, f64 c, uint64 d) -> uint64 {
     if a != 7 { return 1 }
     if b != 8 { return 2 }
     if c != 9.25 { return 3 }
@@ -2730,7 +3091,7 @@ fn main() {
     exit(r)
 }' 42
 
-    run_test_a64 "a64_callptr_24_int_args" 'fn chk24(uint64 p0, uint64 p1, uint64 p2, uint64 p3, uint64 p4, uint64 p5, uint64 p6, uint64 p7, uint64 p8, uint64 p9, uint64 p10, uint64 p11, uint64 p12, uint64 p13, uint64 p14, uint64 p15, uint64 p16, uint64 p17, uint64 p18, uint64 p19, uint64 p20, uint64 p21, uint64 p22, uint64 p23) -> uint64 {
+run_test_a64 "a64_callptr_24_int_args" 'fn chk24(uint64 p0, uint64 p1, uint64 p2, uint64 p3, uint64 p4, uint64 p5, uint64 p6, uint64 p7, uint64 p8, uint64 p9, uint64 p10, uint64 p11, uint64 p12, uint64 p13, uint64 p14, uint64 p15, uint64 p16, uint64 p17, uint64 p18, uint64 p19, uint64 p20, uint64 p21, uint64 p22, uint64 p23) -> uint64 {
     if p0 != 3 { return 1 }
     if p1 != 6 { return 2 }
     if p2 != 9 { return 3 }
@@ -2763,7 +3124,7 @@ fn main() {
     exit(r)
 }' 42
 
-    run_test_a64_legacy "a64_callptr_24_int_args_legacy" 'fn chk24(uint64 p0, uint64 p1, uint64 p2, uint64 p3, uint64 p4, uint64 p5, uint64 p6, uint64 p7, uint64 p8, uint64 p9, uint64 p10, uint64 p11, uint64 p12, uint64 p13, uint64 p14, uint64 p15, uint64 p16, uint64 p17, uint64 p18, uint64 p19, uint64 p20, uint64 p21, uint64 p22, uint64 p23) -> uint64 {
+run_test_a64_legacy "a64_callptr_24_int_args_legacy" 'fn chk24(uint64 p0, uint64 p1, uint64 p2, uint64 p3, uint64 p4, uint64 p5, uint64 p6, uint64 p7, uint64 p8, uint64 p9, uint64 p10, uint64 p11, uint64 p12, uint64 p13, uint64 p14, uint64 p15, uint64 p16, uint64 p17, uint64 p18, uint64 p19, uint64 p20, uint64 p21, uint64 p22, uint64 p23) -> uint64 {
     if p0 != 3 { return 1 }
     if p1 != 6 { return 2 }
     if p2 != 9 { return 3 }
@@ -2796,7 +3157,7 @@ fn main() {
     exit(r)
 }' 42
 
-    run_test_a64 "a64_callptr_arg_side_effects" 'static uint64 ctr = 0
+run_test_a64 "a64_callptr_arg_side_effects" 'static uint64 ctr = 0
 fn bump(uint64 v) -> uint64 { ctr = ctr + v; return v }
 fn sink(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j) -> uint64 {
     return a + b + c + d + e + f + g + h + i + j
@@ -2809,7 +3170,7 @@ fn main() {
     exit(42)
 }' 42
 
-    run_test_a64_legacy "a64_callptr_arg_side_effects_legacy" 'static uint64 ctr = 0
+run_test_a64_legacy "a64_callptr_arg_side_effects_legacy" 'static uint64 ctr = 0
 fn bump(uint64 v) -> uint64 { ctr = ctr + v; return v }
 fn sink(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j) -> uint64 {
     return a + b + c + d + e + f + g + h + i + j
@@ -2822,7 +3183,7 @@ fn main() {
     exit(42)
 }' 42
 
-    run_test_a64 "a64_callptr_f32_mixed_args" 'fn chkf32(f32 a, uint64 b, f32 c, uint64 d, f32 e, uint64 f, f32 g, uint64 h, f32 i, uint64 j) -> uint64 {
+run_test_a64 "a64_callptr_f32_mixed_args" 'fn chkf32(f32 a, uint64 b, f32 c, uint64 d, f32 e, uint64 f, f32 g, uint64 h, f32 i, uint64 j) -> uint64 {
     if a != 1.5 { return 1 }
     if b != 2 { return 2 }
     if c != 3.5 { return 3 }
@@ -2846,7 +3207,7 @@ fn main() {
     exit(r)
 }' 42
 
-    run_test_a64_legacy "a64_callptr_f32_mixed_args_legacy" 'fn chkf32(f32 a, uint64 b, f32 c, uint64 d, f32 e, uint64 f, f32 g, uint64 h, f32 i, uint64 j) -> uint64 {
+run_test_a64_legacy "a64_callptr_f32_mixed_args_legacy" 'fn chkf32(f32 a, uint64 b, f32 c, uint64 d, f32 e, uint64 f, f32 g, uint64 h, f32 i, uint64 j) -> uint64 {
     if a != 1.5 { return 1 }
     if b != 2 { return 2 }
     if c != 3.5 { return 3 }
@@ -2870,11 +3231,11 @@ fn main() {
     exit(r)
 }' 42
 
-    # call_ptr_win64 off the Win64 slice: on arm64 it is a plain call_ptr on
-    # both backends. The Microsoft ARM64 convention agrees with AAPCS64 for
-    # the integer arguments this builtin accepts, so there is no separate
-    # lowering -- this row is what keeps that claim honest.
-    A64_CPW='fn chkw(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
+# call_ptr_win64 off the Win64 slice: on arm64 it is a plain call_ptr on
+# both backends. The Microsoft ARM64 convention agrees with AAPCS64 for
+# the integer arguments this builtin accepts, so there is no separate
+# lowering -- this row is what keeps that claim honest.
+A64_CPW='fn chkw(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g, uint64 h, uint64 i, uint64 j, uint64 k) -> uint64 {
     if a != 1 { return 1 }
     if b != 2 { return 2 }
     if c != 3 { return 3 }
@@ -2892,64 +3253,64 @@ fn main() {
     uint64 fp = fn_addr("chkw")
     exit(call_ptr_win64(fp, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11))
 }'
-    run_test_a64 "a64_callptr_win64_offtarget_is_sysv" "$A64_CPW" 42
-    run_test_a64_legacy "a64_callptr_win64_offtarget_is_sysv_legacy" "$A64_CPW" 42
+run_test_a64 "a64_callptr_win64_offtarget_is_sysv" "$A64_CPW" 42
+run_test_a64_legacy "a64_callptr_win64_offtarget_is_sysv_legacy" "$A64_CPW" 42
 
-    run_test_a64 "a64_add" 'fn add(uint64 a, uint64 b) -> uint64 { return a + b }
+run_test_a64 "a64_add" 'fn add(uint64 a, uint64 b) -> uint64 { return a + b }
 fn main() { exit(add(10, 32)) }' 42
-    run_test_a64 "a64_atomic" 'fn main() { uint64 buf = alloc(64); atomic_store(buf, 42); exit(atomic_load(buf)) }' 42
-    run_test_a64 "a64_static" 'static uint64 x = 0
+run_test_a64 "a64_atomic" 'fn main() { uint64 buf = alloc(64); atomic_store(buf, 42); exit(atomic_load(buf)) }' 42
+run_test_a64 "a64_static" 'static uint64 x = 0
 fn main() { x = 42; exit(x) }' 42
 
-    # ARM64 struct passing tests
-    run_test_a64 "a64_struct_field" 'struct P { uint64 x; uint64 y }
+# ARM64 struct passing tests
+run_test_a64 "a64_struct_field" 'struct P { uint64 x; uint64 y }
 fn main() { P a; a.x = 10; a.y = 32; exit(a.x + a.y) }' 42
 
-    run_test_a64 "a64_struct_pass" 'struct P { uint64 x; uint64 y }
+run_test_a64 "a64_struct_pass" 'struct P { uint64 x; uint64 y }
 fn sum(P p) -> uint64 { return p.x + p.y }
 fn main() { P a; a.x = 10; a.y = 32; exit(sum(a)) }' 42
 
-    run_test_a64 "a64_struct_pass_2arg" 'struct P { uint64 x; uint64 y }
+run_test_a64 "a64_struct_pass_2arg" 'struct P { uint64 x; uint64 y }
 fn add(P a, P b) -> uint64 { return a.x + b.y }
 fn main() { P p1; p1.x = 10; p1.y = 0; P p2; p2.x = 0; p2.y = 32; exit(add(p1, p2)) }' 42
 
-    # Struct-arg by-value uniformity on arm64 (fix/struct-abi-byvalue;
-    # shared IR lowering, but exercised under qemu so the arm64 emitters
-    # are proven too).
-    run_test_a64 "a64_struct_arg_nested_byval" 'struct I { uint64 a; uint64 b }
+# Struct-arg by-value uniformity on arm64 (fix/struct-abi-byvalue;
+# shared IR lowering, but exercised under qemu so the arm64 emitters
+# are proven too).
+run_test_a64 "a64_struct_arg_nested_byval" 'struct I { uint64 a; uint64 b }
 struct O { I inn; uint64 z }
 fn poke(I c) -> uint64 { c.a = 99; return c.a }
 fn main() { O o; o.inn.a = 42; uint64 r = poke(o.inn); exit(o.inn.a) }' 42
 
-    run_test_a64 "a64_struct_arg_elem_byval" 'struct P { uint64 x; uint64 y }
+run_test_a64 "a64_struct_arg_elem_byval" 'struct P { uint64 x; uint64 y }
 fn poke(P c) -> uint64 { c.x = 99; return c.x }
 fn main() { P[3] arr; arr[1].x = 42; uint64 r = poke(arr[1]); exit(arr[1].x) }' 42
 
-    run_test_a64 "a64_method_self_mutation" 'struct P { uint64 x; uint64 y }
+run_test_a64 "a64_method_self_mutation" 'struct P { uint64 x; uint64 y }
 fn P.bump(P self) { self.x = 42 }
 fn main() { P p; p.x = 1; p.bump(); exit(p.x) }' 42
 
-    run_test_a64 "a64_method_self_elem_recv" 'struct P { uint64 x; uint64 y }
+run_test_a64 "a64_method_self_elem_recv" 'struct P { uint64 x; uint64 y }
 fn P.setx(P self, uint64 v) { self.x = v }
 fn main() { P[3] arr; arr[2].x = 1; arr[2].setx(42); exit(arr[2].x) }' 42
 
-    run_test_a64 "a64_struct_return" 'struct P { uint64 x; uint64 y }
+run_test_a64 "a64_struct_return" 'struct P { uint64 x; uint64 y }
 fn make() -> P { P r; r.x = 10; r.y = 32; return r }
 fn main() { P a = make(); exit(a.x + a.y) }' 42
 
-    run_test_a64 "a64_struct_lit" 'struct P { uint64 x; uint64 y }
+run_test_a64 "a64_struct_lit" 'struct P { uint64 x; uint64 y }
 fn sum(P p) -> uint64 { return p.x + p.y }
 fn main() { exit(sum(P{x: 10, y: 32})) }' 42
 
-    run_test_a64 "a64_struct_copy" 'struct P { uint64 x; uint64 y }
+run_test_a64 "a64_struct_copy" 'struct P { uint64 x; uint64 y }
 fn main() { P a; a.x = 10; a.y = 32; P b = a; exit(b.x + b.y) }' 42
 
-    run_test_a64 "a64_struct_small" 'struct S { uint32 a; uint32 b }
+run_test_a64 "a64_struct_small" 'struct S { uint32 a; uint32 b }
 fn sum(S s) -> uint64 { return s.a + s.b }
 fn main() { S v; v.a = 10; v.b = 32; exit(sum(v)) }' 42
 
-    # ARM64 HFA (Homogeneous Float Aggregate) tests
-    run_test_a64 "a64_hfa_pass_f64" 'struct V { f64 x; f64 y }
+# ARM64 HFA (Homogeneous Float Aggregate) tests
+run_test_a64 "a64_hfa_pass_f64" 'struct V { f64 x; f64 y }
 fn sum(V v) -> f64 { return v.x + v.y }
 fn main() {
     V v; v.x = 3.0; v.y = 4.0
@@ -2957,14 +3318,14 @@ fn main() {
     exit(f64_to_int(r))
 }' 7
 
-    run_test_a64 "a64_hfa_return_f64" 'struct V { f64 x; f64 y }
+run_test_a64 "a64_hfa_return_f64" 'struct V { f64 x; f64 y }
 fn make() -> V { V r; r.x = 10.0; r.y = 32.0; return r }
 fn main() {
     V v = make()
     exit(f64_to_int(v.x + v.y))
 }' 42
 
-    run_test_a64 "a64_hfa_pass_return_f64" 'struct V { f64 x; f64 y }
+run_test_a64 "a64_hfa_pass_return_f64" 'struct V { f64 x; f64 y }
 fn scale(V v, f64 s) -> V {
     V r; r.x = v.x * s; r.y = v.y * s; return r
 }
@@ -2974,20 +3335,19 @@ fn main() {
     exit(f64_to_int(r.x + r.y))
 }' 21
 
-    run_test_a64 "a64_hfa_3field_f64" 'struct V3 { f64 x; f64 y; f64 z }
+run_test_a64 "a64_hfa_3field_f64" 'struct V3 { f64 x; f64 y; f64 z }
 fn sum3(V3 v) -> f64 { return v.x + v.y + v.z }
 fn main() {
     V3 v; v.x = 10.0; v.y = 20.0; v.z = 12.0
     exit(f64_to_int(sum3(v)))
 }' 42
 
-    run_test_a64 "a64_hfa_4field_f64" 'struct V4 { f64 a; f64 b; f64 c; f64 d }
+run_test_a64 "a64_hfa_4field_f64" 'struct V4 { f64 a; f64 b; f64 c; f64 d }
 fn sum4(V4 v) -> f64 { return v.a + v.b + v.c + v.d }
 fn main() {
     V4 v; v.a = 10.0; v.b = 11.0; v.c = 12.0; v.d = 9.0
     exit(f64_to_int(sum4(v)))
 }' 42
-fi
 
 # --- v2.6 feature tests ---
 echo ""
@@ -3144,8 +3504,8 @@ echo ""
 echo "--- v2.6 living compiler ---"
 # --list-proposals should work without an input file and exit 0
 TOTAL=$((TOTAL + 1))
-if $MLRC lc --list-proposals > /tmp/mlrc_prop_$$.txt 2>&1; then
-    if grep -q "KernRift Proposal Registry" /tmp/mlrc_prop_$$.txt && grep -q "load_store_builtins" /tmp/mlrc_prop_$$.txt; then
+if $MLRC lc --list-proposals > $SUITE_TMP/mlrc_prop_$$.txt 2>&1; then
+    if grep -q "KernRift Proposal Registry" $SUITE_TMP/mlrc_prop_$$.txt && grep -q "load_store_builtins" $SUITE_TMP/mlrc_prop_$$.txt; then
         PASS=$((PASS + 1))
     else
         echo "FAIL: list_proposals (output did not contain expected strings)"
@@ -3155,11 +3515,11 @@ else
     echo "FAIL: list_proposals (command failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_prop_$$.txt
+rm -f $SUITE_TMP/mlrc_prop_$$.txt
 
 # --fix --dry-run on a legacy file should show a migration
 TOTAL=$((TOTAL + 1))
-cat > /tmp/mlrc_mig_$$.mlr <<'KREOF'
+cat > $SUITE_TMP/mlrc_mig_$$.mlr <<'KREOF'
 fn main() {
     u64 buf = alloc(16)
     u64 v = 0
@@ -3167,8 +3527,8 @@ fn main() {
     exit(v)
 }
 KREOF
-if $MLRC lc --fix --dry-run /tmp/mlrc_mig_$$.mlr > /tmp/mlrc_mig_out_$$.txt 2>&1; then
-    if grep -q "1 migration site(s) rewritten" /tmp/mlrc_mig_out_$$.txt && grep -q "load32" /tmp/mlrc_mig_out_$$.txt; then
+if $MLRC lc --fix --dry-run $SUITE_TMP/mlrc_mig_$$.mlr > $SUITE_TMP/mlrc_mig_out_$$.txt 2>&1; then
+    if grep -q "1 migration site(s) rewritten" $SUITE_TMP/mlrc_mig_out_$$.txt && grep -q "load32" $SUITE_TMP/mlrc_mig_out_$$.txt; then
         PASS=$((PASS + 1))
     else
         echo "FAIL: migration_dry_run (output missing expected content)"
@@ -3178,11 +3538,11 @@ else
     echo "FAIL: migration_dry_run (command failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_mig_$$.mlr /tmp/mlrc_mig_out_$$.txt
+rm -f $SUITE_TMP/mlrc_mig_$$.mlr $SUITE_TMP/mlrc_mig_out_$$.txt
 
 # --fix (actual) on a legacy file should rewrite and the result should compile
 TOTAL=$((TOTAL + 1))
-cat > /tmp/mlrc_mig2_$$.mlr <<'KREOF'
+cat > $SUITE_TMP/mlrc_mig2_$$.mlr <<'KREOF'
 fn main() {
     u64 buf = alloc(16)
     u64 v = 0
@@ -3191,12 +3551,12 @@ fn main() {
     exit(v)
 }
 KREOF
-if $MLRC lc --fix /tmp/mlrc_mig2_$$.mlr > /dev/null 2>&1; then
-    if grep -q "v = load32(buf)" /tmp/mlrc_mig2_$$.mlr; then
+if $MLRC lc --fix $SUITE_TMP/mlrc_mig2_$$.mlr > /dev/null 2>&1; then
+    if grep -q "v = load32(buf)" $SUITE_TMP/mlrc_mig2_$$.mlr; then
         # Now verify the rewritten file still compiles and runs
-        if $MLRC $MLRC_FLAGS /tmp/mlrc_mig2_$$.mlr -o /tmp/mlrc_mig2_bin_$$ > /dev/null 2>&1; then
-            chmod +x /tmp/mlrc_mig2_bin_$$
-            /tmp/mlrc_mig2_bin_$$ > /dev/null 2>&1
+        if $MLRC $MLRC_FLAGS $SUITE_TMP/mlrc_mig2_$$.mlr -o $SUITE_TMP/mlrc_mig2_bin_$$ > /dev/null 2>&1; then
+            chmod +x $SUITE_TMP/mlrc_mig2_bin_$$
+            $SUITE_TMP/mlrc_mig2_bin_$$ > /dev/null 2>&1
             if [ "$?" = "42" ]; then
                 PASS=$((PASS + 1))
             else
@@ -3215,11 +3575,11 @@ else
     echo "FAIL: migration_apply (command failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_mig2_$$.mlr /tmp/mlrc_mig2_bin_$$ /tmp/mlrc_mig2_$$.mlr.lcverify.mlr /tmp/mlrc_mig2_$$.mlr.lcverify.o
+rm -f $SUITE_TMP/mlrc_mig2_$$.mlr $SUITE_TMP/mlrc_mig2_bin_$$ $SUITE_TMP/mlrc_mig2_$$.mlr.lcverify.mlr $SUITE_TMP/mlrc_mig2_$$.mlr.lcverify.o
 
 # mlrc lc on a file with unsafe ops should report legacy_ptr_ops
 TOTAL=$((TOTAL + 1))
-cat > /tmp/mlrc_lc_$$.mlr <<'KREOF'
+cat > $SUITE_TMP/mlrc_lc_$$.mlr <<'KREOF'
 fn main() {
     u64 buf = alloc(16)
     u64 v = 0
@@ -3227,8 +3587,8 @@ fn main() {
     exit(v)
 }
 KREOF
-if $MLRC lc /tmp/mlrc_lc_$$.mlr > /tmp/mlrc_lc_out_$$.txt 2>&1; then
-    if grep -q "legacy_ptr_ops" /tmp/mlrc_lc_out_$$.txt && grep -q "auto-fix available" /tmp/mlrc_lc_out_$$.txt; then
+if $MLRC lc $SUITE_TMP/mlrc_lc_$$.mlr > $SUITE_TMP/mlrc_lc_out_$$.txt 2>&1; then
+    if grep -q "legacy_ptr_ops" $SUITE_TMP/mlrc_lc_out_$$.txt && grep -q "auto-fix available" $SUITE_TMP/mlrc_lc_out_$$.txt; then
         PASS=$((PASS + 1))
     else
         echo "FAIL: lc_reports_legacy (missing expected strings in output)"
@@ -3238,11 +3598,11 @@ else
     echo "FAIL: lc_reports_legacy (command failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_lc_$$.mlr /tmp/mlrc_lc_out_$$.txt
+rm -f $SUITE_TMP/mlrc_lc_$$.mlr $SUITE_TMP/mlrc_lc_out_$$.txt
 
 # Governance: promote + list round-trip
 TOTAL=$((TOTAL + 1))
-GOV_DIR=/tmp/mlrc_gov_$$
+GOV_DIR=$SUITE_TMP/mlrc_gov_$$
 # Use the raw compiler binary (not the wrapper script) so we can cd elsewhere
 if [ -f "$DIR/../build/mlrc" ]; then
     GOV_KRC=$(cd "$DIR/../build" && pwd)/mlrc
@@ -3252,9 +3612,9 @@ else
     GOV_KRC=""
 fi
 mkdir -p "$GOV_DIR" && (cd "$GOV_DIR" && rm -rf .kernrift && \
-    "$GOV_KRC" lc --promote tail_call_intrinsic > /tmp/mlrc_gov_promote_$$.txt 2>&1)
+    "$GOV_KRC" lc --promote tail_call_intrinsic > $SUITE_TMP/mlrc_gov_promote_$$.txt 2>&1)
 if [ -n "$GOV_KRC" ] && \
-   grep -q "promoted: tail_call_intrinsic" /tmp/mlrc_gov_promote_$$.txt 2>/dev/null && \
+   grep -q "promoted: tail_call_intrinsic" $SUITE_TMP/mlrc_gov_promote_$$.txt 2>/dev/null && \
    [ -f "$GOV_DIR/.kernrift/proposals" ] && \
    grep -q "tail_call_intrinsic stable" "$GOV_DIR/.kernrift/proposals"; then
     PASS=$((PASS + 1))
@@ -3262,11 +3622,11 @@ else
     echo "FAIL: governance_promote (state file not updated)"
     FAIL=$((FAIL + 1))
 fi
-rm -rf "$GOV_DIR" /tmp/mlrc_gov_promote_$$.txt
+rm -rf "$GOV_DIR" $SUITE_TMP/mlrc_gov_promote_$$.txt
 
 # Migration: long-form types → short aliases
 TOTAL=$((TOTAL + 1))
-cat > /tmp/mlrc_migtypes_$$.mlr <<'KREOF'
+cat > $SUITE_TMP/mlrc_migtypes_$$.mlr <<'KREOF'
 fn main() {
     uint64 x = 42
     uint32 y = 1
@@ -3274,10 +3634,10 @@ fn main() {
     exit(x)
 }
 KREOF
-if $MLRC lc --fix /tmp/mlrc_migtypes_$$.mlr > /dev/null 2>&1; then
-    if grep -q "u64 x" /tmp/mlrc_migtypes_$$.mlr && \
-       grep -q "u32 y" /tmp/mlrc_migtypes_$$.mlr && \
-       grep -q "u16 z" /tmp/mlrc_migtypes_$$.mlr; then
+if $MLRC lc --fix $SUITE_TMP/mlrc_migtypes_$$.mlr > /dev/null 2>&1; then
+    if grep -q "u64 x" $SUITE_TMP/mlrc_migtypes_$$.mlr && \
+       grep -q "u32 y" $SUITE_TMP/mlrc_migtypes_$$.mlr && \
+       grep -q "u16 z" $SUITE_TMP/mlrc_migtypes_$$.mlr; then
         PASS=$((PASS + 1))
     else
         echo "FAIL: migration_types (file was not rewritten)"
@@ -3287,7 +3647,7 @@ else
     echo "FAIL: migration_types (command failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_migtypes_$$.mlr /tmp/mlrc_migtypes_$$.mlr.lcverify.mlr /tmp/mlrc_migtypes_$$.mlr.lcverify.o
+rm -f $SUITE_TMP/mlrc_migtypes_$$.mlr $SUITE_TMP/mlrc_migtypes_$$.mlr.lcverify.mlr $SUITE_TMP/mlrc_migtypes_$$.mlr.lcverify.o
 
 # --- Bootstrap test ---
 echo ""
@@ -3300,23 +3660,24 @@ if [ -f "$DIR/../build/mlrc.mlr" ]; then
         aarch64|arm64) BS_ARCH=arm64 ;;
         *)             BS_ARCH=x86_64 ;;
     esac
-    cp "$DIR/../build/mlrc.mlr" /tmp/mlrc_bootstrap_$$.mlr
-    $MLRC $MLRC_FLAGS /tmp/mlrc_bootstrap_$$.mlr -o /tmp/mlrc2_$$ > /dev/null 2>&1
-    chmod +x /tmp/mlrc2_$$ 2>/dev/null
-    /tmp/mlrc2_$$ --arch=$BS_ARCH /tmp/mlrc_bootstrap_$$.mlr -o /tmp/mlrc3_$$ > /dev/null 2>&1
-    chmod +x /tmp/mlrc3_$$ 2>/dev/null
-    /tmp/mlrc3_$$ --arch=$BS_ARCH /tmp/mlrc_bootstrap_$$.mlr -o /tmp/mlrc4_$$ > /dev/null 2>&1
-    if diff /tmp/mlrc3_$$ /tmp/mlrc4_$$ > /dev/null 2>&1; then
+    cp "$DIR/../build/mlrc.mlr" $SUITE_TMP/mlrc_bootstrap_$$.mlr
+    $MLRC $MLRC_FLAGS $SUITE_TMP/mlrc_bootstrap_$$.mlr -o $SUITE_TMP/mlrc2_$$ > /dev/null 2>&1
+    chmod +x $SUITE_TMP/mlrc2_$$ 2>/dev/null
+    $SUITE_TMP/mlrc2_$$ --arch=$BS_ARCH $SUITE_TMP/mlrc_bootstrap_$$.mlr -o $SUITE_TMP/mlrc3_$$ > /dev/null 2>&1
+    chmod +x $SUITE_TMP/mlrc3_$$ 2>/dev/null
+    $SUITE_TMP/mlrc3_$$ --arch=$BS_ARCH $SUITE_TMP/mlrc_bootstrap_$$.mlr -o $SUITE_TMP/mlrc4_$$ > /dev/null 2>&1
+    if diff $SUITE_TMP/mlrc3_$$ $SUITE_TMP/mlrc4_$$ > /dev/null 2>&1; then
         PASS=$((PASS + 1))
-        echo "  bootstrap: PASS (fixed point at $(wc -c < /tmp/mlrc3_$$) bytes)"
+        echo "  bootstrap: PASS (fixed point at $(wc -c < $SUITE_TMP/mlrc3_$$) bytes)"
     else
         FAIL=$((FAIL + 1))
         echo "  bootstrap: FAIL (mlrc3 != mlrc4)"
     fi
-    rm -f /tmp/mlrc_bootstrap_$$.mlr /tmp/mlrc2_$$ /tmp/mlrc3_$$ /tmp/mlrc4_$$
+    rm -f $SUITE_TMP/mlrc_bootstrap_$$.mlr $SUITE_TMP/mlrc2_$$ $SUITE_TMP/mlrc3_$$ $SUITE_TMP/mlrc4_$$
 else
     echo "  bootstrap: SKIP (no build/mlrc.mlr)"
     PASS=$((PASS + 1))
+    SKIP=$((SKIP + 1))
 fi
 
 echo ""
@@ -3407,7 +3768,7 @@ TOTAL=$((TOTAL + 1))
 # Now it imports a module it creates itself and calls a function that exists
 # ONLY in that module, so the assertion cannot be satisfied unless the import
 # genuinely resolved.
-IMPC_DIR=$(mktemp -d /tmp/mlrc_impc_XXXXXX)
+IMPC_DIR=$(mktemp -d "$SUITE_TMP/mlrc_impc_XXXXXX")
 cat > "$IMPC_DIR/impmod.mlr" <<'KREOF'
 fn imp_after_comment_helper() -> uint64 { return 7 }
 KREOF
@@ -3446,15 +3807,15 @@ run_test "char_cmp"  "fn main() { u64 c = 97; if c == 'a' { exit(1) } exit(0) }"
 echo ""
 echo "--- emit=obj non-extern path (regression) ---"
 TOTAL=$((TOTAL + 1))
-cat > /tmp/mlrc_noext_$$.mlr <<'KREOF'
+cat > $SUITE_TMP/mlrc_noext_$$.mlr <<'KREOF'
 fn main() { exit(42) }
 KREOF
-if $MLRC --emit=obj /tmp/mlrc_noext_$$.mlr -o /tmp/mlrc_noext_$$.o > /dev/null 2>&1; then
+if $MLRC --emit=obj $SUITE_TMP/mlrc_noext_$$.mlr -o $SUITE_TMP/mlrc_noext_$$.o > /dev/null 2>&1; then
     # File must be long enough for section headers: shoff + shnum*64 <= filesize
     if command -v python3 > /dev/null 2>&1; then
         if python3 -c "
 import struct, sys
-d = open('/tmp/mlrc_noext_$$.o', 'rb').read()
+d = open('$SUITE_TMP/mlrc_noext_$$.o', 'rb').read()
 shoff = struct.unpack_from('<Q', d, 0x28)[0]
 shnum = struct.unpack_from('<H', d, 0x3C)[0]
 if shoff + shnum * 64 != len(d):
@@ -3469,13 +3830,14 @@ if shoff + shnum * 64 != len(d):
         fi
     else
         PASS=$((PASS + 1))
+        SKIP=$((SKIP + 1))
         echo "  emit_obj_no_extern: SKIP (no python3)"
     fi
 else
     FAIL=$((FAIL + 1))
     echo "  emit_obj_no_extern: FAIL (compile)"
 fi
-rm -f /tmp/mlrc_noext_$$.mlr /tmp/mlrc_noext_$$.o
+rm -f $SUITE_TMP/mlrc_noext_$$.mlr $SUITE_TMP/mlrc_noext_$$.o
 
 # --- real LZ4 compression in .mlrbo fat binaries (regression) ---
 # Before this, the "compressor" wrote uncompressed LZ4 frames (bit 31 set
@@ -3491,7 +3853,7 @@ echo ""
 echo "--- fat binary real LZ4 compression (regression) ---"
 TOTAL=$((TOTAL + 1))
 MLRCBIN="$DIR/../build/mlrc"
-cat > /tmp/mlrc_lz4_$$.mlr <<'KREOF'
+cat > $SUITE_TMP/mlrc_lz4_$$.mlr <<'KREOF'
 fn main() {
     u64 i = 0
     u64 sum = 0
@@ -3500,11 +3862,11 @@ fn main() {
     exit(0)
 }
 KREOF
-if "$MLRCBIN" /tmp/mlrc_lz4_$$.mlr -o /tmp/mlrc_lz4_$$.mlrbo > /dev/null 2>&1; then
+if "$MLRCBIN" $SUITE_TMP/mlrc_lz4_$$.mlr -o $SUITE_TMP/mlrc_lz4_$$.mlrbo > /dev/null 2>&1; then
     if command -v python3 > /dev/null 2>&1; then
         if python3 -c "
 import struct, sys
-d = open('/tmp/mlrc_lz4_$$.mlrbo', 'rb').read()
+d = open('$SUITE_TMP/mlrc_lz4_$$.mlrbo', 'rb').read()
 assert d[:8] == b'MLRBOFAT'
 n = struct.unpack_from('<I', d, 12)[0]
 # With pair blobs, csize covers two slices and cannot be compared to
@@ -3536,13 +3898,14 @@ print(f'ok: file={len(d)} total_uncomp={total_uncomp}')
         fi
     else
         PASS=$((PASS + 1))
+        SKIP=$((SKIP + 1))
         echo "  lz4_real_compression: SKIP (no python3)"
     fi
 else
     FAIL=$((FAIL + 1))
     echo "  lz4_real_compression: FAIL (compile)"
 fi
-rm -f /tmp/mlrc_lz4_$$.mlr /tmp/mlrc_lz4_$$.mlrbo
+rm -f $SUITE_TMP/mlrc_lz4_$$.mlr $SUITE_TMP/mlrc_lz4_$$.mlrbo
 
 # --- .mlrbo round-trip via mlr runner (real-compression end-to-end) ---
 # Builds a .mlrbo, a mlr runner binary, and runs the .mlrbo through it.
@@ -3551,18 +3914,18 @@ rm -f /tmp/mlrc_lz4_$$.mlr /tmp/mlrc_lz4_$$.mlrbo
 echo ""
 echo "--- fat binary round-trip via mlr runner (regression) ---"
 TOTAL=$((TOTAL + 1))
-cat > /tmp/mlrc_rt_$$.mlr <<'KREOF'
+cat > $SUITE_TMP/mlrc_rt_$$.mlr <<'KREOF'
 fn main() {
     println("roundtrip-ok")
     exit(123)
 }
 KREOF
 MLRCBIN="$DIR/../build/mlrc"
-cat "$DIR/../src/bcj.mlr" "$DIR/../src/runner.mlr" > /tmp/mlrc_rt_kr_$$.mlr
-if "$MLRCBIN" /tmp/mlrc_rt_$$.mlr -o /tmp/mlrc_rt_$$.mlrbo > /dev/null 2>&1 \
-   && "$MLRCBIN" --arch=$ARCH /tmp/mlrc_rt_kr_$$.mlr -o /tmp/mlrc_rt_kr_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_rt_kr_$$
-    out=$(/tmp/mlrc_rt_kr_$$ /tmp/mlrc_rt_$$.mlrbo 2>&1)
+cat "$DIR/../src/bcj.mlr" "$DIR/../src/runner.mlr" > $SUITE_TMP/mlrc_rt_kr_$$.mlr
+if "$MLRCBIN" $SUITE_TMP/mlrc_rt_$$.mlr -o $SUITE_TMP/mlrc_rt_$$.mlrbo > /dev/null 2>&1 \
+   && "$MLRCBIN" --arch=$ARCH $SUITE_TMP/mlrc_rt_kr_$$.mlr -o $SUITE_TMP/mlrc_rt_kr_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_rt_kr_$$
+    out=$($SUITE_TMP/mlrc_rt_kr_$$ $SUITE_TMP/mlrc_rt_$$.mlrbo 2>&1)
     code=$?
     if [ "$out" = "roundtrip-ok" ] && [ "$code" = "123" ]; then
         PASS=$((PASS + 1))
@@ -3573,9 +3936,212 @@ if "$MLRCBIN" /tmp/mlrc_rt_$$.mlr -o /tmp/mlrc_rt_$$.mlrbo > /dev/null 2>&1 \
     fi
 else
     PASS=$((PASS + 1))
+    SKIP=$((SKIP + 1))
     echo "  mlrbo_roundtrip: SKIP (runner build)"
 fi
-rm -f /tmp/mlrc_rt_$$.mlr /tmp/mlrc_rt_kr_$$.mlr /tmp/mlrc_rt_$$.mlrbo /tmp/mlrc_rt_kr_$$
+rm -f $SUITE_TMP/mlrc_rt_$$.mlr $SUITE_TMP/mlrc_rt_kr_$$.mlr $SUITE_TMP/mlrc_rt_$$.mlrbo $SUITE_TMP/mlrc_rt_kr_$$
+
+# --- Two runner runs at once: per-run exec paths (#377, KernRift 058f37f7) ---
+# The runner used to write every extracted program to ONE fixed path
+# (/tmp/.mlr-exec on Linux and macOS, .\mlr-run.exe on Windows,
+# /data/local/tmp/mlr-exec or ./mlr-exec on Android), ignoring TMPDIR, so a
+# second run started while the first one's program ran failed ("mlr: failed
+# to create temp file": the file was busy) or replaced the bytes the first was
+# about to exec. Each Linux route is run twice at once -- the memfd default,
+# the unlinked-file descriptor exec (MLR_RUNNER_EXEC=file) and the child route
+# macOS uses (MLR_RUNNER_EXEC=fork) -- with a fat and a plain image: both runs
+# must exit with the program's own 42, MLR_RUNNER_TRACE must name the route
+# asked for (the last route named is the one that ran), $TMPDIR (private)
+# must hold NOTHING while the program runs on the memfd and file routes and
+# the program's own file on the child route, and be empty afterwards. Each
+# route also runs once with SIGCHLD ignored by the caller (KernRift 28f8b45e:
+# the child route used to read the kernel-reaped program as exit 0). The
+# memfd route needs a kernel that lets a memfd be executed: under bwrap, or
+# with vm.memfd_noexec=2, it is refused and the file route runs, and this row
+# says so. The runner must also build for every release
+# target (Linux, Windows, macOS, Android x x86_64, arm64), whose routes this
+# host cannot run. Red with the fixed-path runner: the second run of every pair
+# exits 1 and no route is named.
+TOTAL=$((TOTAL + 1))
+RXP_D=$(mktemp -d "$SUITE_TMP/mlrc_rxp.XXXXXX")
+RXP_WHY=""
+RXP_C="$DIR/../build/mlrc"
+mkdir -p "$RXP_D/tmp"
+cat "$DIR/../src/runner.mlr" "$DIR/../src/bcj.mlr" > "$RXP_D/runner.mlr"
+printf 'fn main() {\n    uint64 t0 = time_ns()\n    while time_ns() - t0 < 2000000000 { }\n    exit(42)\n}\n' > "$RXP_D/p.mlr"
+for RXP_T in "x86_64 elf" "arm64 elf" "x86_64 pe" "arm64 pe" "x86_64 macho" "arm64 macho" "x86_64 android" "arm64 android"; do
+    set -- $RXP_T
+    RXP_E="--emit=$2"; [ "$2" = elf ] && RXP_E=""
+    "$RXP_C" --arch=$1 $RXP_E "$RXP_D/runner.mlr" -o "$RXP_D/r_$1_$2" > "$RXP_D/build.log" 2>&1 && [ -s "$RXP_D/r_$1_$2" ] \
+        || RXP_WHY="$RXP_WHY [the runner does not build for $1 $2: $(head -c 120 "$RXP_D/build.log" | tr '\n' ' ')]"
+done
+if ! "$RXP_C" --arch=$RUN_ARCH "$RXP_D/runner.mlr" -o "$RXP_D/mlr" > /dev/null 2>&1 \
+   || ! "$RXP_C" "$RXP_D/p.mlr" -o "$RXP_D/p.mlrbo" > /dev/null 2>&1 \
+   || ! "$RXP_C" --arch=$RUN_ARCH "$RXP_D/p.mlr" -o "$RXP_D/p.raw" > /dev/null 2>&1; then
+    RXP_WHY="$RXP_WHY [build failed]"
+else
+    chmod +x "$RXP_D/mlr"
+    for RXP_M in memfd file fork; do
+        RXP_WANT=$RXP_M
+        [ "$RXP_M" = "fork" ] && RXP_WANT=child
+        for RXP_I in p.mlrbo p.raw; do
+            rm -f "$RXP_D/a.st"
+            ( MLR_RUNNER_TRACE=1 MLR_RUNNER_EXEC=$RXP_M TMPDIR="$RXP_D/tmp" timeout -k 5 30 "$RXP_D/mlr" "$RXP_D/$RXP_I" > /dev/null 2> "$RXP_D/a.err"; echo $? > "$RXP_D/a.st" ) &
+            RXP_BG=$!
+            sleep 0.5
+            RXP_DURING=$(ls -A "$RXP_D/tmp" | grep -c '^\.mlr-exec\.')
+            RXP_OTHER=$(ls -A "$RXP_D/tmp" | grep -vc '^\.mlr-exec\.')
+            MLR_RUNNER_TRACE=1 MLR_RUNNER_EXEC=$RXP_M TMPDIR="$RXP_D/tmp" timeout -k 5 30 "$RXP_D/mlr" "$RXP_D/$RXP_I" > "$RXP_D/b.out" 2>&1
+            RXP_B=$?
+            wait "$RXP_BG"
+            RXP_A=$(cat "$RXP_D/a.st" 2>/dev/null)
+            [ "$RXP_A" = "42" ] && [ "$RXP_B" = "42" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: exits $RXP_A and $RXP_B, want 42 42; $(head -c 80 "$RXP_D/b.out" | tr '\n' ' ')]"
+            for RXP_E in "$RXP_D/a.err" "$RXP_D/b.out"; do
+                RXP_LAST=$(grep '^mlr: route ' "$RXP_E" | tail -1 | sed 's/^mlr: route //')
+                [ "$RXP_LAST" = "$RXP_WANT" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: route '$RXP_LAST' ran, want $RXP_WANT]"
+            done
+            [ -z "$(ls -A "$RXP_D/tmp")" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: left $(ls -A "$RXP_D/tmp" | tr '\n' ' ')in TMPDIR]"
+            [ "$RXP_OTHER" = "0" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: a non-.mlr-exec file in TMPDIR while the program ran]"
+            if [ "$RXP_M" = "fork" ]; then
+                [ "$RXP_DURING" != "0" ] || RXP_WHY="$RXP_WHY [fork $RXP_I: no .mlr-exec.* in TMPDIR while the program ran]"
+            else
+                [ "$RXP_DURING" = "0" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I: $RXP_DURING .mlr-exec.* in TMPDIR while the program ran, want 0]"
+            fi
+            rm -rf "$RXP_D/tmp"/.mlr-exec.* 2>/dev/null
+            # The same run with SIGCHLD ignored by whoever started the runner.
+            # (Set after `timeout`, which itself resets SIGCHLD for its child.)
+            MLR_RUNNER_EXEC=$RXP_M TMPDIR="$RXP_D/tmp" timeout -k 5 30 bash -c 'trap "" CHLD; exec "$@"' rxp "$RXP_D/mlr" "$RXP_D/$RXP_I" > /dev/null 2>&1
+            RXP_S=$?
+            [ "$RXP_S" = "42" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I with SIGCHLD ignored: exit $RXP_S, want 42]"
+            [ -z "$(ls -A "$RXP_D/tmp")" ] || RXP_WHY="$RXP_WHY [$RXP_M $RXP_I with SIGCHLD ignored: left $(ls -A "$RXP_D/tmp" | tr '\n' ' ')in TMPDIR]"
+            rm -rf "$RXP_D/tmp"/.mlr-exec.* 2>/dev/null
+        done
+    done
+fi
+if [ -z "$RXP_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  runner_exec_paths_are_per_run: PASS (memfd, file and child routes each seen to run, fat and plain images, two runs at once each and once with SIGCHLD ignored; TMPDIR empty during and after, but for the child route's own file; builds for 8 targets)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: runner_exec_paths_are_per_run$RXP_WHY"
+fi
+rm -rf "$RXP_D"
+
+# --- The Windows runner claims its slot until the program has started --------
+# On Windows the runner writes .\mlr-run-<n>.exe and runs it; the file cannot be
+# removed. It used to write ONE fixed .\mlr-run.exe (#377), and KernRift's
+# first fix -- the first name it could open for writing, closed before
+# CreateProcess -- still let a second runner rewrite the bytes between the
+# first one's write and its program starting. Slot <n> is claimed by
+# holding .\mlr-run-<n>.lock open for writing to the end of the run. Checked
+# under Wine with the x86_64 PE runner: (1) with slot 0's lock held by another
+# process the runner must take slot 1 (mlr-run-1.exe, never mlr-run-0.exe) and
+# exit with the program's 42 -- red on a lock-less runner, which writes
+# mlr-run-0.exe, and on the fixed-name one; (2) two runs at once both exit 42, from two slots. Wine is
+# $MLR_WINE when it is set (set but not an executable file is a FAIL, never a
+# skip), else `wine` from PATH; none is a SKIP (counted as a pass, this
+# suite's convention). KernRift's row (#377 here).
+#
+# EVERY OVERLAP IS A HANDSHAKE, NOT A SLEEP. The row used to wait up to 10 s
+# for the holder's lock file and then run the runner whether or not the holder
+# had it, and the holder held for a fixed 6 s; under load Wine took longer than
+# that to start, the runner took slot 0 and the holder exited 9 -- a red with
+# nothing wrong. Now hold.exe takes the lock, creates .\mlr-held and holds until
+# .\mlr-release exists (exit 7 if that never comes within 300 s); the row waits
+# up to 60 s for mlr-held (none is an inconclusive FAIL, and the runner is not
+# run), and releases the holder only after the runner has returned. In (2) the
+# first run's program (first.exe) creates .\mlr-up and lives until .\mlr-go
+# exists, so the second run starts while the first holds its slot, whatever
+# the load.
+rws_row() {   # <row>
+    TOTAL=$((TOTAL + 1))
+    RWS_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
+    if [ -n "${MLR_WINE+set}" ] && { [ -z "$MLR_WINE" ] || [ ! -f "$MLR_WINE" ] || [ ! -x "$MLR_WINE" ]; }; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (MLR_WINE='$MLR_WINE' is not an executable regular file)"
+    elif [ -z "$RWS_WINE" ]; then
+        PASS=$((PASS + 1)); SKIP=$((SKIP + 1)); echo "  $1: SKIP (no wine; set MLR_WINE=<path to wine>)"
+    else
+        RWS_D=$(mktemp -d "$SUITE_TMP/mlrc_rws.XXXXXX")
+        RWS_WHY=""
+        RWS_C="$DIR/../build/mlrc"
+        cat "$DIR/../src/runner.mlr" "$DIR/../src/bcj.mlr" > "$RWS_D/runner.mlr"
+        printf 'fn main() {\n    uint64 t0 = time_ns()\n    while time_ns() - t0 < 2000000000 { }\n    exit(42)\n}\n' > "$RWS_D/slow.mlr"
+        printf 'fn main() {\n    uint64 h = file_open(".\\\\mlr-run-0.lock", 1)\n    if h >= 0xFFFFFFFFFFFFF000 { exit(9) }\n    uint64 s = file_open(".\\\\mlr-held", 1)\n    if s >= 0xFFFFFFFFFFFFF000 { exit(8) }\n    file_close(s)\n    uint64 t0 = time_ns()\n    uint64 tn = 0\n    while time_ns() - t0 < 300000000000 {\n        if time_ns() - tn >= 50000000 {\n            tn = time_ns()\n            uint64 r = file_open(".\\\\mlr-release", 0)\n            if r < 0xFFFFFFFFFFFFF000 {\n                file_close(r)\n                exit(0)\n            }\n        }\n    }\n    exit(7)\n}\n' > "$RWS_D/hold.mlr"
+        printf 'fn main() {\n    uint64 s = file_open(".\\\\mlr-up", 1)\n    if s >= 0xFFFFFFFFFFFFF000 { exit(8) }\n    file_close(s)\n    uint64 t0 = time_ns()\n    uint64 tn = 0\n    while time_ns() - t0 < 300000000000 {\n        if time_ns() - tn >= 50000000 {\n            tn = time_ns()\n            uint64 r = file_open(".\\\\mlr-go", 0)\n            if r < 0xFFFFFFFFFFFFF000 {\n                file_close(r)\n                exit(42)\n            }\n        }\n    }\n    exit(7)\n}\n' > "$RWS_D/first.mlr"
+        if ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/runner.mlr" -o "$RWS_D/mlr.exe" > /dev/null 2>&1 \
+           || ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/slow.mlr" -o "$RWS_D/slow.exe" > /dev/null 2>&1 \
+           || ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/hold.mlr" -o "$RWS_D/hold.exe" > /dev/null 2>&1 \
+           || ! "$RWS_C" --arch=x86_64 --emit=pe "$RWS_D/first.mlr" -o "$RWS_D/first.exe" > /dev/null 2>&1; then
+            RWS_WHY=" [build failed]"
+        else
+            rws_wait() {   # <file>: wait up to 60 s for it; 0 once it exists
+                local t=0
+                while [ ! -e "$RWS_D/$1" ] && [ $t -lt 600 ]; do sleep 0.1; t=$((t + 1)); done
+                [ -e "$RWS_D/$1" ]
+            }
+            # Interrupted while the holder (or the first run) waits for its
+            # release: release it, give it 2 s, then TERM its timeout (whose
+            # PID $! is: the subshell execs it), before suite_abort removes
+            # $RWS_D and with it any chance of a release. A foreground run is
+            # started the same way (rws_fg) and simply TERMed.
+            # Each PID is cleared the moment it is reaped, so the hook never
+            # signals a finished run's PID (which the system may have reused).
+            RWS_FG=""; RWS_BG=""
+            # (The output file is an argument, not a redirection of the call:
+            # a trap that runs during the call would write into it.)
+            rws_fg() {     # <output file> <args>: under Wine, 120 s; its status
+                local o="$1"; shift
+                ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 120 "$RWS_WINE" "$@" > "$o" 2>&1 ) &
+                RWS_FG=$!
+                wait "$RWS_FG"
+                local rc=$?
+                RWS_FG=""
+                return $rc
+            }
+            rws_abort() {
+                [ -z "$RWS_FG" ] || { kill -0 $RWS_FG 2> /dev/null && kill -TERM $RWS_FG 2> /dev/null; }
+                : > "$RWS_D/mlr-release" 2> /dev/null; : > "$RWS_D/mlr-go" 2> /dev/null
+                local t=0
+                [ -n "$RWS_BG" ] || return 0
+                while [ $t -lt 20 ] && kill -0 $RWS_BG 2> /dev/null; do sleep 0.1; t=$((t + 1)); done
+                kill -0 $RWS_BG 2> /dev/null && kill -TERM $RWS_BG 2> /dev/null
+            }
+            ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" hold.exe > /dev/null 2>&1 ) &
+            RWS_BG=$!
+            SUITE_ABORT_HOOK=rws_abort
+            if ! rws_wait mlr-held; then
+                RWS_WHY="$RWS_WHY [the holder did not take slot 0's lock within 60 s: inconclusive]"
+            else
+                rws_fg "$RWS_D/r1.out" mlr.exe slow.exe; RWS_R=$?
+                [ "$RWS_R" = "42" ] || RWS_WHY="$RWS_WHY [slot 0 held: exit $RWS_R, want 42; $(head -c 80 "$RWS_D/r1.out" | tr '\n' ' ')]"
+                [ ! -e "$RWS_D/mlr-run-0.exe" ] || RWS_WHY="$RWS_WHY [mlr-run-0.exe was written while slot 0's lock was held]"
+                [ -e "$RWS_D/mlr-run-1.exe" ] || RWS_WHY="$RWS_WHY [no mlr-run-1.exe: slot 1 was not used]"
+            fi
+            : > "$RWS_D/mlr-release"
+            wait "$RWS_BG"; RWS_H=$?; RWS_BG=""
+            [ "$RWS_H" = "0" ] || RWS_WHY="$RWS_WHY [the lock holder exited ${RWS_H:-?}, want 0 (9: it could not take slot 0's lock; 8: no mlr-held; 7: never released)]"
+            rm -f "$RWS_D"/mlr-run-*
+            ( cd "$RWS_D" && WINEDEBUG=-all exec timeout -k 5 360 "$RWS_WINE" mlr.exe first.exe > /dev/null 2>&1 ) &
+            RWS_BG=$!
+            RWS_B=""
+            if ! rws_wait mlr-up; then
+                RWS_WHY="$RWS_WHY [the first run's program did not start within 60 s: not two at once, inconclusive]"
+            else
+                rws_fg /dev/null mlr.exe slow.exe; RWS_B=$?
+            fi
+            : > "$RWS_D/mlr-go"
+            wait "$RWS_BG"; RWS_A=$?; RWS_BG=""
+            SUITE_ABORT_HOOK=""
+            [ "$RWS_A" = "42" ] && [ "$RWS_B" = "42" ] || RWS_WHY="$RWS_WHY [two at once: exits ${RWS_A:-?} and ${RWS_B:-?}, want 42 42 (first: 8 no mlr-up, 7 never released)]"
+            [ -e "$RWS_D/mlr-run-0.exe" ] && [ -e "$RWS_D/mlr-run-1.exe" ] || RWS_WHY="$RWS_WHY [two at once did not use two slots: $(cd "$RWS_D" && ls mlr-run-* 2>/dev/null | tr '\n' ' ')]"
+        fi
+        if [ -z "$RWS_WHY" ]; then
+            PASS=$((PASS + 1)); echo "  $1: PASS (under Wine: a held slot is passed over, two runs at once use two slots, all exit 42)"
+        else
+            FAIL=$((FAIL + 1)); echo "FAIL: $1$RWS_WHY"
+        fi
+        rm -rf "$RWS_D"
+    fi
+}
+rws_row runner_windows_slots_are_claimed
 
 echo ""
 echo "--- float types ---"
@@ -3632,9 +4198,8 @@ run_test "f64_cmp_ne" 'fn main() { f64 a = int_to_f64(3); f64 b = int_to_f64(5);
 run_test "f32_f64_roundtrip" 'fn main() { f64 a = int_to_f64(99); f32 b = f64_to_f32(a); f64 c = f32_to_f64(b); exit(f64_to_int(c)) }' 99
 run_test "f32_literal" 'fn main() { f32 x = 42.0f; exit(f32_to_int(x)) }' 42
 # f16 conversions use x86_64 SSE bit manipulation — not implemented on ARM64
-if [ "$ARCH" = "x86_64" ]; then
-run_test "f16_roundtrip" 'fn main() { f32 x = 42.0f; u64 h = f32_to_f16(x); f32 y = f16_to_f32(h); exit(f32_to_int(y)) }' 42
-fi
+if [ "$ARCH" = "x86_64" ]; then F16_WHY=""; else F16_WHY="x86_64-only"; fi
+run_test_gated "$F16_WHY" "f16_roundtrip" 'fn main() { f32 x = 42.0f; u64 h = f32_to_f16(x); f32 y = f16_to_f32(h); exit(f32_to_int(y)) }' 42
 
 # FMA
 run_test "f64_fma" 'fn main() { f64 a = int_to_f64(3); f64 b = int_to_f64(4); f64 c = int_to_f64(5); f64 r = fma_f64(a, b, c); exit(f64_to_int(r)) }' 17
@@ -3760,11 +4325,15 @@ echo "--- extern fn (libc linking) ---"
 # links to host libc.
 HOST_M=$(uname -m)
 if [ "$HOST_M" != "x86_64" ] && [ "$HOST_M" != "amd64" ]; then
-    echo "  extern_libc_write: SKIP (non-x86_64 host toolchain)"
-    echo "  extern_libc_strlen_write: SKIP (non-x86_64 host toolchain)"
+    EXT_WHY="non-x86_64 host toolchain"
 elif command -v gcc > /dev/null 2>&1; then
-    TOTAL=$((TOTAL + 1))
-    cat > /tmp/mlrc_ext_$$.mlr <<'KREOF'
+    EXT_WHY=""
+else
+    EXT_WHY="gcc not available"
+fi
+TOTAL=$((TOTAL + 1))
+if [ -z "$EXT_WHY" ]; then
+    cat > $SUITE_TMP/mlrc_ext_$$.mlr <<'KREOF'
 extern fn write(u64 fd, u64 buf, u64 len) -> u64
 
 fn main() {
@@ -3772,9 +4341,9 @@ fn main() {
     exit(0)
 }
 KREOF
-    if $MLRC --emit=obj /tmp/mlrc_ext_$$.mlr -o /tmp/mlrc_ext_$$.o > /dev/null 2>&1 \
-       && gcc /tmp/mlrc_ext_$$.o -o /tmp/mlrc_ext_linked_$$ -no-pie > /dev/null 2>&1; then
-        got=$(/tmp/mlrc_ext_linked_$$ 2>/dev/null)
+    if $MLRC --emit=obj $SUITE_TMP/mlrc_ext_$$.mlr -o $SUITE_TMP/mlrc_ext_$$.o > /dev/null 2>&1 \
+       && gcc $SUITE_TMP/mlrc_ext_$$.o -o $SUITE_TMP/mlrc_ext_linked_$$ -no-pie > /dev/null 2>&1; then
+        got=$($SUITE_TMP/mlrc_ext_linked_$$ 2>/dev/null)
         if [ "$got" = "extern_ok" ]; then
             PASS=$((PASS + 1))
             echo "  extern_libc_write: PASS"
@@ -3786,10 +4355,14 @@ KREOF
         FAIL=$((FAIL + 1))
         echo "  extern_libc_write: FAIL (compile/link failed)"
     fi
-    rm -f /tmp/mlrc_ext_$$.mlr /tmp/mlrc_ext_$$.o /tmp/mlrc_ext_linked_$$
+    rm -f $SUITE_TMP/mlrc_ext_$$.mlr $SUITE_TMP/mlrc_ext_$$.o $SUITE_TMP/mlrc_ext_linked_$$
+else
+    echo "  extern_libc_write: SKIP ($EXT_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+fi
 
-    TOTAL=$((TOTAL + 1))
-    cat > /tmp/mlrc_ext2_$$.mlr <<'KREOF'
+TOTAL=$((TOTAL + 1))
+if [ -z "$EXT_WHY" ]; then
+    cat > $SUITE_TMP/mlrc_ext2_$$.mlr <<'KREOF'
 extern fn strlen(u64 s) -> u64
 extern fn write(u64 fd, u64 buf, u64 len) -> u64
 
@@ -3800,9 +4373,9 @@ fn main() {
     exit(0)
 }
 KREOF
-    if $MLRC --emit=obj /tmp/mlrc_ext2_$$.mlr -o /tmp/mlrc_ext2_$$.o > /dev/null 2>&1 \
-       && gcc /tmp/mlrc_ext2_$$.o -o /tmp/mlrc_ext2_linked_$$ -no-pie > /dev/null 2>&1; then
-        got=$(/tmp/mlrc_ext2_linked_$$ 2>/dev/null)
+    if $MLRC --emit=obj $SUITE_TMP/mlrc_ext2_$$.mlr -o $SUITE_TMP/mlrc_ext2_$$.o > /dev/null 2>&1 \
+       && gcc $SUITE_TMP/mlrc_ext2_$$.o -o $SUITE_TMP/mlrc_ext2_linked_$$ -no-pie > /dev/null 2>&1; then
+        got=$($SUITE_TMP/mlrc_ext2_linked_$$ 2>/dev/null)
         if [ "$got" = "two_externs" ]; then
             PASS=$((PASS + 1))
             echo "  extern_libc_strlen_write: PASS"
@@ -3814,10 +4387,9 @@ KREOF
         FAIL=$((FAIL + 1))
         echo "  extern_libc_strlen_write: FAIL (compile/link failed)"
     fi
-    rm -f /tmp/mlrc_ext2_$$.mlr /tmp/mlrc_ext2_$$.o /tmp/mlrc_ext2_linked_$$
+    rm -f $SUITE_TMP/mlrc_ext2_$$.mlr $SUITE_TMP/mlrc_ext2_$$.o $SUITE_TMP/mlrc_ext2_linked_$$
 else
-    echo "  extern_libc_write: SKIP (gcc not available)"
-    echo "  extern_libc_strlen_write: SKIP (gcc not available)"
+    echo "  extern_libc_strlen_write: SKIP ($EXT_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 
 # --- sizeof ---
@@ -4087,8 +4659,8 @@ fn main() { exit(sum(make(10))) }' 21
 
 # --- Struct pass-by-value SSE (float eightbytes) tests ---
 # These require SSE struct passing (x86_64 SysV only — ARM64 needs HFA support)
-if [ "$ARCH" = "x86_64" ]; then
-run_test "struct_pass_f64" 'struct V { f64 x; f64 y }
+if [ "$ARCH" = "x86_64" ]; then SSE_STRUCT_WHY=""; else SSE_STRUCT_WHY="x86_64 SysV only"; fi
+run_test_gated "$SSE_STRUCT_WHY" "struct_pass_f64" 'struct V { f64 x; f64 y }
 fn sum(V v) -> f64 { return v.x + v.y }
 fn main() {
     V v; v.x = 3.0; v.y = 4.0
@@ -4096,14 +4668,13 @@ fn main() {
     exit(f64_to_int(r))
 }' 7
 
-run_test "struct_pass_mixed" 'struct M { uint64 id; f64 val }
+run_test_gated "$SSE_STRUCT_WHY" "struct_pass_mixed" 'struct M { uint64 id; f64 val }
 fn get_val(M m) -> f64 { return m.val }
 fn main() {
     M m; m.id = 1; m.val = 42.0
     f64 r = get_val(m)
     exit(f64_to_int(r))
 }' 42
-fi
 
 # --- Large struct (MEMORY class) passing tests ---
 run_test "struct_large_pass" 'struct Big { uint64 a; uint64 b; uint64 c }
@@ -4215,17 +4786,17 @@ fn main() {
 
 # Helper: check that compilation FAILS with expected error message
 run_error_check() {
+    TOTAL=$((TOTAL + 1))
     local name="$1"
     local input="$2"
     local expected_msg="$3"
-    TOTAL=$((TOTAL + 1))
     local REPO_ROOT="$DIR/.."
     printf '%s\n' "$input" > "$REPO_ROOT/test_tmp_$$.mlr"
-    if $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ > /dev/null 2>/tmp/mlrc_diag_$$; then
+    if $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>$SUITE_TMP/mlrc_diag_$$; then
         echo "FAIL: $name (should not compile)"
         FAIL=$((FAIL + 1))
     else
-        if grep -q "$expected_msg" /tmp/mlrc_diag_$$; then
+        if grep -q "$expected_msg" $SUITE_TMP/mlrc_diag_$$; then
             PASS=$((PASS + 1))
             echo "  $name: PASS"
         else
@@ -4233,26 +4804,26 @@ run_error_check() {
             FAIL=$((FAIL + 1))
         fi
     fi
-    rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$ /tmp/mlrc_diag_$$
+    rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$ $SUITE_TMP/mlrc_diag_$$
 }
 
 # Helper: check that compilation SUCCEEDS but emits expected warning
 run_warning_check() {
+    TOTAL=$((TOTAL + 1))
     local name="$1"
     local input="$2"
     local expected_msg="$3"
-    TOTAL=$((TOTAL + 1))
     local REPO_ROOT="$DIR/.."
     printf '%s\n' "$input" > "$REPO_ROOT/test_tmp_$$.mlr"
-    $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ > /dev/null 2>/tmp/mlrc_diag_$$
-    if grep -q "$expected_msg" /tmp/mlrc_diag_$$; then
+    $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>$SUITE_TMP/mlrc_diag_$$
+    if grep -q "$expected_msg" $SUITE_TMP/mlrc_diag_$$; then
         PASS=$((PASS + 1))
         echo "  $name: PASS"
     else
         echo "FAIL: $name (expected warning '$expected_msg')"
         FAIL=$((FAIL + 1))
     fi
-    rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$ /tmp/mlrc_diag_$$
+    rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$ $SUITE_TMP/mlrc_diag_$$
 }
 
 echo ""
@@ -4268,9 +4839,9 @@ echo "--- Runtime debug checks (--debug) ---"
 TOTAL=$((TOTAL + 1))
 REPO_ROOT="$DIR/.."
 printf 'fn main() { uint64 a = 10; uint64 b = 0; uint64 c = a / b; exit(c) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS --debug "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_test_$$
-    /tmp/mlrc_test_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --debug "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_test_$$
+    $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" != "0" ]; then
         PASS=$((PASS + 1))
@@ -4283,14 +4854,14 @@ else
     echo "FAIL: debug_divzero (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$
 
 # Overflow test
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { uint64 a = 9223372036854775807; uint64 b = a + a; exit(b) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS --debug "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_test_$$
-    /tmp/mlrc_test_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --debug "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_test_$$
+    $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" != "0" ]; then
         PASS=$((PASS + 1))
@@ -4303,14 +4874,14 @@ else
     echo "FAIL: debug_overflow (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$
 
 # Null pointer test
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { uint64 p = 0; uint64 v = load64(p); exit(v) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS --debug "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_test_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_test_$$
-    /tmp/mlrc_test_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --debug "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_test_$$
+    $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" != "0" ]; then
         PASS=$((PASS + 1))
@@ -4323,76 +4894,99 @@ else
     echo "FAIL: debug_null_ptr (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_test_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_test_$$
 
 echo ""
 echo "--- Debug info (-g) ---"
 if [ "$ARCH" = "x86_64" ] && command -v readelf > /dev/null 2>&1; then
+    DBG_WHY=""
+elif [ "$ARCH" != "x86_64" ]; then
+    DBG_WHY="x86_64-only"
+else
+    DBG_WHY="no readelf"
+fi
 
 # Test: -g produces .debug_line section
 TOTAL=$((TOTAL + 1))
-REPO_ROOT="$DIR/.."
-printf 'fn main() { exit(42) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS -g "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_g_$$ > /dev/null 2>&1; then
-    if readelf -S /tmp/mlrc_g_$$ 2>/dev/null | grep -q "debug_line"; then
-        PASS=$((PASS + 1))
-        echo "  debug_line_exists: PASS"
+if [ -z "$DBG_WHY" ]; then
+    REPO_ROOT="$DIR/.."
+    printf 'fn main() { exit(42) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
+    if $MLRC $MLRC_FLAGS -g "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_g_$$ > /dev/null 2>&1; then
+        if readelf -S $SUITE_TMP/mlrc_g_$$ 2>/dev/null | grep -q "debug_line"; then
+            PASS=$((PASS + 1))
+            echo "  debug_line_exists: PASS"
+        else
+            echo "FAIL: debug_line_exists (section not found)"
+            FAIL=$((FAIL + 1))
+        fi
     else
-        echo "FAIL: debug_line_exists (section not found)"
+        echo "FAIL: debug_line_exists (compilation failed)"
         FAIL=$((FAIL + 1))
     fi
 else
-    echo "FAIL: debug_line_exists (compilation failed)"
-    FAIL=$((FAIL + 1))
+    echo "  debug_line_exists: SKIP ($DBG_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 
 # Test: binary with -g runs correctly
 TOTAL=$((TOTAL + 1))
-chmod +x /tmp/mlrc_g_$$
-/tmp/mlrc_g_$$ > /dev/null 2>&1
-actual=$?
-if [ "$actual" = "42" ]; then
-    PASS=$((PASS + 1))
-    echo "  debug_runs: PASS (exit=42)"
+if [ -z "$DBG_WHY" ]; then
+    chmod +x $SUITE_TMP/mlrc_g_$$
+    $SUITE_TMP/mlrc_g_$$ > /dev/null 2>&1
+    actual=$?
+    if [ "$actual" = "42" ]; then
+        PASS=$((PASS + 1))
+        echo "  debug_runs: PASS (exit=42)"
+    else
+        echo "FAIL: debug_runs (expected 42, got $actual)"
+        FAIL=$((FAIL + 1))
+    fi
 else
-    echo "FAIL: debug_runs (expected 42, got $actual)"
-    FAIL=$((FAIL + 1))
+    echo "  debug_runs: SKIP ($DBG_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 
 # Test: without -g, no debug section
 TOTAL=$((TOTAL + 1))
-$MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_nog_$$ > /dev/null 2>&1
-if readelf -S /tmp/mlrc_nog_$$ 2>/dev/null | grep -q "debug_line"; then
-    echo "FAIL: debug_no_flag (.debug_line should not exist)"
-    FAIL=$((FAIL + 1))
+if [ -z "$DBG_WHY" ]; then
+    $MLRC $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_nog_$$ > /dev/null 2>&1
+    if readelf -S $SUITE_TMP/mlrc_nog_$$ 2>/dev/null | grep -q "debug_line"; then
+        echo "FAIL: debug_no_flag (.debug_line should not exist)"
+        FAIL=$((FAIL + 1))
+    else
+        PASS=$((PASS + 1))
+        echo "  debug_no_flag: PASS"
+    fi
 else
-    PASS=$((PASS + 1))
-    echo "  debug_no_flag: PASS"
+    echo "  debug_no_flag: SKIP ($DBG_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 
 # Test: readelf can decode the line info
 TOTAL=$((TOTAL + 1))
-if readelf --debug-dump=line /tmp/mlrc_g_$$ 2>&1 | grep -q "DWARF Version"; then
-    PASS=$((PASS + 1))
-    echo "  debug_line_valid: PASS"
+if [ -z "$DBG_WHY" ]; then
+    if readelf --debug-dump=line $SUITE_TMP/mlrc_g_$$ 2>&1 | grep -q "DWARF Version"; then
+        PASS=$((PASS + 1))
+        echo "  debug_line_valid: PASS"
+    else
+        echo "FAIL: debug_line_valid (readelf could not decode)"
+        FAIL=$((FAIL + 1))
+    fi
 else
-    echo "FAIL: debug_line_valid (readelf could not decode)"
-    FAIL=$((FAIL + 1))
+    echo "  debug_line_valid: SKIP ($DBG_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 
 # Test: symtab has function names
 TOTAL=$((TOTAL + 1))
-if readelf -s /tmp/mlrc_g_$$ 2>/dev/null | grep -q "main"; then
-    PASS=$((PASS + 1))
-    echo "  debug_symtab: PASS"
+if [ -z "$DBG_WHY" ]; then
+    if readelf -s $SUITE_TMP/mlrc_g_$$ 2>/dev/null | grep -q "main"; then
+        PASS=$((PASS + 1))
+        echo "  debug_symtab: PASS"
+    else
+        echo "FAIL: debug_symtab (main not in symbol table)"
+        FAIL=$((FAIL + 1))
+    fi
+    rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_g_$$ $SUITE_TMP/mlrc_nog_$$
 else
-    echo "FAIL: debug_symtab (main not in symbol table)"
-    FAIL=$((FAIL + 1))
+    echo "  debug_symtab: SKIP ($DBG_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
-
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_g_$$ /tmp/mlrc_nog_$$
-
-fi  # end x86_64 + readelf gate
 
 # --- IR backend test ---
 echo ""
@@ -4400,9 +4994,9 @@ echo "--- IR backend test ---"
 TOTAL=$((TOTAL + 1))
 REPO_ROOT="$DIR/.."
 printf 'fn main() { exit(42) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_ir_$$
-    /tmp/mlrc_ir_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$
+    $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "42" ]; then
         PASS=$((PASS + 1))
@@ -4415,14 +5009,14 @@ else
     echo "FAIL: ir_exit_42 (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # -- IR while loop --
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { uint64 i = 0; uint64 s = 0; while i < 10 { s = s + i; i = i + 1 } exit(s) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_ir_$$
-    timeout 2 /tmp/mlrc_ir_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$
+    timeout 2 $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "45" ]; then
         PASS=$((PASS + 1))
@@ -4435,14 +5029,14 @@ else
     echo "FAIL: ir_while_loop (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # -- IR division --
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { exit(10 / 3) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_ir_$$
-    /tmp/mlrc_ir_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$
+    $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "3" ]; then
         PASS=$((PASS + 1))
@@ -4455,14 +5049,14 @@ else
     echo "FAIL: ir_division (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # -- IR if/else --
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { uint64 x = 10; if x > 5 { exit(1) } else { exit(0) } }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_ir_$$
-    /tmp/mlrc_ir_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$
+    $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "1" ]; then
         PASS=$((PASS + 1))
@@ -4475,14 +5069,14 @@ else
     echo "FAIL: ir_if_else (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # -- IR alloc/store64/load64/dealloc --
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { uint64 p = alloc(64); store64(p, 42); uint64 v = load64(p); dealloc(p); exit(v) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_ir_$$
-    /tmp/mlrc_ir_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$
+    $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "42" ]; then
         PASS=$((PASS + 1))
@@ -4495,14 +5089,14 @@ else
     echo "FAIL: ir_alloc_store_load (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # -- IR store8/load8 --
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { uint64 p = alloc(16); store8(p, 65); uint64 v = load8(p); dealloc(p); exit(v) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_ir_$$
-    /tmp/mlrc_ir_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$
+    $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "65" ]; then
         PASS=$((PASS + 1))
@@ -4515,14 +5109,14 @@ else
     echo "FAIL: ir_store8_load8 (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # -- IR multi-alloc --
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { uint64 a = alloc(64); uint64 b = alloc(64); store64(a, 10); store64(b, 32); uint64 r = load64(a) + load64(b); dealloc(a); dealloc(b); exit(r) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_ir_$$
-    /tmp/mlrc_ir_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$
+    $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "42" ]; then
         PASS=$((PASS + 1))
@@ -4535,15 +5129,17 @@ else
     echo "FAIL: ir_multi_alloc (compilation failed)"
     FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # --- ir_break ---
+TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'IREOF'
 fn main() { uint64 i = 0; while i < 100 { if i == 5 { break }; i = i + 1 }; exit(i) }
 IREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ 2>/dev/null; then
-    chmod +x /tmp/mlrc_ir_$$; /tmp/mlrc_ir_$$; actual=$?
+if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$; $SUITE_TMP/mlrc_ir_$$; actual=$?
     if [ "$actual" -eq 5 ]; then
+        PASS=$((PASS + 1))
         echo "  ir_break: PASS"
     else
         echo "FAIL: ir_break (expected 5, got $actual)"; FAIL=$((FAIL + 1))
@@ -4551,15 +5147,17 @@ if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc
 else
     echo "FAIL: ir_break (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # --- ir_continue ---
+TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'IREOF'
 fn main() { uint64 i = 0; uint64 s = 0; while i < 10 { i = i + 1; if i == 5 { continue }; s = s + 1 }; exit(s) }
 IREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ 2>/dev/null; then
-    chmod +x /tmp/mlrc_ir_$$; /tmp/mlrc_ir_$$; actual=$?
+if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$; $SUITE_TMP/mlrc_ir_$$; actual=$?
     if [ "$actual" -eq 9 ]; then
+        PASS=$((PASS + 1))
         echo "  ir_continue: PASS"
     else
         echo "FAIL: ir_continue (expected 9, got $actual)"; FAIL=$((FAIL + 1))
@@ -4567,16 +5165,18 @@ if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc
 else
     echo "FAIL: ir_continue (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # --- ir_fn_call ---
+TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'IREOF'
 fn add(uint64 a, uint64 b) -> uint64 { return a + b }
 fn main() { exit(add(20, 22)) }
 IREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ 2>/dev/null; then
-    chmod +x /tmp/mlrc_ir_$$; /tmp/mlrc_ir_$$; actual=$?
+if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$; $SUITE_TMP/mlrc_ir_$$; actual=$?
     if [ "$actual" -eq 42 ]; then
+        PASS=$((PASS + 1))
         echo "  ir_fn_call: PASS"
     else
         echo "FAIL: ir_fn_call (expected 42, got $actual)"; FAIL=$((FAIL + 1))
@@ -4584,16 +5184,18 @@ if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc
 else
     echo "FAIL: ir_fn_call (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # --- ir_recursion ---
+TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'IREOF'
 fn fib(uint64 n) -> uint64 { if n <= 1 { return n }; return fib(n - 1) + fib(n - 2) }
 fn main() { exit(fib(10)) }
 IREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ 2>/dev/null; then
-    chmod +x /tmp/mlrc_ir_$$; /tmp/mlrc_ir_$$; actual=$?
+if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$; $SUITE_TMP/mlrc_ir_$$; actual=$?
     if [ "$actual" -eq 55 ]; then
+        PASS=$((PASS + 1))
         echo "  ir_recursion: PASS"
     else
         echo "FAIL: ir_recursion (expected 55, got $actual)"; FAIL=$((FAIL + 1))
@@ -4601,15 +5203,17 @@ if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc
 else
     echo "FAIL: ir_recursion (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # --- ir_match ---
+TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'IREOF'
 fn main() { uint64 x = 2; uint64 r = 0; match x { 1 => { r = 10 } 2 => { r = 42 } 3 => { r = 30 } }; exit(r) }
 IREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ 2>/dev/null; then
-    chmod +x /tmp/mlrc_ir_$$; /tmp/mlrc_ir_$$; actual=$?
+if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ 2>/dev/null; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$; $SUITE_TMP/mlrc_ir_$$; actual=$?
     if [ "$actual" -eq 42 ]; then
+        PASS=$((PASS + 1))
         echo "  ir_match: PASS"
     else
         echo "FAIL: ir_match (expected 42, got $actual)"; FAIL=$((FAIL + 1))
@@ -4617,7 +5221,7 @@ if timeout 10 "$MLRC" $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc
 else
     echo "FAIL: ir_match (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # -- IR memset liveness (memset return must not clobber live vregs) --
 TOTAL=$((TOTAL + 1))
@@ -4635,9 +5239,9 @@ fn main() {
     exit(v)
 }
 IREOF
-if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_ir_$$
-    /tmp/mlrc_ir_$$ > /dev/null 2>&1
+if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_ir_$$
+    $SUITE_TMP/mlrc_ir_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "171" ]; then
         PASS=$((PASS + 1))
@@ -4648,7 +5252,7 @@ if $MLRC $MLRC_FLAGS --ir "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_ir_$$ > /dev
 else
     echo "FAIL: ir_memset_liveness (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_ir_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_ir_$$
 
 # --- bool type ---
 echo ""
@@ -4663,13 +5267,13 @@ fn main() {
     exit(0)
 }
 BOOLEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_bool_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_bool_$$
-    timeout 3 /tmp/mlrc_bool_$$ > /dev/null 2>&1
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_bool_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_bool_$$
+    timeout 3 $SUITE_TMP/mlrc_bool_$$ > /dev/null 2>&1
     if [ $? = 1 ]; then PASS=$((PASS + 1)); echo "  bool_true_false: PASS"
     else echo "FAIL: bool_true_false"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: bool_true_false (compile)"; FAIL=$((FAIL + 1)); fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_bool_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_bool_$$
 
 TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'BOOLEOF'
@@ -4678,12 +5282,12 @@ fn main() {
     exit(0)
 }
 BOOLEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_bool_$$ > /dev/null 2>&1; then
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_bool_$$ > /dev/null 2>&1; then
     echo "FAIL: bool_reject_assign_int (should have failed to compile)"; FAIL=$((FAIL + 1))
 else
     PASS=$((PASS + 1)); echo "  bool_reject_assign_int: PASS"
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_bool_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_bool_$$
 
 # --- char type ---
 echo ""
@@ -4696,13 +5300,13 @@ fn main() {
     exit('A')
 }
 CHAREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_char_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_char_$$
-    timeout 3 /tmp/mlrc_char_$$ > /dev/null 2>&1
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_char_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_char_$$
+    timeout 3 $SUITE_TMP/mlrc_char_$$ > /dev/null 2>&1
     if [ $? = 65 ]; then PASS=$((PASS + 1)); echo "  char_literal: PASS"
     else echo "FAIL: char_literal"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: char_literal (compile)"; FAIL=$((FAIL + 1)); fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_char_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_char_$$
 
 TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'CHAREOF'
@@ -4711,10 +5315,10 @@ fn main() {
     exit(0)
 }
 CHAREOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_char_$$ > /dev/null 2>&1; then
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_char_$$ > /dev/null 2>&1; then
     echo "FAIL: char_reject_assign_int"; FAIL=$((FAIL + 1))
 else PASS=$((PASS + 1)); echo "  char_reject_assign_int: PASS"; fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_char_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_char_$$
 
 # --- typed println pipeline ---
 echo ""
@@ -4766,13 +5370,13 @@ fn main() {
     exit(0)
 }
 VEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_v_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_v_$$
-    got=$(timeout 3 /tmp/mlrc_v_$$)
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_v_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_v_$$
+    got=$(timeout 3 $SUITE_TMP/mlrc_v_$$)
     if [ "$got" = "Here is a number, 42" ]; then PASS=$((PASS + 1)); echo "  print_multi_int: PASS"
     else echo "FAIL: print_multi_int (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: print_multi_int (compile)"; FAIL=$((FAIL + 1)); fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_v_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_v_$$
 
 TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'VEOF'
@@ -4781,13 +5385,13 @@ fn main() {
     exit(0)
 }
 VEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_v_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_v_$$
-    got=$(timeout 3 /tmp/mlrc_v_$$)
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_v_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_v_$$
+    got=$(timeout 3 $SUITE_TMP/mlrc_v_$$)
     if [ "$got" = "n= 5 ok= true" ]; then PASS=$((PASS + 1)); echo "  println_multi_mixed: PASS"
     else echo "FAIL: println_multi_mixed (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: println_multi_mixed (compile)"; FAIL=$((FAIL + 1)); fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_v_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_v_$$
 
 # --- negative float literal ---
 echo ""
@@ -4797,13 +5401,13 @@ TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'NFEOF'
 fn main() { f64 x = -3.14; println(x); exit(0) }
 NFEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_nf_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_nf_$$
-    got=$(timeout 3 /tmp/mlrc_nf_$$)
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_nf_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_nf_$$
+    got=$(timeout 3 $SUITE_TMP/mlrc_nf_$$)
     if [ "$got" = "-3.140000" ]; then PASS=$((PASS + 1)); echo "  float_print_negative: PASS"
     else echo "FAIL: float_print_negative (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: float_print_negative (compile)"; FAIL=$((FAIL + 1)); fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_nf_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_nf_$$
 
 # --- f-strings ---
 echo ""
@@ -4813,37 +5417,37 @@ TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'FEOF'
 fn main() { println(f"x = {10 + 5}"); exit(0) }
 FEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_f_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_f_$$
-    got=$(timeout 3 /tmp/mlrc_f_$$)
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_f_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_f_$$
+    got=$(timeout 3 $SUITE_TMP/mlrc_f_$$)
     if [ "$got" = "x = 15" ]; then PASS=$((PASS + 1)); echo "  fstring_int: PASS"
     else echo "FAIL: fstring_int (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: fstring_int (compile)"; FAIL=$((FAIL + 1)); fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_f_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_f_$$
 
 TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'FEOF'
 fn main() { f64 pi = 3.14; println(f"pi = {pi}"); exit(0) }
 FEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_f_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_f_$$
-    got=$(timeout 3 /tmp/mlrc_f_$$)
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_f_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_f_$$
+    got=$(timeout 3 $SUITE_TMP/mlrc_f_$$)
     if [ "$got" = "pi = 3.140000" ]; then PASS=$((PASS + 1)); echo "  fstring_float: PASS"
     else echo "FAIL: fstring_float (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: fstring_float (compile)"; FAIL=$((FAIL + 1)); fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_f_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_f_$$
 
 TOTAL=$((TOTAL + 1))
 cat > "$REPO_ROOT/test_tmp_$$.mlr" << 'FEOF'
 fn main() { println(f"flag = {true}"); exit(0) }
 FEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_f_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_f_$$
-    got=$(timeout 3 /tmp/mlrc_f_$$)
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_f_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_f_$$
+    got=$(timeout 3 $SUITE_TMP/mlrc_f_$$)
     if [ "$got" = "flag = true" ]; then PASS=$((PASS + 1)); echo "  fstring_bool: PASS"
     else echo "FAIL: fstring_bool (got '$got')"; FAIL=$((FAIL + 1)); fi
 else echo "FAIL: fstring_bool (compile)"; FAIL=$((FAIL + 1)); fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_f_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_f_$$
 
 # --- IR optimizer tests ---
 echo ""
@@ -4859,9 +5463,9 @@ fn main() {
     exit(y)
 }
 OPTEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_opt_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_opt_$$
-    timeout 3 /tmp/mlrc_opt_$$ > /dev/null 2>&1
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_opt_$$
+    timeout 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "14" ]; then
         PASS=$((PASS + 1))
@@ -4872,14 +5476,14 @@ if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_opt_
 else
     echo "FAIL: const_fold (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_opt_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_opt_$$
 
 # --O0 disables optimization, program still runs correctly.
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { exit(6 * 7) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
-if timeout 10 "$MLRC" $MLRC_FLAGS --O0 "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_opt_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_opt_$$
-    timeout 3 /tmp/mlrc_opt_$$ > /dev/null 2>&1
+if timeout 10 "$MLRC" $MLRC_FLAGS --O0 "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_opt_$$
+    timeout 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "42" ]; then
         PASS=$((PASS + 1))
@@ -4890,7 +5494,7 @@ if timeout 10 "$MLRC" $MLRC_FLAGS --O0 "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc
 else
     echo "FAIL: O0_flag (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_opt_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_opt_$$
 
 # Loop counter: const-fold must NOT fold loop-carried vregs to their init value.
 TOTAL=$((TOTAL + 1))
@@ -4905,9 +5509,9 @@ fn main() {
     exit(s)
 }
 OPTEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_opt_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_opt_$$
-    timeout 3 /tmp/mlrc_opt_$$ > /dev/null 2>&1
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_opt_$$
+    timeout 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "45" ]; then
         PASS=$((PASS + 1))
@@ -4918,7 +5522,7 @@ if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_opt_
 else
     echo "FAIL: loop_counter (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_opt_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_opt_$$
 
 # Branch simplification: constant conditions fold to unconditional branches.
 TOTAL=$((TOTAL + 1))
@@ -4928,9 +5532,9 @@ fn main() {
     exit(9)
 }
 OPTEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_opt_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_opt_$$
-    timeout 3 /tmp/mlrc_opt_$$ > /dev/null 2>&1
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_opt_$$
+    timeout 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "7" ]; then
         PASS=$((PASS + 1))
@@ -4941,7 +5545,7 @@ if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_opt_
 else
     echo "FAIL: branch_fold (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_opt_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_opt_$$
 
 # CSE: redundant expressions inside a function still produce the right value.
 TOTAL=$((TOTAL + 1))
@@ -4953,9 +5557,9 @@ fn work(uint64 x) -> uint64 {
 }
 fn main() { exit(work(5)) }
 OPTEOF
-if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_opt_$$ > /dev/null 2>&1; then
-    chmod +x /tmp/mlrc_opt_$$
-    timeout 3 /tmp/mlrc_opt_$$ > /dev/null 2>&1
+if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1; then
+    chmod +x $SUITE_TMP/mlrc_opt_$$
+    timeout 3 $SUITE_TMP/mlrc_opt_$$ > /dev/null 2>&1
     actual=$?
     if [ "$actual" = "210" ]; then
         PASS=$((PASS + 1))
@@ -4966,7 +5570,7 @@ if timeout 10 "$MLRC" $MLRC_FLAGS "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_opt_
 else
     echo "FAIL: cse_redundant (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_opt_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_opt_$$
 
 # --- Custom fat binary targets ---
 echo ""
@@ -4979,11 +5583,11 @@ HOST_TGT="linux-x64"
 if [ "$HOST_ARCH" = "aarch64" ] || [ "$HOST_ARCH" = "arm64" ]; then
     HOST_TGT="linux-arm64"
 fi
-if timeout 30 "$MLRC" --targets="$HOST_TGT" "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_fat_$$ > /dev/null 2>&1; then
+if timeout 30 "$MLRC" --targets="$HOST_TGT" "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_fat_$$ > /dev/null 2>&1; then
     MLR_BIN="$REPO_ROOT/dist/mlr"
     [ -x "$MLR_BIN" ] || MLR_BIN="$REPO_ROOT/dist/mlr-android-$HOST_ARCH"
     if [ -x "$MLR_BIN" ]; then
-        timeout 5 "$MLR_BIN" /tmp/mlrc_fat_$$ > /dev/null 2>&1
+        timeout 5 "$MLR_BIN" $SUITE_TMP/mlrc_fat_$$ > /dev/null 2>&1
         actual=$?
         if [ "$actual" = "77" ]; then
             PASS=$((PASS + 1))
@@ -4993,21 +5597,22 @@ if timeout 30 "$MLRC" --targets="$HOST_TGT" "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp
         fi
     else
         PASS=$((PASS + 1))
+        SKIP=$((SKIP + 1))
         echo "  custom_fat_single: SKIP (no runner)"
     fi
 else
     echo "FAIL: custom_fat_single (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_fat_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_fat_$$
 
 # Custom 2-slice is smaller than custom 8-slice (same single-slice code path).
 TOTAL=$((TOTAL + 1))
 printf 'fn main() { exit(0) }\n' > "$REPO_ROOT/test_tmp_$$.mlr"
 ALL="linux-x64,linux-arm64,win-x64,win-arm64,macos-x64,macos-arm64,android-x64,android-arm64"
-if timeout 30 "$MLRC" --targets="$ALL" "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_fat_all_$$ > /dev/null 2>&1 && \
-   timeout 30 "$MLRC" --targets=linux-x64,macos-arm64 "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc_fat_two_$$ > /dev/null 2>&1; then
-    all_sz=$(wc -c < /tmp/mlrc_fat_all_$$)
-    two_sz=$(wc -c < /tmp/mlrc_fat_two_$$)
+if timeout 30 "$MLRC" --targets="$ALL" "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_fat_all_$$ > /dev/null 2>&1 && \
+   timeout 30 "$MLRC" --targets=linux-x64,macos-arm64 "$REPO_ROOT/test_tmp_$$.mlr" -o $SUITE_TMP/mlrc_fat_two_$$ > /dev/null 2>&1; then
+    all_sz=$(wc -c < $SUITE_TMP/mlrc_fat_all_$$)
+    two_sz=$(wc -c < $SUITE_TMP/mlrc_fat_two_$$)
     if [ "$two_sz" -lt "$all_sz" ]; then
         PASS=$((PASS + 1))
         echo "  custom_fat_smaller: PASS ($two_sz < $all_sz)"
@@ -5017,7 +5622,7 @@ if timeout 30 "$MLRC" --targets="$ALL" "$REPO_ROOT/test_tmp_$$.mlr" -o /tmp/mlrc
 else
     echo "FAIL: custom_fat_smaller (compilation failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$REPO_ROOT/test_tmp_$$.mlr" /tmp/mlrc_fat_all_$$ /tmp/mlrc_fat_two_$$
+rm -f "$REPO_ROOT/test_tmp_$$.mlr" $SUITE_TMP/mlrc_fat_all_$$ $SUITE_TMP/mlrc_fat_two_$$
 
 # --- IR dump test ---
 echo ""
@@ -5061,8 +5666,8 @@ echo ""
 echo "--- esp32 esp-image container byte-identity test ---"
 TOTAL=$((TOTAL + 1))
 ESP_SRC="$DIR/../test_tmp_esp_$$.mlr"
-ESP_BIN="/tmp/mlrc_esp_$$"
-ESP_OUT="/tmp/our_image_$$.bin"
+ESP_BIN="$SUITE_TMP/mlrc_esp_$$"
+ESP_OUT="$SUITE_TMP/our_image_$$.bin"
 ESP_GOLD="$DIR/golden/esp32_ref_image.bin"
 cat > "$ESP_SRC" <<ESP_EOF
 import "std/sha256.mlr"
@@ -5144,9 +5749,9 @@ rm -f "$ESP_SRC" "$ESP_BIN" "$ESP_OUT"
 # Full-output equality, not a grep: a wrong slot offset changes a digit.
 echo ""
 echo "--- xtensa LX6 many-argument boot test ---"
+TOTAL=$((TOTAL + 1))
 if command -v qemu-system-xtensa >/dev/null 2>&1; then
-    TOTAL=$((TOTAL + 1))
-    XT_MA_ELF="/tmp/mlrc_xt_manyargs_$$.elf"
+    XT_MA_ELF="$SUITE_TMP/mlrc_xt_manyargs_$$.elf"
     XT_MA_OK=1
     if ! $MLRC --arch=xtensa --freestanding "$DIR/../examples/xtensa/many_args.mlr" -o "$XT_MA_ELF" >/dev/null 2>&1; then
         echo "FAIL: xtensa_many_args_boot (compilation failed)"
@@ -5170,7 +5775,7 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
     fi
     rm -f "$XT_MA_ELF"
 else
-    echo "  xtensa_many_args_boot: SKIP (qemu-system-xtensa not installed)"
+    echo "  xtensa_many_args_boot: SKIP (qemu-system-xtensa not installed)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 
 # --- esp32 machine target: --target=esp32 image structure + IRAM/DRAM guard ---
@@ -5186,7 +5791,7 @@ fi
 echo ""
 echo "--- esp32 machine-target image structure test ---"
 TOTAL=$((TOTAL + 1))
-ESP_MIN_BIN="/tmp/mlrc_esp_min_$$.bin"
+ESP_MIN_BIN="$SUITE_TMP/mlrc_esp_min_$$.bin"
 ESP_ST_OK=1
 esp_field() { od -An -tu4 -j "$2" -N 4 "$1" 2>/dev/null | tr -d ' '; }
 if ! $MLRC --arch=xtensa --freestanding --target=esp32 \
@@ -5248,17 +5853,15 @@ rm -f "$ESP_MIN_BIN"
 echo ""
 echo "--- esp32 --model blob segment test ---"
 TOTAL=$((TOTAL + 1))
-ESP_MDL_BIN="/tmp/mlrc_esp_mdl_$$.bin"
-ESP_MDL_BLOB="/tmp/mlrc_esp_blob_$$.bin"
-ESP_MDL_OUT="/tmp/mlrc_esp_blobout_$$.bin"
+ESP_MDL_BIN="$SUITE_TMP/mlrc_esp_mdl_$$.bin"
+ESP_MDL_BLOB="$SUITE_TMP/mlrc_esp_blob_$$.bin"
+ESP_MDL_OUT="$SUITE_TMP/mlrc_esp_blobout_$$.bin"
 ESP_MDL_OK=1
 # 4001 bytes: deliberately NOT a multiple of 16, so the align16 of the data
 # base and the align4 payload padding are both exercised.
 head -c 4001 /dev/urandom > "$ESP_MDL_BLOB" 2>/dev/null
 ESP_MDL_SZ=$(wc -c < "$ESP_MDL_BLOB" | tr -d ' ')
 if [ "$ESP_MDL_SZ" != "4001" ]; then
-    echo "SKIP: esp32_model_segment (could not create the 4001-byte test blob)"
-    TOTAL=$((TOTAL - 1))
     ESP_MDL_OK=skip
 elif ! $MLRC --arch=xtensa --freestanding --target=esp32 --model "$ESP_MDL_BLOB" \
      "$DIR/../examples/esp32/minimal.mlr" -o "$ESP_MDL_BIN" >/dev/null 2>&1; then
@@ -5314,6 +5917,8 @@ if [ "$ESP_MDL_OK" = 1 ]; then
     echo "  esp32_model_segment: PASS (3 segments, blob byte-identical @0x3FFB0000, .data at +align16)"
 elif [ "$ESP_MDL_OK" = 0 ]; then
     FAIL=$((FAIL + 1))
+else
+    echo "  esp32_model_segment: SKIP (could not create the 4001-byte test blob)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 rm -f "$ESP_MDL_BIN" "$ESP_MDL_BLOB" "$ESP_MDL_OUT"
 
@@ -5359,7 +5964,7 @@ echo ""
 echo "--- esp32 guard tests (bad combos are compile errors) ---"
 TOTAL=$((TOTAL + 1))
 ESP_G_OK=1
-ESP_G_BIN="/tmp/mlrc_esp_guard_$$.bin"
+ESP_G_BIN="$SUITE_TMP/mlrc_esp_guard_$$.bin"
 ESP_G_SRC="$DIR/../test_tmp_espguard_$$.mlr"
 rm -f "$ESP_G_BIN"
 if $MLRC --arch=riscv32 --freestanding --target=esp32 \
@@ -5501,7 +6106,7 @@ echo ""
 echo "--- --target= argument validation ---"
 TOTAL=$((TOTAL + 1))
 ESP_T_OK=1
-ESP_T_BIN="/tmp/mlrc_esp_targ_$$.bin"
+ESP_T_BIN="$SUITE_TMP/mlrc_esp_targ_$$.bin"
 for ESP_T_BAD in esp32s3 esp32c3; do
     rm -f "$ESP_T_BIN"
     ESP_T_ERR=$($MLRC --arch=xtensa --freestanding "--target=$ESP_T_BAD" \
@@ -5574,15 +6179,15 @@ GEMM_HASHES=""
 for GK in gemm_f32 gemm_f32_lds gemm_f16f32 gemm_f16f32_wmma; do
     GEMM_SRC="$DIR/../examples/llm/$GK.mlr"
     if [ ! -f "$GEMM_SRC" ]; then continue; fi
-    rm -f "/tmp/mlrc_gemm_$$.co"
-    if $MLRC --target=amdgpu-native "$GEMM_SRC" -o "/tmp/mlrc_gemm_$$" > /dev/null 2>&1 \
-       && [ -s "/tmp/mlrc_gemm_$$.co" ]; then
-        GEMM_HASHES="$GEMM_HASHES$(sha256sum "/tmp/mlrc_gemm_$$.co" | cut -d' ' -f1)\n"
+    rm -f "$SUITE_TMP/mlrc_gemm_$$.co"
+    if $MLRC --target=amdgpu-native "$GEMM_SRC" -o "$SUITE_TMP/mlrc_gemm_$$" > /dev/null 2>&1 \
+       && [ -s "$SUITE_TMP/mlrc_gemm_$$.co" ]; then
+        GEMM_HASHES="$GEMM_HASHES$(sha256sum "$SUITE_TMP/mlrc_gemm_$$.co" | cut -d' ' -f1)\n"
     else
         echo "FAIL: gemm_kernels_lowered_by_own_recogniser ($GK did not emit a .co)"
         GEMM_OK=0
     fi
-    rm -f "/tmp/mlrc_gemm_$$" "/tmp/mlrc_gemm_$$.co"
+    rm -f "$SUITE_TMP/mlrc_gemm_$$" "$SUITE_TMP/mlrc_gemm_$$.co"
 done
 GEMM_N=$(printf "$GEMM_HASHES" | grep -c .)
 GEMM_U=$(printf "$GEMM_HASHES" | grep . | sort -u | wc -l)
@@ -5616,7 +6221,7 @@ echo "--- esp32 .bss zero-loop bounds test ---"
 TOTAL=$((TOTAL + 1))
 ESP_B_OK=1
 ESP_B_SRC="$DIR/../test_tmp_espbss_$$.mlr"
-ESP_B_BIN="/tmp/mlrc_esp_bss_$$.bin"
+ESP_B_BIN="$SUITE_TMP/mlrc_esp_bss_$$.bin"
 # One small initialized datum (so the DRAM segment is non-empty) followed by a
 # 4 KiB array that is never initialized (so .bss is non-empty and lo != hi).
 cat > "$ESP_B_SRC" <<'ESP_B_EOF'
@@ -5725,11 +6330,11 @@ rm -f "$ESP_B_SRC" "$ESP_B_BIN"
 # SKIP cleanly when the disassembler is absent (dev-only toolchain).
 echo ""
 echo "--- esp32 startup stub test ---"
+TOTAL=$((TOTAL + 1))
 if command -v xtensa-lx106-elf-objdump >/dev/null 2>&1; then
-    TOTAL=$((TOTAL + 1))
-    ESP_STUB_BIN="/tmp/mlrc_esp_stub_$$.bin"
-    ESP_STUB_CODE="/tmp/mlrc_esp_stub_code_$$.bin"
-    ESP_STUB_DIS="/tmp/mlrc_esp_stub_dis_$$.txt"
+    ESP_STUB_BIN="$SUITE_TMP/mlrc_esp_stub_$$.bin"
+    ESP_STUB_CODE="$SUITE_TMP/mlrc_esp_stub_code_$$.bin"
+    ESP_STUB_DIS="$SUITE_TMP/mlrc_esp_stub_dis_$$.txt"
     ESP_STUB_OK=1
     esp_stub_field() { od -An -tu4 -j "$2" -N 4 "$1" 2>/dev/null | tr -d ' '; }
     if ! $MLRC --arch=xtensa --freestanding --target=esp32 \
@@ -5817,7 +6422,7 @@ ESP_STUB_EOF
     fi
     rm -f "$ESP_STUB_BIN" "$ESP_STUB_CODE" "$ESP_STUB_DIS"
 else
-    echo "  esp32_startup_stub: SKIP (xtensa-lx106-elf-objdump not installed)"
+    echo "  esp32_startup_stub: SKIP (xtensa-lx106-elf-objdump not installed)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 
 # --- esp32 hello image: full container + errata-safe UART0 putc ---
@@ -5841,10 +6446,10 @@ fi
 echo ""
 echo "--- esp32 hello image test ---"
 TOTAL=$((TOTAL + 1))
-ESP_H_BIN="/tmp/mlrc_esp_hello_$$.bin"
-ESP_H_PAY="/tmp/mlrc_esp_hello_pay_$$.bin"
-ESP_H_CODE="/tmp/mlrc_esp_hello_code_$$.bin"
-ESP_H_DIS="/tmp/mlrc_esp_hello_dis_$$.txt"
+ESP_H_BIN="$SUITE_TMP/mlrc_esp_hello_$$.bin"
+ESP_H_PAY="$SUITE_TMP/mlrc_esp_hello_pay_$$.bin"
+ESP_H_CODE="$SUITE_TMP/mlrc_esp_hello_code_$$.bin"
+ESP_H_DIS="$SUITE_TMP/mlrc_esp_hello_dis_$$.txt"
 ESP_H_OK=1
 esp_h_field() { od -An -tu4 -j "$2" -N 4 "$1" 2>/dev/null | tr -d ' '; }
 rm -f "$ESP_H_BIN" "$ESP_H_PAY"
@@ -6050,7 +6655,7 @@ rm -f "$ESP_H_BIN" "$ESP_H_PAY" "$ESP_H_CODE" "$ESP_H_DIS"
 # encodings.
 echo ""
 echo "--- esp32 TWAI loopback ---"
-TWAI_DIR=$(mktemp -d /tmp/mlrc_twai_XXXXXX)
+TWAI_DIR=$(mktemp -d "$SUITE_TMP/mlrc_twai_XXXXXX")
 TOTAL=$((TOTAL + 1))
 if $MLRC --arch=xtensa --freestanding --target=esp32 "$DIR/../examples/esp32/twai_loopback.mlr" \
      -o "$TWAI_DIR/twai.bin" >/dev/null 2>&1 \
@@ -6104,7 +6709,7 @@ echo ""
 echo "--- esp32 dual-core / atomic-CAS build gate ---"
 for ESP_DC_SRC in tests/esp32/cas_single.mlr tests/esp32/cas_contended.mlr examples/esp32/dualcore_hello.mlr; do
     ESP_DC_NAME=$(basename "$ESP_DC_SRC" .mlr)
-    ESP_DC_BIN="/tmp/mlrc_esp32_dc_${ESP_DC_NAME}_$$.bin"
+    ESP_DC_BIN="$SUITE_TMP/mlrc_esp32_dc_${ESP_DC_NAME}_$$.bin"
     rm -f "$ESP_DC_BIN"
     TOTAL=$((TOTAL + 1))
     if $MLRC --arch=xtensa --freestanding --target=esp32 "$DIR/../$ESP_DC_SRC" \
@@ -6131,10 +6736,10 @@ done
 echo ""
 echo "--- esp32 vs KernRift krc byte-identity ---"
 KRC_REF="$DIR/../../KernRift/build/krc2"
+TOTAL=$((TOTAL + 1))
 if [ -x "$KRC_REF" ] && [ -d "$DIR/../../KernRift/examples/esp32" ]; then
-    TOTAL=$((TOTAL + 1))
     ESP_X_OK=1
-    ESP_X_DIR=$(mktemp -d /tmp/mlrc_espx_XXXXXX)
+    ESP_X_DIR=$(mktemp -d "$SUITE_TMP/mlrc_espx_XXXXXX")
     ESP_X_NAMES=""
     for ESP_X_N in hello minimal twai_loopback; do
         ESP_X_KSRC="$DIR/../../KernRift/examples/esp32/$ESP_X_N.kr"
@@ -6159,7 +6764,7 @@ if [ -x "$KRC_REF" ] && [ -d "$DIR/../../KernRift/examples/esp32" ]; then
     fi
     rm -rf "$ESP_X_DIR"
 else
-    echo "  esp32_krc_identity: SKIP (no KernRift checkout with a built build/krc2 next door)"
+    echo "  esp32_krc_identity: SKIP (no KernRift checkout with a built build/krc2 next door)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 
 # --- esp32 import failure must abort with exit 1, not exit 0 + a written image ---
@@ -6174,8 +6779,8 @@ fi
 # against the broken compiler and prove nothing.
 echo ""
 echo "--- esp32 import failure aborts (exit code, not just error text) ---"
-ESP_IMP_SRC="/tmp/mlrc_esp32_import_fail_src_$$.mlr"
-ESP_IMP_BIN="/tmp/mlrc_esp32_import_fail_bin_$$.bin"
+ESP_IMP_SRC="$SUITE_TMP/mlrc_esp32_import_fail_src_$$.mlr"
+ESP_IMP_BIN="$SUITE_TMP/mlrc_esp32_import_fail_bin_$$.bin"
 printf 'import "std/__import_failure_regression_nonexistent.mlr"\nfn main() { loop { } }\n' > "$ESP_IMP_SRC"
 rm -f "$ESP_IMP_BIN"
 $MLRC --arch=xtensa --freestanding --target=esp32 "$ESP_IMP_SRC" -o "$ESP_IMP_BIN" >/dev/null 2>&1
@@ -6202,8 +6807,8 @@ rm -f "$ESP_IMP_SRC" "$ESP_IMP_BIN"
 # the opposite: exit 0 and a file present.
 echo ""
 echo "--- esp32 import-free build succeeds (positive control) ---"
-ESP_IMP_OK_SRC="/tmp/mlrc_esp32_import_ok_src_$$.mlr"
-ESP_IMP_OK_BIN="/tmp/mlrc_esp32_import_ok_bin_$$.bin"
+ESP_IMP_OK_SRC="$SUITE_TMP/mlrc_esp32_import_ok_src_$$.mlr"
+ESP_IMP_OK_BIN="$SUITE_TMP/mlrc_esp32_import_ok_bin_$$.bin"
 printf 'fn main() { loop { } }\n' > "$ESP_IMP_OK_SRC"
 rm -f "$ESP_IMP_OK_BIN"
 $MLRC --arch=xtensa --freestanding --target=esp32 "$ESP_IMP_OK_SRC" -o "$ESP_IMP_OK_BIN" >/dev/null 2>&1
@@ -6223,10 +6828,10 @@ rm -f "$ESP_IMP_OK_SRC" "$ESP_IMP_OK_BIN"
 echo ""
 echo "--- xtensa simcall encoding ---"
 TOTAL=$((TOTAL + 1))
-XT_SC_SRC="/tmp/mlrc_xt_simcall_$$.mlr"
-XT_SC_BIN="/tmp/mlrc_xt_simcall_$$.elf"
-XT_SC_CTL="/tmp/mlrc_xt_simctl_$$.mlr"
-XT_SC_CBIN="/tmp/mlrc_xt_simctl_$$.elf"
+XT_SC_SRC="$SUITE_TMP/mlrc_xt_simcall_$$.mlr"
+XT_SC_BIN="$SUITE_TMP/mlrc_xt_simcall_$$.elf"
+XT_SC_CTL="$SUITE_TMP/mlrc_xt_simctl_$$.mlr"
+XT_SC_CBIN="$SUITE_TMP/mlrc_xt_simctl_$$.elf"
 # Differential: the SAME program with and without the simcall. Grepping one
 # image alone could match 00 51 00 occurring by chance in unrelated bytes.
 printf '@naked fn s() { asm("simcall") }\nfn main() { s() }\n' > "$XT_SC_SRC"
@@ -6256,33 +6861,80 @@ rm -f "$XT_SC_SRC" "$XT_SC_BIN" "$XT_SC_CTL" "$XT_SC_CBIN"
 # ---------------------------------------------------------------------------
 echo ""
 echo "--- int8 NN kernels (std/nn_int8.mlr) ---"
+NN_NAMES=""   # every row name the producer printed, for nn_producer_rows_host_independent
 while IFS= read -r NN_LINE; do
     case "$NN_LINE" in
         PASS:*)
             TOTAL=$((TOTAL + 1)); PASS=$((PASS + 1))
             NN_REST="${NN_LINE#PASS: }"
             echo "  ${NN_REST%% *}: PASS ${NN_REST#* }"
+            NN_NAMES="$NN_NAMES ${NN_REST%% *}"
             ;;
         FAIL:*)
             TOTAL=$((TOTAL + 1)); FAIL=$((FAIL + 1))
             echo "FAIL: ${NN_LINE#FAIL: }"
+            NN_REST="${NN_LINE#FAIL: }"; NN_NAMES="$NN_NAMES ${NN_REST%% *}"
             ;;
         SKIP:*)
+            TOTAL=$((TOTAL + 1)); PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
             echo "  ${NN_LINE#SKIP: } SKIPPED"
+            NN_REST="${NN_LINE#SKIP: }"; NN_NAMES="$NN_NAMES ${NN_REST%% *}"
             ;;
         *)
             echo "    $NN_LINE"
             ;;
     esac
-done < <(MLRC="$MLRC" bash "$DIR/nn/run_nn_tests.sh" 2>&1)
+done < <(MLRC="$MLRC" TMPDIR="$SUITE_TMP" bash "$DIR/nn/run_nn_tests.sh" 2>&1)
+
+# The NN block counts one row per PASS/FAIL/SKIP line, so TOTAL is host-independent
+# only if the producer prints the same rows whatever is installed (#652). Run it
+# again on a PATH with every qemu-system-* removed (a symlink farm of the first
+# occurrence of every other command on PATH): the row-name set must equal the
+# block's above, and in each run every name must appear exactly once (a repeat is a
+# stray line, e.g. a tool's stderr that starts with "FAIL:").
+TOTAL=$((TOTAL + 1))
+NNP_FARM=$(mktemp -d "$SUITE_TMP/mlrc_nnp_path.XXXXXX")
+NNP_OLDIFS=$IFS; IFS=:
+for NNP_D in $PATH; do
+    IFS=$NNP_OLDIFS
+    [ -d "$NNP_D" ] || continue
+    for NNP_F in "$NNP_D"/*; do
+        NNP_BN=${NNP_F##*/}
+        case $NNP_BN in qemu-system-*) continue ;; esac
+        if [ -x "$NNP_F" ] && [ ! -e "$NNP_FARM/$NNP_BN" ] && [ ! -L "$NNP_FARM/$NNP_BN" ]; then
+            ln -s "$NNP_F" "$NNP_FARM/$NNP_BN"
+        fi
+    done
+done
+IFS=$NNP_OLDIFS
+NNP_A=$(printf '%s\n' $NN_NAMES | sort)
+NNP_B=$(PATH="$NNP_FARM" MLRC="$MLRC" TMPDIR="$SUITE_TMP" bash "$DIR/nn/run_nn_tests.sh" 2>&1 \
+    | awk '/^(PASS|FAIL|SKIP): / { print $2 }' | sort)
+NNP_LEFT=""
+for NNP_Q in qemu-system-xtensa qemu-system-riscv32; do
+    if PATH="$NNP_FARM" command -v "$NNP_Q" > /dev/null 2>&1; then NNP_LEFT="$NNP_LEFT $NNP_Q"; fi
+done
+if [ -n "$NNP_LEFT" ]; then
+    echo "FAIL: nn_producer_rows_host_independent (the stripped PATH still has$NNP_LEFT)"; FAIL=$((FAIL + 1))
+elif [ -z "$NNP_A" ]; then
+    echo "FAIL: nn_producer_rows_host_independent (the NN block printed no rows)"; FAIL=$((FAIL + 1))
+elif NNP_DUP="$(printf '%s\n' "$NNP_A" | uniq -d) $(printf '%s\n' "$NNP_B" | uniq -d)" && [ -n "${NNP_DUP// /}" ]; then
+    echo "FAIL: nn_producer_rows_host_independent (a row name repeats within one run: $(echo $NNP_DUP))"; FAIL=$((FAIL + 1))
+elif [ "$NNP_A" != "$NNP_B" ]; then
+    echo "FAIL: nn_producer_rows_host_independent (row names differ without qemu-system-*: $(diff <(printf '%s\n' "$NNP_A") <(printf '%s\n' "$NNP_B") | grep '^[<>]' | tr '\n' ' '))"; FAIL=$((FAIL + 1))
+else
+    PASS=$((PASS + 1)); echo "  nn_producer_rows_host_independent: PASS ($(printf '%s\n' "$NNP_A" | wc -l | tr -d ' ') rows, the same names with and without qemu-system-*)"
+fi
+rm -rf "$NNP_FARM"
 
 echo ""
 echo "--- riscv32 freestanding exit() terminates qemu ---"
-if command -v qemu-system-riscv32 >/dev/null 2>&1; then
-    for RV_CODE in 0 42; do
-        TOTAL=$((TOTAL + 1))
-        RV_E_SRC="/tmp/mlrc_rv_exit_${RV_CODE}_$$.mlr"
-        RV_E_BIN="/tmp/mlrc_rv_exit_${RV_CODE}_$$.bin"
+if command -v qemu-system-riscv32 >/dev/null 2>&1; then RV_EXIT_WHY=""; else RV_EXIT_WHY="qemu-system-riscv32 not installed"; fi
+for RV_CODE in 0 42; do
+    TOTAL=$((TOTAL + 1))
+    if [ -z "$RV_EXIT_WHY" ]; then
+        RV_E_SRC="$SUITE_TMP/mlrc_rv_exit_${RV_CODE}_$$.mlr"
+        RV_E_BIN="$SUITE_TMP/mlrc_rv_exit_${RV_CODE}_$$.bin"
         printf 'fn main() { exit(%d) }\n' "$RV_CODE" > "$RV_E_SRC"
         if $MLRC --arch=riscv32 --freestanding "$RV_E_SRC" -o "$RV_E_BIN" >/dev/null 2>&1; then
             timeout 10 qemu-system-riscv32 -machine virt -nographic -bios "$RV_E_BIN" >/dev/null 2>&1
@@ -6296,10 +6948,10 @@ if command -v qemu-system-riscv32 >/dev/null 2>&1; then
             echo "FAIL: riscv32_exit_${RV_CODE} (compile failed)"; FAIL=$((FAIL + 1))
         fi
         rm -f "$RV_E_SRC" "$RV_E_BIN"
-    done
-else
-    echo "  riscv32_exit: SKIP (qemu-system-riscv32 not installed)"
-fi
+    else
+        echo "  riscv32_exit_${RV_CODE}: SKIP ($RV_EXIT_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+    fi
+done
 
 # Pin the emitted constants (spec success-criterion 7). The behavioural
 # tests above prove the mechanism works today; this one pins the
@@ -6308,8 +6960,8 @@ fi
 # under qemu. The two hex strings are the little-endian byte orders of
 # 0x01051293 (slli t0,a0,16) and 0x0062E2B3 (or t0,t0,t1).
 TOTAL=$((TOTAL + 1))
-RV_K_SRC="/tmp/mlrc_rv_const_$$.mlr"
-RV_K_BIN="/tmp/mlrc_rv_const_$$.bin"
+RV_K_SRC="$SUITE_TMP/mlrc_rv_const_$$.mlr"
+RV_K_BIN="$SUITE_TMP/mlrc_rv_const_$$.bin"
 printf 'fn main() { exit(1) }\n' > "$RV_K_SRC"
 if $MLRC --arch=riscv32 --freestanding "$RV_K_SRC" -o "$RV_K_BIN" >/dev/null 2>&1 \
    && xxd -p "$RV_K_BIN" | tr -d '\n' | grep -q "93120501" \
@@ -6332,8 +6984,8 @@ rm -f "$RV_K_SRC" "$RV_K_BIN"
 echo ""
 echo "--- riscv32 freestanding write() NYI gate ---"
 TOTAL=$((TOTAL + 1))
-RV_WR_SRC="/tmp/mlrc_rv_fs_write_$$.mlr"
-RV_WR_BIN="/tmp/mlrc_rv_fs_write_$$.bin"
+RV_WR_SRC="$SUITE_TMP/mlrc_rv_fs_write_$$.mlr"
+RV_WR_BIN="$SUITE_TMP/mlrc_rv_fs_write_$$.bin"
 printf 'fn main() { write(1, "hi", 2) }\n' > "$RV_WR_SRC"
 RV_WR_ERR=$($MLRC --arch=riscv32 --freestanding "$RV_WR_SRC" -o "$RV_WR_BIN" 2>&1)
 if echo "$RV_WR_ERR" | grep -q "op 52 not yet implemented"; then
@@ -6348,7 +7000,7 @@ rm -f "$RV_WR_SRC" "$RV_WR_BIN"
 echo ""
 echo "--- xtensa exit() ---"
 TOTAL=$((TOTAL + 1))
-XT_E_SRC="/tmp/mlrc_xt_exit_$$.mlr"
+XT_E_SRC="$SUITE_TMP/mlrc_xt_exit_$$.mlr"
 printf 'fn main() { exit(42) }\n' > "$XT_E_SRC"
 # esp32 must REFUSE, with the new wording, and must exit non-zero: a
 # print-and-continue regression would still match the grep below while
@@ -6361,9 +7013,9 @@ else
     echo "FAIL: xtensa_esp32_exit_refused (rc=$XT_REFUSE_RC, expected nonzero rc and an error mentioning 'no OS to return an exit status to')"; FAIL=$((FAIL + 1))
 fi
 # lx60 must terminate qemu with 42
+TOTAL=$((TOTAL + 1))
 if command -v qemu-system-xtensa >/dev/null 2>&1; then
-    TOTAL=$((TOTAL + 1))
-    XT_E_BIN="/tmp/mlrc_xt_exit_$$.elf"
+    XT_E_BIN="$SUITE_TMP/mlrc_xt_exit_$$.elf"
     if $MLRC --arch=xtensa --freestanding "$XT_E_SRC" -o "$XT_E_BIN" >/dev/null 2>&1; then
         timeout 10 qemu-system-xtensa -M lx60 -nographic -semihosting -kernel "$XT_E_BIN" >/dev/null 2>&1
         XT_E_ST=$?
@@ -6376,6 +7028,8 @@ if command -v qemu-system-xtensa >/dev/null 2>&1; then
         echo "FAIL: xtensa_lx60_exit_42 (compile failed)"; FAIL=$((FAIL + 1))
     fi
     rm -f "$XT_E_BIN"
+else
+    echo "  xtensa_lx60_exit_42: SKIP (qemu-system-xtensa not installed)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 rm -f "$XT_E_SRC"
 
@@ -6392,7 +7046,7 @@ rm -f "$XT_E_SRC"
 echo ""
 echo "--- xtensa freestanding write() NYI gate ---"
 TOTAL=$((TOTAL + 1))
-XT_WR_SRC="/tmp/mlrc_xt_fs_write_$$.mlr"
+XT_WR_SRC="$SUITE_TMP/mlrc_xt_fs_write_$$.mlr"
 printf 'fn main() { write(1, "hi", 2) }\n' > "$XT_WR_SRC"
 XT_WR_ERR=$($MLRC --arch=xtensa --freestanding "$XT_WR_SRC" -o /dev/null 2>&1)
 if echo "$XT_WR_ERR" | grep -q "xtensa: IR op 52 not yet implemented"; then
@@ -6406,8 +7060,8 @@ rm -f "$XT_WR_SRC"
 
 echo ""
 echo "--- --arch value validation ---"
-AV_SRC="/tmp/mlrc_archv_$$.mlr"
-AV_BIN="/tmp/mlrc_archv_$$.bin"
+AV_SRC="$SUITE_TMP/mlrc_archv_$$.mlr"
+AV_BIN="$SUITE_TMP/mlrc_archv_$$.bin"
 printf 'fn main() { uint32 x = 3\n exit(x) }\n' > "$AV_SRC"
 for BAD in GARBAGE riscv64 riscv riscvBANANA arm64BANANA; do
     TOTAL=$((TOTAL + 1))
@@ -6631,8 +7285,8 @@ fn main() {
 # (exit 1 below); post-fix both checks pass (exit 0).
 run_test "io_read_file_empty_vs_missing" 'import "std/io.mlr"
 fn main() {
-    uint64 empty_path = "/tmp/mlrc_test_read_file_bug5_empty.txt"
-    uint64 missing_path = "/tmp/mlrc_test_read_file_bug5_does_not_exist_xyz.txt"
+    uint64 empty_path = "'"$SUITE_TMP"'/mlrc_test_read_file_bug5_empty.txt"
+    uint64 missing_path = "'"$SUITE_TMP"'/mlrc_test_read_file_bug5_does_not_exist_xyz.txt"
     uint64 fd = file_open(empty_path, 1)
     file_close(fd)
     uint64 empty_buf = read_file(empty_path)
@@ -6655,8 +7309,8 @@ echo "--- call-argument capacity ---"
 # `many` is self-recursive ON PURPOSE: a non-recursive version gets erased by
 # the AST inliner, the IR_CALL path never runs, and the test passes vacuously
 # against an unguarded compiler. Do not "simplify" the recursion away.
-CA_SRC="/tmp/mlrc_callargs_$$.mlr"
-CA_BIN="/tmp/mlrc_callargs_$$.bin"
+CA_SRC="$SUITE_TMP/mlrc_callargs_$$.mlr"
+CA_BIN="$SUITE_TMP/mlrc_callargs_$$.bin"
 gen_call_args() {   # $1 = arg count -> writes CA_SRC
     { printf 'fn many('
       i=1; while [ $i -le $1 ]; do [ $i -gt 1 ] && printf ', '; printf 'uint64 p%s' $i; i=$((i+1)); done
@@ -6716,15 +7370,18 @@ fi
 # Compile success alone proves nothing here -- the pre-fix compiler compiled
 # this happily and returned the wrong answer. The qemu run is the check that
 # actually discriminates.
-CA_QEMU="$(command -v qemu-aarch64-static || true)"
+CA_QEMU="$(qemu_bin aarch64 || true)"   # #743, #769
+TOTAL=$((TOTAL + 1))
 if [ -n "$CA_QEMU" ] && [ -s "$CA_BIN" ]; then
-    TOTAL=$((TOTAL + 1))
     chmod +x "$CA_BIN"; "$CA_QEMU" "$CA_BIN" >/dev/null 2>&1; CA_RUN=$?
     if [ "$CA_RUN" = "65" ]; then
         PASS=$((PASS + 1)); echo "  call_args_64_runs_arm64: PASS (returns 65 under qemu)"
     else
         echo "FAIL: call_args_64_runs_arm64 (returned $CA_RUN, want 65)"; FAIL=$((FAIL + 1))
     fi
+else
+    if [ -z "$CA_QEMU" ]; then CA_WHY="no qemu-aarch64[-static]"; else CA_WHY="no arm64 binary: call_args_64_accepted_arm64 did not build one"; fi
+    echo "  call_args_64_runs_arm64: SKIP ($CA_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 # Boundary: 25 args = the first count that needs a 17th stack slot, i.e. the
 # exact case the old bound dropped. 24 always worked, so a test at 24 proves
@@ -6847,7 +7504,7 @@ rm -f "$RR"/std/lc_dynprobe_$$.mlr* "$RR"/std/hip.mlr.lcverify.mlr \
 # anywhere in src/, std/ or examples/, which is precisely why the rest of
 # the suite cannot see this.
 TOTAL=$((TOTAL + 1))
-ML_DIR=$(mktemp -d)
+ML_DIR=$(mktemp -d "$SUITE_TMP/mlrc_lcmap.XXXXXX")
 printf 'fn main_loop(uint64 n) -> uint64 { return n }\n' > "$ML_DIR/ml.mlr"
 ML_OUT=$(cd "$RR" && $MLRC lc --fix=types "$ML_DIR/ml.mlr" 2>&1); ML_ST=$?
 if [ "$ML_ST" = "0" ] && echo "$ML_OUT" | grep -q "(module)" && grep -q 'u64' "$ML_DIR/ml.mlr"; then
@@ -6891,7 +7548,7 @@ fi
 # from the working directory to a Makefile, so these run from a scratch dir,
 # and $MLRC is a wrapper around a relative ./build/mlrc.
 MLRC_ABS="$(cd "$RR" && pwd)/build/mlrc"
-CAPD="/tmp/mlrc_lccap_$$"
+CAPD="$SUITE_TMP/mlrc_lccap_$$"
 rm -rf "$CAPD"; mkdir -p "$CAPD/src"
 printf 'fn helper(uint64 a) -> uint64 {\n    return a\n}\n' > "$CAPD/src/x.mlr"
 
@@ -6980,7 +7637,7 @@ fi
 # identical file names, so `lc --fix ../MLRift/src/living.mlr` run from this
 # checkout would have verified that file inside this checkout's unit. Refuse.
 TOTAL=$((TOTAL + 1))
-FGN="/tmp/mlrc_lcforeign_$$"
+FGN="$SUITE_TMP/mlrc_lcforeign_$$"
 rm -rf "$FGN"; mkdir -p "$FGN/src"
 printf 'fn q(uint64 z) -> uint64 {\n    return z\n}\n' > "$FGN/src/lexer.mlr"
 cp "$FGN/src/lexer.mlr" "$FGN/src/lexer.orig"
@@ -7000,7 +7657,7 @@ rm -rf "$FGN"
 # also linked and compared on the IR backend; a unit without one cannot be,
 # and has to say so. riscv32/xtensa were named only in source comments.
 TOTAL=$((TOTAL + 1))
-BK_SRC="/tmp/mlrc_lcbk_$$.mlr"
+BK_SRC="$SUITE_TMP/mlrc_lcbk_$$.mlr"
 printf 'fn main() {\n    uint64 a = 1\n    exit(0)\n}\n' > "$BK_SRC"
 BK_OUT=$($MLRC lc --fix=types "$BK_SRC" 2>&1); BK_ST=$?
 BK_MOD=$(cd "$RR" && $MLRC lc --fix=types --dry-run std/color.mlr 2>&1)
@@ -7025,7 +7682,7 @@ rm -f "$BK_SRC" "$BK_SRC".lcverify.mlr
 # name, the obj verification must still stand, and the file must still be
 # written on its strength.
 TOTAL=$((TOTAL + 1))
-DYD="/tmp/mlrc_lcdyn_$$"
+DYD="$SUITE_TMP/mlrc_lcdyn_$$"
 rm -rf "$DYD"; mkdir -p "$DYD"
 ln -s "$(cd "$RR" && pwd)/std" "$DYD/std"
 printf 'import "std/hip.mlr"\n\nfn main() {\n    uint64 a = 1\n    exit(0)\n}\n' > "$DYD/d.mlr"
@@ -7047,7 +7704,7 @@ rm -rf "$DYD"
 # It also distinguishes "the original does not build" from "the rewrite does
 # not build", which used to collapse into one anonymous non-zero exit.
 TOTAL=$((TOTAL + 1))
-BAD_SRC="/tmp/mlrc_lcbad_$$.mlr"
+BAD_SRC="$SUITE_TMP/mlrc_lcbad_$$.mlr"
 printf 'fn main() {\n    uint64 a = 1\n    dealloc(a, 3)\n    exit(0)\n}\n' > "$BAD_SRC"
 cp "$BAD_SRC" "$BAD_SRC.orig"
 BAD_OUT=$($MLRC lc --fix=types "$BAD_SRC" 2>&1); BAD_ST=$?
@@ -7062,7 +7719,7 @@ rm -f "$BAD_SRC" "$BAD_SRC.orig" "$BAD_SRC.lcverify.mlr"
 
 echo ""
 echo "--- growable string pool ---"
-SP_SRC="/tmp/mlrc_strpool_$$.mlr"
+SP_SRC="$SUITE_TMP/mlrc_strpool_$$.mlr"
 {
   echo 'fn main() {'
   i=0
@@ -7074,12 +7731,12 @@ SP_SRC="/tmp/mlrc_strpool_$$.mlr"
   echo '}'
 } > "$SP_SRC"
 TOTAL=$((TOTAL + 1))
-if $MLRC --arch=x86_64 "$SP_SRC" -o /tmp/mlrc_strpool_bin_$$ > /tmp/mlrc_strpool_err_$$ 2>&1; then
+if $MLRC --arch=x86_64 "$SP_SRC" -o $SUITE_TMP/mlrc_strpool_bin_$$ > $SUITE_TMP/mlrc_strpool_err_$$ 2>&1; then
     PASS=$((PASS + 1)); echo "  str_pool_grows_past_64k: PASS"
 else
-    echo "FAIL: str_pool_grows_past_64k ($(head -1 /tmp/mlrc_strpool_err_$$))"; FAIL=$((FAIL + 1))
+    echo "FAIL: str_pool_grows_past_64k ($(head -1 $SUITE_TMP/mlrc_strpool_err_$$))"; FAIL=$((FAIL + 1))
 fi
-rm -f "$SP_SRC" /tmp/mlrc_strpool_bin_$$ /tmp/mlrc_strpool_err_$$
+rm -f "$SP_SRC" $SUITE_TMP/mlrc_strpool_bin_$$ $SUITE_TMP/mlrc_strpool_err_$$
 
 # The legacy ARM64 f-string path used to gate every baked byte on
 # `if str_len < 65535` with NO else: past the cap the byte was dropped and the
@@ -7091,7 +7748,7 @@ rm -f "$SP_SRC" /tmp/mlrc_strpool_bin_$$ /tmp/mlrc_strpool_err_$$
 # Content, not exit status, is the assertion: the defect NEVER failed a build.
 # Measured before the fix on exactly this input: x86_64 900/900 segments,
 # arm64 521/900, both exit 0.
-FS_SRC="/tmp/mlrc_fstr_$$.mlr"
+FS_SRC="$SUITE_TMP/mlrc_fstr_$$.mlr"
 {
   echo 'fn main() {'
   echo '    u64 n = 7'
@@ -7105,37 +7762,37 @@ FS_SRC="/tmp/mlrc_fstr_$$.mlr"
 } > "$FS_SRC"
 for FS_A in x86_64 arm64; do
   TOTAL=$((TOTAL + 1))
-  if $MLRC --arch=$FS_A --emit=obj "$FS_SRC" -o /tmp/mlrc_fstr_$$.o > /tmp/mlrc_fstr_err_$$ 2>&1; then
-      FS_N=$(grep -ao 'SEG[0-9]*-END' /tmp/mlrc_fstr_$$.o | sort -u | wc -l)
+  if $MLRC --arch=$FS_A --emit=obj "$FS_SRC" -o $SUITE_TMP/mlrc_fstr_$$.o > $SUITE_TMP/mlrc_fstr_err_$$ 2>&1; then
+      FS_N=$(grep -ao 'SEG[0-9]*-END' $SUITE_TMP/mlrc_fstr_$$.o | sort -u | wc -l)
       if [ "$FS_N" = "900" ]; then
           PASS=$((PASS + 1)); echo "  fstring_segments_survive_past_64k_$FS_A: PASS"
       else
           echo "FAIL: fstring_segments_survive_past_64k_$FS_A (only $FS_N/900 segments baked, silently)"; FAIL=$((FAIL + 1))
       fi
   else
-      echo "FAIL: fstring_segments_survive_past_64k_$FS_A ($(head -1 /tmp/mlrc_fstr_err_$$))"; FAIL=$((FAIL + 1))
+      echo "FAIL: fstring_segments_survive_past_64k_$FS_A ($(head -1 $SUITE_TMP/mlrc_fstr_err_$$))"; FAIL=$((FAIL + 1))
   fi
 done
-rm -f "$FS_SRC" /tmp/mlrc_fstr_$$.o /tmp/mlrc_fstr_err_$$
+rm -f "$FS_SRC" $SUITE_TMP/mlrc_fstr_$$.o $SUITE_TMP/mlrc_fstr_err_$$
 
 echo ""
 echo "--- lc verification harness ---"
 TOTAL=$((TOTAL + 1))
-LCV="/tmp/mlrc_lcv_$$.mlr"
+LCV="$SUITE_TMP/mlrc_lcv_$$.mlr"
 printf 'fn main() {\n    uint64 a = 1\n    exit(0)\n}\n' > "$LCV"
 cp "$LCV" "${LCV}.orig"
 # --fix-inject-fault rewrites uint64 -> f64, which changes emitted code.
 # (The plan said u32; measured, every integer width emits a byte-identical
 # object for `uint64 a = 1` on both targets, so u32 is not a fault at all.
 # See the comment on mig_short_form in src/living.mlr.)
-$MLRC lc --fix --fix-inject-fault "$LCV" > /tmp/lcv_out_$$ 2>&1
+$MLRC lc --fix --fix-inject-fault "$LCV" > $SUITE_TMP/lcv_out_$$ 2>&1
 LCV_ST=$?
-if [ "$LCV_ST" != "0" ] && grep -qi "mismatch" /tmp/lcv_out_$$ && cmp -s "$LCV" "${LCV}.orig"; then
+if [ "$LCV_ST" != "0" ] && grep -qi "mismatch" $SUITE_TMP/lcv_out_$$ && cmp -s "$LCV" "${LCV}.orig"; then
     PASS=$((PASS + 1)); echo "  lc_harness_rejects_and_leaves_file: PASS"
 else
     echo "FAIL: lc_harness_rejects_and_leaves_file (exit $LCV_ST, or the file was modified)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$LCV" "${LCV}.orig" /tmp/lcv_out_$$ "${LCV}.lcverify.mlr" "${LCV}.lcverify.o"
+rm -f "$LCV" "${LCV}.orig" $SUITE_TMP/lcv_out_$$ "${LCV}.lcverify.mlr" "${LCV}.lcverify.o"
 
 # Positive control. Without it, a harness that rejects EVERYTHING would pass
 # the test above. This also happens to be the only end-to-end coverage of
@@ -7143,7 +7800,7 @@ rm -f "$LCV" "${LCV}.orig" /tmp/lcv_out_$$ "${LCV}.lcverify.mlr" "${LCV}.lcverif
 # re-entrancy proof: it only passes if compile() called four times in one
 # process still produces identical bytes for identical input.
 TOTAL=$((TOTAL + 1))
-LCP="/tmp/mlrc_lcp_$$.mlr"
+LCP="$SUITE_TMP/mlrc_lcp_$$.mlr"
 printf 'fn main() {\n    uint64 a = 1\n    exit(0)\n}\n' > "$LCP"
 $MLRC lc --fix "$LCP" >/dev/null 2>&1
 if grep -q "u64 a = 1" "$LCP" && ! grep -q "uint64" "$LCP"; then
@@ -7161,7 +7818,7 @@ echo "--- lc --fix migration split ---"
 # is a real long-form type token like any other -- "load64" text must never
 # appear because the ptrops pass does not run at all).
 TOTAL=$((TOTAL + 1))
-LCT="/tmp/mlrc_lctypes_$$.mlr"
+LCT="$SUITE_TMP/mlrc_lctypes_$$.mlr"
 cat > "$LCT" <<'EOF'
 fn main() {
     uint64 v = 0
@@ -7183,7 +7840,7 @@ rm -f "$LCT"
 # the unsafe{} block itself (mig_parse_type understands both spellings, so
 # `as uint64` still resolves to load64 without the type pass having run).
 TOTAL=$((TOTAL + 1))
-LCP="/tmp/mlrc_lcptrops_$$.mlr"
+LCP="$SUITE_TMP/mlrc_lcptrops_$$.mlr"
 cat > "$LCP" <<'EOF'
 fn main() {
     uint64 v = 0
@@ -7208,7 +7865,7 @@ rm -f "$LCP"
 # defensible 4. Each flag must report only its own pass's count, and bare
 # --fix must not sum them into a single inflated total.
 TOTAL=$((TOTAL + 1))
-LCD="/tmp/mlrc_lcdup_$$.mlr"
+LCD="$SUITE_TMP/mlrc_lcdup_$$.mlr"
 cat > "$LCD" <<'EOF'
 fn main() {
     uint64 a = 1
@@ -7235,7 +7892,7 @@ rm -f "$LCD"
 # --fix=types and --fix=ptrops must each report only their own count on the
 # same compound file, with no cross-contamination between the two flags.
 TOTAL=$((TOTAL + 1))
-LCS="/tmp/mlrc_lcsolo_$$.mlr"
+LCS="$SUITE_TMP/mlrc_lcsolo_$$.mlr"
 cat > "$LCS" <<'EOF'
 fn main() {
     uint64 a = 1
@@ -7261,7 +7918,7 @@ rm -f "$LCS" "${LCS}.p"
 # --fix=ptrops writes back to the file and the result must still compile and
 # run -- exercises the write path (not just --dry-run) for the split flag.
 TOTAL=$((TOTAL + 1))
-LCW="/tmp/mlrc_lcwrite_$$.mlr"
+LCW="$SUITE_TMP/mlrc_lcwrite_$$.mlr"
 cat > "$LCW" <<'EOF'
 fn main() {
     u64 buf = alloc(16)
@@ -7273,9 +7930,9 @@ fn main() {
 EOF
 if $MLRC lc --fix=ptrops "$LCW" > /dev/null 2>&1; then
     if grep -q "v = load32(buf)" "$LCW"; then
-        if $MLRC $MLRC_FLAGS "$LCW" -o /tmp/mlrc_lcwrite_bin_$$ > /dev/null 2>&1; then
-            chmod +x /tmp/mlrc_lcwrite_bin_$$
-            /tmp/mlrc_lcwrite_bin_$$ > /dev/null 2>&1
+        if $MLRC $MLRC_FLAGS "$LCW" -o $SUITE_TMP/mlrc_lcwrite_bin_$$ > /dev/null 2>&1; then
+            chmod +x $SUITE_TMP/mlrc_lcwrite_bin_$$
+            $SUITE_TMP/mlrc_lcwrite_bin_$$ > /dev/null 2>&1
             if [ "$?" = "42" ]; then
                 PASS=$((PASS + 1)); echo "  lc_fix_ptrops_write_compiles: PASS"
             else
@@ -7290,12 +7947,12 @@ if $MLRC lc --fix=ptrops "$LCW" > /dev/null 2>&1; then
 else
     echo "FAIL: lc_fix_ptrops_write_compiles (command failed)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$LCW" /tmp/mlrc_lcwrite_bin_$$ "${LCW}.lcverify.mlr" "${LCW}.lcverify.o"
+rm -f "$LCW" $SUITE_TMP/mlrc_lcwrite_bin_$$ "${LCW}.lcverify.mlr" "${LCW}.lcverify.o"
 
 # Unknown --fix= value must be a clean, non-zero-exit diagnostic, not a
 # silent no-op or a crash.
 TOTAL=$((TOTAL + 1))
-LCB="/tmp/mlrc_lcbad_$$.mlr"
+LCB="$SUITE_TMP/mlrc_lcbad_$$.mlr"
 printf 'fn main() {\n    exit(0)\n}\n' > "$LCB"
 LCB_ERR=$($MLRC lc --fix=bogus --dry-run "$LCB" 2>&1); LCB_ST=$?
 if [ "$LCB_ST" != "0" ] && echo "$LCB_ERR" | grep -q "unknown --fix="; then
@@ -7308,7 +7965,7 @@ rm -f "$LCB"
 
 echo ""
 echo "--- lc token-driven site scan ---"
-LCS_SRC="/tmp/mlrc_lcscan_$$.mlr"
+LCS_SRC="$SUITE_TMP/mlrc_lcscan_$$.mlr"
 cat > "$LCS_SRC" <<'EOF'
 // a uint64 in a comment must not be a site
 fn main() {
@@ -7330,7 +7987,7 @@ rm -f "$LCS_SRC"
 # alone does not protect them the way whole-string StrLit tokens do -- the
 # "uint64" inside f"..." below must NOT be reported as a site.
 TOTAL=$((TOTAL + 1))
-LCF_SRC="/tmp/mlrc_lcfstr_$$.mlr"
+LCF_SRC="$SUITE_TMP/mlrc_lcfstr_$$.mlr"
 cat > "$LCF_SRC" <<'EOF'
 fn main() {
     uint64 v = 7
@@ -7354,7 +8011,7 @@ echo "--- lc token rewriter ---"
 # neither spelling matches and every integer type keyword silently stops
 # being recognised. The token-driven rewriter must leave the string literal
 # untouched while still rewriting the real `uint64` keyword on the same file.
-LCR_SRC="/tmp/mlrc_lcrw_$$.mlr"
+LCR_SRC="$SUITE_TMP/mlrc_lcrw_$$.mlr"
 cat > "$LCR_SRC" <<'EOF'
 // keyword table: the literal below must survive, length argument and all
 fn classify(u64 start, u64 len) -> u64 {
@@ -7364,18 +8021,18 @@ fn classify(u64 start, u64 len) -> u64 {
 fn main() { uint64 x = 0  exit(x) }
 EOF
 TOTAL=$((TOTAL + 1))
-$MLRC lc --fix --dry-run "$LCR_SRC" > /tmp/mlrc_lcrw_out_$$ 2>&1
-if grep -q '"uint64", 6' /tmp/mlrc_lcrw_out_$$ && grep -q 'u64 x = 0' /tmp/mlrc_lcrw_out_$$; then
+$MLRC lc --fix --dry-run "$LCR_SRC" > $SUITE_TMP/mlrc_lcrw_out_$$ 2>&1
+if grep -q '"uint64", 6' $SUITE_TMP/mlrc_lcrw_out_$$ && grep -q 'u64 x = 0' $SUITE_TMP/mlrc_lcrw_out_$$; then
     PASS=$((PASS + 1)); echo "  lc_rewrite_preserves_string_literals: PASS"
 else
     echo "FAIL: lc_rewrite_preserves_string_literals (string literal or code site wrong)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$LCR_SRC" /tmp/mlrc_lcrw_out_$$
+rm -f "$LCR_SRC" $SUITE_TMP/mlrc_lcrw_out_$$
 
 # Running the migration twice must produce a byte-identical file: after one
 # pass every site is u64 (len 3), which mig_long_form_len does not match.
 TOTAL=$((TOTAL + 1))
-LCI="/tmp/mlrc_lci_$$.mlr"
+LCI="$SUITE_TMP/mlrc_lci_$$.mlr"
 printf 'fn main() {\n    uint64 a = 1\n    uint32 b = 2\n    exit(0)\n}\n' > "$LCI"
 $MLRC lc --fix "$LCI" >/dev/null 2>&1
 cp "$LCI" "${LCI}.once"
@@ -7392,7 +8049,7 @@ rm -f "$LCI" "${LCI}.once" "${LCI}.lcverify.mlr" "${LCI}.lcverify.o"
 # Mirrors lc_rewrite_preserves_string_literals above but for `int64`: the
 # string literal AND the comment must survive untouched while the real
 # `int64` keyword on the same file gets rewritten to `i64`.
-LCRS_SRC="/tmp/mlrc_lcrws_$$.mlr"
+LCRS_SRC="$SUITE_TMP/mlrc_lcrws_$$.mlr"
 cat > "$LCRS_SRC" <<'EOF'
 // keyword table: the literal below must survive, an int64 comment mention too
 fn classify(u64 start, u64 len) -> u64 {
@@ -7402,19 +8059,19 @@ fn classify(u64 start, u64 len) -> u64 {
 fn main() { int64 x = 0  exit(x) }
 EOF
 TOTAL=$((TOTAL + 1))
-$MLRC lc --fix --dry-run "$LCRS_SRC" > /tmp/mlrc_lcrws_out_$$ 2>&1
-if grep -q '"int64", 5' /tmp/mlrc_lcrws_out_$$ && grep -q 'int64 comment mention' /tmp/mlrc_lcrws_out_$$ && grep -q 'i64 x = 0' /tmp/mlrc_lcrws_out_$$; then
+$MLRC lc --fix --dry-run "$LCRS_SRC" > $SUITE_TMP/mlrc_lcrws_out_$$ 2>&1
+if grep -q '"int64", 5' $SUITE_TMP/mlrc_lcrws_out_$$ && grep -q 'int64 comment mention' $SUITE_TMP/mlrc_lcrws_out_$$ && grep -q 'i64 x = 0' $SUITE_TMP/mlrc_lcrws_out_$$; then
     PASS=$((PASS + 1)); echo "  lc_rewrite_preserves_string_literals_signed: PASS"
 else
     echo "FAIL: lc_rewrite_preserves_string_literals_signed (string/comment literal or code site wrong)"; FAIL=$((FAIL + 1))
 fi
-rm -f "$LCRS_SRC" /tmp/mlrc_lcrws_out_$$
+rm -f "$LCRS_SRC" $SUITE_TMP/mlrc_lcrws_out_$$
 
 # Idempotence across the signed family too, covering both the odd-length
 # int8 (long len 4) and int64 (long len 5): after one pass every site is
 # i8/i64 (len 2/3), which mig_long_form_len must not re-match.
 TOTAL=$((TOTAL + 1))
-LCIS="/tmp/mlrc_lci_signed_$$.mlr"
+LCIS="$SUITE_TMP/mlrc_lci_signed_$$.mlr"
 printf 'fn main() {\n    int64 a = 1\n    int8 b = 2\n    exit(0)\n}\n' > "$LCIS"
 $MLRC lc --fix "$LCIS" >/dev/null 2>&1
 if grep -q 'i64 a' "$LCIS" && grep -q 'i8 b' "$LCIS"; then
@@ -7447,8 +8104,8 @@ echo "--- float literal return kinds ---"
 #
 # This asserts VALUES, not just "it compiles": a fix that silenced the
 # diagnostic while leaving f64 bits in xmm0 would still fail here.
-FR_SRC="/tmp/mlrc_fret_$$.mlr"
-FR_BIN="/tmp/mlrc_fret_$$.bin"
+FR_SRC="$SUITE_TMP/mlrc_fret_$$.mlr"
+FR_BIN="$SUITE_TMP/mlrc_fret_$$.bin"
 cat > "$FR_SRC" <<'MLREOF'
 fn f32_lit_pos(uint64 n) -> f32 {
     if n > 1000000 { return f32_lit_pos(n - 1) }
@@ -7663,8 +8320,8 @@ rm -f "$FR_SRC" "$FR_BIN"
 # would have been green throughout.
 echo ""
 echo "--- float call result operand position ---"
-FCO_SRC="/tmp/mlrc_fcall_$$.mlr"
-FCO_BIN="/tmp/mlrc_fcall_$$.bin"
+FCO_SRC="$SUITE_TMP/mlrc_fcall_$$.mlr"
+FCO_BIN="$SUITE_TMP/mlrc_fcall_$$.bin"
 FCO_WANT="170
 170
 46
@@ -7701,9 +8358,9 @@ fi
 # Cross-compile the same program to arm64 and run it under qemu. Without this
 # the whole defect is invisible to an x86_64 runner -- the host check above
 # only ever exercises one backend.
-FCO_QEMU="$(command -v qemu-aarch64-static || true)"
+FCO_QEMU="$(qemu_bin aarch64 || true)"   # #743, #769
+TOTAL=$((TOTAL + 1))
 if [ -n "$FCO_QEMU" ]; then
-    TOTAL=$((TOTAL + 1))
     rm -f "$FCO_BIN"
     if $MLRC --arch=arm64 "$FCO_SRC" -o "$FCO_BIN" >/dev/null 2>&1 && [ -s "$FCO_BIN" ]; then
         chmod +x "$FCO_BIN"; FCO_GOT=$("$FCO_QEMU" "$FCO_BIN" 2>&1)
@@ -7716,6 +8373,8 @@ if [ -n "$FCO_QEMU" ]; then
     else
         echo "FAIL: float_call_operand_position_arm64 (should cross-compile)"; FAIL=$((FAIL + 1))
     fi
+else
+    echo "  float_call_operand_position_arm64: SKIP (no qemu-aarch64[-static])"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 # Forward reference: the callee is defined AFTER main. Registering the return
 # kind during lowering only caught callees defined earlier, so this form was
@@ -7747,8 +8406,8 @@ rm -f "$FCO_SRC" "$FCO_BIN"
 
 echo ""
 echo "--- --target-arch value validation ---"
-TA_SRC="/tmp/mlrc_ta_$$.mlr"
-TA_BIN="/tmp/mlrc_ta_$$.bin"
+TA_SRC="$SUITE_TMP/mlrc_ta_$$.mlr"
+TA_BIN="$SUITE_TMP/mlrc_ta_$$.bin"
 printf 'fn main() { uint32 x = 3\n exit(x) }\n' > "$TA_SRC"
 for BAD in gfx1100BANANA GARBAGE; do
     TOTAL=$((TOTAL + 1))
@@ -7772,8 +8431,8 @@ rm -f "$TA_SRC" "$TA_BIN"
 
 echo ""
 echo "--- --emit / --target value validation ---"
-MEV_SRC="/tmp/mlrc_ev_$$.mlr"
-MEV_BIN="/tmp/mlrc_ev_$$.bin"
+MEV_SRC="$SUITE_TMP/mlrc_ev_$$.mlr"
+MEV_BIN="$SUITE_TMP/mlrc_ev_$$.bin"
 printf 'fn main() { uint32 x = 3\n exit(x) }\n' > "$MEV_SRC"
 for BAD in elfBANANA winBANANA asmBANANA; do
     TOTAL=$((TOTAL + 1))
@@ -7859,8 +8518,8 @@ rm -f "$MEV_SRC" "$MEV_BIN"
 # register allocation and MOVZ-vs-MOV differences.
 echo ""
 echo "--- ARM64 syscall_raw number register ---"
-SR_SRC=/tmp/mlrc_sysreg_$$.mlr
-SR_BIN=/tmp/mlrc_sysreg_bin_$$
+SR_SRC=$SUITE_TMP/mlrc_sysreg_$$.mlr
+SR_BIN=$SUITE_TMP/mlrc_sysreg_bin_$$
 cat > "$SR_SRC" <<'SREOF'
 fn main() {
     u64 msg = "x\n"
@@ -7940,8 +8599,8 @@ rm -f "$SR_SRC" "$SR_BIN"
 #
 # Every row RUNS, at $RUN_ARCH: three of the four produced a WRONG ANSWER
 # rather than a crash, so a compile-only row would have passed throughout.
-MA_SRC="/tmp/mlr_manyargs_$$.mlr"
-MA_BIN="/tmp/mlr_manyargs_$$.bin"
+MA_SRC="$SUITE_TMP/mlr_manyargs_$$.mlr"
+MA_BIN="$SUITE_TMP/mlr_manyargs_$$.bin"
 # 39 and 64 are not decoration. The IR backend records an overflow argument at
 # index `oi = position - 6` and its guard is SILENT past the end -- it drops the
 # argument and emits nothing -- so a cap raised without moving that guard gives
@@ -7985,7 +8644,7 @@ done
 # LEGACY backend regardless of the default. Compile-only, so it may pin an
 # arch; x86_64 is where three of the four defects lived. The object is checked
 # for a real .text, not merely for exit 0.
-MA_OBJ="/tmp/mlr_manyargs_$$.o"
+MA_OBJ="$SUITE_TMP/mlr_manyargs_$$.o"
 TOTAL=$((TOTAL + 1))
 rm -f "$MA_OBJ"
 MA_OBJ_OK=0
@@ -8039,7 +8698,7 @@ else
 fi
 # The cap itself still fires, on both backends, at 65. A cap that never fires
 # is not a cap -- and past 32 the flag frames really would overflow again.
-MA33_SRC="/tmp/mlr_manyargs65_$$.mlr"
+MA33_SRC="$SUITE_TMP/mlr_manyargs65_$$.mlr"
 {
   printf 'fn ma65('
   i=1; while [ $i -le 65 ]; do [ $i -gt 1 ] && printf ', '; printf 'u64 a%d' $i; i=$((i+1)); done
@@ -8068,7 +8727,7 @@ rm -f "$MA33_SRC"
 # legacy aarch64 arm had NO guard at all: a 65-argument call_ptr compiled and
 # ran there while the identical direct call, and the identical call_ptr on
 # x86, were refused. A cap that one backend quietly opts out of is not a cap.
-CP65_SRC="/tmp/mlr_callptr65_$$.mlr"
+CP65_SRC="$SUITE_TMP/mlr_callptr65_$$.mlr"
 {
   printf 'fn cp65('
   i=1; while [ $i -le 65 ]; do [ $i -gt 1 ] && printf ', '; printf 'uint64 a%d' $i; i=$((i+1)); done
@@ -8155,7 +8814,7 @@ fn main() {
 }' 42
 
 # --legacy has no implementation and must say so, not report the wrong problem.
-WINLEG_SRC="/tmp/mlr_winleg_$$.mlr"
+WINLEG_SRC="$SUITE_TMP/mlr_winleg_$$.mlr"
 printf 'fn main() {\n    uint64 n = "kernel32.dll"\n    exit(win_load_library(n) & 255)\n}\n' > "$WINLEG_SRC"
 for WL_ARCH in "x86_64" "arm64"; do
     TOTAL=$((TOTAL + 1))
@@ -8179,7 +8838,7 @@ rm -f "$WINLEG_SRC"
 # backend refused. Six rows: {x86_64, arm64} x {default, --legacy} plus the
 # two PE emissions. Plain call_ptr with the same float argument must still
 # build and run, which is the seventh row.
-CPWF_SRC="/tmp/mlr_cpwf_$$.mlr"
+CPWF_SRC="$SUITE_TMP/mlr_cpwf_$$.mlr"
 printf 'fn chkf(uint64 a, f64 b) -> uint64 { return 42 }\nfn main() {\n    uint64 fp = fn_addr("chkf")\n    f64 x = 1.5\n    exit(call_ptr_win64(fp, 7, x))\n}\n' > "$CPWF_SRC"
 for CPWF_CFG in "x86_64::pe" "x86_64:--legacy:pe" "x86_64::elf" "x86_64:--legacy:elf" "arm64::elf" "arm64:--legacy:elf"; do
     CPWF_A=$(echo "$CPWF_CFG" | cut -d: -f1)
@@ -8220,7 +8879,7 @@ fn main() {
 # so there is no legitimate 9th-float encoding to lose. The flag is set by
 # NAME in parser.mlr regardless of declared arity, which is how a mis-declared
 # extern reaches it.
-LIBM9_SRC="/tmp/mlr_libm9_$$.mlr"
+LIBM9_SRC="$SUITE_TMP/mlr_libm9_$$.mlr"
 cat > "$LIBM9_SRC" <<'LIBM9EOF'
 @dynamic extern fn powf(f32 a, f32 b, f32 c, f32 d, f32 e, f32 f, f32 g, f32 h, f32 i) -> f32
 fn main() {
@@ -8242,7 +8901,7 @@ for LIBM9_ARCH in "x86_64" "arm64"; do
 done
 rm -f "$LIBM9_SRC"
 # ...and 8 float arguments, the ABI's real ceiling, must still compile.
-LIBM8_SRC="/tmp/mlr_libm8_$$.mlr"
+LIBM8_SRC="$SUITE_TMP/mlr_libm8_$$.mlr"
 cat > "$LIBM8_SRC" <<'LIBM8EOF'
 @dynamic extern fn powf(f32 a, f32 b, f32 c, f32 d, f32 e, f32 f, f32 g, f32 h) -> f32
 fn main() {
@@ -8261,12 +8920,33 @@ else
 fi
 rm -f "$LIBM8_SRC"
 
+# #770's refusal of an arm64 Linux build of a @dynamic-extern unit must not
+# HIDE the errors that come before it. It runs after codegen and call-fixup
+# resolution, so a unit that also calls an undefined function still gets
+# "undefined function", and not the #770 text. The first placement (right
+# after codegen, before fixups) replaced that error in 12 example builds.
+A64UF_SRC="$SUITE_TMP/mlr_a64uf_$$.mlr"
+printf '@dynamic extern fn getpid() -> uint64\nfn main() {\n    uint64 p = getpid()\n    no_such_fn_a64uf(p)\n    exit(0)\n}\n' > "$A64UF_SRC"
+for A64UF_L in "" "--legacy"; do
+    TOTAL=$((TOTAL + 1))
+    A64UF_NAME="dynamic_arm64_refusal_keeps_undefined_fn_error${A64UF_L:+_legacy}"
+    A64UF_ERR=$($MLRC --arch=arm64 $A64UF_L "$A64UF_SRC" -o "$MA_BIN" 2>&1); A64UF_ST=$?
+    if [ "$A64UF_ST" != "0" ] && echo "$A64UF_ERR" | grep -q "undefined function 'no_such_fn_a64uf'" \
+       && ! echo "$A64UF_ERR" | grep -q "known defect #770"; then
+        PASS=$((PASS + 1)); echo "  $A64UF_NAME: PASS (undefined function reported, no #770 text)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $A64UF_NAME (want exit != 0, \"undefined function 'no_such_fn_a64uf'\" and no #770 text; got exit $A64UF_ST: '$(echo "$A64UF_ERR" | grep -m2 error | tr '\n' ' ')')"
+    fi
+done
+rm -f "$A64UF_SRC"
+
 # The PE import table must carry LoadLibraryA and GetProcAddress. This is the
 # gate on the recomputed .idata offsets: emit them at the wrong place and the
 # names are still in the file, so the check also pins the ILT/IAT entry for
 # slot 17 to the hint/name slot the layout formula predicts.
-CPWPE_SRC="/tmp/mlr_cpwpe_$$.mlr"
-CPWPE_BIN="/tmp/mlr_cpwpe_$$.exe"
+CPWPE_SRC="$SUITE_TMP/mlr_cpwpe_$$.mlr"
+CPWPE_BIN="$SUITE_TMP/mlr_cpwpe_$$.exe"
 printf 'fn main() { exit(42) }\n' > "$CPWPE_SRC"
 TOTAL=$((TOTAL + 1))
 if $MLRC --arch=x86_64 --emit=pe "$CPWPE_SRC" -o "$CPWPE_BIN" >/dev/null 2>&1 \
@@ -8303,14 +8983,14 @@ rm -f "$CPWPE_SRC" "$CPWPE_BIN"
 for ORDER in "--emit=pe --target=nvptx" "--target=nvptx --emit=pe"; do
     printf 'fn main() { exit(0) }\n' > "$DIR/../test_tmp_nvptx_$$.mlr"
     TOTAL=$((TOTAL + 1))
-    rm -f /tmp/nvptx_order_$$ /tmp/nvptx_order_$$.ptx
-    (cd "$DIR/.." && $MLRC --arch=x86_64 $ORDER "test_tmp_nvptx_$$.mlr" -o /tmp/nvptx_order_$$ >/dev/null 2>&1)
-    if head -c 2 /tmp/nvptx_order_$$ 2>/dev/null | grep -q "MZ" && [ -s /tmp/nvptx_order_$$.ptx ]; then
+    rm -f $SUITE_TMP/nvptx_order_$$ $SUITE_TMP/nvptx_order_$$.ptx
+    (cd "$DIR/.." && $MLRC --arch=x86_64 $ORDER "test_tmp_nvptx_$$.mlr" -o $SUITE_TMP/nvptx_order_$$ >/dev/null 2>&1)
+    if head -c 2 $SUITE_TMP/nvptx_order_$$ 2>/dev/null | grep -q "MZ" && [ -s $SUITE_TMP/nvptx_order_$$.ptx ]; then
         PASS=$((PASS + 1)); echo "  nvptx_pe_order [$ORDER]: PASS (PE host + .ptx sidecar)"
     else
         FAIL=$((FAIL + 1)); echo "FAIL: nvptx_pe_order [$ORDER] — need MZ host AND non-empty .ptx"
     fi
-    rm -f "$DIR/../test_tmp_nvptx_$$.mlr" /tmp/nvptx_order_$$ /tmp/nvptx_order_$$.ptx
+    rm -f "$DIR/../test_tmp_nvptx_$$.mlr" $SUITE_TMP/nvptx_order_$$ $SUITE_TMP/nvptx_order_$$.ptx
 done
 
 # --target=nvptx refusals. Each of these silently produced the WRONG thing at
@@ -8323,26 +9003,26 @@ done
 # an aborted run cannot leave a stray test_tmp_*.mlr in the tree (the same
 # convention as the nw_coupling_guard rows). No refusal WANT below names the
 # source path, and the compile still runs from the repo root.
-NVR_SRC="/tmp/nvptx_refuse_src_$$.mlr"
-trap 'rm -f "$NVR_SRC"' EXIT
+NVR_SRC="$SUITE_TMP/nvptx_refuse_src_$$.mlr"
+NVR_SAVED_EXIT_TRAP=$SUITE_EXIT_TRAP; SUITE_EXIT_TRAP="$SUITE_EXIT_TRAP; rm -f \"\$NVR_SRC\""
 printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 
 # $1 = row name, $2 = expected stderr substring, $3.. = mlrc flags.
 # Artifact paths are fixed: /tmp/nvptx_r_$$ and its .ptx sidecar.
 nvptx_refuse_row() {
-    local NAME="$1"; local WANT="$2"; shift 2
     TOTAL=$((TOTAL + 1))
-    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+    local NAME="$1"; local WANT="$2"; shift 2
+    rm -f $SUITE_TMP/nvptx_r_$$ $SUITE_TMP/nvptx_r_$$.ptx
     local ERR
-    ERR=$( (cd "$DIR/.." && $MLRC "$@" "$NVR_SRC" -o /tmp/nvptx_r_$$ 2>&1 >/dev/null) )
+    ERR=$( (cd "$DIR/.." && $MLRC "$@" "$NVR_SRC" -o $SUITE_TMP/nvptx_r_$$ 2>&1 >/dev/null) )
     local RC=$?
-    if [ $RC -ne 0 ] && [ ! -e /tmp/nvptx_r_$$.ptx ] && printf '%s' "$ERR" | grep -qF "$WANT"; then
+    if [ $RC -ne 0 ] && [ ! -e $SUITE_TMP/nvptx_r_$$.ptx ] && printf '%s' "$ERR" | grep -qF "$WANT"; then
         PASS=$((PASS + 1)); echo "  $NAME: PASS"
     else
         FAIL=$((FAIL + 1))
         echo "FAIL: $NAME (want rc!=0, no .ptx, stderr containing '$WANT'; got rc=$RC stderr='$ERR')"
     fi
-    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+    rm -f $SUITE_TMP/nvptx_r_$$ $SUITE_TMP/nvptx_r_$$.ptx
 }
 
 # Same contract as nvptx_refuse_row, but the first stderr line must be EXACTLY
@@ -8355,22 +9035,22 @@ nvptx_refuse_row() {
 # while the emitter printed the wrong word. Fix round 1, MINOR 2.
 # $1 = row name, $2 = expected construct text, $3.. = mlrc flags.
 nvptx_refuse_row_exact() {
-    local NAME="$1"; local WANT="$2"; shift 2
     TOTAL=$((TOTAL + 1))
-    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+    local NAME="$1"; local WANT="$2"; shift 2
+    rm -f $SUITE_TMP/nvptx_r_$$ $SUITE_TMP/nvptx_r_$$.ptx
     local ERR
-    ERR=$( (cd "$DIR/.." && $MLRC "$@" "$NVR_SRC" -o /tmp/nvptx_r_$$ 2>&1 >/dev/null) )
+    ERR=$( (cd "$DIR/.." && $MLRC "$@" "$NVR_SRC" -o $SUITE_TMP/nvptx_r_$$ 2>&1 >/dev/null) )
     local RC=$?
     local FIRST
     FIRST=$(printf '%s' "$ERR" | head -1)
     local FULL="error: --target=nvptx: unsupported construct in @kernel 'k': $WANT"
-    if [ $RC -ne 0 ] && [ ! -e /tmp/nvptx_r_$$.ptx ] && [ "$FIRST" = "$FULL" ]; then
+    if [ $RC -ne 0 ] && [ ! -e $SUITE_TMP/nvptx_r_$$.ptx ] && [ "$FIRST" = "$FULL" ]; then
         PASS=$((PASS + 1)); echo "  $NAME: PASS"
     else
         FAIL=$((FAIL + 1))
         echo "FAIL: $NAME (want rc!=0, no .ptx, first stderr line exactly '$FULL'; got rc=$RC first='$FIRST')"
     fi
-    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+    rm -f $SUITE_TMP/nvptx_r_$$ $SUITE_TMP/nvptx_r_$$.ptx
 }
 
 # MAJOR 1: no --arch/--emit takes the fat-binary path, which never calls
@@ -8385,21 +9065,21 @@ nvptx_refuse_row_exact() {
 # that vanishes with its binary is a green light for an untested refusal).
 NVFAT_MLRC="$DIR/../build/mlrc"
 TOTAL=$((TOTAL + 1))
-rm -f /tmp/nvptx_fat_$$ /tmp/nvptx_fat_$$.ptx
+rm -f $SUITE_TMP/nvptx_fat_$$ $SUITE_TMP/nvptx_fat_$$.ptx
 if [ ! -x "$NVFAT_MLRC" ]; then
     FAIL=$((FAIL + 1))
     echo "FAIL: nvptx_refuses_fat (needs an arch-free compiler at build/mlrc; not found)"
 else
-    NVFERR=$( (cd "$DIR/.." && "$NVFAT_MLRC" --target=nvptx "$NVR_SRC" -o /tmp/nvptx_fat_$$ 2>&1 >/dev/null) )
+    NVFERR=$( (cd "$DIR/.." && "$NVFAT_MLRC" --target=nvptx "$NVR_SRC" -o $SUITE_TMP/nvptx_fat_$$ 2>&1 >/dev/null) )
     NVFRC=$?
-    if [ $NVFRC -ne 0 ] && [ ! -e /tmp/nvptx_fat_$$.ptx ]        && printf '%s' "$NVFERR" | grep -qF "cannot produce a fat binary"; then
+    if [ $NVFRC -ne 0 ] && [ ! -e $SUITE_TMP/nvptx_fat_$$.ptx ]        && printf '%s' "$NVFERR" | grep -qF "cannot produce a fat binary"; then
         PASS=$((PASS + 1)); echo "  nvptx_refuses_fat: PASS"
     else
         FAIL=$((FAIL + 1))
         echo "FAIL: nvptx_refuses_fat (want rc!=0, no .ptx, stderr containing 'cannot produce a fat binary'; got rc=$NVFRC stderr='$NVFERR')"
     fi
 fi
-rm -f /tmp/nvptx_fat_$$ /tmp/nvptx_fat_$$.ptx
+rm -f $SUITE_TMP/nvptx_fat_$$ $SUITE_TMP/nvptx_fat_$$.ptx
 
 # MAJOR 2, and the SAME ENVIRONMENT-HAT SHAPE as MAJOR 1 above. The
 # stale-sidecar rule says a build without --target=nvptx must clear a sidecar
@@ -8419,7 +9099,7 @@ rm -f /tmp/nvptx_fat_$$ /tmp/nvptx_fat_$$.ptx
 # and fails loudly rather than skipping when it is absent.
 TOTAL=$((TOTAL + 1))
 NVFC_MLRC="$DIR/../build/mlrc"
-NVFC_OUT=/tmp/nvptx_fatclear_$$
+NVFC_OUT=$SUITE_TMP/nvptx_fatclear_$$
 rm -f "$NVFC_OUT" "$NVFC_OUT.ptx"
 if [ ! -x "$NVFC_MLRC" ]; then
     FAIL=$((FAIL + 1))
@@ -8619,12 +9299,15 @@ printf '%s\n' \
   '    for _i in 0..p { }' \
   '}' \
   'fn main() { exit(0) }' > "$NVR_SRC"
-nvptx_refuse_row nvptx_refuses_for_range "for-range loop (desugared \`for i in a..b\`; loops are not lowered in slice 1)" --arch=x86_64 --emit=pe --target=nvptx
+nvptx_refuse_row nvptx_refuses_for_range "for-range loop (desugared \`for i in a..b\`; write it as a while loop)" --arch=x86_64 --emit=pe --target=nvptx
 
 # A bare float literal is f64-typed on the host (and in the emitter since the
-# float-kind typing), so a uint64 expression or an `if` comparison that meets
-# one must NAME f64, not f32: "f32" there sends the author looking for an f32
-# variable that does not exist. Genuine f32 operands keep the f32 wording.
+# float-kind typing), so a uint64 expression that meets one must NAME f64, not
+# f32: "f32" there sends the author looking for an f32 variable that does not
+# exist. Genuine f32 operands keep the f32 wording. Slice 2 compares f32 and
+# f64 values, but a compare of a uint64 against either is still refused, with
+# one message for both: the host compares the raw bits there (`uint64 a = 1;
+# if a < 0.5` is TRUE on x86-64), which no device compare reproduces honestly.
 printf '%s\n' \
   '@kernel' \
   'fn k(uint64 n) {' \
@@ -8641,7 +9324,7 @@ printf '%s\n' \
   '    }' \
   '}' \
   'fn main() { exit(0) }' > "$NVR_SRC"
-nvptx_refuse_row nvptx_refuses_f64_compare "f64-typed comparison in an if condition (a bare float literal is f64 on the host; slice 1 compares uint64 only)" --arch=x86_64 --emit=pe --target=nvptx
+nvptx_refuse_row nvptx_refuses_f64_compare "comparison between a uint64 and a float (the host compares the raw bits; convert with int_to_f64() or f64_to_int())" --arch=x86_64 --emit=pe --target=nvptx
 
 printf '%s\n' \
   '@kernel' \
@@ -8673,7 +9356,7 @@ printf '%s\n' \
   '    }' \
   '}' \
   'fn main() { exit(0) }' > "$NVR_SRC"
-nvptx_refuse_row nvptx_refuses_f32_compare "f32 comparison in an if condition (slice 1 compares uint64 only)" --arch=x86_64 --emit=pe --target=nvptx
+nvptx_refuse_row nvptx_refuses_f32_compare "comparison between a uint64 and a float (the host compares the raw bits; convert with int_to_f64() or f64_to_int())" --arch=x86_64 --emit=pe --target=nvptx
 
 printf '%s\n' \
   '@kernel' \
@@ -9282,18 +9965,52 @@ fn main() { exit(0) }
 EOF
 nvptx_refuse_row nvptx_refuses_stmt_barrier_under_nonuniform_if "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
 
-# S14's four deferrals. Each is refused with its OWN reason rather than being
-# swept into the generic unknown-call message, so a kernel author learns why
-# the name is out of scope instead of only that it is.
+# tid_x() was S14's fourth deferral; slice 2 lowers it as the GLOBAL index,
+# ctaid.x * ntid.x + tid.x in 32-bit arithmetic, zero-extended -- what the
+# general AMD backend (format_amdgpu_general.mlr, v_mul_lo_u32 +
+# v_add_nc_u32) and the HIP backend compute. nvptx_lowers_tid_x pins that
+# exact sequence (the goldens pin it too, but this row names it), and
+# nvptx_refuses_tid_x_with_args that the arity check still refuses a call
+# with arguments.
+TOTAL=$((TOTAL + 1))
 cat > "$NVR_SRC" <<'EOF'
 fn tid_x() -> uint64 { return 0 }
 @kernel
 fn k(uint64 p) {
-    uint64 _i = tid_x()
+    uint64 i = tid_x()
+    unsafe { *((p + i * 8) as uint64) = i }
 }
 fn main() { exit(0) }
 EOF
-nvptx_refuse_row nvptx_refuses_tid_x "tid_x (three incompatible AMD lowerings; deferred until one is chosen)" --arch=x86_64 --emit=pe --target=nvptx
+rm -f $SUITE_TMP/nvptx_tx_$$ $SUITE_TMP/nvptx_tx_$$.ptx
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVR_SRC" -o $SUITE_TMP/nvptx_tx_$$ >/dev/null 2>&1)
+NVTX_RC=$?
+NVTX_WANT=$(printf '%s\n' \
+  '    mov.u32 %r1, %ctaid.x;' \
+  '    mov.u32 %r2, %ntid.x;' \
+  '    mov.u32 %r3, %tid.x;' \
+  '    mad.lo.u32 %r4, %r1, %r2, %r3;' \
+  '    cvt.u64.u32 %rd2, %r4;')
+NVTX_GOT=$(LC_ALL=C grep -A4 -F -x '    mov.u32 %r1, %ctaid.x;' $SUITE_TMP/nvptx_tx_$$.ptx 2>/dev/null)
+if [ $NVTX_RC -eq 0 ] && [ "$NVTX_GOT" = "$NVTX_WANT" ]; then
+    PASS=$((PASS + 1)); echo "  nvptx_lowers_tid_x: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_lowers_tid_x (rc=$NVTX_RC; want the ctaid*ntid+tid sequence, got '$NVTX_GOT')"
+fi
+rm -f $SUITE_TMP/nvptx_tx_$$ $SUITE_TMP/nvptx_tx_$$.ptx
+cat > "$NVR_SRC" <<'EOF'
+fn tid_x(uint64 z) -> uint64 { return z }
+@kernel
+fn k(uint64 p) {
+    uint64 _i = tid_x(p)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_tid_x_with_args "tid_x/block_idx_x/block_idx_y/tid_local_x/block_dim_x called with arguments" --arch=x86_64 --emit=pe --target=nvptx
+
+# S14's three remaining deferrals. Each is refused with its OWN reason rather
+# than being swept into the generic unknown-call message, so a kernel author
+# learns why the name is out of scope instead of only that it is.
 
 cat > "$NVR_SRC" <<'EOF'
 fn block_id_x() -> uint64 { return 0 }
@@ -9350,7 +10067,7 @@ printf 'fn main() { exit(0) }\n' > "$NVR_SRC"
 # while pushing the total well past 1019, which is the case that actually
 # returned 0 while writing past the end of the buffer.
 TOTAL=$((TOTAL + 1))
-NVDEEP="/tmp/nvptx_deep_$$"
+NVDEEP="$SUITE_TMP/nvptx_deep_$$"
 NVLONG="$NVDEEP/$(printf 'd/%.0s' $(seq 1 520))out"
 rm -rf "$NVDEEP"
 mkdir -p "$(dirname "$NVLONG")"
@@ -9375,32 +10092,32 @@ rm -rf "$NVDEEP"
 TOTAL=$((TOTAL + 1))
 NVBAD="$DIR/../test_tmp_nvptxbad_$$.mlr"
 printf '@kernel\nfn kp(uint64 p) { uint64 _g = block_idx_x() }\nfn main() { kp(0) exit(0) }\n' > "$NVBAD"
-rm -f /tmp/nvptx_bad_$$ /tmp/nvptx_bad_$$.ptx
-NVBERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVBAD" -o /tmp/nvptx_bad_$$ 2>&1 >/dev/null) )
+rm -f $SUITE_TMP/nvptx_bad_$$ $SUITE_TMP/nvptx_bad_$$.ptx
+NVBERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVBAD" -o $SUITE_TMP/nvptx_bad_$$ 2>&1 >/dev/null) )
 NVBRC=$?
-if [ $NVBRC -ne 0 ] && [ ! -e /tmp/nvptx_bad_$$.ptx ] && printf '%s' "$NVBERR" | grep -qF "undefined function 'block_idx_x'"; then
+if [ $NVBRC -ne 0 ] && [ ! -e $SUITE_TMP/nvptx_bad_$$.ptx ] && printf '%s' "$NVBERR" | grep -qF "undefined function 'block_idx_x'"; then
     PASS=$((PASS + 1)); echo "  nvptx_no_sidecar_on_failed_host_compile: PASS"
 else
     FAIL=$((FAIL + 1))
     echo "FAIL: nvptx_no_sidecar_on_failed_host_compile (failed host build must leave no fresh .ptx; rc=$NVBRC stderr='$NVBERR')"
 fi
-rm -f "$NVBAD" /tmp/nvptx_bad_$$ /tmp/nvptx_bad_$$.ptx
+rm -f "$NVBAD" $SUITE_TMP/nvptx_bad_$$ $SUITE_TMP/nvptx_bad_$$.ptx
 rm -f "$NVR_SRC"
-trap - EXIT
+SUITE_EXIT_TRAP=$NVR_SAVED_EXIT_TRAP
 
 # Tier 1: golden PTX over the kernel-only fixture. Detects CHANGE, not
 # correctness -- reseeded from hardware-validated output in Task 4.
 TOTAL=$((TOTAL + 1))
-rm -f /tmp/golden_chk_$$ /tmp/golden_chk_$$.ptx
+rm -f $SUITE_TMP/golden_chk_$$ $SUITE_TMP/golden_chk_$$.ptx
 (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
-    tests/golden/nvptx_add_f32.mlr -o /tmp/golden_chk_$$ >/dev/null 2>&1)
-if diff -u "$DIR/golden/nvptx_add_f32.ptx" /tmp/golden_chk_$$.ptx > /tmp/golden_diff_$$ 2>&1; then
+    tests/golden/nvptx_add_f32.mlr -o $SUITE_TMP/golden_chk_$$ >/dev/null 2>&1)
+if diff -u "$DIR/golden/nvptx_add_f32.ptx" $SUITE_TMP/golden_chk_$$.ptx > $SUITE_TMP/golden_diff_$$ 2>&1; then
     PASS=$((PASS + 1)); echo "  nvptx_golden_ptx: PASS"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_golden_ptx — emitted PTX differs from golden"
-    head -20 /tmp/golden_diff_$$ | sed 's/^/    /'
+    head -20 $SUITE_TMP/golden_diff_$$ | sed 's/^/    /'
 fi
-rm -f /tmp/golden_chk_$$ /tmp/golden_chk_$$.ptx /tmp/golden_diff_$$
+rm -f $SUITE_TMP/golden_chk_$$ $SUITE_TMP/golden_chk_$$.ptx $SUITE_TMP/golden_diff_$$
 
 # The same Tier-1 compare for the fixtures that pin the constructs the
 # emitter implements BEYOND the brief's stated slice-0 subset -- the u64
@@ -9419,18 +10136,18 @@ rm -f /tmp/golden_chk_$$ /tmp/golden_chk_$$.ptx /tmp/golden_diff_$$
 # $1 = short fixture name; files are tests/golden/nvptx_<short>.{mlr,ptx}
 # and the row reports as nvptx_golden_<short>.
 nvptx_golden_row() {
-    local SHORT="$1"; local NAME="nvptx_$1"
     TOTAL=$((TOTAL + 1))
-    rm -f "/tmp/gr_$$" "/tmp/gr_$$.ptx"
+    local SHORT="$1"; local NAME="nvptx_$1"
+    rm -f "$SUITE_TMP/gr_$$" "$SUITE_TMP/gr_$$.ptx"
     (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
-        "tests/golden/$NAME.mlr" -o "/tmp/gr_$$" >/dev/null 2>&1)
-    if diff -u "$DIR/golden/$NAME.ptx" "/tmp/gr_$$.ptx" > "/tmp/gr_diff_$$" 2>&1; then
+        "tests/golden/$NAME.mlr" -o "$SUITE_TMP/gr_$$" >/dev/null 2>&1)
+    if diff -u "$DIR/golden/$NAME.ptx" "$SUITE_TMP/gr_$$.ptx" > "$SUITE_TMP/gr_diff_$$" 2>&1; then
         PASS=$((PASS + 1)); echo "  nvptx_golden_$SHORT: PASS"
     else
         FAIL=$((FAIL + 1)); echo "FAIL: nvptx_golden_$SHORT — emitted PTX differs from golden"
-        head -20 "/tmp/gr_diff_$$" | sed 's/^/    /'
+        head -20 "$SUITE_TMP/gr_diff_$$" | sed 's/^/    /'
     fi
-    rm -f "/tmp/gr_$$" "/tmp/gr_$$.ptx" "/tmp/gr_diff_$$"
+    rm -f "$SUITE_TMP/gr_$$" "$SUITE_TMP/gr_$$.ptx" "$SUITE_TMP/gr_diff_$$"
 }
 nvptx_golden_row int_ops_u64
 nvptx_golden_row f32_ops
@@ -9545,6 +10262,327 @@ fi
 # the emitter's output.
 nvptx_golden_row lds_region1
 
+# Slice 2's goldens. slice2_f64 pins f64 parameters, loads, stores and
+# arithmetic (.rn on every op, a*b + k left unfused), int_to_f64 as
+# cvt.rn.f64.s64 (the host's cvtsi2sd is signed), f64_to_int as cvt.rzi.s64.f64
+# plus the host's saturation fix-ups (NaN -> 0, >= 2^63 -> 2^63-1, < -2^63 ->
+# -2^63, each an explicit setp/selp), f64 and f32 compares with `!=` as the
+# UNORDERED setp.neu (x86's ucomisd + setne is true on NaN) and the rest
+# ordered, && / || as and.pred / or.pred, an else-if chain sharing one join
+# label, and tid_x(). slice2_control pins early return, nested while loops with
+# break and continue, and a 30-parameter kernel mixing uint64 and f64.
+# slice2_csr_lif is the large slice-2 kernel, where those constructs compose: a
+# batched leaky integrate-and-fire network over a padded CSR synapse list, one
+# thread per instance, with 31 parameters (8 f64), four nested while loops with
+# break and continue, early return, else-if chains, every f64 compare under &&
+# and ||, int_to_f64 / f64_to_int, and uint64 and f64 loads and stores through
+# computed and indirect addresses. All three run on hardware through
+# examples/nvptx_slice2_exec.mlr and examples/nvptx_slice2_csr_lif_exec.mlr;
+# see the rows for those launchers below.
+nvptx_golden_row slice2_f64
+nvptx_golden_row slice2_control
+nvptx_golden_row slice2_csr_lif
+
+# Slice 2's refusals: each construct the host gives a meaning no PTX sequence
+# reproduces honestly is refused by name rather than approximated.
+#
+# f64_to_int's host result is a SIGNED vreg, so inside a larger expression it
+# changes how compares, /, % and >> read it; only the whole value of a uint64
+# local's initialiser or assignment is admitted.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, f64 x) {
+    uint64 _a = 1 + f64_to_int(x)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_to_int_in_expr "f64_to_int() other than as the whole value of a uint64 local's initialiser or assignment (inside an expression its host result is signed, which changes the meaning of compares, /, % and >>)" --arch=x86_64 --emit=pe --target=nvptx
+# int_to_f64 and f64_to_int check their argument's class.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    f64 _z = int_to_f64(1.5)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_int_to_f64_f64_arg "f64-typed argument to int_to_f64 (it takes uint64)" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    f32 h = 1.0f
+    uint64 _w = f64_to_int(h)
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_to_int_f32_arg "f32 argument to f64_to_int (it takes f64)" --arch=x86_64 --emit=pe --target=nvptx
+# The host's `f64 y = p` converts a bare uint64 name but reinterprets the bits
+# of any other uint64 expression, so the emitter admits neither: the author
+# writes int_to_f64(...) and gets one meaning on both sides.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, f64 x) {
+    f64 _y = p
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_local_from_u64 "uint64 initialiser for an f64 local (the host converts a bare name but reinterprets the bits of any other expression; write int_to_f64(...))" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    f64 y = 0.0
+    y = n
+    unsafe { *(p as f64) = y }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_assign_from_u64 "assignment of a uint64 value to an f64 local (the host converts a bare name but reinterprets the bits of any other expression; write int_to_f64(...))" --arch=x86_64 --emit=pe --target=nvptx
+# A typed store of the other class stores raw bits on the host.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, f64 x) {
+    unsafe { *(p as f64) = p }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_store_of_u64 "unsafe f64 pointer store of a uint64 value (the host stores the integer's bits; write int_to_f64(...))" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    f64 y = 1.0
+    unsafe { *(p as uint64) = y }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_u64_store_of_f64 "unsafe uint64 pointer store of an f64 value (the host stores the float's bits)" --arch=x86_64 --emit=pe --target=nvptx
+# The host's PtrLoad rebinds its destination to the pointer's class, so a load
+# into a local of another class is refused (the f32 -> uint64 wording is
+# slice 1's).
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, f64 x) {
+    uint64 v = 0
+    unsafe { *(p as f64) -> v }
+    unsafe { *((p + 8) as uint64) = v }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f64_load_into_u64 "unsafe f64 pointer load into a uint64 local" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    uint64 w = 0
+    unsafe { *(p as uint32) -> w }
+    unsafe { *((p + 8) as uint64) = w }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_u32_load "unsafe pointer load of a type other than f32, f64 or uint64 (slices 1 and 2 lower these global loads only)" --arch=x86_64 --emit=pe --target=nvptx
+# Parameters: uint64 and f64 only (an f32 parameter would need its own
+# kernelParams width discipline in std/cuda.mlr).
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, f32 n) {
+
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_f32_param "parameter of type \`f32\` (slices 1 and 2 take uint64 and f64 parameters only)" --arch=x86_64 --emit=pe --target=nvptx
+# A condition must be a comparison or a && / || of comparisons; a bare value
+# is truthiness on the host and is refused rather than guessed at.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    if n { unsafe { *(p as uint64) = n } }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_bare_condition "condition that is not a comparison or a && / || of comparisons (AST kind 32: name reference)" --arch=x86_64 --emit=pe --target=nvptx
+# break and continue outside a while loop.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    if n == 0 { break }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_break_outside_loop "break outside a while loop" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    continue
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_continue_outside_loop "continue outside a while loop" --arch=x86_64 --emit=pe --target=nvptx
+# A declaration that reuses a name still in scope. The host gives locals
+# FUNCTION scope, so the inner declaration rebinds the outer variable and its
+# value survives the block; the emitter scopes declarations to their block and
+# would shadow instead. Each of the three is a silent miscompile if admitted:
+# s reads 12 on the host and 1 on the device, m 12 and 5, and q holds the bits
+# 0x9 on the host but 1.5 on the device.
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 a) {
+    uint64 s = 1
+    if a > 0 {
+        uint64 s = 2
+        s = s + 10
+    }
+    unsafe { *(p as uint64) = s }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_inner_redeclaration "declaration of \`s\` while another declaration of that name (a local or a parameter) is in scope (the host gives locals function scope, so it would rebind the outer variable, possibly changing its type, where PTX would shadow it; rename one of them)" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 a) {
+    uint64 m = 5
+    if a > 0 {
+        uint64 m = m + 1
+        m = m * 2
+    }
+    unsafe { *(p as uint64) = m }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_inner_redeclaration_self_init "declaration of \`m\` while another declaration of that name (a local or a parameter) is in scope (the host gives locals function scope, so it would rebind the outer variable, possibly changing its type, where PTX would shadow it; rename one of them)" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 a) {
+    f64 q = 1.5
+    if a > 0 {
+        uint64 q = 9
+        unsafe { *((p + 8) as uint64) = q }
+    }
+    unsafe { *(p as f64) = q }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_inner_redeclaration_retyped "declaration of \`q\` while another declaration of that name (a local or a parameter) is in scope (the host gives locals function scope, so it would rebind the outer variable, possibly changing its type, where PTX would shadow it; rename one of them)" --arch=x86_64 --emit=pe --target=nvptx
+# The refusal must not catch a declaration that is merely re-executed: the one
+# declaration of its name, inside a loop body, and two declarations of one name
+# in sibling blocks (each out of scope before the other begins; on the host
+# they bind the same variable, and each is read only after its own
+# assignment). Both build, and the module holds the kernel.
+TOTAL=$((TOTAL + 1))
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n {
+        uint64 x = i * 3
+        unsafe { *((p + i * 8) as uint64) = x }
+        i = i + 1
+    }
+    if n > 4 {
+        uint64 y = 1
+        unsafe { *(p as uint64) = y }
+    } else {
+        uint64 y = 2
+        unsafe { *(p as uint64) = y }
+    }
+}
+fn main() { exit(0) }
+EOF
+rm -f $SUITE_TMP/nvptx_rd_$$ $SUITE_TMP/nvptx_rd_$$.ptx
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVR_SRC" -o $SUITE_TMP/nvptx_rd_$$ >/dev/null 2>&1)
+NVRD_RC=$?
+if [ $NVRD_RC -eq 0 ] && LC_ALL=C grep -q '^\.visible \.entry k($' $SUITE_TMP/nvptx_rd_$$.ptx 2>/dev/null; then
+    PASS=$((PASS + 1)); echo "  nvptx_accepts_loop_and_sibling_redeclaration: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_accepts_loop_and_sibling_redeclaration (rc=$NVRD_RC; a declaration re-executed in a loop, or repeated in a sibling block, must still build)"
+fi
+rm -f $SUITE_TMP/nvptx_rd_$$ $SUITE_TMP/nvptx_rd_$$.ptx
+# A constant shift amount above 63: the host's x86 shift masks the count to
+# its low 6 bits (1 << 64 is 1), PTX shl/shr clamp it (1 << 64 is 0).
+cat > "$NVR_SRC" <<'EOF'
+@kernel
+fn k(uint64 p, uint64 a) {
+    uint64 x = a << 64
+    unsafe { *(p as uint64) = x }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_shift_above_63 "constant shift amount above 63 on uint64 (the host's x86 shift masks the count to its low 6 bits, PTX shl/shr clamp it to the register width; write the amount you mean, 0-63)" --arch=x86_64 --emit=pe --target=nvptx
+# Barrier-bearing intrinsics. Lane uniformity is analysed for straight-line
+# code and if/else; a loop or an early exit in the same kernel could let one
+# lane skip a barrier its block waits on, so the two are not mixed -- whether
+# the loop comes first or the return comes after.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_barrier() { }
+@kernel
+fn k(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n { i = i + 1 }
+    lds_barrier()
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_barrier_with_while "barrier-bearing intrinsic in a kernel that also uses while, break, continue or return (lane uniformity is analysed for straight-line code and if/else only; a barrier must be reached by every lane of the block)" --arch=x86_64 --emit=pe --target=nvptx
+cat > "$NVR_SRC" <<'EOF'
+fn lds_barrier() { }
+@kernel
+fn k(uint64 p, uint64 n) {
+    lds_barrier()
+    if n == 0 { return }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_barrier_then_return "barrier-bearing intrinsic in a kernel that also uses while, break, continue or return (lane uniformity is analysed for straight-line code and if/else only; a barrier must be reached by every lane of the block)" --arch=x86_64 --emit=pe --target=nvptx
+# The host evaluates the right operand of && / || only when the left one does
+# not decide; a barrier there is reached by some lanes only.
+cat > "$NVR_SRC" <<'EOF'
+fn lds_reduce_sum_f32(f32 x) -> f32 { return x }
+@kernel
+fn k(uint64 p, uint64 n) {
+    f32 v = 1.0f
+    if n == 0 || lds_reduce_sum_f32(v) > 0.0f { unsafe { *(p as uint64) = n } }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_barrier_in_logical "barrier-bearing intrinsic inside a && or || operand (the host evaluates the right operand only when the left one does not decide the result)" --arch=x86_64 --emit=pe --target=nvptx
+# Uniformity merges across if/else. A local assigned a uniform value under a
+# uniform condition stays uniform only if every arm keeps it so; slice 1
+# accepted this kernel, in which kk stays lane-varying on the path that skips
+# the `if`, and the barrier below it was reachable by some lanes only.
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_barrier() { }
+@kernel
+fn k(uint64 p, uint64 n) {
+    uint64 kk = tid_local_x()
+    if n > 0 { kk = 0 }
+    if kk == 0 { lds_barrier() }
+}
+fn main() { exit(0) }
+EOF
+nvptx_refuse_row_exact nvptx_refuses_barrier_after_partial_uniform_assign "barrier-bearing intrinsic under a non-uniform condition" --arch=x86_64 --emit=pe --target=nvptx
+
+# ...and the counterpart: when BOTH arms leave kk uniform, the barrier is
+# accepted (the merge is an AND over the arms, not a blanket refusal).
+TOTAL=$((TOTAL + 1))
+cat > "$NVR_SRC" <<'EOF'
+fn tid_local_x() -> uint64 { return 0 }
+fn lds_barrier() { }
+@kernel
+fn k(uint64 p, uint64 n) {
+    uint64 kk = tid_local_x()
+    if n > 0 { kk = 0 } else { kk = 1 }
+    if kk == 0 { lds_barrier() }
+}
+fn main() { exit(0) }
+EOF
+rm -f $SUITE_TMP/nvptx_um_$$ $SUITE_TMP/nvptx_um_$$.ptx
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVR_SRC" -o $SUITE_TMP/nvptx_um_$$ >/dev/null 2>&1)
+NVUM_RC=$?
+if [ $NVUM_RC -eq 0 ] && LC_ALL=C grep -qF 'bar.sync 0;' $SUITE_TMP/nvptx_um_$$.ptx 2>/dev/null; then
+    PASS=$((PASS + 1)); echo "  nvptx_accepts_barrier_after_uniform_if_else: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: nvptx_accepts_barrier_after_uniform_if_else (rc=$NVUM_RC or no bar.sync in the sidecar)"
+fi
+rm -f $SUITE_TMP/nvptx_um_$$ $SUITE_TMP/nvptx_um_$$.ptx
+
+
 # nvptx_lds_region1_golden_shape: the properties of tests/golden/
 # nvptx_lds_region1.ptx that S6 and S7 fix, each as its own literal count.
 #
@@ -9606,10 +10644,10 @@ fi
 # asserted to have happened, and a failed compile of either file, or a missing
 # or empty sidecar, is a FAIL.
 TOTAL=$((TOTAL + 1))
-NVSTUB_SRC="/tmp/nvstub_src_$$.mlr"
+NVSTUB_SRC="$SUITE_TMP/nvstub_src_$$.mlr"
 NVSTUB_OK=0
 NVSTUB_WHY="golden fixture tests/golden/nvptx_relu.mlr missing"
-rm -f /tmp/nvstub_a_$$ /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$ /tmp/nvstub_b_$$.ptx
+rm -f $SUITE_TMP/nvstub_a_$$ $SUITE_TMP/nvstub_a_$$.ptx $SUITE_TMP/nvstub_b_$$ $SUITE_TMP/nvstub_b_$$.ptx
 if [ -f "$DIR/golden/nvptx_relu.mlr" ]; then
     sed 's/^fn relu_f32(f32 x) -> f32 { return x }/fn relu_f32(f32 x) -> f32 { return x * 2.0f }/' \
         "$DIR/golden/nvptx_relu.mlr" > "$NVSTUB_SRC"
@@ -9618,15 +10656,15 @@ if [ -f "$DIR/golden/nvptx_relu.mlr" ]; then
         NVSTUB_WHY="the stub rewrite did not change the fixture"
     else
         (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
-            tests/golden/nvptx_relu.mlr -o /tmp/nvstub_a_$$ >/dev/null 2>&1)
+            tests/golden/nvptx_relu.mlr -o $SUITE_TMP/nvstub_a_$$ >/dev/null 2>&1)
         NVSTUB_RCA=$?
         (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
-            "$NVSTUB_SRC" -o /tmp/nvstub_b_$$ >/dev/null 2>&1)
+            "$NVSTUB_SRC" -o $SUITE_TMP/nvstub_b_$$ >/dev/null 2>&1)
         NVSTUB_RCB=$?
         if [ $NVSTUB_RCA -ne 0 ] || [ $NVSTUB_RCB -ne 0 ] \
-           || [ ! -s /tmp/nvstub_a_$$.ptx ] || [ ! -s /tmp/nvstub_b_$$.ptx ]; then
+           || [ ! -s $SUITE_TMP/nvstub_a_$$.ptx ] || [ ! -s $SUITE_TMP/nvstub_b_$$.ptx ]; then
             NVSTUB_WHY="a compile failed or wrote no sidecar (rc original=$NVSTUB_RCA, rewritten=$NVSTUB_RCB)"
-        elif cmp -s /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$.ptx; then
+        elif cmp -s $SUITE_TMP/nvstub_a_$$.ptx $SUITE_TMP/nvstub_b_$$.ptx; then
             NVSTUB_OK=1
         else
             NVSTUB_WHY="the sidecar changed with the stub body"
@@ -9637,11 +10675,11 @@ if [ $NVSTUB_OK -eq 1 ]; then
     PASS=$((PASS + 1)); echo "  nvptx_intrinsic_ignores_stub_body: PASS"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_intrinsic_ignores_stub_body ($NVSTUB_WHY)"
-    if [ -s /tmp/nvstub_a_$$.ptx ] && [ -s /tmp/nvstub_b_$$.ptx ]; then
-        diff -u /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$.ptx | head -20 | sed 's/^/    /'
+    if [ -s $SUITE_TMP/nvstub_a_$$.ptx ] && [ -s $SUITE_TMP/nvstub_b_$$.ptx ]; then
+        diff -u $SUITE_TMP/nvstub_a_$$.ptx $SUITE_TMP/nvstub_b_$$.ptx | head -20 | sed 's/^/    /'
     fi
 fi
-rm -f "$NVSTUB_SRC" /tmp/nvstub_a_$$ /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$ /tmp/nvstub_b_$$.ptx
+rm -f "$NVSTUB_SRC" $SUITE_TMP/nvstub_a_$$ $SUITE_TMP/nvstub_a_$$.ptx $SUITE_TMP/nvstub_b_$$ $SUITE_TMP/nvstub_b_$$.ptx
 
 # nvptx_exp_silu_ignore_stub_bodies: the same property for exp_f32, silu and
 # silu_f32. All three stubs in tests/golden/nvptx_exp_silu.mlr are rewritten
@@ -9649,10 +10687,10 @@ rm -f "$NVSTUB_SRC" /tmp/nvstub_a_$$ /tmp/nvstub_a_$$.ptx /tmp/nvstub_b_$$ /tmp/
 # happened, and the two sidecars must be byte-identical. A failed compile of
 # either file, or a missing or empty sidecar, is a FAIL.
 TOTAL=$((TOTAL + 1))
-NVES_SRC="/tmp/nvstub_es_src_$$.mlr"
+NVES_SRC="$SUITE_TMP/nvstub_es_src_$$.mlr"
 NVES_OK=0
 NVES_WHY="golden fixture tests/golden/nvptx_exp_silu.mlr missing"
-rm -f /tmp/nvstub_es_a_$$ /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$$ /tmp/nvstub_es_b_$$.ptx
+rm -f $SUITE_TMP/nvstub_es_a_$$ $SUITE_TMP/nvstub_es_a_$$.ptx $SUITE_TMP/nvstub_es_b_$$ $SUITE_TMP/nvstub_es_b_$$.ptx
 if [ -f "$DIR/golden/nvptx_exp_silu.mlr" ]; then
     sed -e 's/^fn exp_f32(f32 x) -> f32 { return x }/fn exp_f32(f32 x) -> f32 { return x * 2.0f }/' \
         -e 's/^fn silu(f32 x) -> f32 { return x }/fn silu(f32 x) -> f32 { return x * 2.0f }/' \
@@ -9666,15 +10704,15 @@ if [ -f "$DIR/golden/nvptx_exp_silu.mlr" ]; then
         NVES_WHY="the stub rewrite did not change:$NVES_MISSING"
     else
         (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
-            tests/golden/nvptx_exp_silu.mlr -o /tmp/nvstub_es_a_$$ >/dev/null 2>&1)
+            tests/golden/nvptx_exp_silu.mlr -o $SUITE_TMP/nvstub_es_a_$$ >/dev/null 2>&1)
         NVES_RCA=$?
         (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
-            "$NVES_SRC" -o /tmp/nvstub_es_b_$$ >/dev/null 2>&1)
+            "$NVES_SRC" -o $SUITE_TMP/nvstub_es_b_$$ >/dev/null 2>&1)
         NVES_RCB=$?
         if [ $NVES_RCA -ne 0 ] || [ $NVES_RCB -ne 0 ] \
-           || [ ! -s /tmp/nvstub_es_a_$$.ptx ] || [ ! -s /tmp/nvstub_es_b_$$.ptx ]; then
+           || [ ! -s $SUITE_TMP/nvstub_es_a_$$.ptx ] || [ ! -s $SUITE_TMP/nvstub_es_b_$$.ptx ]; then
             NVES_WHY="a compile failed or wrote no sidecar (rc original=$NVES_RCA, rewritten=$NVES_RCB)"
-        elif cmp -s /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$$.ptx; then
+        elif cmp -s $SUITE_TMP/nvstub_es_a_$$.ptx $SUITE_TMP/nvstub_es_b_$$.ptx; then
             NVES_OK=1
         else
             NVES_WHY="the sidecar changed with the stub bodies"
@@ -9685,11 +10723,11 @@ if [ $NVES_OK -eq 1 ]; then
     PASS=$((PASS + 1)); echo "  nvptx_exp_silu_ignore_stub_bodies: PASS"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_exp_silu_ignore_stub_bodies ($NVES_WHY)"
-    if [ -s /tmp/nvstub_es_a_$$.ptx ] && [ -s /tmp/nvstub_es_b_$$.ptx ]; then
-        diff -u /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$$.ptx | head -20 | sed 's/^/    /'
+    if [ -s $SUITE_TMP/nvstub_es_a_$$.ptx ] && [ -s $SUITE_TMP/nvstub_es_b_$$.ptx ]; then
+        diff -u $SUITE_TMP/nvstub_es_a_$$.ptx $SUITE_TMP/nvstub_es_b_$$.ptx | head -20 | sed 's/^/    /'
     fi
 fi
-rm -f "$NVES_SRC" /tmp/nvstub_es_a_$$ /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$$ /tmp/nvstub_es_b_$$.ptx
+rm -f "$NVES_SRC" $SUITE_TMP/nvstub_es_a_$$ $SUITE_TMP/nvstub_es_a_$$.ptx $SUITE_TMP/nvstub_es_b_$$ $SUITE_TMP/nvstub_es_b_$$.ptx
 
 # nvptx_goldens_use_rn_and_no_neg: no golden may carry a float op without a
 # rounding modifier (the driver may contract those into an FMA), a `neg`
@@ -9702,7 +10740,7 @@ rm -f "$NVES_SRC" /tmp/nvstub_es_a_$$ /tmp/nvstub_es_a_$$.ptx /tmp/nvstub_es_b_$
 # EXACT, so deleting a golden -- the cheapest way to make a grep pass -- is red,
 # and each task that adds goldens bumps the number in the same commit.
 TOTAL=$((TOTAL + 1))
-NVRN_WANT=13
+NVRN_WANT=16
 NVRN_N=$(ls "$DIR"/golden/nvptx_*.ptx 2>/dev/null | wc -l)
 NVRN_HITS=$(LC_ALL=C grep -nE '\b(add|sub|mul|div)\.(f32|f64)\b|\bneg\.(f32|f64)\b|\.approx\.' "$DIR"/golden/nvptx_*.ptx 2>/dev/null)
 if [ "$NVRN_N" = "$NVRN_WANT" ] && [ -z "$NVRN_HITS" ]; then
@@ -9718,13 +10756,14 @@ fi
 # reference cannot arrive as a copy of the device formula through the same
 # file. Every examples/nvptx_*_ref.mlr must contain no `@kernel` line, and at
 # least the expected modules must exist -- zero files would otherwise pass.
-# Three are expected: nvptx_golden_ref.mlr (nvptx_golden_exec),
+# Four are expected: nvptx_golden_ref.mlr (nvptx_golden_exec),
 # nvptx_stage1_ref.mlr (shared by nvptx_stage1_exec and
-# nvptx_stage1_silu_mul_exec) and nvptx_stage2_ref.mlr (shared by all three
+# nvptx_stage1_silu_mul_exec), nvptx_stage2_ref.mlr (shared by all three
 # stage-2 launchers, and itself importing nvptx_stage1_ref.mlr for its verbatim
-# copy of std/qwen3.mlr's exp_f32_fast).
+# copy of std/qwen3.mlr's exp_f32_fast) and nvptx_slice2_ref.mlr (the slice-2
+# references, and the input generators nvptx_slice2_csr_lif_exec also uses).
 TOTAL=$((TOTAL + 1))
-NVREF_MIN=3
+NVREF_MIN=4
 NVREF_N=0
 NVREF_BAD=""
 for NVREF_F in "$RR"/examples/nvptx_*_ref.mlr; do
@@ -9768,19 +10807,19 @@ for NVIX_SPELL in "block_idx_x() * 256 + tid_local_x()" \
       printf '        unsafe { *(p as f32) = v }\n    }\n}\n'
       printf 'fn main() { exit(0) }\n'
     } > "$NVIX_SRC"
-    rm -f /tmp/nvptx_ix_$$ /tmp/nvptx_ix_$$.ptx
+    rm -f $SUITE_TMP/nvptx_ix_$$ $SUITE_TMP/nvptx_ix_$$.ptx
     (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
-        "test_tmp_nvptxix_$$.mlr" -o /tmp/nvptx_ix_$$ >/dev/null 2>&1)
-    if [ ! -s /tmp/nvptx_ix_$$.ptx ]; then
+        "test_tmp_nvptxix_$$.mlr" -o $SUITE_TMP/nvptx_ix_$$ >/dev/null 2>&1)
+    if [ ! -s $SUITE_TMP/nvptx_ix_$$.ptx ]; then
         NVIX_OK=0; echo "FAIL: nvptx_index_form_commutes (no .ptx for spelling '$NVIX_SPELL')"
         break
     fi
     # every spelling must fuse, and to the SAME instruction sequence
-    if ! grep -q "mad.lo.u32" /tmp/nvptx_ix_$$.ptx; then
+    if ! grep -q "mad.lo.u32" $SUITE_TMP/nvptx_ix_$$.ptx; then
         NVIX_OK=0; echo "FAIL: nvptx_index_form_commutes (spelling '$NVIX_SPELL' did not fuse to mad.lo.u32)"
         break
     fi
-    NVIX_THIS=$(md5sum < /tmp/nvptx_ix_$$.ptx | cut -d' ' -f1)
+    NVIX_THIS=$(md5sum < $SUITE_TMP/nvptx_ix_$$.ptx | cut -d' ' -f1)
     if [ -z "$NVIX_MD5" ]; then
         NVIX_MD5="$NVIX_THIS"
     elif [ "$NVIX_THIS" != "$NVIX_MD5" ]; then
@@ -9794,14 +10833,16 @@ if [ $NVIX_OK -eq 1 ]; then
 else
     FAIL=$((FAIL + 1))
 fi
-rm -f "$NVIX_SRC" /tmp/nvptx_ix_$$ /tmp/nvptx_ix_$$.ptx
+rm -f "$NVIX_SRC" $SUITE_TMP/nvptx_ix_$$ $SUITE_TMP/nvptx_ix_$$.ptx
 
 # A refusal from a GENERIC position must name the construct, not just its
 # number. "expression (AST kind 38)" makes the reader open src/ast.mlr to
 # discover that their `==` is the problem; the kind stays because it is what
 # you grep for in the emitter. Sites that already name their construct must
 # NOT gain a second copy of the name -- this row pins both halves, since the
-# first attempt printed "while loop (AST kind 14: while loop)".
+# first attempt printed "while loop (AST kind 14: while loop)". (Slice 2 lowers
+# while loops, so the already-named half now uses a match statement, which is
+# refused through the same named-kind path.)
 TOTAL=$((TOTAL + 1))
 NVKN_SRC="$DIR/../test_tmp_nvptxkn_$$.mlr"
 {
@@ -9814,21 +10855,21 @@ NVKN_SRC="$DIR/../test_tmp_nvptxkn_$$.mlr"
   printf 'fn main() { exit(0) }\n'
 } > "$NVKN_SRC"
 NVKNERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
-    "test_tmp_nvptxkn_$$.mlr" -o /tmp/nvptx_kn_$$ 2>&1 >/dev/null) )
+    "test_tmp_nvptxkn_$$.mlr" -o $SUITE_TMP/nvptx_kn_$$ 2>&1 >/dev/null) )
 NVKNRC=$?
-printf '@kernel\nfn loopy(uint64 p, uint64 n) { uint64 i = 0 while i < n { i = i + 1 } }\nfn main() { exit(0) }\n' > "$NVKN_SRC"
+printf '@kernel\nfn loopy(uint64 p, uint64 n) { match n { 1 => { } } }\nfn main() { exit(0) }\n' > "$NVKN_SRC"
 NVKNERR2=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
-    "test_tmp_nvptxkn_$$.mlr" -o /tmp/nvptx_kn_$$ 2>&1 >/dev/null) )
+    "test_tmp_nvptxkn_$$.mlr" -o $SUITE_TMP/nvptx_kn_$$ 2>&1 >/dev/null) )
 if [ $NVKNRC -ne 0 ] \
    && printf '%s' "$NVKNERR"  | grep -qF "AST kind 38: comparison" \
-   && printf '%s' "$NVKNERR2" | grep -qF "while loop (AST kind 14)" \
-   && ! printf '%s' "$NVKNERR2" | grep -qF "14: while loop"; then
+   && printf '%s' "$NVKNERR2" | grep -qF "match statement (AST kind 19)" \
+   && ! printf '%s' "$NVKNERR2" | grep -qF "19: match statement"; then
     PASS=$((PASS + 1)); echo "  nvptx_refusal_names_kind: PASS"
 else
     FAIL=$((FAIL + 1))
     echo "FAIL: nvptx_refusal_names_kind (generic site must name the kind, already-named site must not double it; rc=$NVKNRC a='$NVKNERR' b='$NVKNERR2')"
 fi
-rm -f "$NVKN_SRC" /tmp/nvptx_kn_$$ /tmp/nvptx_kn_$$.ptx
+rm -f "$NVKN_SRC" $SUITE_TMP/nvptx_kn_$$ $SUITE_TMP/nvptx_kn_$$.ptx
 
 # The emitter's REFUSAL path had no suite coverage: it was verified by hand,
 # which does not survive the next refactor. A construct the emitter cannot lower
@@ -9838,19 +10879,19 @@ rm -f "$NVKN_SRC" /tmp/nvptx_kn_$$ /tmp/nvptx_kn_$$.ptx
 # collapsing the diagnostic back to a bare "unsupported" with no locus.
 TOTAL=$((TOTAL + 1))
 NVU="$DIR/../test_tmp_nvptxuns_$$.mlr"
-printf '@kernel\nfn loopy(uint64 p, uint64 n) { uint64 i = 0 while i < n { i = i + 1 } }\nfn main() { exit(0) }\n' > "$NVU"
-rm -f /tmp/nvptx_uns_$$ /tmp/nvptx_uns_$$.ptx
-NVUERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVU" -o /tmp/nvptx_uns_$$ 2>&1 >/dev/null) )
+printf '@kernel\nfn loopy(uint64 p, uint64 n) { match n { 1 => { } } }\nfn main() { exit(0) }\n' > "$NVU"
+rm -f $SUITE_TMP/nvptx_uns_$$ $SUITE_TMP/nvptx_uns_$$.ptx
+NVUERR=$( (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVU" -o $SUITE_TMP/nvptx_uns_$$ 2>&1 >/dev/null) )
 NVURC=$?
-if [ $NVURC -ne 0 ] && [ ! -e /tmp/nvptx_uns_$$.ptx ] \
-   && printf '%s' "$NVUERR" | grep -qF "unsupported construct in @kernel 'loopy': while loop (AST kind 14)" \
-   && printf '%s' "$NVUERR" | grep -qF "slice 1 emits uint64/f32 locals"; then
+if [ $NVURC -ne 0 ] && [ ! -e $SUITE_TMP/nvptx_uns_$$.ptx ] \
+   && printf '%s' "$NVUERR" | grep -qF "unsupported construct in @kernel 'loopy': match statement (AST kind 19)" \
+   && printf '%s' "$NVUERR" | grep -qF "slices 1 and 2 emit uint64, f32 and f64 locals"; then
     PASS=$((PASS + 1)); echo "  nvptx_refuses_unsupported: PASS"
 else
     FAIL=$((FAIL + 1))
     echo "FAIL: nvptx_refuses_unsupported (want rc!=0, no .ptx, both diagnostic lines; got rc=$NVURC stderr='$NVUERR')"
 fi
-rm -f "$NVU" /tmp/nvptx_uns_$$ /tmp/nvptx_uns_$$.ptx
+rm -f "$NVU" $SUITE_TMP/nvptx_uns_$$ $SUITE_TMP/nvptx_uns_$$.ptx
 
 # A refusal happens AFTER the host binary has been written, so a .ptx left by
 # an earlier SUCCESSFUL build at the same -o would survive the failure and the
@@ -9860,21 +10901,21 @@ rm -f "$NVU" /tmp/nvptx_uns_$$ /tmp/nvptx_uns_$$.ptx
 # at the SAME output path.
 TOTAL=$((TOTAL + 1))
 NVT="$DIR/../test_tmp_nvptxstale_$$.mlr"
-printf '@kernel\nfn loopy(uint64 p, uint64 n) { uint64 i = 0 while i < n { i = i + 1 } }\nfn main() { exit(0) }\n' > "$NVT"
-rm -f /tmp/nvptx_stale_$$ /tmp/nvptx_stale_$$.ptx
+printf '@kernel\nfn loopy(uint64 p, uint64 n) { match n { 1 => { } } }\nfn main() { exit(0) }\n' > "$NVT"
+rm -f $SUITE_TMP/nvptx_stale_$$ $SUITE_TMP/nvptx_stale_$$.ptx
 (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
-    tests/golden/nvptx_add_f32.mlr -o /tmp/nvptx_stale_$$ >/dev/null 2>&1)
-NVT_FIRST=$(wc -c < /tmp/nvptx_stale_$$.ptx 2>/dev/null || echo 0)
-(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVT" -o /tmp/nvptx_stale_$$ >/dev/null 2>&1)
+    tests/golden/nvptx_add_f32.mlr -o $SUITE_TMP/nvptx_stale_$$ >/dev/null 2>&1)
+NVT_FIRST=$(wc -c < $SUITE_TMP/nvptx_stale_$$.ptx 2>/dev/null || echo 0)
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "$NVT" -o $SUITE_TMP/nvptx_stale_$$ >/dev/null 2>&1)
 NVTRC=$?
-NVT_AFTER=$(wc -c < /tmp/nvptx_stale_$$.ptx 2>/dev/null || echo missing)
+NVT_AFTER=$(wc -c < $SUITE_TMP/nvptx_stale_$$.ptx 2>/dev/null || echo missing)
 if [ "$NVT_FIRST" -gt 0 ] && [ $NVTRC -ne 0 ] && [ "$NVT_AFTER" = "0" ]; then
     PASS=$((PASS + 1)); echo "  nvptx_truncates_stale_sidecar: PASS"
 else
     FAIL=$((FAIL + 1))
     echo "FAIL: nvptx_truncates_stale_sidecar (want first=>0 bytes, refused rc!=0, then 0 bytes; got first=$NVT_FIRST rc=$NVTRC after=$NVT_AFTER)"
 fi
-rm -f "$NVT" /tmp/nvptx_stale_$$ /tmp/nvptx_stale_$$.ptx
+rm -f "$NVT" $SUITE_TMP/nvptx_stale_$$ $SUITE_TMP/nvptx_stale_$$.ptx
 
 # The OTHER half of the stale-sidecar rule, and the one that bit in practice.
 # nvptx_truncates_stale_sidecar above covers a REFUSED nvptx build; this covers
@@ -9888,7 +10929,7 @@ rm -f "$NVT" /tmp/nvptx_stale_$$ /tmp/nvptx_stale_$$.ptx
 # problem: file_open(path, 1) is CREATE_ALWAYS, so a careless implementation
 # would manufacture an empty .ptx beside every ordinary build in the tree.
 TOTAL=$((TOTAL + 1))
-NVC_OUT=/tmp/nvptx_clear_$$
+NVC_OUT=$SUITE_TMP/nvptx_clear_$$
 rm -f "$NVC_OUT" "$NVC_OUT.ptx"
 (cd "$DIR/.." && $MLRC --emit=pe --target=nvptx tests/golden/nvptx_add_f32.mlr -o "$NVC_OUT" >/dev/null 2>&1)
 NVC_FIRST=$(wc -c < "$NVC_OUT.ptx" 2>/dev/null || echo 0)
@@ -9896,7 +10937,7 @@ NVC_FIRST=$(wc -c < "$NVC_OUT.ptx" 2>/dev/null || echo 0)
 NVC_RC=$?
 NVC_AFTER=$(wc -c < "$NVC_OUT.ptx" 2>/dev/null || echo missing)
 # ... and a plain build must NOT create one where none existed.
-NVC_FRESH=/tmp/nvptx_clear_fresh_$$
+NVC_FRESH=$SUITE_TMP/nvptx_clear_fresh_$$
 rm -f "$NVC_FRESH" "$NVC_FRESH.ptx"
 (cd "$DIR/.." && $MLRC --emit=pe tests/golden/nvptx_add_f32.mlr -o "$NVC_FRESH" >/dev/null 2>&1)
 NVC_MADE=0
@@ -9913,7 +10954,7 @@ rm -f "$NVC_OUT" "$NVC_OUT.ptx" "$NVC_FRESH" "$NVC_FRESH.ptx"
 # comment beside --target=amdgpu-native until now; both accepted combinations
 # wrote artifacts that contradicted each other.
 TOTAL=$((TOTAL + 1))
-NVX_OUT=/tmp/nvptx_excl_$$
+NVX_OUT=$SUITE_TMP/nvptx_excl_$$
 rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
 NVX_A=$( (cd "$DIR/.." && $MLRC --emit=pe --target=amdgpu-native --target=nvptx \
     tests/golden/nvptx_add_f32.mlr -o "$NVX_OUT" 2>&1 >/dev/null) )
@@ -9980,8 +11021,15 @@ rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
 # refusal, or, had the string been present in the image, as a pass. And it could
 # not even be repaired by passing --arch=arm64, because of the compiler defect
 # that cuda_shim_arch_guard_text_and_known_arm64_defect below exists to record.
-# So the row now REQUIRES the built image to match the host and fails loudly
+# So the row REQUIRES the built image to match the host and fails loudly
 # otherwise -- never a silent skip, and never a branch that has never run.
+#
+# ONE NAMED SKIP (#770). The suite on an arm64 host drives $MLRC with
+# --arch=arm64, and an arm64 build of a @dynamic-extern unit is now REFUSED
+# (it used to be the x86-64 mis-emit). When the build fails with the #770 text
+# on an arm64 host and wrote no file, the row is a counted SKIP. Anything else
+# -- an x86-64 image again, a different build error, the refusal on an x86-64
+# host -- stays a FAIL.
 #
 # FALSIFIED by changing the accept-set in cuda_supported() from {1,3} to {3}:
 # all four rows go red on an x86-64 host with the arch refusal in the output.
@@ -9990,11 +11038,12 @@ if LC_ALL=C ldconfig -p 2>/dev/null | grep -q 'libcuda\.so\.1'; then CUDA_HAVE_L
 
 # $1 = row name, $2 = example source path (relative to the repo root)
 cuda_elf_row() {
-    local NAME="$1"; local SRC="$2"
     TOTAL=$((TOTAL + 1))
-    local BIN=/tmp/cuda_elf_row_$$
+    local NAME="$1"; local SRC="$2"
+    local BIN=$SUITE_TMP/cuda_elf_row_$$
     rm -f "$BIN"
-    (cd "$DIR/.." && $MLRC "$SRC" -o "$BIN" >/dev/null 2>&1)
+    local BERR
+    BERR=$(cd "$DIR/.." && $MLRC "$SRC" -o "$BIN" 2>&1 >/dev/null)
     local BRC=$?
     local OUT=""
     local RC=0
@@ -10008,11 +11057,24 @@ cuda_elf_row() {
     fi
     local WHY=""
     local OK=0
-    if [ $BRC -ne 0 ]; then
-        WHY="build failed"
+    if [ $BRC -ne 0 ] && [ "$HOST_ELF_MACHINE" = "183" ] && [ ! -e "$BIN" ] \
+       && echo "$BERR" | grep -q "@dynamic extern is not supported for arm64 yet (known defect #770"; then
+        # #770: an arm64 build of a @dynamic-extern unit is REFUSED until the
+        # arm64 PLT/GOT emitter exists (#772). It used to come out as an x86-64
+        # image (the branch below still catches that). The refusal itself is
+        # what this host can check: named, counted SKIP. On an x86-64 host the
+        # same refusal is a plain build failure.
+        PASS=$((PASS + 1))
+        SKIP=$((SKIP + 1))
+        echo "  $NAME: SKIP (arm64 build refused with the #770 text, as it must be until #772; no image to run)"
+        rm -f "$BIN"
+        return
+    elif [ $BRC -ne 0 ]; then
+        WHY="build failed: $(echo "$BERR" | grep -m1 error)"
     elif [ "$MACH" != "$HOST_ELF_MACHINE" ]; then
         # Loud, never a skip. Two ways to get here and both want a human:
-        # a genuinely cross-built image, or the arm64 dynamic-ELF mis-emit.
+        # a genuinely cross-built image, or the arm64 dynamic-ELF mis-emit
+        # coming back past #770's refusal.
         WHY="built an e_machine=$MACH image on a host that runs $HOST_ELF_MACHINE, so the binary was never executed; see cuda_shim_arch_guard_text_and_known_arm64_defect"
     elif [ $CUDA_HAVE_LIBCUDA -eq 0 ]; then
         if [ $RC -ne 0 ] \
@@ -10145,7 +11207,7 @@ cuda_names_in_image() {
 # by both, so a misspelling propagates. Re-falsified afterwards by misspelling
 # each of the fifteen names in turn: 15/15 caught.
 TOTAL=$((TOTAL + 1))
-CUPE_BIN=/tmp/cuda_shim_pe_$$.exe
+CUPE_BIN=$SUITE_TMP/cuda_shim_pe_$$.exe
 rm -f "$CUPE_BIN"
 (cd "$DIR/.." && $MLRC --emit=pe examples/nvptx_jit_probe.mlr -o "$CUPE_BIN" >/dev/null 2>&1)
 CUPE_RC=$?
@@ -10171,9 +11233,13 @@ rm -f "$CUPE_BIN"
 # both checks can see it. A miss here is a dlsym returning NULL on a Linux box
 # with a driver -- a machine this suite also cannot reach.
 TOTAL=$((TOTAL + 1))
-CUEX_BIN=/tmp/cuda_shim_elfnames_$$
+CUEX_BIN=$SUITE_TMP/cuda_shim_elfnames_$$
 rm -f "$CUEX_BIN"
-(cd "$DIR/.." && $MLRC examples/nvptx_jit_probe.mlr -o "$CUEX_BIN" >/dev/null 2>&1)
+# --arch=x86_64 explicitly: the image this row inspects is the x86-64 Linux
+# one, the only Linux target std/cuda.mlr supports. Without it an arm64 host
+# built --arch=arm64 -- which until #770 silently produced this same x86-64
+# image (so the row passed there by accident) and is now refused.
+(cd "$DIR/.." && $MLRC --arch=x86_64 examples/nvptx_jit_probe.mlr -o "$CUEX_BIN" >/dev/null 2>&1)
 CUEX_RC=$?
 CUEX_ELF=$(head -c 4 "$CUEX_BIN" 2>/dev/null | tr -d '\177')
 CUEX_RES=$(cuda_names_in_image "$CUEX_BIN")
@@ -10201,9 +11267,10 @@ rm -f "$CUEX_BIN"
 # because a row that vanishes with its tool is a green light for an untested
 # claim. It is in binutils, which this suite already needs for objdump.
 TOTAL=$((TOTAL + 1))
-CUDL_BIN=/tmp/cuda_shim_dyn_$$
+CUDL_BIN=$SUITE_TMP/cuda_shim_dyn_$$
 rm -f "$CUDL_BIN"
-(cd "$DIR/.." && $MLRC examples/nvptx_jit_probe.mlr -o "$CUDL_BIN" >/dev/null 2>&1)
+# --arch=x86_64 for the reason given on the row above (#770).
+(cd "$DIR/.." && $MLRC --arch=x86_64 examples/nvptx_jit_probe.mlr -o "$CUDL_BIN" >/dev/null 2>&1)
 CUDL_RC=$?
 CUDL_DYN=$(LC_ALL=C readelf -d "$CUDL_BIN" 2>/dev/null)
 CUDL_LIBC=0
@@ -10216,7 +11283,7 @@ if printf '%s' "$CUDL_DYN" | grep -q "NEEDED.*libc\.so\.6"; then CUDL_LIBC=1; fi
 # matched in the raw bytes instead, NUL-terminated and left-anchored, exactly
 # as cuda_names_in_image does: a bare substring test would accept both a
 # prepended and an appended typo.
-CUDL_TXT=/tmp/cuda_shim_dyn_$$.txt
+CUDL_TXT=$SUITE_TMP/cuda_shim_dyn_$$.txt
 tr '\0' '\001' < "$CUDL_BIN" > "$CUDL_TXT" 2>/dev/null
 for CUDL_S in dlopen dlsym dlerror; do
     if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$CUDL_S")" "$CUDL_TXT" 2>/dev/null; then
@@ -10236,68 +11303,45 @@ rm -f "$CUDL_BIN"
 
 # THE ARCH GUARD ON A TARGET THAT CANNOT CURRENTLY BE BUILT, LET ALONE RUN.
 #
-# WHAT THIS ROW CLAIMED, AND WHY IT WAS VACUOUS. It built the probe with
-# --arch=arm64 and reported "4/4 refusal strings in the arm64 image". That
-# image is NOT an arm64 image. Any translation unit containing a `@dynamic
-# extern` routes through src/format_elf_dyn.mlr, which is x86-64 only.
-# src/main.mlr's dynamic-ELF gate is `dyn_sym_count_get() > 0 && emit_mode == 0
-# && arch != 2`, and NOTHING IN IT EXCLUDES ARM64.
+# THE HISTORY. This row used to build the probe with --arch=arm64 and report
+# "4/4 refusal strings in the arm64 image". That image was NOT an arm64 image:
+# any unit with a `@dynamic extern` went through src/format_elf_dyn.mlr, which
+# is x86-64 only, and src/main.mlr's dynamic-ELF gate (`dyn_sym_count_get() > 0
+# && emit_mode == 0 && arch != 2`) let arm64 through -- main.mlr's `arch` is
+# x86_64 = 0, arm64 = 1, riscv32 = 2, xtensa = 3, a DIFFERENT enum from
+# get_arch_id()'s, where 2 is arm64 Linux. So `--arch=arm64` came out as
+# e_machine 62. std/cuda.mlr gained its `@dynamic extern`s on the CUDA branch,
+# which is what made these files hit it (fc6b23b's probe was 183). The row
+# then pinned the mis-emit: green meant "still e_machine 62".
 #
-# MIND THE TWO NUMBERING SCHEMES, because they collide exactly here and the
-# obvious reading of that gate is backwards. Every other "2" in this row is
-# get_arch_id()'s, where 2 is arm64 Linux. main.mlr's `arch` is a DIFFERENT
-# enum, set from --arch= at src/main.mlr:5842-5866: x86_64 = 0, arm64 = 1,
-# riscv32 = 2, xtensa = 3. So `arch != 2` excludes riscv32 and lets arm64
-# (which is 1) straight through into the x86-64 emitter. Hence: `--arch=arm64`
-# on such a source emits an ELF whose e_machine is 62 -- x86-64 -- and
-# qemu-aarch64 answers "Invalid ELF image for this architecture". Reproduced minimally: the
-# same three-line program builds as e_machine 183 without the extern and 62
-# with it.
+# #770 REPLACED THE MIS-EMIT WITH A REFUSAL. An arm64 build of a unit that
+# declares a `@dynamic extern` now fails with "@dynamic extern is not
+# supported for arm64 yet (known defect #770; ...)" and writes no file, until
+# the arm64 PLT/GOT emitter exists (#772). The row asserts exactly that:
 #
-# THE DEFECT IS PRE-EXISTING AND IS NOT FIXED HERE -- closing it needs an
-# AArch64 dynamic-ELF emitter (PLT/GOT) and belongs on its own branch -- but
-# THIS BRANCH IS WHAT TRIGGERED IT for these files: std/cuda.mlr had no
-# `@dynamic extern` before, so at the branch point this same build really did
-# produce an AArch64 image. Checked: fc6b23b's probe is e_machine 183, HEAD's
-# is 62.
-#
-# SO THE ROW ASSERTS WHAT IS TRUE TODAY, and says so in its own PASS line:
-#
-#   1. the --arch=arm64 build still mis-emits e_machine 62. Green here means
-#      "the known-broken state is still the state". THE DAY THE COMPILER DEFECT
-#      CLOSES THIS ROW GOES RED, on purpose, with a message saying to replace
-#      the grep with a real execution -- qemu-aarch64-static is installed on
-#      this box and the suite already binds it as $QEMU_A64, so the moment the
-#      image is genuinely AArch64 the guard can be EXECUTED rather than
-#      inspected. That is the signal, and it is the only reason this half of
-#      the row exists.
-#
-#   2. the four refusal strings are in that image. Because of (1) the image is
-#      x86-64, so this proves only that the message survives into a built
-#      image -- it does NOT prove the guard FIRES on arm64, and nothing in this
-#      suite does. cuda_elf_row proves the ACCEPT decision by executing it; the
-#      REFUSE decision is unexecuted everywhere, and that is stated rather than
-#      implied by a row name.
-#
-# AND A CONTROL BUILD, WITHOUT WHICH (1) IS ITSELF VACUOUS. "rc 0, e_machine
-# 62, four strings present" is EXACTLY what a plain --arch=x86_64 build of the
-# same probe would satisfy. So if --arch=arm64 were ever silently ignored -- a
-# flag-parse regression, a change to the Makefile wrapper that drives $MLRC --
-# this row would stay green while measuring nothing it claims to. The QEMU
-# cross-compilation section elsewhere in this file would catch that, but it is
-# SKIPPED ENTIRELY on a host without qemu-aarch64, so it is not a backstop this
-# row may lean on.
-#
-# The control is a unit with NO `@dynamic extern`, built with the same
-# --arch=arm64 through the same $MLRC. It must come out at e_machine 183, and
-# it is checked FIRST: only once --arch=arm64 is proven to still reach the
-# emitter does an e_machine of 62 from the extern unit mean "the dynamic-ELF
-# defect", rather than "the flag did nothing". Falsified by making --arch=arm64
-# a no-op in the compiler: the control drops to 62 and the row goes red on the
-# control, before it looks at the probe at all.
+#   1. CONTROL FIRST. A unit with NO `@dynamic extern`, built --arch=arm64
+#      through the same $MLRC, must be e_machine 183. Without it a refusal
+#      could also mean "--arch=arm64 broke something else"; with it, the
+#      refusal below is about the extern and nothing else. Falsified by making
+#      --arch=arm64 a no-op: the control drops to 62 and the row goes red
+#      before the probe is looked at.
+#   2. THE PROBE IS REFUSED: build rc != 0, no output file, the #770 text on
+#      stderr. If it ever builds again the row goes red, with e_machine 62
+#      ("the silent x86-64 mis-emit is back") or 183 ("#772 landed: stop
+#      checking a refusal and EXECUTE the guard under $QEMU_A64 -- run the
+#      probe, require a non-zero exit plus 'supports x86-64 Windows and x86-64
+#      Linux only'; then update std/cuda.mlr (header and runtime text),
+#      std/exe_path.mlr, docs/CUDA_API.md, docs/CUDA_LINUX_PROCEDURE.md,
+#      docs/LANGUAGE.md section 24 and REPORT.md section 10 in the same
+#      commit").
+#   3. THE FOUR REFUSAL STRINGS SURVIVE INTO A BUILT IMAGE: an --arch=x86_64
+#      build of the probe (rc 0, e_machine 62) contains them. This proves the
+#      message is compiled in; it does NOT prove the guard fires on arm64, and
+#      nothing in this suite does. cuda_elf_row proves the ACCEPT decision by
+#      executing it; the REFUSE decision is unexecuted everywhere.
 TOTAL=$((TOTAL + 1))
 CUAR_CTL_SRC="$DIR/../test_tmp_a64ctl_$$.mlr"
-CUAR_CTL_BIN=/tmp/cuda_shim_a64ctl_$$
+CUAR_CTL_BIN=$SUITE_TMP/cuda_shim_a64ctl_$$
 rm -f "$CUAR_CTL_BIN"
 printf 'fn main() { exit(0) }\n' > "$CUAR_CTL_SRC"
 (cd "$DIR/.." && $MLRC --arch=arm64 "$CUAR_CTL_SRC" -o "$CUAR_CTL_BIN" >/dev/null 2>&1)
@@ -10305,50 +11349,65 @@ CUAR_CTL_RC=$?
 CUAR_CTL_MACH=$(elf_machine "$CUAR_CTL_BIN")
 rm -f "$CUAR_CTL_SRC" "$CUAR_CTL_BIN"
 
-CUAR_BIN=/tmp/cuda_shim_a64_$$
+CUAR_BIN=$SUITE_TMP/cuda_shim_a64_$$
 rm -f "$CUAR_BIN"
-(cd "$DIR/.." && $MLRC --arch=arm64 examples/nvptx_jit_probe.mlr -o "$CUAR_BIN" >/dev/null 2>&1)
+CUAR_ERR=$(cd "$DIR/.." && $MLRC --arch=arm64 examples/nvptx_jit_probe.mlr -o "$CUAR_BIN" 2>&1 >/dev/null)
 CUAR_RC=$?
 CUAR_MACH=$(elf_machine "$CUAR_BIN")
+CUAR_REFUSED=0
+if echo "$CUAR_ERR" | grep -qF "error: @dynamic extern is not supported for arm64 yet (known defect #770"; then CUAR_REFUSED=1; fi
+rm -f "$CUAR_BIN"
+
+CUAR_XBIN=$SUITE_TMP/cuda_shim_x64_$$
+rm -f "$CUAR_XBIN"
+(cd "$DIR/.." && $MLRC --arch=x86_64 examples/nvptx_jit_probe.mlr -o "$CUAR_XBIN" >/dev/null 2>&1)
+CUAR_XRC=$?
+CUAR_XMACH=$(elf_machine "$CUAR_XBIN")
 CUAR_N=0
 CUAR_MISS=""
 for CUAR_S in "supports x86-64 Windows and x86-64 Linux only" \
               "1 = x86-64 Linux" \
               "3 = x86-64 Windows" \
               "2 = arm64 Linux"; do
-    if LC_ALL=C grep -aqF "$CUAR_S" "$CUAR_BIN" 2>/dev/null; then
+    if LC_ALL=C grep -aqF "$CUAR_S" "$CUAR_XBIN" 2>/dev/null; then
         CUAR_N=$((CUAR_N + 1))
     else
         CUAR_MISS="$CUAR_MISS [$CUAR_S]"
     fi
 done
+rm -f "$CUAR_XBIN"
 if [ $CUAR_CTL_RC -ne 0 ] || [ "$CUAR_CTL_MACH" != "183" ]; then
-    # Checked BEFORE the probe. Without this the row cannot tell the compiler
-    # defect apart from --arch=arm64 being ignored, and both look like 62.
+    # Checked BEFORE the probe: otherwise a refusal cannot be told apart from
+    # --arch=arm64 failing for some other reason.
     FAIL=$((FAIL + 1))
     echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (control build rc=$CUAR_CTL_RC e_machine=$CUAR_CTL_MACH want 183)"
     echo "      A unit with NO @dynamic extern, built --arch=arm64, did not come out as AArch64."
     echo "      So --arch=arm64 is not reaching the emitter, and nothing this row measures about"
     echo "      the probe below would mean anything. Fix that first; the probe was not inspected."
-elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "62" ] && [ "$CUAR_N" = "4" ]; then
-    PASS=$((PASS + 1))
-    echo "  cuda_shim_arch_guard_text_and_known_arm64_defect: PASS (control unit is AArch64, so --arch=arm64 works; 4/4 refusal strings; the @dynamic-extern unit still mis-emits e_machine 62, the known defect)"
+elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "62" ]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (--arch=arm64 built an e_machine=62 image -- THE SILENT x86-64 MIS-EMIT IS BACK; #770's refusal must fire instead)"
 elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "183" ]; then
     FAIL=$((FAIL + 1))
-    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (e_machine=183 -- THE ARM64 DYNAMIC-ELF DEFECT IS FIXED)"
-    echo "      This row is red BY DESIGN when that happens, and the fix is to stop grepping."
-    echo "      Build the probe with --arch=arm64, run it under \$QEMU_A64 (qemu-aarch64-static,"
+    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (e_machine=183 -- THE ARM64 @dynamic SUPPORT (#772) HAS LANDED)"
+    echo "      This row is red BY DESIGN when that happens, and the fix is to stop checking a refusal."
+    echo "      Build the probe with --arch=arm64, run it under \$QEMU_A64 (qemu-aarch64[-static],"
     echo "      already bound near the ARM64 cross-compilation section), and require a non-zero"
     echo "      exit plus 'supports x86-64 Windows and x86-64 Linux only' -- the arch guard's"
-    echo "      REFUSE decision executed for the first time. FIVE prose sites assert the"
-    echo "      mis-emit and all must change in the same commit: std/cuda.mlr (the header AND"
-    echo "      the runtime refusal text), std/exe_path.mlr, docs/CUDA_API.md (refused targets),"
-    echo "      docs/CUDA_LINUX_PROCEDURE.md (prerequisites) and REPORT.md section 10."
+    echo "      REFUSE decision executed for the first time. SIX prose sites describe the refusal"
+    echo "      and all must change in the same commit: std/cuda.mlr (the header AND the runtime"
+    echo "      refusal text), std/exe_path.mlr, docs/CUDA_API.md (refused targets),"
+    echo "      docs/CUDA_LINUX_PROCEDURE.md (prerequisites), docs/LANGUAGE.md section 24 and"
+    echo "      REPORT.md section 10."
+elif [ $CUAR_RC -ne 0 ] && [ -z "$CUAR_MACH" ] && [ $CUAR_REFUSED -eq 1 ] \
+     && [ $CUAR_XRC -eq 0 ] && [ "$CUAR_XMACH" = "62" ] && [ "$CUAR_N" = "4" ]; then
+    PASS=$((PASS + 1))
+    echo "  cuda_shim_arch_guard_text_and_known_arm64_defect: PASS (control unit is AArch64, so --arch=arm64 works; the @dynamic-extern probe is refused with the #770 text and no file; 4/4 refusal strings in its x86-64 image)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (control e_machine=$CUAR_CTL_MACH ok; probe build rc=$CUAR_RC e_machine=$CUAR_MACH want 62 found=$CUAR_N/4 missing:$CUAR_MISS)"
+    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (control e_machine=$CUAR_CTL_MACH ok; arm64 probe rc=$CUAR_RC e_machine='$CUAR_MACH' refusal_text=$CUAR_REFUSED; x86-64 probe rc=$CUAR_XRC e_machine=$CUAR_XMACH found=$CUAR_N/4 missing:$CUAR_MISS)"
+    echo "$CUAR_ERR" | grep -m2 error | sed 's/^/      /'
 fi
-rm -f "$CUAR_BIN"
 
 cuda_elf_row cuda_shim_elf_reaches_libcuda examples/nvptx_jit_probe.mlr
 
@@ -10387,8 +11446,8 @@ fn main() {
 }'
 printf '%s\n' "${CPEQ_BODY/CALLOP/call_ptr}"       > "$CPEQ_A"
 printf '%s\n' "${CPEQ_BODY/CALLOP/call_ptr_win64}" > "$CPEQ_B"
-CPEQ_OA=/tmp/cpeq_a_$$
-CPEQ_OB=/tmp/cpeq_b_$$
+CPEQ_OA=$SUITE_TMP/cpeq_a_$$
+CPEQ_OB=$SUITE_TMP/cpeq_b_$$
 rm -f "$CPEQ_OA" "$CPEQ_OB"
 (cd "$DIR/.." && $MLRC --arch=x86_64 "$CPEQ_A" -o "$CPEQ_OA" >/dev/null 2>&1)
 CPEQ_RA=$?
@@ -10484,9 +11543,9 @@ fn main() {
     exit(0)
 }
 EXEPEOF
-EXEP_BIN=/tmp/exe_path_probe_$$
+EXEP_BIN=$SUITE_TMP/exe_path_probe_$$
 rm -f "$EXEP_BIN"
-(cd "$DIR/.." && $MLRC $MLRC_FLAGS "$EXEP_SRC" -o "$EXEP_BIN" >/dev/null 2>&1)
+EXEP_ERR=$(cd "$DIR/.." && $MLRC $MLRC_FLAGS "$EXEP_SRC" -o "$EXEP_BIN" 2>&1 >/dev/null)
 EXEP_BRC=$?
 EXEP_OUT=""
 EXEP_RC=0
@@ -10495,7 +11554,16 @@ EXEP_WANT=$(readlink -f "$EXEP_BIN" 2>/dev/null)
 EXEP_P1=$(printf '%s\n' "$EXEP_OUT" | sed -n '1p')
 EXEP_P2=$(printf '%s\n' "$EXEP_OUT" | sed -n '2p')
 EXEP_M=$(printf '%s\n' "$EXEP_OUT" | sed -n '3p')
-if [ $EXEP_BRC -eq 0 ] && [ $EXEP_RC -eq 0 ] \
+if [ $EXEP_BRC -ne 0 ] && [ "$HOST_ELF_MACHINE" = "183" ] && [ ! -e "$EXEP_BIN" ] \
+   && echo "$EXEP_ERR" | grep -qF "error: @dynamic extern is not supported for arm64 yet (known defect #770"; then
+    # #770: std/exe_path.mlr uses @dynamic extern, so an arm64 build is refused
+    # until #772 (it used to come out as an x86-64 image and die with "Exec
+    # format error"). The refusal is what this host can check: named SKIP. On
+    # an x86-64 host the same refusal falls through to the FAIL below.
+    PASS=$((PASS + 1))
+    SKIP=$((SKIP + 1))
+    echo "  exe_path_finds_own_binary: SKIP (arm64 build refused with the #770 text, as it must be until #772; no image to run)"
+elif [ $EXEP_BRC -eq 0 ] && [ $EXEP_RC -eq 0 ] \
    && [ -n "$EXEP_WANT" ] \
    && [ "$EXEP_P1" = "$EXEP_WANT" ] \
    && [ "$EXEP_P2" = "$EXEP_WANT.ptx" ] \
@@ -10503,7 +11571,7 @@ if [ $EXEP_BRC -eq 0 ] && [ $EXEP_RC -eq 0 ] \
     PASS=$((PASS + 1)); echo "  exe_path_finds_own_binary: PASS (own path, appended sidecar, 4/4 marker cases)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: exe_path_finds_own_binary (build rc=$EXEP_BRC run rc=$EXEP_RC path='$EXEP_P1' want='$EXEP_WANT' sidecar='$EXEP_P2' markers='$EXEP_M')"
+    echo "FAIL: exe_path_finds_own_binary (build rc=$EXEP_BRC run rc=$EXEP_RC path='$EXEP_P1' want='$EXEP_WANT' sidecar='$EXEP_P2' markers='$EXEP_M' build_error='$(echo "$EXEP_ERR" | grep -m1 error)')"
 fi
 rm -f "$EXEP_SRC" "$EXEP_BIN"
 
@@ -10516,7 +11584,7 @@ rm -f "$EXEP_SRC" "$EXEP_BIN"
 # and because a std/cuda.mlr signature change should break every caller's row,
 # not one of them.
 TOTAL=$((TOTAL + 1))
-XRPE_BIN=/tmp/cuda_xr_pe_$$.exe
+XRPE_BIN=$SUITE_TMP/cuda_xr_pe_$$.exe
 rm -f "$XRPE_BIN"
 (cd "$DIR/.." && $MLRC --emit=pe examples/nvptx_launch_exercise.mlr -o "$XRPE_BIN" >/dev/null 2>&1)
 XRPE_RC=$?
@@ -10525,7 +11593,7 @@ XRPE_MZ=$(head -c 2 "$XRPE_BIN" 2>/dev/null)
 # launcher looks up by string; if the two ever drift, cuModuleGetFunction fails
 # on the Windows box and nothing here would have noticed.
 XRPE_SYM=0
-XRPE_TXT=/tmp/cuda_xr_pe_$$.txt
+XRPE_TXT=$SUITE_TMP/cuda_xr_pe_$$.txt
 tr '\0' '\001' < "$XRPE_BIN" > "$XRPE_TXT" 2>/dev/null
 # Left-anchored and NUL-terminated, same reasoning as the export row above.
 if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])add_f32\x01" "$XRPE_TXT" 2>/dev/null; then XRPE_SYM=1; fi
@@ -10572,13 +11640,13 @@ cuda_elf_row cuda_launch_exercise_elf_reaches_libcuda examples/nvptx_launch_exer
 # nvptx_launch_exercise's two rows above are the template; these follow it.
 
 TOTAL=$((TOTAL + 1))
-SMPE_BIN=/tmp/nvptx_smoke_pe_$$.exe
+SMPE_BIN=$SUITE_TMP/nvptx_smoke_pe_$$.exe
 rm -f "$SMPE_BIN"
 (cd "$DIR/.." && $MLRC --emit=pe examples/nvptx_add_smoke.mlr -o "$SMPE_BIN" >/dev/null 2>&1)
 SMPE_RC=$?
 SMPE_MZ=$(head -c 2 "$SMPE_BIN" 2>/dev/null)
 SMPE_SYM=0
-SMPE_TXT=/tmp/nvptx_smoke_pe_$$.txt
+SMPE_TXT=$SUITE_TMP/nvptx_smoke_pe_$$.txt
 tr '\0' '\001' < "$SMPE_BIN" > "$SMPE_TXT" 2>/dev/null
 # Left-anchored and NUL-terminated, same reasoning as the rows above: a bare
 # substring match is blind to both a prepended and an appended typo, and
@@ -10616,7 +11684,7 @@ cuda_elf_row nvptx_add_smoke_elf_reaches_libcuda examples/nvptx_add_smoke.mlr
 # in the smoke launcher's reference left the suite at 767/767 with a
 # byte-identical sidecar. So the .mlr is hashed too.
 TOTAL=$((TOTAL + 1))
-SMSC_OUT=/tmp/nvptx_smoke_sc_$$
+SMSC_OUT=$SUITE_TMP/nvptx_smoke_sc_$$
 SMSC_MAN="$DIR/golden/nvptx_hw_validated.md5"
 rm -f "$SMSC_OUT" "$SMSC_OUT.ptx"
 (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
@@ -10646,14 +11714,14 @@ fi
 rm -f "$SMSC_OUT" "$SMSC_OUT.ptx"
 
 TOTAL=$((TOTAL + 1))
-GEPE_BIN=/tmp/nvptx_gexec_pe_$$.exe
+GEPE_BIN=$SUITE_TMP/nvptx_gexec_pe_$$.exe
 rm -f "$GEPE_BIN"
 (cd "$DIR/.." && $MLRC --emit=pe examples/nvptx_golden_exec.mlr -o "$GEPE_BIN" >/dev/null 2>&1)
 GEPE_RC=$?
 GEPE_MZ=$(head -c 2 "$GEPE_BIN" 2>/dev/null)
 GEPE_N=0
 GEPE_MISS=""
-GEPE_TXT=/tmp/nvptx_gexec_pe_$$.txt
+GEPE_TXT=$SUITE_TMP/nvptx_gexec_pe_$$.txt
 tr '\0' '\001' < "$GEPE_BIN" > "$GEPE_TXT" 2>/dev/null
 for GEPE_SYM in int_ops_u64 int_ops_probe f32_ops fill_a fill_b nested_nontail float_semantics; do
     if LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$GEPE_SYM")" "$GEPE_TXT" 2>/dev/null; then
@@ -10672,6 +11740,169 @@ fi
 rm -f "$GEPE_BIN"
 
 cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.mlr
+
+# SLICE 2'S LAUNCHERS. examples/nvptx_slice2_exec.mlr runs the five kernels of
+# tests/golden/nvptx_slice2_{f64,control}.mlr and
+# examples/nvptx_slice2_csr_lif_exec.mlr the one of
+# tests/golden/nvptx_slice2_csr_lif.mlr, each against CPU results computed
+# in the same program. Both ran GREEN on an RTX 5080 Laptop GPU (Windows
+# native and WSL2); tests/golden/nvptx_hw_validated.md5 pins what ran, and
+# nvsl2_pin_row below checks it.
+#
+# nvptx_slice2_launcher_row: the launcher builds as PE with --target=nvptx; each
+# kernel name is in the image and looked up exactly once in the source as
+# `cuda_get_function(mod, "NAME")` (comments stripped), with no other lookup;
+# the sidecar holds exactly those entries; and each entry's block, from
+# `.visible .entry NAME(` through the first `}`, is byte-identical to the same
+# block in tests/golden/nvptx_<golden>.ptx -- which is what makes a green run of
+# the launcher evidence about the golden.
+# $1 = row name, $2 = launcher basename, $3 = "golden:kernel ..." list, $4 = count.
+nvptx_slice2_launcher_row() {
+    TOTAL=$((TOTAL + 1))
+    local ROW="$1" L="$2" KS="$3" WANT="$4"
+    local BIN=$SUITE_TMP/nvptx_s2l_${L}_$$.exe
+    rm -f "$BIN" "$BIN.ptx"
+    (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "examples/$L.mlr" -o "$BIN" >/dev/null 2>&1)
+    local RC=$?
+    local MZ; MZ=$(head -c 2 "$BIN" 2>/dev/null)
+    local TXT=$SUITE_TMP/nvptx_s2l_${L}_$$.txt
+    local SRC=$SUITE_TMP/nvptx_s2l_${L}_src_$$.mlr
+    tr '\0' '\001' < "$BIN" > "$TXT" 2>/dev/null
+    LC_ALL=C sed 's#//.*##' "$DIR/../examples/$L.mlr" > "$SRC" 2>/dev/null
+    local N=0 MISS="" PAIR G K
+    for PAIR in $KS; do
+        G=${PAIR%%:*}; K=${PAIR#*:}
+        LC_ALL=C grep -aqP "(^|[^A-Za-z0-9_])$(printf '%s\\x01' "$K")" "$TXT" 2>/dev/null || MISS="$MISS $K(image)"
+        [ "$(LC_ALL=C grep -c -F "cuda_get_function(mod, \"$K\")" "$SRC" 2>/dev/null)" = "1" ] || MISS="$MISS $K(lookup)"
+        LC_ALL=C awk -v e=".visible .entry $K(" \
+            'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
+            "$BIN.ptx" > $SUITE_TMP/nvs2l_a_$$ 2>/dev/null
+        LC_ALL=C awk -v e=".visible .entry $K(" \
+            'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
+            "$DIR/golden/nvptx_$G.ptx" > $SUITE_TMP/nvs2l_b_$$ 2>/dev/null
+        if [ -s $SUITE_TMP/nvs2l_a_$$ ] && [ "$(tail -1 $SUITE_TMP/nvs2l_a_$$)" = "}" ] \
+           && cmp -s $SUITE_TMP/nvs2l_a_$$ $SUITE_TMP/nvs2l_b_$$; then
+            N=$((N + 1))
+        else
+            MISS="$MISS $K(block differs from tests/golden/nvptx_$G.ptx)"
+        fi
+        rm -f $SUITE_TMP/nvs2l_a_$$ $SUITE_TMP/nvs2l_b_$$
+    done
+    local ALL; ALL=$(LC_ALL=C grep -c '^\.visible \.entry ' "$BIN.ptx" 2>/dev/null)
+    local LOOK; LOOK=$(LC_ALL=C grep -c 'cuda_get_function(' "$SRC" 2>/dev/null)
+    rm -f "$TXT" "$SRC"
+    if [ $RC -eq 0 ] && [ "$MZ" = "MZ" ] && [ "$N" = "$WANT" ] && [ "$ALL" = "$WANT" ] \
+       && [ "$LOOK" = "$WANT" ] && [ -z "$MISS" ]; then
+        PASS=$((PASS + 1)); echo "  $ROW: PASS ($WANT/$WANT kernels looked up, in the image, and byte-identical to their golden blocks)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $ROW (rc=$RC magic='$MZ' verbatim=$N/$WANT entries=${ALL:-none} lookups=${LOOK:-none}/$WANT problems:$MISS)"
+    fi
+    rm -f "$BIN" "$BIN.ptx"
+}
+nvptx_slice2_launcher_row nvptx_slice2_exec_runs_the_goldens nvptx_slice2_exec \
+    "slice2_f64:s2_f64_arith slice2_f64:s2_convert slice2_f64:s2_compare slice2_control:s2_loops slice2_control:s2_many_params" 5
+nvptx_slice2_launcher_row nvptx_slice2_csr_lif_exec_runs_the_golden nvptx_slice2_csr_lif_exec "slice2_csr_lif:s2_csr_lif" 1
+
+# nvsl2_pin_row: what runs on the GPU is what was validated on one, for the two
+# slice-2 launchers -- the stage-2 rows' checks (nvs2_goldens_row, below), with
+# examples/nvptx_slice2_ref.mlr as the one reference module. Every check reads
+# tests/golden/nvptx_hw_validated.md5, and an absent key is a failure:
+#   SIDECAR   sidecar_<launcher>, the whole .ptx sidecar
+#   BLOCKS    block_<tag>_<kernel>, each `.visible .entry NAME(` through `}`
+#   SOURCE    source_<launcher> and source_nvptx_slice2_ref: the host half
+#             decides the geometry, the inputs and the reference, and leaves
+#             no trace in the sidecar
+#   IMPORTS   the std modules, through cuda_support_sources_drift, and every
+#             `import "../std/X.mlr"` line of the launcher or the reference
+#             module must match its own source_std_X key; any other import form
+#             except `import "nvptx_slice2_ref.mlr"` is refused outright.
+# $1 = row name, $2 = launcher basename, $3 = manifest tag, $4 = kernel list,
+# $5 = its count.
+nvsl2_pin_row() {
+    TOTAL=$((TOTAL + 1))
+    local ROW="$1" L="$2" TAG="$3" KS="$4" WANT="$5"
+    local OUT=$SUITE_TMP/nvptx_sl2pin_${L}_$$
+    local MAN="$DIR/golden/nvptx_hw_validated.md5"
+    local REFM="examples/nvptx_slice2_ref.mlr"
+    rm -f "$OUT" "$OUT.ptx"
+    (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
+        "examples/$L.mlr" -o "$OUT" >/dev/null 2>&1)
+    local RC=$?
+    local MISS="" NB=0 K SWANT SGOT BWANT BGOT KEY REL PAIR
+    if [ $RC -eq 0 ] && [ -s "$OUT.ptx" ]; then
+        SWANT=$(LC_ALL=C awk -v k="sidecar_$L" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        SGOT=$(LC_ALL=C md5sum < "$OUT.ptx" | cut -d' ' -f1)
+        if [ -z "$SWANT" ] || [ "$SGOT" != "$SWANT" ]; then
+            MISS="$MISS sidecar(md5 $SGOT != pinned ${SWANT:-<absent>})"
+        fi
+        for K in $KS; do
+            LC_ALL=C awk -v e=".visible .entry $K(" \
+                'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
+                "$OUT.ptx" > $SUITE_TMP/nvsl2_blk_$$
+            BWANT=$(LC_ALL=C awk -v k="block_${TAG}_$K" '$1==k{print $2}' "$MAN" 2>/dev/null)
+            if [ ! -s $SUITE_TMP/nvsl2_blk_$$ ] || [ "$(tail -1 $SUITE_TMP/nvsl2_blk_$$)" != "}" ]; then
+                MISS="$MISS $K(no block in the sidecar)"
+            else
+                BGOT=$(LC_ALL=C md5sum < $SUITE_TMP/nvsl2_blk_$$ | cut -d' ' -f1)
+                if [ -n "$BWANT" ] && [ "$BGOT" = "$BWANT" ]; then
+                    NB=$((NB + 1))
+                else
+                    MISS="$MISS $K(md5 $BGOT != pinned ${BWANT:-<absent>})"
+                fi
+            fi
+            rm -f $SUITE_TMP/nvsl2_blk_$$
+        done
+    else
+        MISS="$MISS build(rc=$RC or empty sidecar)"
+    fi
+    for PAIR in "source_$L:examples/$L.mlr" "source_nvptx_slice2_ref:$REFM"; do
+        KEY=${PAIR%%:*}; REL=${PAIR#*:}
+        SWANT=$(LC_ALL=C awk -v k="$KEY" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        SGOT=""
+        if [ -f "$DIR/../$REL" ]; then SGOT=$(LC_ALL=C md5sum < "$DIR/../$REL" | cut -d' ' -f1); fi
+        if [ -z "$SWANT" ] || [ "$SGOT" != "$SWANT" ]; then
+            MISS="$MISS $REL(md5 ${SGOT:-<missing file>} != pinned ${SWANT:-<absent>})"
+        fi
+    done
+    local SUP; SUP=$(cuda_support_sources_drift "$MAN")
+    if [ -n "$SUP" ]; then MISS="$MISS imports:$SUP"; fi
+    local NIMP=0 MOD IWANT IGOT
+    for MOD in $(LC_ALL=C sed -n 's/^import "\.\.\/std\/\([A-Za-z0-9_]*\)\.mlr"$/\1/p' \
+            "$DIR/../examples/$L.mlr" "$DIR/../$REFM" 2>/dev/null | sort -u); do
+        NIMP=$((NIMP + 1))
+        IWANT=$(LC_ALL=C awk -v k="source_std_$MOD" '$1==k{print $2}' "$MAN" 2>/dev/null)
+        IGOT=$(LC_ALL=C md5sum < "$DIR/../std/$MOD.mlr" 2>/dev/null | cut -d' ' -f1)
+        if { [ -z "$IWANT" ] || [ "$IGOT" != "$IWANT" ]; } \
+           && ! printf '%s' "$SUP" | grep -qF " std/$MOD.mlr("; then
+            MISS="$MISS std/$MOD.mlr(md5 $IGOT != pinned ${IWANT:-<absent>})"
+        fi
+    done
+    local ODD; ODD=$(LC_ALL=C grep -h '^[[:space:]]*import ' \
+        "$DIR/../examples/$L.mlr" "$DIR/../$REFM" 2>/dev/null \
+        | LC_ALL=C grep -v -x -E 'import "\.\./std/[A-Za-z0-9_]+\.mlr"|import "nvptx_slice2_ref\.mlr"')
+    if [ -n "$ODD" ]; then MISS="$MISS unpinnable-import($ODD)"; fi
+    if [ "$NIMP" -lt 3 ]; then MISS="$MISS imports(found $NIMP std imports, want >= 3)"; fi
+    if [ $RC -eq 0 ] && [ "$NB" = "$WANT" ] && [ -z "$MISS" ]; then
+        PASS=$((PASS + 1)); echo "  $ROW: PASS (sidecar, $WANT/$WANT kernel blocks under block_${TAG}_*, launcher source, the reference module and $NIMP imported std modules match the hardware pin)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $ROW (rc=$RC blocks=$NB/$WANT problems:$MISS)"
+        echo "      what runs on the GPU is no longer what was validated on one."
+        echo "      RE-RUN examples/$L.mlr ON HARDWARE and update tests/golden/nvptx_hw_validated.md5."
+    fi
+    rm -f "$OUT" "$OUT.ptx"
+}
+nvsl2_pin_row nvptx_slice2_exec_matches_hw_pin nvptx_slice2_exec slice2_exec \
+    "s2_f64_arith s2_convert s2_compare s2_loops s2_many_params" 5
+nvsl2_pin_row nvptx_slice2_csr_lif_exec_matches_hw_pin nvptx_slice2_csr_lif_exec slice2_csr_lif "s2_csr_lif" 1
+
+# The ELF builds, run on this host: each launcher computes and checks its CPU
+# half (known answers, references, the kernels run on the CPU) BEFORE it loads
+# the driver, so without libcuda this row also proves that half green -- a
+# CPU-side disagreement prints RED instead of reaching the libcuda diagnostic.
+cuda_elf_row nvptx_slice2_exec_elf_reaches_libcuda examples/nvptx_slice2_exec.mlr
+cuda_elf_row nvptx_slice2_csr_lif_exec_elf_reaches_libcuda examples/nvptx_slice2_csr_lif_exec.mlr
 
 # THE SAME EVIDENCE LINK FOR THE OTHER FIVE GOLDENS, plus the things that
 # link cannot carry on its own.
@@ -10720,7 +11951,7 @@ cuda_elf_row nvptx_golden_exec_elf_reaches_libcuda examples/nvptx_golden_exec.ml
 # Byte-oriented throughout: LC_ALL=C, exact whole-line matches, diff and md5sum
 # over the same line counts.
 TOTAL=$((TOTAL + 1))
-GESC_OUT=/tmp/nvptx_gexec_sc_$$
+GESC_OUT=$SUITE_TMP/nvptx_gexec_sc_$$
 GESC_MAN="$DIR/golden/nvptx_hw_validated.md5"
 rm -f "$GESC_OUT" "$GESC_OUT.ptx"
 (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
@@ -10731,17 +11962,17 @@ GESC_MISS=""
 GESC_STALE=0
 if [ $GESC_RC -eq 0 ]; then
     for GESC_F in int_ops_u64 f32_ops multi_kernel nested_nontail float_semantics; do
-        awk '/^\.visible \.entry/{p=1} p' "$DIR/golden/nvptx_$GESC_F.ptx" > /tmp/nvptx_gblk_$$
-        GESC_FIRST=$(head -1 /tmp/nvptx_gblk_$$)
-        GESC_NL=$(wc -l < /tmp/nvptx_gblk_$$)
+        awk '/^\.visible \.entry/{p=1} p' "$DIR/golden/nvptx_$GESC_F.ptx" > $SUITE_TMP/nvptx_gblk_$$
+        GESC_FIRST=$(head -1 $SUITE_TMP/nvptx_gblk_$$)
+        GESC_NL=$(wc -l < $SUITE_TMP/nvptx_gblk_$$)
         GESC_LN=$(LC_ALL=C grep -n -F -x "$GESC_FIRST" "$GESC_OUT.ptx" 2>/dev/null | head -1 | cut -d: -f1)
         if [ -n "$GESC_LN" ]; then
-            sed -n "${GESC_LN},$((GESC_LN + GESC_NL - 1))p" "$GESC_OUT.ptx" > /tmp/nvptx_sblk_$$
-            if LC_ALL=C diff -q /tmp/nvptx_gblk_$$ /tmp/nvptx_sblk_$$ >/dev/null 2>&1; then
+            sed -n "${GESC_LN},$((GESC_LN + GESC_NL - 1))p" "$GESC_OUT.ptx" > $SUITE_TMP/nvptx_sblk_$$
+            if LC_ALL=C diff -q $SUITE_TMP/nvptx_gblk_$$ $SUITE_TMP/nvptx_sblk_$$ >/dev/null 2>&1; then
                 # VERBATIM holds; now the hardware pin. An absent manifest entry
                 # is a failure, not an empty string matching another one.
                 GESC_WANT=$(LC_ALL=C awk -v k="block_$GESC_F" '$1==k{print $2}' "$GESC_MAN" 2>/dev/null)
-                GESC_GOT=$(LC_ALL=C md5sum < /tmp/nvptx_sblk_$$ | cut -d' ' -f1)
+                GESC_GOT=$(LC_ALL=C md5sum < $SUITE_TMP/nvptx_sblk_$$ | cut -d' ' -f1)
                 if [ -n "$GESC_WANT" ] && [ "$GESC_GOT" = "$GESC_WANT" ]; then
                     GESC_N=$((GESC_N + 1))
                 else
@@ -10751,26 +11982,26 @@ if [ $GESC_RC -eq 0 ]; then
             else
                 GESC_MISS="$GESC_MISS $GESC_F(differs)"
             fi
-            rm -f /tmp/nvptx_sblk_$$
+            rm -f $SUITE_TMP/nvptx_sblk_$$
         else
             GESC_MISS="$GESC_MISS $GESC_F(absent)"
         fi
-        rm -f /tmp/nvptx_gblk_$$
+        rm -f $SUITE_TMP/nvptx_gblk_$$
     done
 
     # PROBE. Bounded by its own closing brace rather than by a line count, so a
     # probe that grew or shrank is caught by the diff rather than silently
     # truncated to the golden's length.
     awk 'index($0,".visible .entry int_ops_probe(")==1{p=1} p{print} p&&/^}$/{exit}' \
-        "$GESC_OUT.ptx" > /tmp/nvptx_pblk_$$
-    if [ -s /tmp/nvptx_pblk_$$ ]; then
+        "$GESC_OUT.ptx" > $SUITE_TMP/nvptx_pblk_$$
+    if [ -s $SUITE_TMP/nvptx_pblk_$$ ]; then
         LC_ALL=C sed -e 's/int_ops_probe/int_ops_u64/g' \
                      -e 's/^    mov\.u64 %rd24, 49;$/    mov.u64 %rd24, 4096;/' \
-                     /tmp/nvptx_pblk_$$ > /tmp/nvptx_pnorm_$$
-        awk '/^\.visible \.entry/{p=1} p' "$DIR/golden/nvptx_int_ops_u64.ptx" > /tmp/nvptx_gblk_$$
-        if LC_ALL=C diff -q /tmp/nvptx_gblk_$$ /tmp/nvptx_pnorm_$$ >/dev/null 2>&1; then
+                     $SUITE_TMP/nvptx_pblk_$$ > $SUITE_TMP/nvptx_pnorm_$$
+        awk '/^\.visible \.entry/{p=1} p' "$DIR/golden/nvptx_int_ops_u64.ptx" > $SUITE_TMP/nvptx_gblk_$$
+        if LC_ALL=C diff -q $SUITE_TMP/nvptx_gblk_$$ $SUITE_TMP/nvptx_pnorm_$$ >/dev/null 2>&1; then
             GESC_PWANT=$(LC_ALL=C awk '$1=="block_int_ops_probe"{print $2}' "$GESC_MAN" 2>/dev/null)
-            GESC_PGOT=$(LC_ALL=C md5sum < /tmp/nvptx_pblk_$$ | cut -d' ' -f1)
+            GESC_PGOT=$(LC_ALL=C md5sum < $SUITE_TMP/nvptx_pblk_$$ | cut -d' ' -f1)
             if [ -n "$GESC_PWANT" ] && [ "$GESC_PGOT" = "$GESC_PWANT" ]; then
                 GESC_N=$((GESC_N + 1))
             else
@@ -10780,11 +12011,11 @@ if [ $GESC_RC -eq 0 ]; then
         else
             GESC_MISS="$GESC_MISS int_ops_probe(no longer int_ops_u64 with only the threshold changed)"
         fi
-        rm -f /tmp/nvptx_pnorm_$$ /tmp/nvptx_gblk_$$
+        rm -f $SUITE_TMP/nvptx_pnorm_$$ $SUITE_TMP/nvptx_gblk_$$
     else
         GESC_MISS="$GESC_MISS int_ops_probe(absent)"
     fi
-    rm -f /tmp/nvptx_pblk_$$
+    rm -f $SUITE_TMP/nvptx_pblk_$$
 fi
 GESC_SWANT=$(LC_ALL=C awk '$1=="source_nvptx_golden_exec"{print $2}' "$GESC_MAN" 2>/dev/null)
 GESC_SGOT=$(LC_ALL=C md5sum < "$DIR/../examples/nvptx_golden_exec.mlr" 2>/dev/null | cut -d' ' -f1)
@@ -10866,19 +12097,19 @@ NVS1SM_KERNELS="silu_mul_f32:silu_mul_f32"
 # $1 = row name, $2 = launcher basename (examples/$2.mlr), $3 = kernel list,
 # $4 = the number of kernels in $3.
 nvs1_pe_builds_row() {
-    local ROW="$1" L="$2" KS="$3" WANT="$4"
     TOTAL=$((TOTAL + 1))
-    local BIN=/tmp/nvptx_s1pe_${L}_$$.exe
+    local ROW="$1" L="$2" KS="$3" WANT="$4"
+    local BIN=$SUITE_TMP/nvptx_s1pe_${L}_$$.exe
     rm -f "$BIN" "$BIN.ptx"
     (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx "examples/$L.mlr" -o "$BIN" >/dev/null 2>&1)
     local RC=$?
     local MZ; MZ=$(head -c 2 "$BIN" 2>/dev/null)
     local N=0 E=0 MISS="" PAIR SYM
-    local TXT=/tmp/nvptx_s1pe_${L}_$$.txt
+    local TXT=$SUITE_TMP/nvptx_s1pe_${L}_$$.txt
     tr '\0' '\001' < "$BIN" > "$TXT" 2>/dev/null
     # The lookup checks read the source with `//` comments stripped, so a
     # comment that mentions a lookup cannot stand in for the call itself.
-    local SRC=/tmp/nvptx_s1pe_${L}_src_$$.mlr
+    local SRC=$SUITE_TMP/nvptx_s1pe_${L}_src_$$.mlr
     LC_ALL=C sed 's#//.*##' "$DIR/../examples/$L.mlr" > "$SRC" 2>/dev/null
     for PAIR in $KS; do
         SYM=${PAIR%%:*}
@@ -10945,20 +12176,20 @@ for S1VB_SET in "nvptx_stage1_exec|$NVS1_KERNELS" "nvptx_stage1_silu_mul_exec|$N
             fi
             continue
         fi
-        nvs1_kernel_range "$S1VB_K" "$RR/examples/$S1VB_L.mlr" > /tmp/nvs1_vb_l_$$ 2>/dev/null
+        nvs1_kernel_range "$S1VB_K" "$RR/examples/$S1VB_L.mlr" > $SUITE_TMP/nvs1_vb_l_$$ 2>/dev/null
         S1VB_LRC=$?
-        nvs1_kernel_range "$S1VB_K" "$RR/examples/llm/$S1VB_F.mlr" > /tmp/nvs1_vb_r_$$ 2>/dev/null
+        nvs1_kernel_range "$S1VB_K" "$RR/examples/llm/$S1VB_F.mlr" > $SUITE_TMP/nvs1_vb_r_$$ 2>/dev/null
         S1VB_RRC=$?
-        if [ $S1VB_LRC -ne 0 ] || [ ! -s /tmp/nvs1_vb_l_$$ ]; then
+        if [ $S1VB_LRC -ne 0 ] || [ ! -s $SUITE_TMP/nvs1_vb_l_$$ ]; then
             S1VB_MISS="$S1VB_MISS $S1VB_K(no range in $S1VB_L.mlr)"
-        elif [ $S1VB_RRC -ne 0 ] || [ ! -s /tmp/nvs1_vb_r_$$ ]; then
+        elif [ $S1VB_RRC -ne 0 ] || [ ! -s $SUITE_TMP/nvs1_vb_r_$$ ]; then
             S1VB_MISS="$S1VB_MISS $S1VB_K(no range in examples/llm/$S1VB_F.mlr)"
-        elif cmp -s /tmp/nvs1_vb_l_$$ /tmp/nvs1_vb_r_$$; then
+        elif cmp -s $SUITE_TMP/nvs1_vb_l_$$ $SUITE_TMP/nvs1_vb_r_$$; then
             S1VB_N=$((S1VB_N + 1))
         else
             S1VB_MISS="$S1VB_MISS $S1VB_K(differs from examples/llm/$S1VB_F.mlr)"
         fi
-        rm -f /tmp/nvs1_vb_l_$$ /tmp/nvs1_vb_r_$$
+        rm -f $SUITE_TMP/nvs1_vb_l_$$ $SUITE_TMP/nvs1_vb_r_$$
     done
 done
 if [ "$S1VB_N" = "11" ] && [ -z "$S1VB_MISS" ] && [ "$S1VB_SKIP" = " exp_f32_fixture" ]; then
@@ -10989,9 +12220,9 @@ fi
 #             is pinned, not silently unpinned.
 # $1 = row name, $2 = launcher basename, $3 = kernel list, $4 = its count.
 nvs1_goldens_row() {
-    local ROW="$1" L="$2" KS="$3" WANT="$4"
     TOTAL=$((TOTAL + 1))
-    local OUT=/tmp/nvptx_s1sc_${L}_$$
+    local ROW="$1" L="$2" KS="$3" WANT="$4"
+    local OUT=$SUITE_TMP/nvptx_s1sc_${L}_$$
     local MAN="$DIR/golden/nvptx_hw_validated.md5"
     rm -f "$OUT" "$OUT.ptx"
     (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
@@ -11008,19 +12239,19 @@ nvs1_goldens_row() {
             K=${PAIR%%:*}
             LC_ALL=C awk -v e=".visible .entry $K(" \
                 'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
-                "$OUT.ptx" > /tmp/nvs1_blk_$$
+                "$OUT.ptx" > $SUITE_TMP/nvs1_blk_$$
             BWANT=$(LC_ALL=C awk -v k="block_stage1_$K" '$1==k{print $2}' "$MAN" 2>/dev/null)
-            if [ ! -s /tmp/nvs1_blk_$$ ] || [ "$(tail -1 /tmp/nvs1_blk_$$)" != "}" ]; then
+            if [ ! -s $SUITE_TMP/nvs1_blk_$$ ] || [ "$(tail -1 $SUITE_TMP/nvs1_blk_$$)" != "}" ]; then
                 MISS="$MISS $K(no block in the sidecar)"
             else
-                BGOT=$(LC_ALL=C md5sum < /tmp/nvs1_blk_$$ | cut -d' ' -f1)
+                BGOT=$(LC_ALL=C md5sum < $SUITE_TMP/nvs1_blk_$$ | cut -d' ' -f1)
                 if [ -n "$BWANT" ] && [ "$BGOT" = "$BWANT" ]; then
                     NB=$((NB + 1))
                 else
                     MISS="$MISS $K(md5 $BGOT != pinned ${BWANT:-<absent>})"
                 fi
             fi
-            rm -f /tmp/nvs1_blk_$$
+            rm -f $SUITE_TMP/nvs1_blk_$$
         done
     else
         MISS="$MISS build(rc=$RC or empty sidecar)"
@@ -11086,18 +12317,18 @@ nvs1_fn_range() {
         END { if (!closed) exit 1 }' "$2"
 }
 for S1HI_F in $S1HI_NAMES; do
-    nvs1_fn_range "$S1HI_F" "$RR/examples/nvptx_stage1_exec.mlr" > /tmp/nvs1_hi_a_$$ 2>/dev/null
+    nvs1_fn_range "$S1HI_F" "$RR/examples/nvptx_stage1_exec.mlr" > $SUITE_TMP/nvs1_hi_a_$$ 2>/dev/null
     S1HI_RA=$?
-    nvs1_fn_range "$S1HI_F" "$RR/examples/nvptx_stage1_silu_mul_exec.mlr" > /tmp/nvs1_hi_b_$$ 2>/dev/null
+    nvs1_fn_range "$S1HI_F" "$RR/examples/nvptx_stage1_silu_mul_exec.mlr" > $SUITE_TMP/nvs1_hi_b_$$ 2>/dev/null
     S1HI_RB=$?
-    if [ $S1HI_RA -ne 0 ] || [ $S1HI_RB -ne 0 ] || [ ! -s /tmp/nvs1_hi_a_$$ ] || [ ! -s /tmp/nvs1_hi_b_$$ ]; then
+    if [ $S1HI_RA -ne 0 ] || [ $S1HI_RB -ne 0 ] || [ ! -s $SUITE_TMP/nvs1_hi_a_$$ ] || [ ! -s $SUITE_TMP/nvs1_hi_b_$$ ]; then
         S1HI_MISS="$S1HI_MISS $S1HI_F(missing)"
-    elif cmp -s /tmp/nvs1_hi_a_$$ /tmp/nvs1_hi_b_$$; then
+    elif cmp -s $SUITE_TMP/nvs1_hi_a_$$ $SUITE_TMP/nvs1_hi_b_$$; then
         S1HI_N=$((S1HI_N + 1))
     else
         S1HI_MISS="$S1HI_MISS $S1HI_F(differs)"
     fi
-    rm -f /tmp/nvs1_hi_a_$$ /tmp/nvs1_hi_b_$$
+    rm -f $SUITE_TMP/nvs1_hi_a_$$ $SUITE_TMP/nvs1_hi_b_$$
 done
 for S1HI_S in TAIL SILU_LCG SILU_FIXED; do
     S1HI_A=$(LC_ALL=C grep "^static u64 $S1HI_S " "$RR/examples/nvptx_stage1_exec.mlr" 2>/dev/null)
@@ -11126,21 +12357,21 @@ nvs1_exp_range() {
         $0 == "static u64 exp_f32_fast_bitbuf = 0" { print; p = 1 }
         END { if (!closed) exit 1 }' "$1"
 }
-nvs1_exp_range "$RR/std/qwen3.mlr" > /tmp/nvs1_exp_a_$$ 2>/dev/null
+nvs1_exp_range "$RR/std/qwen3.mlr" > $SUITE_TMP/nvs1_exp_a_$$ 2>/dev/null
 S1EX_RA=$?
-nvs1_exp_range "$RR/examples/nvptx_stage1_ref.mlr" > /tmp/nvs1_exp_b_$$ 2>/dev/null
+nvs1_exp_range "$RR/examples/nvptx_stage1_ref.mlr" > $SUITE_TMP/nvs1_exp_b_$$ 2>/dev/null
 S1EX_RB=$?
-S1EX_LINES=$(wc -l < /tmp/nvs1_exp_b_$$ 2>/dev/null)
-if [ $S1EX_RA -eq 0 ] && [ $S1EX_RB -eq 0 ] && [ -s /tmp/nvs1_exp_a_$$ ] \
-   && LC_ALL=C grep -qxF 'fn exp_f32_fast(f32 x) -> f32 {' /tmp/nvs1_exp_a_$$ \
-   && cmp -s /tmp/nvs1_exp_a_$$ /tmp/nvs1_exp_b_$$; then
+S1EX_LINES=$(wc -l < $SUITE_TMP/nvs1_exp_b_$$ 2>/dev/null)
+if [ $S1EX_RA -eq 0 ] && [ $S1EX_RB -eq 0 ] && [ -s $SUITE_TMP/nvs1_exp_a_$$ ] \
+   && LC_ALL=C grep -qxF 'fn exp_f32_fast(f32 x) -> f32 {' $SUITE_TMP/nvs1_exp_a_$$ \
+   && cmp -s $SUITE_TMP/nvs1_exp_a_$$ $SUITE_TMP/nvs1_exp_b_$$; then
     PASS=$((PASS + 1)); echo "  nvptx_stage1_ref_exp_copy_verbatim: PASS ($S1EX_LINES lines identical to std/qwen3.mlr)"
 else
     FAIL=$((FAIL + 1))
     echo "FAIL: nvptx_stage1_ref_exp_copy_verbatim (range rc qwen3=$S1EX_RA ref=$S1EX_RB, or the ranges differ)"
-    diff /tmp/nvs1_exp_a_$$ /tmp/nvs1_exp_b_$$ 2>/dev/null | head -10 | sed 's/^/    /'
+    diff $SUITE_TMP/nvs1_exp_a_$$ $SUITE_TMP/nvs1_exp_b_$$ 2>/dev/null | head -10 | sed 's/^/    /'
 fi
-rm -f /tmp/nvs1_exp_a_$$ /tmp/nvs1_exp_b_$$
+rm -f $SUITE_TMP/nvs1_exp_a_$$ $SUITE_TMP/nvs1_exp_b_$$
 
 # --- the stage-2 Tier-3 launchers -----------------------------------------
 #
@@ -11206,20 +12437,20 @@ for S2VB_SET in "nvptx_stage2_norm_exec|$NVS2A_KERNELS" "nvptx_stage2_n128_exec|
             esac
             continue
         fi
-        nvs1_kernel_range "$S2VB_K" "$RR/examples/$S2VB_L.mlr" > /tmp/nvs2_vb_l_$$ 2>/dev/null
+        nvs1_kernel_range "$S2VB_K" "$RR/examples/$S2VB_L.mlr" > $SUITE_TMP/nvs2_vb_l_$$ 2>/dev/null
         S2VB_LRC=$?
-        nvs1_kernel_range "$S2VB_K" "$RR/examples/llm/$S2VB_F.mlr" > /tmp/nvs2_vb_r_$$ 2>/dev/null
+        nvs1_kernel_range "$S2VB_K" "$RR/examples/llm/$S2VB_F.mlr" > $SUITE_TMP/nvs2_vb_r_$$ 2>/dev/null
         S2VB_RRC=$?
-        if [ $S2VB_LRC -ne 0 ] || [ ! -s /tmp/nvs2_vb_l_$$ ]; then
+        if [ $S2VB_LRC -ne 0 ] || [ ! -s $SUITE_TMP/nvs2_vb_l_$$ ]; then
             S2VB_MISS="$S2VB_MISS $S2VB_K(no range in $S2VB_L.mlr)"
-        elif [ $S2VB_RRC -ne 0 ] || [ ! -s /tmp/nvs2_vb_r_$$ ]; then
+        elif [ $S2VB_RRC -ne 0 ] || [ ! -s $SUITE_TMP/nvs2_vb_r_$$ ]; then
             S2VB_MISS="$S2VB_MISS $S2VB_K(no range in examples/llm/$S2VB_F.mlr)"
-        elif cmp -s /tmp/nvs2_vb_l_$$ /tmp/nvs2_vb_r_$$; then
+        elif cmp -s $SUITE_TMP/nvs2_vb_l_$$ $SUITE_TMP/nvs2_vb_r_$$; then
             S2VB_N=$((S2VB_N + 1))
         else
             S2VB_MISS="$S2VB_MISS $S2VB_K(differs from examples/llm/$S2VB_F.mlr)"
         fi
-        rm -f /tmp/nvs2_vb_l_$$ /tmp/nvs2_vb_r_$$
+        rm -f $SUITE_TMP/nvs2_vb_l_$$ $SUITE_TMP/nvs2_vb_r_$$
     done
 done
 if [ "$S2VB_N" = "11" ] && [ -z "$S2VB_MISS" ] \
@@ -11283,9 +12514,9 @@ fi
 # $1 = row name, $2 = launcher basename, $3 = manifest tag, $4 = kernel list,
 # $5 = its count.
 nvs2_goldens_row() {
-    local ROW="$1" L="$2" TAG="$3" KS="$4" WANT="$5"
     TOTAL=$((TOTAL + 1))
-    local OUT=/tmp/nvptx_s2sc_${L}_$$
+    local ROW="$1" L="$2" TAG="$3" KS="$4" WANT="$5"
+    local OUT=$SUITE_TMP/nvptx_s2sc_${L}_$$
     local MAN="$DIR/golden/nvptx_hw_validated.md5"
     rm -f "$OUT" "$OUT.ptx"
     (cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe --target=nvptx \
@@ -11302,19 +12533,19 @@ nvs2_goldens_row() {
             K=${PAIR%%:*}
             LC_ALL=C awk -v e=".visible .entry $K(" \
                 'index($0, e) == 1 && length($0) == length(e) { p = 1 } p { print } p && $0 == "}" { exit }' \
-                "$OUT.ptx" > /tmp/nvs2_blk_$$
+                "$OUT.ptx" > $SUITE_TMP/nvs2_blk_$$
             BWANT=$(LC_ALL=C awk -v k="block_${TAG}_$K" '$1==k{print $2}' "$MAN" 2>/dev/null)
-            if [ ! -s /tmp/nvs2_blk_$$ ] || [ "$(tail -1 /tmp/nvs2_blk_$$)" != "}" ]; then
+            if [ ! -s $SUITE_TMP/nvs2_blk_$$ ] || [ "$(tail -1 $SUITE_TMP/nvs2_blk_$$)" != "}" ]; then
                 MISS="$MISS $K(no block in the sidecar)"
             else
-                BGOT=$(LC_ALL=C md5sum < /tmp/nvs2_blk_$$ | cut -d' ' -f1)
+                BGOT=$(LC_ALL=C md5sum < $SUITE_TMP/nvs2_blk_$$ | cut -d' ' -f1)
                 if [ -n "$BWANT" ] && [ "$BGOT" = "$BWANT" ]; then
                     NB=$((NB + 1))
                 else
                     MISS="$MISS $K(md5 $BGOT != pinned ${BWANT:-<absent>})"
                 fi
             fi
-            rm -f /tmp/nvs2_blk_$$
+            rm -f $SUITE_TMP/nvs2_blk_$$
         done
     else
         MISS="$MISS build(rc=$RC or empty sidecar)"
@@ -11380,14 +12611,17 @@ nvs2_goldens_row nvptx_stage2_qknorm_exec_runs_the_goldens nvptx_stage2_qknorm_e
 # INTENDED, these constants move in the same commit as the change.
 TOTAL=$((TOTAL + 1))
 PEF_SRC="$DIR/pe/win_io_freeze.mlr"
-PEF_IR=/tmp/pe_freeze_ir_$$.exe
-PEF_LG=/tmp/pe_freeze_lg_$$.exe
+PEF_IR=$SUITE_TMP/pe_freeze_ir_$$.exe
+PEF_LG=$SUITE_TMP/pe_freeze_lg_$$.exe
 PEF_IR_WANT=a65926a5168f360e2e3084ca3d121c00
 PEF_LG_WANT=24d3200bfe6e1c4ea15bca1d53a94ba3
 rm -f "$PEF_IR" "$PEF_LG"
-(cd "$DIR/.." && $MLRC --emit=pe "$PEF_SRC" -o "$PEF_IR" >/dev/null 2>&1)
+# --arch=x86_64: the frozen bytes are the x86-64 PE. Without it the build
+# follows the host (the suite's --arch=$ARCH), so an ARM64 host built an ARM64
+# PE and both rows failed there (#770).
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe "$PEF_SRC" -o "$PEF_IR" >/dev/null 2>&1)
 PEF_IR_RC=$?
-(cd "$DIR/.." && $MLRC --legacy --emit=pe "$PEF_SRC" -o "$PEF_LG" >/dev/null 2>&1)
+(cd "$DIR/.." && $MLRC --arch=x86_64 --legacy --emit=pe "$PEF_SRC" -o "$PEF_LG" >/dev/null 2>&1)
 PEF_LG_RC=$?
 PEF_IR_MZ=$(head -c 2 "$PEF_IR" 2>/dev/null)
 PEF_LG_MZ=$(head -c 2 "$PEF_LG" 2>/dev/null)
@@ -11434,7 +12668,7 @@ rm -f "$PEF_IR" "$PEF_LG"
 # the legacy backend cannot compile is a feature gap, not a miscompile), so
 # duplicating its bookkeeping here would only let the two drift.
 TOTAL=$((TOTAL + 1))
-DIFF_LOG=/tmp/diffcorpus_$$.log
+DIFF_LOG=$SUITE_TMP/diffcorpus_$$.log
 # Through $MLRC, not build/mlrc directly: `MLRC=<other> bash tests/run_tests.sh`
 # must test <other> here too. run.sh adds its own --arch on top of whatever the
 # wrapper injects; a duplicate --arch is accepted (last wins) and verified.
@@ -11450,6 +12684,33 @@ else
 fi
 rm -f "$DIFF_LOG"
 
+# --- differential fuzzer (#378) -------------------------------------------
+# tests/fuzz/run.sh generates FUZZ_COUNT programs with generate.py, builds each
+# with --legacy and the IR backend and compares both against the Python
+# oracle. It was VACUOUS: generate.py (a KernRift copy) wrote <name>.kr and
+# run.sh looked for *.mlr, so every run reported "0 passed, 0 failed" and
+# exited 0. This row runs a small corpus and requires that programs actually
+# ran -- passed == FUZZ_COUNT + the replayed regressions, more than zero --
+# and none failed. FUZZ_RECORD=0: a failure here is reported, not copied into
+# the checkout's tests/fuzz/regressions/.
+TOTAL=$((TOTAL + 1))
+FZ_LOG=$SUITE_TMP/fuzzcorpus_$$.log
+FZ_N=12
+(cd "$RR" && MLRC="$MLRC" FUZZ_COUNT=$FZ_N FUZZ_RECORD=0 timeout -k 5 600 bash tests/fuzz/run.sh > "$FZ_LOG" 2>&1)
+FZ_RC=$?
+FZ_SUM=$(grep -o '=== fuzz: [0-9]* passed, [0-9]* failed (seed=[0-9]*, count=[0-9]* + [0-9]* regressions) ===' "$FZ_LOG" | head -1)
+FZ_P=$(printf '%s\n' "$FZ_SUM" | sed -n 's/^=== fuzz: \([0-9]*\) passed.*/\1/p')
+FZ_F=$(printf '%s\n' "$FZ_SUM" | sed -n 's/.* passed, \([0-9]*\) failed.*/\1/p')
+FZ_R=$(printf '%s\n' "$FZ_SUM" | sed -n 's/.* + \([0-9]*\) regressions.*/\1/p')
+if [ $FZ_RC -eq 0 ] && [ -n "$FZ_SUM" ] && [ "$FZ_F" = 0 ] && [ "${FZ_P:-0}" -gt 0 ] && [ "$FZ_P" = $((FZ_N + FZ_R)) ]; then
+    PASS=$((PASS + 1)); echo "  fuzz_corpus_runs: PASS ($FZ_SUM)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: fuzz_corpus_runs (rc=$FZ_RC; '${FZ_SUM:-no summary line}'; want $FZ_N + regressions passed, 0 failed)"
+    grep -E "^(FAIL|fuzz:)" "$FZ_LOG" | head -5
+fi
+rm -f "$FZ_LOG"
+
 # --- arm64 PE freeze -------------------------------------------------------
 #
 # The arm64 Windows shim carried EVERY defect the x86 one did -- no -ENOSYS
@@ -11459,8 +12720,8 @@ rm -f "$DIFF_LOG"
 # arm64 PE either.
 TOTAL=$((TOTAL + 1))
 PEA_SRC="$DIR/pe/win_io_freeze.mlr"
-PEA_IR=/tmp/pe_freeze_a64_$$.exe
-PEA_LG=/tmp/pe_freeze_a64lg_$$.exe
+PEA_IR=$SUITE_TMP/pe_freeze_a64_$$.exe
+PEA_LG=$SUITE_TMP/pe_freeze_a64lg_$$.exe
 PEA_IR_WANT=eb348f910a287628f7e19d56f581c9d9
 PEA_LG_WANT=2ee2ecf2bf470c2c790be0b917771496
 rm -f "$PEA_IR" "$PEA_LG"
@@ -11529,7 +12790,7 @@ rm -f "$PEA_IR" "$PEA_LG"
 # wrote it, or `mlrc x.mlr -o some/path` zeroes whatever some/path.ptx happened
 # to be. The emitter's first line is the marker; the clear path requires it.
 TOTAL=$((TOTAL + 1))
-NVP_OUT=/tmp/nvptx_prov_$$
+NVP_OUT=$SUITE_TMP/nvptx_prov_$$
 rm -f "$NVP_OUT" "$NVP_OUT.ptx"
 printf 'hand written, not ours\n' > "$NVP_OUT.ptx"
 NVP_BEFORE=$(wc -c < "$NVP_OUT.ptx")
@@ -11567,13 +12828,23 @@ rm -f "$NVP_OUT" "$NVP_OUT.ptx"
 # literals is skipped and counted; zero files compared fails, and so does not
 # having compared examples/nvptx_golden_exec.mlr, which imports std modules and
 # is what exercises the dump's primary-file filter. No python3 is a FAIL.
+# The host program is x86-64 (it is compared with the x86-64 dump): on any
+# other host it runs under qemu-x86_64[-static], and with neither the row is
+# a SKIP (#770; it used to exec the x86-64 binary directly and die).
 TOTAL=$((TOTAL + 1))
+LB_RUNNER=""; LB_NORUN=""
+if [ "$RUN_ARCH" != "x86_64" ]; then
+    LB_RUNNER=$(qemu_bin x86_64 || true)
+    [ -n "$LB_RUNNER" ] || LB_NORUN=1
+fi
 if ! command -v python3 >/dev/null 2>&1; then
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (python3 missing -- a missing prerequisite is not a pass)"
 elif [ ! -x "$RR/build/mlrc" ]; then
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (no compiler at build/mlrc)"
+elif [ -n "$LB_NORUN" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  nvptx_literal_bits_match_host: SKIP (no qemu-x86_64[-static] to run the x86-64 host program on this $RUN_ARCH host)"
 else
-    LB_PY=$(mktemp --suffix=.py)
+    LB_PY=$(mktemp --suffix=.py "$SUITE_TMP/mlrc_lb.XXXXXX")
     cat > "$LB_PY" <<'PYEOF'
 import os, subprocess, sys, tempfile, concurrent.futures
 
@@ -11699,7 +12970,8 @@ def check(path):
         c = subprocess.run([mlrc, '--arch=x86_64', prog, '-o', exe], capture_output=True, text=True)
         if c.returncode != 0:
             return (rel, 'fail', 'host program did not compile: %s' % c.stderr.strip()[-300:], 0)
-        r = subprocess.run([exe], capture_output=True, text=True)
+        runner = [os.environ['LB_RUNNER']] if os.environ.get('LB_RUNNER') else []
+        r = subprocess.run(runner + [exe], capture_output=True, text=True)
         if r.returncode != 0:
             return (rel, 'fail', 'host program rc=%d' % r.returncode, 0)
         got = r.stdout.split()
@@ -11735,7 +13007,7 @@ print('SUMMARY files=%d compared=%d skipped=%d failed=%d literals=%d importing_f
       % (len(res), len(ok), len(sk), len(fl), sum(r[3] for r in ok), len(imp_ok)))
 sys.exit(0 if (not fl and ok and imp_ok) else 1)
 PYEOF
-    LB_OUT=$(cd "$RR" && LC_ALL=C python3 "$LB_PY" "$(pwd)" "$(pwd)/build/mlrc" 2>&1)
+    LB_OUT=$(cd "$RR" && LC_ALL=C LB_RUNNER="$LB_RUNNER" python3 "$LB_PY" "$(pwd)" "$(pwd)/build/mlrc" 2>&1)
     LB_RC=$?
     LB_SUM=$(printf '%s\n' "$LB_OUT" | grep '^SUMMARY' | tail -1)
     if [ $LB_RC -eq 0 ] && [ -n "$LB_SUM" ]; then
@@ -11756,24 +13028,26 @@ TOTAL=$((TOTAL + 1))
 if ! command -v python3 >/dev/null 2>&1; then
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_coverage_matches_pin (python3 missing -- a missing prerequisite is not a pass)"
 else
-    COV_TMP=$(mktemp)
+    COV_TMP=$(mktemp "$SUITE_TMP/mlrc_nvcov.XXXXXX")
     if (cd "$RR" && LC_ALL=C python3 tools/nvptx_coverage.py --compiler "$RR/build/mlrc" --out "$COV_TMP") \
        && [ -f "$RR/tests/nvptx/coverage.tsv" ] \
        && LC_ALL=C diff -u "$RR/tests/nvptx/coverage.tsv" "$COV_TMP" > "$COV_TMP.diff"; then
         NCOMP=$(LC_ALL=C awk -F'\t' '$3=="compiles"' "$COV_TMP" | wc -l)
         NALL=$(LC_ALL=C awk -F'\t' 'NR>1' "$COV_TMP" | wc -l)
         # The second count drops every row whose file is examples/nvptx_*. The
-        # only such files holding a @kernel are the seven Tier-3 launchers --
+        # only such files holding a @kernel are the nine Tier-3 launchers --
         # nvptx_add_smoke (1 row), nvptx_golden_exec (7), nvptx_stage1_exec (11),
         # nvptx_stage1_silu_mul_exec (1), nvptx_stage2_norm_exec (8),
-        # nvptx_stage2_n128_exec (6) and nvptx_stage2_qknorm_exec (1), so 35 rows
-        # in all. TWENTY-TWO of those 35 are copies of examples/llm kernels that
-        # both figures also count, so the first figure counts those 22 twice:
-        # eleven in the two stage-1 launchers and eleven across the three stage-2
-        # launchers. The remaining 13 are the launchers' own -- nvptx_add_smoke's
-        # add_f32, nvptx_golden_exec's seven, stage 1's exp_f32_fixture and stage
+        # nvptx_stage2_n128_exec (6), nvptx_stage2_qknorm_exec (1),
+        # nvptx_slice2_exec (5) and nvptx_slice2_csr_lif_exec (1), so 41 rows
+        # in all.
+        # TWENTY-TWO of those 41 are copies of examples/llm kernels that both
+        # figures also count, so the first figure counts those 22 twice: eleven
+        # in the two stage-1 launchers and eleven across the three stage-2
+        # launchers. The remaining 19 are the launchers' own -- nvptx_add_smoke's
+        # add_f32, nvptx_golden_exec's seven, stage 1's exp_f32_fixture, stage
         # 2's four fixtures (lds_sum_fixture, lds_max_fixture, atomic_fixture and
-        # lds_oob_fixture).
+        # lds_oob_fixture), slice 2's five plus its CSR LIF kernel.
         NCOMP_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/ && $3=="compiles"' "$COV_TMP" | wc -l)
         NALL_NL=$(LC_ALL=C awk -F'\t' 'NR>1 && $1 !~ /^examples\/nvptx_/' "$COV_TMP" | wc -l)
         PASS=$((PASS + 1)); echo "  nvptx_coverage_matches_pin: PASS ($NCOMP of $NALL kernels compile incl. the examples/nvptx_* launchers; $NCOMP_NL of $NALL_NL excluding them)"
@@ -11793,7 +13067,7 @@ fi
 # flag without --target=nvptx must exit 1 rather than be silently ignored. A
 # missing source or a first build that leaves no non-empty .ptx is a FAIL.
 TOTAL=$((TOTAL + 1))
-NVK_OUT=/tmp/nvptx_kfilter_$$
+NVK_OUT=$SUITE_TMP/nvptx_kfilter_$$
 NVK_SRC=tests/golden/nvptx_add_f32.mlr
 rm -f "$NVK_OUT" "$NVK_OUT.ptx"
 NVK_FIRST=missing
@@ -11822,7 +13096,7 @@ rm -f "$NVK_OUT" "$NVK_OUT.ptx"
 
 # --targets= with amdgpu-native emitted a fat binary and NO .co, at rc 0.
 TOTAL=$((TOTAL + 1))
-ANF_OUT=/tmp/amdfat_$$
+ANF_OUT=$SUITE_TMP/amdfat_$$
 rm -f "$ANF_OUT" "$ANF_OUT.co"
 ANF_ERR=$( (cd "$RR" && $MLRC --targets=linux-x64,linux-arm64 --target=amdgpu-native \
     tests/golden/nvptx_add_f32.mlr -o "$ANF_OUT" 2>&1 >/dev/null) )
@@ -11837,6 +13111,97 @@ else
     echo "FAIL: amdgpu_native_refuses_fat (rc=$ANF_RC co_left=$ANF_CO err='$(echo "$ANF_ERR" | head -1)')"
 fi
 rm -f "$ANF_OUT" "$ANF_OUT.co"
+
+# --- General amdgpu-native lowering (src/format_amdgpu_general.mlr) ---------
+# tests/amdgpu_general/check.py disassembles the generated gfx11 code, runs it
+# in a simulator and compares every memory write, bit for bit, with the same
+# kernel compiled as C++ for the CPU. No GPU is used.
+TOTAL=$((TOTAL + 1))
+AGC_PY=""
+for AGC_C in python3 python3.14 python3.13; do
+    if command -v $AGC_C > /dev/null 2>&1 && $AGC_C -c 'import math; math.fma' 2> /dev/null; then AGC_PY=$AGC_C; break; fi
+done
+if [ -z "$AGC_PY" ] || ! command -v llvm-objdump > /dev/null 2>&1 \
+   || ! llvm-objdump --version 2> /dev/null | grep -q amdgcn \
+   || ! { command -v clang++ > /dev/null 2>&1 || command -v g++ > /dev/null 2>&1; }; then
+    PASS=$((PASS + 1)); SKIP=$((SKIP + 1)); echo "  amdgpu_general_matches_cpu: SKIP (needs llvm-objdump with amdgcn, a C++ compiler and Python 3.13+)"
+else
+    AGC_OUT=$( (cd "$RR" && $AGC_PY tests/amdgpu_general/check.py "$DIR/../build/mlrc" tests/amdgpu_general/features.mlr --trials 12 \
+                && $AGC_PY tests/amdgpu_general/check.py "$DIR/../build/mlrc" examples/gpu_ring.mlr --trials 6) 2>&1)
+    if [ $? -eq 0 ]; then
+        PASS=$((PASS + 1)); echo "  amdgpu_general_matches_cpu: PASS"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: amdgpu_general_matches_cpu ($(echo "$AGC_OUT" | grep -m2 -E 'FAIL|rror' | tr '\n' ' '))"
+    fi
+fi
+
+# A kernel outside the subset is refused by name of the construct, with no .co.
+TOTAL=$((TOTAL + 1))
+AGR=$SUITE_TMP/agc_refuse_$$
+cat > "$AGR.mlr" << 'AGR_EOF'
+fn tid_x() -> uint64 { return 0 }
+@kernel
+fn mixes_types(uint64 out_ptr, uint64 n, uint64 a, uint64 b, uint64 c, f64 s) {
+    uint64 i = tid_x()
+    if i < n { unsafe { *((out_ptr + i * 8) as f64) = s * i } }
+}
+fn main() { exit(0) }
+AGR_EOF
+AGR_ERR=$($MLRC --arch=x86_64 --target=amdgpu-native "$AGR.mlr" -o "$AGR.out" 2>&1 > /dev/null)
+AGR_RC=$?
+if [ $AGR_RC -ne 0 ] && [ ! -e "$AGR.out.co" ] \
+   && echo "$AGR_ERR" | grep -q "arithmetic between an integer and an f64"; then
+    PASS=$((PASS + 1)); echo "  amdgpu_general_refuses_by_name: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: amdgpu_general_refuses_by_name (rc=$AGR_RC err='$(echo "$AGR_ERR" | tail -2)')"
+fi
+rm -f "$AGR.mlr" "$AGR.out" "$AGR.out.co"
+
+# Source the CPU build or the launcher would read differently is refused too.
+TOTAL=$((TOTAL + 1))
+AGD_WHY=""
+while IFS='|' read -r AGD_MSG AGD_PAR AGD_BODY; do
+    printf 'fn tid_x() -> uint64 { return 0 }\n@kernel\nfn k(uint64 p, %s) { uint64 i = tid_x()\n %s }\nfn main() { exit(0) }\n' "$AGD_PAR" "$AGD_BODY" > "$AGR.mlr"
+    AGD_ERR=$($MLRC --arch=x86_64 --target=amdgpu-native "$AGR.mlr" -o "$AGR.out" 2>&1 > /dev/null)
+    AGD_RC=$?
+    if [ $AGD_RC -eq 0 ] || ! echo "$AGD_ERR" | grep -q "$AGD_MSG"; then AGD_WHY="$AGD_WHY [$AGD_MSG: rc=$AGD_RC]"; fi
+    rm -f "$AGR.mlr" "$AGR.out" "$AGR.out.co"
+done << 'AGD_EOF'
+may not fit its narrow local|uint64 n|uint8 b = i + n unsafe { *(p as uint64) = b }
+load wider than its destination|uint64 n|uint8 b = 0 unsafe { *(n as uint64) -> b } unsafe { *(p as uint64) = b }
+shadows another name|uint64 n|if i < n { uint64 i = n unsafe { *(p as uint64) = i } }
+next to another one|uint32 a, uint32 b|unsafe { *(p as uint64) = i + a + b }
+AGD_EOF
+if [ -z "$AGD_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  amdgpu_general_refuses_ambiguous: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: amdgpu_general_refuses_ambiguous ($AGD_WHY )"
+fi
+
+# Kernels with the outline of a hand-tuned one but another body: six parameters
+# and a `while` (gemm_f32), and a guarded five-parameter body (relax_step). Both
+# used to compile, at rc 0, into the code of the kernel they resemble.
+TOTAL=$((TOTAL + 1))
+AGO=$SUITE_TMP/agc_outline_$$
+AGO_WHY=""
+for AGO_K in "count(uint64 a, uint64 b, uint64 c, uint64 m, uint64 n, uint64 k) { uint64 i = tid_x()
+    uint64 j = 0
+    if i < n { while j < k { atomic_add_u64(a + j * 8, i)
+        j = j + 1 } } }" \
+    "bump(uint64 a, uint64 n, f64 b, f64 c, uint64 d) { if tid_x() < n { atomic_add_u64(a, d) } }"; do
+    printf 'fn tid_x() -> uint64 { return 0 }\nfn atomic_add_u64(uint64 p, uint64 v) -> uint64 { return v }\n@kernel\nfn %s\nfn main() { exit(0) }\n' "$AGO_K" > "$AGO.mlr"
+    AGO_ERR=$($MLRC --arch=x86_64 --target=amdgpu-native "$AGO.mlr" -o "$AGO.out" 2>&1 > /dev/null)
+    AGO_RC=$?
+    if [ $AGO_RC -eq 0 ] || [ -e "$AGO.out.co" ] || ! echo "$AGO_ERR" | grep -q "no lowerer matched"; then
+        AGO_WHY="$AGO_WHY ${AGO_K%%(*}:rc=$AGO_RC"
+    fi
+    rm -f "$AGO.mlr" "$AGO.out" "$AGO.out.co"
+done
+if [ -z "$AGO_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  amdgpu_native_no_outline_match: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: amdgpu_native_no_outline_match ($AGO_WHY )"
+fi
 
 # --- G6: syscall_raw must not reach the NT kernel --------------------------
 #
@@ -11857,7 +13222,7 @@ for SRP_CFG in "x86 $MLRC --emit=pe" "x86leg $MLRC --legacy --emit=pe" \
                "a64 ./build/mlrc --arch=arm64 --emit=pe" \
                "a64leg ./build/mlrc --arch=arm64 --legacy --emit=pe"; do
     SRP_NAME=${SRP_CFG%% *}; SRP_CMD=${SRP_CFG#* }
-    SRP_BIN=/tmp/sr_${SRP_NAME}_$$.exe
+    SRP_BIN=$SUITE_TMP/sr_${SRP_NAME}_$$.exe
     rm -f "$SRP_BIN"
     (cd "$RR" && $SRP_CMD "$SRP_SRC" -o "$SRP_BIN" >/dev/null 2>&1)
     if [ $? -ne 0 ] || [ ! -s "$SRP_BIN" ]; then
@@ -11899,7 +13264,7 @@ fi
 # giving 0. All four must now be build errors, and the valid forms beside them
 # must still compile.
 TOTAL=$((TOTAL + 1))
-SIU_DIR=$(mktemp -d)
+SIU_DIR=$(mktemp -d "$SUITE_TMP/mlrc_siu.XXXXXX")
 SIU_OK=1
 SIU_WHY=""
 si_refuse() {
@@ -11945,7 +13310,7 @@ rm -rf "$SIU_DIR"
 # Run under BOTH backends: the defects were legacy-only, and the IR arm is
 # what makes the row a comparison rather than a self-fulfilling one.
 FSB_SRC="$DIR/float_static_bits.mlr"
-FSB_BIN="/tmp/mlr_fsbits_$$.bin"
+FSB_BIN="$SUITE_TMP/mlr_fsbits_$$.bin"
 for FSB_MODE in "ir" "legacy"; do
     if [ "$FSB_MODE" = "legacy" ]; then FSB_FLAG="--legacy"; else FSB_FLAG=""; fi
     TOTAL=$((TOTAL + 1))
@@ -11979,13 +13344,13 @@ rm -f "$FSB_BIN"
 # than a manual tool. Wiring it in matters: the sweep previously existed only
 # in a review session's scratch directory, so its "zero inert" result was a
 # claim nobody could re-check. Requires python3 and, for the arm64 half,
-# qemu-aarch64-static; the script says so rather than quietly halving its
-# coverage, and SKIPs here if python3 is absent.
+# qemu-aarch64[-static]; the script says so rather than
+# quietly halving its coverage, and SKIPs here if python3 is absent.
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then
-    PASS=$((PASS + 1)); echo "  float_static_bits_perturb: SKIP (no python3)"
+    PASS=$((PASS + 1)); SKIP=$((SKIP + 1)); echo "  float_static_bits_perturb: SKIP (no python3)"
 else
-    PB_LOG=/tmp/mlr_perturb_$$.log
+    PB_LOG=$SUITE_TMP/mlr_perturb_$$.log
     (cd "$RR" && python3 tests/perturb_float_static_bits.py "$MLRCBIN" > "$PB_LOG" 2>&1)
     PB_RC=$?
     PB_SUM=$(grep -E "^perturbations:" "$PB_LOG" | head -1)
@@ -12012,7 +13377,7 @@ fi
 # to be checked here, from both directions -- refused under --legacy, and still
 # CORRECT under the default backend, or the refusal could be hiding a
 # regression in the arm that does work.
-PFR_DIR=$(mktemp -d)
+PFR_DIR=$(mktemp -d "$SUITE_TMP/mlrc_pfr.XXXXXX")
 PFR_OK=1
 PFR_WHY=""
 pf_refuse() {
@@ -12074,8 +13439,8 @@ rm -rf "$PFR_DIR"
 #
 # The mixed row puts an f64 at every third position, so floats and integers
 # both overflow and the callee has to find them in ARGUMENT order.
-MF_SRC="/tmp/mlr_manyfloat_$$.mlr"
-MF_BIN="/tmp/mlr_manyfloat_$$.bin"
+MF_SRC="$SUITE_TMP/mlr_manyfloat_$$.mlr"
+MF_BIN="$SUITE_TMP/mlr_manyfloat_$$.bin"
 for MF_N in 9 12 16; do
     {
       printf 'fn fl('
@@ -12185,6 +13550,7 @@ esac
 # artifact (MLRIFT_BPE_OUT) that only a real training run produces, so it
 # can't run standalone here — scripts/bpe_verify.sh owns it instead.
 for BPE_T in util_smoke pretok_smoke wordcount_smoke merge_smoke writer_smoke; do
+    TOTAL=$((TOTAL + 1))
     # wordcount_smoke's whole point is that bpe_count_words gives the SAME
     # word table for every thread count. Its mt_counts table
     # (tests/bpe/wordcount_smoke.mlr:338) is a hardcoded 1,2,3,4,8,16,24,31,
@@ -12203,12 +13569,11 @@ for BPE_T in util_smoke pretok_smoke wordcount_smoke merge_smoke writer_smoke; d
     # run everywhere.
     if [ "$BPE_T" = "wordcount_smoke" ] && [ "$ARCH" = "aarch64" ]; then
         echo "  bpe_wordcount_smoke: SKIP (needs threads; std/thread.mlr is x86_64-only)"
-        PASS=$((PASS+1)); TOTAL=$((TOTAL+1))
+        PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
         continue
     fi
-    BPE_BIN="/tmp/mlrc_bpe_${BPE_T}_$$"
+    BPE_BIN="$SUITE_TMP/mlrc_bpe_${BPE_T}_$$"
     rm -f "$BPE_BIN"
-    TOTAL=$((TOTAL + 1))
     BPE_BUILD=$(cd "$BPE_ROOT" && $BPE_MLRC --arch=$RUN_ARCH "tests/bpe/$BPE_T.mlr" -o "$BPE_BIN" 2>&1)
     if [ $? -ne 0 ] || [ ! -s "$BPE_BIN" ]; then
         echo "FAIL: bpe_$BPE_T (compilation failed)"
@@ -12218,7 +13583,7 @@ for BPE_T in util_smoke pretok_smoke wordcount_smoke merge_smoke writer_smoke; d
         continue
     fi
     chmod +x "$BPE_BIN"
-    BPE_OUT=$(cd "$BPE_ROOT" && timeout 300 "$BPE_BIN" 2>&1)
+    BPE_OUT=$(cd "$BPE_ROOT" && TMPDIR="$SUITE_TMP" timeout 300 "$BPE_BIN" 2>&1)
     BPE_RC=$?
     if [ "$BPE_RC" = "124" ]; then
         echo "FAIL: bpe_$BPE_T (exceeded 300s wall clock)"
@@ -12250,9 +13615,9 @@ done
 # mismatch is a hard error that names the constant.
 # The probe sources live in /tmp, not the repo root: a run that is aborted
 # mid-test must not leave a stray test_tmp_*.mlr behind in the user's tree.
-GUARD_SRC="/tmp/mlrc_nwguard_src_$$.mlr"
-GUARD_BIN="/tmp/mlrc_nwguard_$$"
-trap 'rm -f "$GUARD_SRC" "$GUARD_BIN"' EXIT
+GUARD_SRC="$SUITE_TMP/mlrc_nwguard_src_$$.mlr"
+GUARD_BIN="$SUITE_TMP/mlrc_nwguard_$$"
+GUARD_SAVED_EXIT_TRAP=$SUITE_EXIT_TRAP; SUITE_EXIT_TRAP="$SUITE_EXIT_TRAP; rm -f \"\$GUARD_SRC\" \"\$GUARD_BIN\""
 
 # The value the emitter bakes in, read straight out of the source, so neither
 # half of this test hardcodes an NW that a legitimate re-tune would break.
@@ -12299,7 +13664,1256 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -f "$GUARD_SRC" "$GUARD_BIN"
-trap - EXIT
+SUITE_EXIT_TRAP=$GUARD_SAVED_EXIT_TRAP
+
+# --- #711 / #714 / #715 (KernRift mirror): the 32-bit rotate peephole -------
+# ir_opt_recognize_rotate (src/ir.mlr) turns `(x >> n) | (x << (32 - n))`,
+# each side masked to 32 bits (or the SHR side bare), into one IR_ROR. That is
+# only a rotate when x fits in 32 bits (#711: x86_64/arm64 rotated the low
+# half of a wider x) and, on x86_64/arm64, n <= 32 (#714: `32 - n` < 0 is
+# undefined behaviour, so those rows pin only that the optimizer does not
+# change the answer). xtensa has no IR_ROR (#715: "IR op 137 not yet
+# implemented"). Every rot711_* value row builds its fixture with the default
+# pipeline and with --O0 (which never runs the peephole) and wants identical
+# output, plus the correct value where the input is defined. The
+# rot711_ror_* rows count IR_ROR lowerings (tests/helpers/ror_sites.py) in
+# the default build against its --O0 build: the rotate must still fire where
+# it is sound, and not where it is not. riscv32 fixtures are uint32-only.
+R711_F="$DIR/rot711"
+R711_T="$SUITE_TMP/rot711"
+mkdir -p "$R711_T"
+R711_RV="$(qemu_bin riscv32 || true)"
+# r711_runner ARCH -> R711_R; returns 1 (the row is a SKIP) when the qemu for
+# ARCH is missing.
+r711_runner() {
+    R711_R=""
+    case $1 in
+        x86_64) [ "$ARCH" = x86_64 ] || return 1 ;;
+        arm64) [ "$ARCH" = x86_64 ] && [ -n "$QEMU_A64" ] || return 1; R711_R="$QEMU_A64" ;;
+        riscv32) [ -n "$R711_RV" ] || return 1; R711_R="$R711_RV -R 0x20000000" ;;
+    esac
+    return 0
+}
+r711_build() {
+    rm -f "$4"
+    timeout -k 5 60 "$MLRC" --arch=$1 $2 "$3" -o "$4" > "$4.err" 2>&1 && [ -s "$4" ] && chmod +x "$4"
+}
+r711_out() {
+    local b="$R711_T/b$$"
+    if ! r711_build $1 "$2" "$3" "$b"; then printf 'CE(%s)' "$(grep -m1 -i error "$b.err" | cut -c1-120)"; return; fi
+    ( ulimit -c 0; timeout -k 5 60 $R711_R "$b" < /dev/null 2> /dev/null | tr '\n' ','; echo "rc${PIPESTATUS[0]}" ) 2> /dev/null
+    rm -f "$b" "$b.err"
+}
+# r711_val_row FIXTURE WANT ARCH: one row, rot711_<fixture>_<arch>; WANT "" =
+# undefined input, only default == --O0 is checked. A SKIP without the qemu for
+# ARCH, so the row counts on every host.
+r711_val_row() {
+    TOTAL=$((TOTAL + 1))
+    local fx=$1 want=$2 a=$3 row="rot711_${1}_$3" d o
+    if ! r711_runner $a; then
+        SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $row: SKIP (no runner for $a here)"
+        return
+    fi
+    d=$(r711_out $a "" "$R711_F/$fx.mlr")
+    o=$(r711_out $a --O0 "$R711_F/$fx.mlr")
+    if [ "$d" != "$o" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $row (default printed '$d', --O0 printed '$o': the optimizer changed the result)"
+    elif [ -n "$want" ] && [ "$d" != "$want" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $row (printed '$d' with and without --O0, want '$want')"
+    else
+        PASS=$((PASS + 1)); echo "  $row: PASS (default == --O0: $d)"
+    fi
+}
+R711_W=4263386654
+for R711_A in x86_64 arm64; do r711_val_row wide "$R711_W,$R711_W,$R711_W,rc0" $R711_A; done
+for R711_A in x86_64 arm64 riscv32; do r711_val_row nbig "" $R711_A; done
+for R711_A in x86_64 arm64; do r711_val_row formb_wide "$R711_W,$R711_W,rc0" $R711_A; done
+for R711_A in x86_64 arm64; do r711_val_row shl_bare "1017283684025114142,1017283684025114142,1017283684025114142,1017283684025114142,rc0" $R711_A; done
+for R711_A in x86_64 arm64; do r711_val_row diffx "2384338462,2384338462,2384338462,2384338462,rc0" $R711_A; done
+for R711_A in x86_64 arm64 riscv32; do r711_val_row pos_formb "3720594371,3720594371,3720594371,3720594371,rc0" $R711_A; done
+for R711_A in x86_64 arm64 riscv32; do r711_val_row pos_param "3720594371,rc0" $R711_A; done
+for R711_A in x86_64 arm64 riscv32; do r711_val_row pos_varn "3720594371,rc0" $R711_A; done
+for R711_A in x86_64 arm64 riscv32; do r711_val_row pos_andl "3720594371,rc0" $R711_A; done
+# rot711_ror_<fixture>_<arch>: compile-only, needs python3 (a SKIP without it,
+# like the qemu-gated rows).
+r711_ror_row() {
+    TOTAL=$((TOTAL + 1))
+    local fx=$1 a=$2 want=$3 row="rot711_ror_${1}_$2" nd no got
+    if ! command -v python3 > /dev/null 2>&1; then
+        SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $row: SKIP (no python3)"
+        return
+    fi
+    if ! r711_build $a "" "$R711_F/$fx.mlr" "$R711_T/d" || ! r711_build $a --O0 "$R711_F/$fx.mlr" "$R711_T/o"; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $row (does not build: $(cat "$R711_T/d.err" "$R711_T/o.err" 2> /dev/null | grep -m1 -i error | cut -c1-120))"; return
+    fi
+    nd=$(python3 -I -B "$DIR/helpers/ror_sites.py" $a "$R711_T/d" 2>&1)
+    no=$(python3 -I -B "$DIR/helpers/ror_sites.py" $a "$R711_T/o" 2>&1)
+    case "$nd:$no" in *[!0-9:]*|:*|*:) FAIL=$((FAIL + 1)); echo "FAIL: $row (ror_sites.py: $nd / $no)"; return ;; esac
+    got=no; [ "$nd" -gt "$no" ] && got=yes
+    if [ $got = $want ]; then PASS=$((PASS + 1)); echo "  $row: PASS (ROR: $want; $nd sites vs $no at --O0)"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $row (want ROR: $want; $nd sites vs $no at --O0)"; fi
+    rm -f "$R711_T/d" "$R711_T/o" "$R711_T/d.err" "$R711_T/o.err"
+}
+for R711_A in x86_64 arm64 riscv32; do r711_ror_row pos_formb $R711_A yes; done
+for R711_V in x86_64:no arm64:no riscv32:yes; do r711_ror_row pos_param ${R711_V%%:*} ${R711_V#*:}; done
+for R711_V in x86_64:no arm64:no riscv32:yes; do r711_ror_row pos_varn ${R711_V%%:*} ${R711_V#*:}; done
+for R711_A in x86_64 arm64 riscv32; do r711_ror_row pos_andl $R711_A yes; done
+# rot711_xtensa_builds: #715, default and --O0.
+TOTAL=$((TOTAL + 1))
+R711_X=""
+for R711_C in "" --O0; do
+    rm -f "$R711_T/x.elf"
+    timeout -k 5 60 "$MLRC" --arch=xtensa --freestanding $R711_C "$R711_F/xtensa.mlr" -o "$R711_T/x.elf" > "$R711_T/x.err" 2>&1
+    [ -s "$R711_T/x.elf" ] || R711_X="$R711_X ${R711_C:-default}: $(grep -m1 -i error "$R711_T/x.err" | cut -c1-100);"
+done
+if [ -z "$R711_X" ]; then PASS=$((PASS + 1)); echo "  rot711_xtensa_builds: PASS (the rotate idiom builds for xtensa, default and --O0)"
+else FAIL=$((FAIL + 1)); echo "FAIL: rot711_xtensa_builds ($R711_X)"; fi
+rm -rf "$R711_T"
+
+# --- One scratch root: rows (T0-ML; KernRift #250 #262 #264 mirror) ----------
+# MLRift's suite writes every scratch file under ONE private directory,
+# SUITE_TMP, created under the root tests/helpers/test_tmp.sh resolves
+# ($MLR_TEST_TMP, else $TMPDIR, else /tmp), after a headroom check against
+# tests/helpers/tmp_headroom_floor.txt. These rows check that machinery; they
+# port KernRift's rows of the same names (KR tests/run_tests.sh, T0 merge
+# fef010ed). The block's own scratch is T0_W.
+T0_W=$(mktemp -d "$SUITE_TMP/mlrc_t0w.XXXXXX")
+T0_ROOT="${MLR_TEST_ROOT:-}"
+
+# suite_exit_trap_chain: the suite owns the ONE EXIT trap, installed exactly
+# once as `trap 'eval "$SUITE_EXIT_TRAP"' EXIT`; rows that need cleanup at exit
+# append to SUITE_EXIT_TRAP and restore it afterwards, and never call
+# `trap ... EXIT` or `trap - EXIT` themselves (either would drop the suite's
+# own cleanup of SUITE_TMP). Static leg: no other EXIT trap line in this file.
+# Child leg: a shell with a private SUITE_TMP runs the installation line taken
+# from this file, does a row-style append + restore, and exits; the private
+# SUITE_TMP must be gone (the suite's cleanup survived the row).
+TOTAL=$((TOTAL + 1))
+SETC_WHY=""
+SETC_INSTALL="trap 'eval \"\$SUITE_EXIT_TRAP\"' EXIT"
+SETC_N=$(grep -cxF -- "$SETC_INSTALL" "$DIR/run_tests.sh")
+[ "$SETC_N" = 1 ] || SETC_WHY="$SETC_WHY [the installation line occurs $SETC_N times, want 1]"
+SETC_OTHERS=$(grep -nE '^[^#]*(^|[;&|[:space:]])trap[[:space:]]+(-|'"'"'|")[^#]*[[:space:]]EXIT([[:space:];]|$)' "$DIR/run_tests.sh" \
+    | grep -vF -- "$SETC_INSTALL" | grep -vE '^[0-9]+:[[:space:]]*SETC_' | cut -d: -f1 | tr '\n' ' ')
+[ -z "$SETC_OTHERS" ] || SETC_WHY="$SETC_WHY [row EXIT traps at lines: $SETC_OTHERS]"
+# Every row that saves the chain (NAME_SAVED_EXIT_TRAP=$SUITE_EXIT_TRAP) restores
+# it (SUITE_EXIT_TRAP=$NAME_SAVED_EXIT_TRAP) later in the file.
+for SETC_V in $(grep -oE '^[[:space:]]*[A-Z0-9_]+_SAVED_EXIT_TRAP=\$SUITE_EXIT_TRAP' "$DIR/run_tests.sh" | sed 's/=.*//; s/^[[:space:]]*//'); do
+    SETC_S=$(grep -nE "^[[:space:]]*$SETC_V=\\\$SUITE_EXIT_TRAP" "$DIR/run_tests.sh" | head -1 | cut -d: -f1)
+    SETC_R=$(grep -nxE "[[:space:]]*SUITE_EXIT_TRAP=\\\$$SETC_V" "$DIR/run_tests.sh" | head -1 | cut -d: -f1)
+    if [ -z "$SETC_R" ] || [ "$SETC_R" -le "$SETC_S" ]; then SETC_WHY="$SETC_WHY [$SETC_V saved at line $SETC_S is never restored after it]"; fi
+done
+if [ "$SETC_N" = 1 ]; then
+    SETC_P="$T0_W/setc_p"; mkdir -p "$SETC_P"; : > "$SETC_P/marker"
+    SUITE_TMP_CHILD="$SETC_P" bash -c 'SUITE_TMP=$SUITE_TMP_CHILD
+SUITE_EXIT_TRAP="rm -rf '"'"'$SUITE_TMP'"'"'"
+'"$SETC_INSTALL"'
+SETC_SAVED=$SUITE_EXIT_TRAP
+SUITE_EXIT_TRAP="$SUITE_EXIT_TRAP; :"
+SUITE_EXIT_TRAP=$SETC_SAVED
+exit 0' > /dev/null 2>&1
+    [ -e "$SETC_P" ] && SETC_WHY="$SETC_WHY [a row-style append + restore lost the suite's cleanup: $SETC_P left]"
+    rm -rf "$SETC_P"
+fi
+if [ -z "$SETC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  suite_exit_trap_chain: PASS (one EXIT trap, installed once; rows append/restore SUITE_EXIT_TRAP; the suite's cleanup survives a row)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_exit_trap_chain ($SETC_WHY )"
+fi
+
+# git_checkout_guard (#609, KernRift's row): suite_tmp_single_root lists its
+# files with `git ls-files`. Outside a git checkout (a `git archive` copy) that
+# list was empty and the row scanned next to nothing and passed. It now asks
+# mlr_git_tree_why ROOT first, which prints nothing when ROOT is the top of a
+# git work tree and otherwise the one line the row FAILs with. ML's suite has
+# no GIT_* unset header, so the helper runs git with the location and pathspec
+# variables unset inline (MLR_GIT_LOCATION_VARS, MLR_GIT_PATHSPEC_VARS), and
+# the row's python ls-files gets env= without them, so a hook's GIT_DIR can
+# neither make the guard accept the tree nor point ls-files at another repo.
+# Legs, every git call through gcg_git (no location or pathspec variable, no
+# global or system config, a scratch HOME, discovery stopped at the scratch
+# dir): a plain directory is refused for having no .git; a fresh `git init` is
+# accepted; a subdirectory of it holding a stray empty .git directory is
+# refused (git finds the repo above, whose top is not ROOT); a .git FILE
+# pointing nowhere is refused with git's own message. Static: the row calls
+# mlr_git_tree_why before its ls-files, and its python passes env= built from
+# the two variable lists. And the location list holds the fixed list and every
+# variable the git on PATH names (minus GIT_CONFIG*), as KernRift's does.
+TOTAL=$((TOTAL + 1)); GCG_WHY=""
+GCG_D=$(mktemp -d "$SUITE_TMP/gcg.XXXXXX"); mkdir -p "$GCG_D/home" "$GCG_D/plain" "$GCG_D/repo" "$GCG_D/dang"
+gcg_git() {
+    local v u=()
+    for v in $MLR_GIT_LOCATION_VARS $MLR_GIT_PATHSPEC_VARS; do u+=(-u "$v"); done
+    env "${u[@]}" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 HOME="$GCG_D/home" GIT_CEILING_DIRECTORIES="$GCG_D" git "$@"
+}
+if ! declare -F mlr_git_tree_why > /dev/null || [ -z "${MLR_GIT_LOCATION_VARS:-}" ] || [ -z "${MLR_GIT_PATHSPEC_VARS:-}" ]; then
+    GCG_WHY="$GCG_WHY [mlr_git_tree_why is not defined, or MLR_GIT_LOCATION_VARS / MLR_GIT_PATHSPEC_VARS is empty]"
+else
+    for GCG_V in $MLR_GIT_LOCATION_FIXED $( (unset $MLR_GIT_LOCATION_VARS; cd / && git rev-parse --local-env-vars) 2> /dev/null | grep '^GIT_[A-Za-z0-9_]*$' | grep -v '^GIT_CONFIG'); do
+        case " $MLR_GIT_LOCATION_VARS " in *" $GCG_V "*) ;; *) GCG_WHY="$GCG_WHY [$GCG_V is not in MLR_GIT_LOCATION_VARS]" ;; esac
+    done
+    gcg_leg() {   # <tag> <root> <want: empty or a grep -F text>
+        local got; got=$(mlr_git_tree_why "$2" gcg_git)
+        if [ -z "$3" ]; then [ -z "$got" ] || GCG_WHY="$GCG_WHY [$1: refused: $got]"
+        else [[ $got == "needs a git checkout (git ls-files): "* ]] && grep -qF -- "$3" <<< "$got" \
+                 || GCG_WHY="$GCG_WHY [$1: said '$got', want 'needs a git checkout (git ls-files): ...$3...']"; fi
+    }
+    GCG_R=$(cd "$GCG_D" && pwd -P)
+    gcg_leg plain "$GCG_D/plain" "not inside a git work tree: $GCG_R/plain has no .git"
+    if gcg_git -C "$GCG_D/repo" init -q > /dev/null 2>&1; then
+        mkdir -p "$GCG_D/repo/sub/.git"
+        gcg_leg repo "$GCG_D/repo" ""
+        gcg_leg subdir "$GCG_D/repo/sub" "git says the top of its work tree is $GCG_R/repo, not $GCG_R/repo/sub"
+    else GCG_WHY="$GCG_WHY [git init failed in $GCG_D/repo]"; fi
+    printf 'gitdir: %s/nowhere\n' "$GCG_R" > "$GCG_D/dang/.git"
+    # git's own words for this differ by version (2.53: "not a git repository:
+    # .../nowhere"; 2.56: "gitfile does not point to a valid repository:
+    # .../dang/.git"), so the leg asks the same isolated git for them and wants
+    # the guard to quote them -- and wants them to be a refusal naming this file
+    # or its target, so a git that accepted the file is still caught.
+    GCG_DM=$(gcg_git -C "$GCG_R/dang" rev-parse --show-toplevel 2>&1 > /dev/null | head -1)
+    case "$GCG_DM" in
+        "fatal: "*"$GCG_R/nowhere"*|"fatal: "*"$GCG_R/dang/.git"*)
+            gcg_leg dangling "$GCG_D/dang" "not inside a git work tree: git says: $GCG_DM" ;;
+        *) GCG_WHY="$GCG_WHY [dangling: git did not refuse the .git file naming it or its target: '$GCG_DM']" ;;
+    esac
+fi
+# Static legs, read from suite_tmp_single_root's own block (its header comment to its PASS line).
+GCG_B=$(awk 'index($0, "# suite_tmp_single_root: no test script") == 1 { st = 1 } st { print } st && /suite_tmp_single_root: PASS/ { exit }' "$DIR/run_tests.sh")
+GCG_O=$(awk '!g && !/^[[:space:]]*#/ && /mlr_git_tree_why "\$DIR\/\.\."/ { g = NR } index($0, "subprocess.run([\x27git\x27, \x27ls-files\x27") { print (g ? g : 0) " " NR; exit }' <<< "$GCG_B")
+case "$GCG_O" in
+    "") GCG_WHY="$GCG_WHY [suite_tmp_single_root: its header or its ls-files call was not found]" ;;
+    "0 "*) GCG_WHY="$GCG_WHY [suite_tmp_single_root: no mlr_git_tree_why before its ls-files]" ;;
+esac
+grep -qxF 'STR_OUT=$(cd "$DIR/.." && python3 -I - "$MLR_GIT_LOCATION_VARS $MLR_GIT_PATHSPEC_VARS" <<'"'"'STR_PYEOF'"'"' 2>&1' <<< "$GCG_B" \
+    || GCG_WHY="$GCG_WHY [suite_tmp_single_root: its python is not given the two variable lists as argv[1]]"
+grep -qxF "GENV = {k: v for k, v in os.environ.items() if k not in set(sys.argv[1].split())}" <<< "$GCG_B" \
+    || GCG_WHY="$GCG_WHY [suite_tmp_single_root: no GENV built from argv[1]'s list]"
+[ "$(grep -c "subprocess.run(\['git', 'ls-files'" <<< "$GCG_B")" = 1 ] && grep -A2 "subprocess.run(\['git', 'ls-files'" <<< "$GCG_B" | grep -qF 'env=GENV' \
+    || GCG_WHY="$GCG_WHY [suite_tmp_single_root: its ls-files call does not pass env=GENV]"
+rm -rf "$GCG_D"
+if [ -z "$GCG_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  git_checkout_guard: PASS (no .git, a subdirectory with a stray .git and a dangling .git file are refused with the reason, git's own message included; a fresh repo is accepted; suite_tmp_single_root asks it first and its ls-files runs without the location and pathspec variables)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: git_checkout_guard$GCG_WHY"
+fi
+
+# suite_tmp_single_root: no test script writes under a literal /tmp any more.
+# Scope by DISCOVERY: every tracked tests/**/*.sh and tests/**/*.py, the
+# Makefile, and every tests/... or tools/... script that run_tests.sh names
+# (tools/nvptx_coverage.py is one). The rest of tools/ -- the GPU firmware and
+# trace utilities, which no test runs and which read their own fixed inputs --
+# is not test scratch (the design's GPU-runtime exclusion). A hit is a /tmp path component on a line that is not a
+# whole-line comment; the ALLOW entries (file + fixed text, each with its
+# reason) are the only ones accepted, and an entry that matches nothing fails
+# too. Also refused: a row that cd's into SUITE_TMP or TMPDIR itself; a
+# run_tests.sh without `export TMPDIR="$SUITE_TMP"` (the tempfile users and
+# the tools the suite runs follow TMPDIR, not literal paths); and a
+# standalone test script that does not source helpers/test_tmp.sh and export
+# its root as TMPDIR (its plain mktemp would land outside the root).
+# Outside a git checkout (#609) the row FAILs with mlr_git_tree_why's line
+# instead of scanning an empty list; its ls-files runs without the location
+# and pathspec variables (row git_checkout_guard).
+TOTAL=$((TOTAL + 1))
+STR_GIT=$(mlr_git_tree_why "$DIR/..")
+if [ -n "$STR_GIT" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($STR_GIT)"
+else
+STR_OUT=$(cd "$DIR/.." && python3 -I - "$MLR_GIT_LOCATION_VARS $MLR_GIT_PATHSPEC_VARS" <<'STR_PYEOF' 2>&1
+import os, re, subprocess, sys
+T = '/' + 'tmp'   # spelled apart: this row's own text must not match itself
+GENV = {k: v for k, v in os.environ.items() if k not in set(sys.argv[1].split())}
+files = subprocess.run(['git', 'ls-files', ':(glob)tests/**/*.sh', ':(glob)tests/**/*.py',
+                        'Makefile'],
+                       capture_output=True, text=True, env=GENV).stdout.split()
+src = open('tests/run_tests.sh', encoding='utf-8', errors='replace').read()
+for m in sorted(set(re.findall(r'(?<![A-Za-z0-9_.-])((?:tests|tools)/[A-Za-z0-9_./-]+\.(?:sh|py))', src))):
+    files.append(m)
+files = sorted(set(f for f in files if not f.startswith('tests/golden/')))
+ALLOW = [  # (file, fixed text with @ for the root, reason)
+    ('tests/helpers/test_tmp.sh', '_ktr_raw=@; _ktr_from=default', 'the default of the rule'),
+    ('tests/run_tests.sh', 'for STO_D in @ "$T0_ROOT"; do', 'suite_tmp_nothing_outside_root: looks for strays there'),
+    ('tests/run_tests.sh', 'T0_TMPS=@', 'suite_tmp_root_rule: the expected default'),
+    ('tests/run_tests.sh', 'BPO_OLD="@/mlrift_tiny.json @/mlrift_escape_test.json"', 'bpe_smoke_writes_under_tmpdir: the old output names it checks were not written'),
+]
+pat = re.compile(r'(?<![A-Za-z0-9_.}/])' + re.escape(T) + r'(?![A-Za-z0-9_])')
+used = [0] * len(ALLOW)
+bad = []
+for f in files:
+    try:
+        lines = open(f, encoding='utf-8', errors='replace').read().split('\n')
+    except OSError as e:
+        bad.append('%s: unreadable (%s)' % (f, e)); continue
+    for n, l in enumerate(lines, 1):
+        if l.lstrip().startswith('#') or not pat.search(l):
+            continue
+        hit = [k for k, (af, at, _) in enumerate(ALLOW) if af == f and at.replace('@', T) in l]
+        if hit:
+            for k in hit: used[k] += 1
+        else:
+            bad.append('%s:%d: %s' % (f, n, l.strip()[:90]))
+    for n, l in enumerate(lines, 1):
+        if f.endswith('.sh') and re.match(r'\s*cd\s+"?\$\{?(SUITE_TMP|TMPDIR)\}?"?\s*($|[;&|)])', l):
+            bad.append('%s:%d: cd into the run\'s scratch directory itself: %s' % (f, n, l.strip()[:60]))
+# Statements, not mentions, and in their place: each must START a line
+# (leading blanks allowed) -- so a comment or this check's own text never
+# satisfies it -- occur EXACTLY ONCE, and sit where it takes effect, so a
+# heredoc body or a later copy cannot stand in for the real one. In
+# run_tests.sh the export is in the prologue, before the EXIT-trap install
+# line; in a standalone script the three lines run in KR's order: the source
+# of test_tmp.sh, the MLRT_R=$(mlr_test_root ...) || exit 2 line right after
+# it, then the export (only comment or blank lines between those two).
+STR_EXP = re.compile(r'^[ \t]*export TMPDIR="\$SUITE_TMP"(?:[ \t]|$)')
+STR_TRAP = re.compile(r'^trap \'eval "\$SUITE_EXIT_TRAP"\' EXIT$')
+STR_SRC = re.compile(r'^[ \t]*\. "\$DIR/\.\./helpers/test_tmp\.sh"[ \t]*$')
+STR_ROOT = re.compile(r'^MLRT_R=\$\(mlr_test_root "\$[A-Z]+"\) \|\| exit 2$')
+STR_SEXP = re.compile(r'^[ \t]*export TMPDIR="\$MLRT_R"[ \t]*$')
+rl = src.split('\n')
+ex = [i for i, l in enumerate(rl) if STR_EXP.match(l)]
+tr = [i for i, l in enumerate(rl) if STR_TRAP.match(l)]
+if len(ex) != 1:
+    bad.append('tests/run_tests.sh: export TMPDIR="$SUITE_TMP" starts %d lines, want exactly one (tempfile users and the tools it runs would write outside the root)' % len(ex))
+elif not tr or ex[0] > tr[0]:
+    bad.append('tests/run_tests.sh: export TMPDIR="$SUITE_TMP" (line %d) is not in the prologue, before the EXIT-trap install' % (ex[0] + 1))
+for f in ('tests/diff/run.sh', 'tests/fuzz/run.sh', 'tests/smoke/run.sh', 'tests/nn/run_nn_tests.sh'):
+    tl = open(f).read().split('\n')
+    so = [i for i, l in enumerate(tl) if STR_SRC.match(l)]
+    se = [i for i, l in enumerate(tl) if STR_SEXP.match(l)]
+    if len(so) != 1:
+        bad.append('%s: sources tests/helpers/test_tmp.sh on %d lines, want exactly one' % (f, len(so)))
+    if len(se) != 1:
+        bad.append('%s: export TMPDIR="$MLRT_R" starts %d lines, want exactly one (its plain mktemp would land outside the root)' % (f, len(se)))
+    if len(so) == 1 and len(se) == 1:
+        i = so[0]
+        gap = tl[i + 2:se[0]] if i + 1 < len(tl) else []
+        if not (i + 1 < len(tl) and STR_ROOT.match(tl[i + 1]) and se[0] > i + 1
+                and all(g.strip() == '' or g.lstrip().startswith('#') for g in gap)):
+            bad.append('%s: the test_tmp.sh source, the MLRT_R=$(mlr_test_root ...) line and export TMPDIR="$MLRT_R" are not consecutive statements in that order' % f)
+for k, u in enumerate(used):
+    if not u:
+        bad.append('allow-list entry no longer matches: %s %r' % (ALLOW[k][0], ALLOW[k][1]))
+print('SCANNED %d files, %d allowed hits, %d bad' % (len(files), sum(used), len(bad)))
+for b in bad[:12]:
+    print('BAD ' + b)
+if len(bad) > 12:
+    print('BAD ... and %d more' % (len(bad) - 12))
+STR_PYEOF
+)
+if printf '%s\n' "$STR_OUT" | grep -q '^SCANNED' && ! printf '%s\n' "$STR_OUT" | grep -q '^BAD'; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_single_root: PASS ($(printf '%s\n' "$STR_OUT" | sed -n 's/^SCANNED //p'); TMPDIR exported; every standalone script sources test_tmp.sh)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_single_root ($(printf '%s\n' "$STR_OUT" | tr '\n' '|' | cut -c1-900))"
+fi
+fi
+
+# suite_tmp_root_rule: tests/helpers/test_tmp.sh's rule, under bash AND dash
+# (Makefile recipes source it with /bin/sh): MLR_TEST_TMP wins over TMPDIR;
+# TMPDIR when MLR_TEST_TMP is unset or empty; /tmp with neither; the result is
+# canonical (a symlinked root resolves to its target); a refusal prints its
+# FATAL on stderr only, nothing on stdout.
+TOTAL=$((TOTAL + 1))
+if [ ! -f "$DIR/helpers/test_tmp.sh" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_root_rule (tests/helpers/test_tmp.sh is missing)"
+else
+T0_TMPS=/tmp
+KRR_D=$(mktemp -d "$T0_W/krr.XXXXXX"); mkdir -p "$KRR_D/a" "$KRR_D/b"; ln -s "$KRR_D/a" "$KRR_D/l"
+KRR_A=$(cd "$KRR_D/a" && pwd -P); KRR_B=$(cd "$KRR_D/b" && pwd -P); KRR_TMP=$(cd "$T0_TMPS" && pwd -P)
+KRR_BAD=""; KRR_N=0; KRR_NOTE=""
+KRR_DNX=$(awk -v t="$KRR_TMP" '{ m = $5; if ((t == m || index(t, m "/") == 1 || m == "/") && length(m) >= length(b)) { b = m; o = $6 } } END { print (o ~ /(^|,)noexec(,|$)/) ? 1 : 0 }' /proc/self/mountinfo 2> /dev/null)
+[ "$KRR_DNX" = 1 ] && KRR_NOTE="; leg D: the default root is on a noexec mount here, so its refusal was required"
+for KRR_SH in bash dash; do
+    if ! command -v "$KRR_SH" > /dev/null 2>&1; then KRR_BAD="$KRR_BAD [$KRR_SH not installed]"; continue; fi
+    for KRR_CASE in "A|$KRR_D/a|$KRR_D/b|$KRR_A" "B||$KRR_D/b|$KRR_B" "B-unset|-|$KRR_D/b|$KRR_B" "D|-|-|$KRR_TMP" "L|$KRR_D/l|-|$KRR_A"; do
+        KRR_NM=${KRR_CASE%%|*}; KRR_R=${KRR_CASE#*|}; KRR_K=${KRR_R%%|*}; KRR_R=${KRR_R#*|}; KRR_T=${KRR_R%%|*}; KRR_W=${KRR_R#*|}
+        KRR_ENV="env -u MLR_TEST_TMP -u TMPDIR"
+        [ "$KRR_K" = "-" ] || KRR_ENV="$KRR_ENV MLR_TEST_TMP=$KRR_K"
+        [ "$KRR_T" = "-" ] || KRR_ENV="$KRR_ENV TMPDIR=$KRR_T"
+        KRR_GOT=$($KRR_ENV "$KRR_SH" -c '. "$1/helpers/test_tmp.sh"; mlr_test_root "$1/.."' krr "$DIR" 2> "$KRR_D/err"); KRR_RC=$?
+        if [ "$KRR_NM" = D ] && [ "$KRR_DNX" = 1 ]; then
+            if [ "$KRR_RC" = 2 ] && [ -z "$KRR_GOT" ] && grep -q 'cannot be executed' "$KRR_D/err"; then KRR_N=$((KRR_N + 1))
+            else KRR_BAD="$KRR_BAD [$KRR_SH D on a noexec default root: rc $KRR_RC, got '$KRR_GOT', stderr '$(head -c 80 "$KRR_D/err")']"; fi
+        elif [ "$KRR_RC" = 0 ] && [ "$KRR_GOT" = "$KRR_W" ] && [ ! -s "$KRR_D/err" ]; then KRR_N=$((KRR_N + 1))
+        else KRR_BAD="$KRR_BAD [$KRR_SH $KRR_NM: rc $KRR_RC, got '$KRR_GOT' want '$KRR_W', stderr '$(head -c 80 "$KRR_D/err")']"; fi
+    done
+    KRR_GOT=$(env MLR_TEST_TMP=rel "$KRR_SH" -c '. "$1/helpers/test_tmp.sh"; mlr_test_root "$1/.."' krr "$DIR" 2> "$KRR_D/err"); KRR_RC=$?
+    if [ "$KRR_RC" = 2 ] && [ -z "$KRR_GOT" ] && grep -q '^FATAL: scratch root .rel. (from MLR_TEST_TMP)' "$KRR_D/err"; then KRR_N=$((KRR_N + 1))
+    else KRR_BAD="$KRR_BAD [$KRR_SH refusal: rc $KRR_RC, stdout '$KRR_GOT', stderr '$(head -c 80 "$KRR_D/err")']"; fi
+done
+rm -rf "$KRR_D"
+if [ -z "$KRR_BAD" ]; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_root_rule: PASS ($KRR_N cases under bash and dash: MLR_TEST_TMP > TMPDIR > the default, canonical, FATAL on stderr only$KRR_NOTE)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_root_rule ($KRR_BAD )"
+fi
+fi
+
+# suite_tmp_root_refusals: every root mlr_test_root must refuse, each with exit
+# 2, nothing on stdout, and a FATAL naming the variable and the reason: one
+# that does not exist; a file; a read-only directory; a relative path; one
+# inside the checkout; one per character outside [A-Za-z0-9._/+@-]; one where
+# a file cannot be executed. That last leg uses a REAL noexec directory when
+# the host has a writable one; only without one does it fall back to the
+# test-only MLR_TEST__EXEC_PROBE_MODE=0644. The PASS text says which ran.
+TOTAL=$((TOTAL + 1))
+if [ ! -f "$DIR/helpers/test_tmp.sh" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_root_refusals (tests/helpers/test_tmp.sh is missing)"
+else
+KRF_D=$(mktemp -d "$T0_W/krf.XXXXXX")
+KRF_BAD=""; KRF_N=0
+krf_leg() {   # krf_leg NAME VALUE WANT-TEXT [ENV...]
+    local nm=$1 v=$2 want=$3 got rc
+    shift 3
+    got=$(env "$@" MLR_TEST_TMP="$v" bash -c '. "$1/helpers/test_tmp.sh"; mlr_test_root "$1/.."' krf "$DIR" 2> "$KRF_D/err"); rc=$?
+    if [ "$rc" = 2 ] && [ -z "$got" ] && grep -q "(from MLR_TEST_TMP)" "$KRF_D/err" && grep -qF -- "$want" "$KRF_D/err"; then KRF_N=$((KRF_N + 1))
+    else KRF_BAD="$KRF_BAD [$nm: rc $rc, stdout '$got', stderr '$(head -c 100 "$KRF_D/err")']"; fi
+}
+: > "$KRF_D/file"; mkdir -p "$KRF_D/ro"; chmod 555 "$KRF_D/ro"
+krf_leg missing "$KRF_D/nope" "does not exist"
+krf_leg file "$KRF_D/file" "is not a directory"
+KRF_RONOTE=""
+if [ -w "$KRF_D/ro" ]; then
+    KRF_RONOTE="; read-only leg not applicable: a mode-555 directory is writable for uid $(id -u)"
+else krf_leg read-only "$KRF_D/ro" "is not writable"; fi
+krf_leg relative "krf_rel" "is a relative path"
+krf_leg in-checkout "$DIR" "inside the checkout"
+KRF_I=0
+for KRF_C in ',' '|' '&' '#' "'" '"' '\' ' ' '*' '%' '$'; do
+    KRF_I=$((KRF_I + 1)); mkdir -p "$KRF_D/c${KRF_I}x${KRF_C}y"
+    krf_leg "char[$KRF_C]" "$KRF_D/c${KRF_I}x${KRF_C}y" "has a character outside"
+done
+KRF_NX=""
+for KRF_C in /run/lock $(awk '{ for (i = 1; i <= NF; i++) if ($i == "-") break; if ($6 ~ /(^|,)noexec(,|$)/) print $5 }' /proc/self/mountinfo 2> /dev/null); do
+    if [ -d "$KRF_C" ] && [ -w "$KRF_C" ] && [ -k "$KRF_C" ] && awk -v m="$KRF_C" '$5 == m || index(m, $5 "/") == 1 { print $6 }' /proc/self/mountinfo | grep -q 'noexec'; then
+        KRF_NX=$(mktemp -d "$KRF_C/mlrprobe.XXXXXX" 2> /dev/null) && break
+    fi
+    KRF_NX=""
+done
+if [ -n "$KRF_NX" ]; then
+    krf_leg "noexec[$KRF_NX]" "$KRF_NX" "cannot be executed"
+    rm -rf "$KRF_NX"; KRF_HOW="real noexec dir ${KRF_NX%/*}"
+else
+    krf_leg "noexec[knob]" "$KRF_D" "cannot be executed" MLR_TEST__EXEC_PROBE_MODE=0644
+    KRF_HOW="fallback knob MLR_TEST__EXEC_PROBE_MODE=0644 (no writable noexec directory on this host)"
+fi
+KRF_GOT=$(env MLR_TEST_TMP="$KRF_D" MLR_TEST__EXEC_PROBE_MODE=0700 bash -c '. "$1/helpers/test_tmp.sh"; mlr_test_root "$1/.."' krf "$DIR" 2> "$KRF_D/err"); KRF_RC=$?
+if [ "$KRF_RC" = 2 ] && [ -z "$KRF_GOT" ] && grep -q "the only accepted value is 0644" "$KRF_D/err"; then KRF_N=$((KRF_N + 1)); else KRF_BAD="$KRF_BAD [knob 0700 accepted: rc $KRF_RC]"; fi
+chmod 755 "$KRF_D/ro" 2> /dev/null; rm -rf "$KRF_D"
+if [ -z "$KRF_BAD" ]; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_root_refusals: PASS ($KRF_N refusals, exit 2 + FATAL each; noexec leg: $KRF_HOW$KRF_RONOTE)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_root_refusals ($KRF_BAD )"
+fi
+fi
+
+# suite_tmp_headroom_refuses: a root below the free-space floor stops the
+# suite before it creates anything or runs a row: exit 2, a FATAL naming the
+# root, the source (quota/statvfs) and what is short. Legs: a byte floor no
+# disk meets; an inode floor no disk meets; a floor that is not an integer.
+# The child gets MLRC=/bin/false: it must never get as far as a compile.
+# Two guards keep a broken suite from running its rows in the child (and this
+# row in the child's child): (1) a suite whose prologue has no headroom check
+# is refused statically -- the patterns are assembled at run time so this
+# row's own text cannot satisfy them; (2) the child runs with MLR_T0_CHILD=1,
+# and a run that has it set spawns no children here (it fails instead). A
+# 2026-11-23 red run without (1) and (2) recursed: each child reached this row
+# and started three more.
+TOTAL=$((TOTAL + 1))
+KHR_BAD=""; KHR_N=0
+KHR_P1='python3 -I "$DIR/helpers/tmp_''headroom.py"'
+KHR_P2='mktemp -d "$MLR_TEST_ROOT/mlrc_''suite.XXXXXX"'
+if [ -n "${MLR_T0_CHILD:-}" ]; then
+    KHR_BAD=" [this run is itself a suite_tmp_headroom_refuses child (MLR_T0_CHILD set): its headroom check let it reach the rows]"
+elif ! grep -qF -- "$KHR_P1" "$DIR/run_tests.sh" || ! grep -qF -- "$KHR_P2" "$DIR/run_tests.sh"; then
+    KHR_BAD=" [run_tests.sh's prologue has no headroom check before SUITE_TMP (no tmp_headroom.py call, no mlrc_suite mktemp): a child run would start its rows]"
+else
+for KHR_LEG in "bytes|MLR_TEST_MIN_FREE_GIB=999999|too full" "inodes|MLR_TEST_MIN_FREE_INODES=999999999999|inodes free, the floor is 999999999999" "nonint|MLR_TEST_MIN_FREE_GIB=abc|is not a non-negative integer"; do
+    KHR_NM=${KHR_LEG%%|*}; KHR_R=${KHR_LEG#*|}; KHR_EV=${KHR_R%%|*}; KHR_W=${KHR_R#*|}
+    KHR_D=$(mktemp -d "$T0_W/khr.XXXXXX")
+    env -u MLR_SUITE_ACTIVE MLR_T0_CHILD=1 MLR_TEST_TMP="$KHR_D" "$KHR_EV" MLRC=/bin/false timeout -k 5 60 bash "$DIR/run_tests.sh" > "$KHR_D.out" 2> "$KHR_D.err" < /dev/null; KHR_RC=$?
+    KHR_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$KHR_D.out")
+    if [ "$KHR_RC" = 2 ] && [ "$KHR_ROWS" = 0 ] && grep -q '^FATAL: ' "$KHR_D.err" && grep -qF -- "$KHR_W" "$KHR_D.err" \
+        && { [ "$KHR_NM" = nonint ] || grep -q "scratch root $KHR_D is too full (\(quota\|statvfs\|df\);" "$KHR_D.err"; } && [ -z "$(ls -A "$KHR_D")" ]; then
+        KHR_N=$((KHR_N + 1))
+    else
+        KHR_BAD="$KHR_BAD [$KHR_NM: rc $KHR_RC, $KHR_ROWS row lines, root has '$(ls -A "$KHR_D" | tr '\n' ' ')', stderr '$(head -c 160 "$KHR_D.err")']"
+    fi
+    rm -rf "$KHR_D" "$KHR_D.out" "$KHR_D.err"
+done
+fi
+if [ -z "$KHR_BAD" ]; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_headroom_refuses: PASS ($KHR_N legs: byte floor, inode floor, non-integer floor -- exit 2 before any row, nothing created)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_headroom_refuses ($KHR_BAD )"
+fi
+
+# suite_tmp_headroom_reads_quota: tests/helpers/tmp_headroom.py sees a quota
+# that statvfs (and `df`) cannot, and does not invent an inode limit. Ported
+# from KernRift: one-directional per directory (a quota mount must give
+# source=quota and bytes between an independent decode taken just before and
+# just after; otherwise source=statvfs and bytes > 0), on the scratch root AND
+# the host's first quota-mounted directory; plus the f_files == 0 legs.
+TOTAL=$((TOTAL + 1))
+if [ ! -f "$DIR/helpers/tmp_headroom.py" ]; then
+    KHQ_OUT="BAD tests/helpers/tmp_headroom.py is missing"
+else
+KHQ_OUT=$(python3 -I - "${T0_ROOT:-$T0_W}" "$DIR/helpers/tmp_headroom.py" <<'KHQ_PYEOF' 2>&1
+import ctypes, os, struct, subprocess, sys
+root, helper = sys.argv[1], sys.argv[2]
+mounts = []
+for line in open('/proc/self/mountinfo'):
+    f = line.split()
+    sep = f.index('-')
+    mounts.append((f[4].replace('\\040', ' '), f[5] + ',' + (f[sep + 3] if len(f) > sep + 3 else '')))
+QOPT = ('usrquota', 'uquota', 'quota', 'grpquota', 'gquota')
+def mount_of(p):
+    best, opts = '', ''
+    for mp, o in mounts:
+        if (p == mp or p.startswith(mp.rstrip('/') + '/')) and len(mp) >= len(best):
+            best, opts = mp, o
+    return best, any(x in opts.split(',') for x in QOPT)
+libc = ctypes.CDLL(None, use_errno=True)
+def indep(d):
+    s = os.statvfs(d)
+    v = s.f_bavail * s.f_frsize
+    for t, i in ((0, os.geteuid()), (1, os.getegid())):
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+        b = ctypes.create_string_buffer(80)
+        r = libc.syscall(443, fd, ctypes.c_uint((0x800007 << 8) | t), ctypes.c_int(i), b)
+        os.close(fd)
+        if r == 0:
+            bh, bs, cur = struct.unpack_from('<QQQ', b.raw, 0)
+            lim = min([x for x in (bh, bs) if x] or [0])
+            if lim:
+                v = min(v, max(0, lim * 1024 - cur))
+    return v
+def helper_kv(args):
+    out = subprocess.run([sys.executable, '-I'] + args, capture_output=True, text=True).stdout.strip()
+    return out, dict(x.split('=', 1) for x in out.split() if '=' in x)
+def leg(d):
+    mp, has_q = mount_of(d)
+    lo = indep(d)
+    out, kv = helper_kv([helper, d])
+    hi = indep(d)
+    by = int(kv.get('bytes', '-1'))
+    if has_q:
+        ok = kv.get('source') == 'quota' and min(lo, hi) <= by <= max(lo, hi)
+    else:
+        ok = kv.get('source') == 'statvfs' and by > 0
+    return ok, '%s (mount %s, quota option %s): [%s] independent %d..%d' % (d, mp, has_q, out, lo, hi)
+bad, notes = [], []
+ok, m = leg(root); notes.append('root ' + m); ok or bad.append(m)
+qdir = next((mp for mp, o in mounts if any(x in o.split(',') for x in QOPT) and os.path.isdir(mp) and os.access(mp, os.R_OK | os.X_OK)), None)
+if qdir and mount_of(root)[0] != qdir:
+    ok, m = leg(qdir); notes.append('QUOTA LEG RAN on ' + m); ok or bad.append(m)
+elif qdir:
+    notes.append('QUOTA LEG RAN (the root itself is on quota mount %s)' % qdir)
+else:
+    notes.append('quota leg not run: no quota-mounted directory on this host')
+mock = ("import os, runpy, sys\n"
+        "real = os.statvfs\n"
+        "class Z:\n"
+        "    def __init__(self, s): self.s = s\n"
+        "    def __getattr__(self, k): return 0 if k in ('f_files', 'f_ffree', 'f_favail') else getattr(self.s, k)\n"
+        "os.statvfs = lambda p: Z(real(p))\n"
+        "sys.argv = ['tmp_headroom.py', sys.argv[1]]\n"
+        "runpy.run_path(%r, run_name='__main__')\n" % helper)
+out, kv = helper_kv(['-c', mock, root])
+if kv.get('inodes') != '-':
+    bad.append('statvfs with f_files=0: helper said [%s], want inodes=-' % out)
+else:
+    notes.append('f_files=0 mock -> inodes=-')
+zero = next((mp for mp, o in mounts if os.path.isdir(mp) and os.access(mp, os.R_OK | os.X_OK) and not mount_of(mp)[1]
+             and (lambda s: s.f_files == 0 and s.f_blocks > 0)(os.statvfs(mp))), None)
+if zero:
+    out, kv = helper_kv([helper, zero])
+    if kv.get('inodes') != '-':
+        bad.append('%s reports f_files=0, helper said [%s], want inodes=-' % (zero, out))
+    else:
+        notes.append('real f_files=0 mount %s -> inodes=-' % zero)
+print(('BAD ' + ' || '.join(bad)) if bad else ('OK ' + '; '.join(notes)))
+KHQ_PYEOF
+)
+fi
+if printf '%s' "$KHQ_OUT" | grep -q '^OK '; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_headroom_reads_quota: PASS (${KHQ_OUT#OK })"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_headroom_reads_quota ($(printf '%s' "$KHQ_OUT" | tr '\n' '|' | cut -c1-600))"
+fi
+
+# suite_tmp_helpers_match_kr: the two helpers are KernRift's, not forks.
+# tmp_headroom.py is KernRift's file byte for byte; test_tmp.sh is KernRift's
+# after tests/helpers/kr_name_map.sed (kr_test_root -> mlr_test_root,
+# KR_TEST_TMP -> MLR_TEST_TMP, KR_TEST__EXEC_PROBE_MODE ->
+# MLR_TEST__EXEC_PROBE_MODE, KRT_R -> MLRT_R) plus its '# MLRift copy' header
+# lines. The pins are KernRift main 9371dbe6, helpers last changed in KR
+# 000baf67; a KR change to either is ported by updating both pins here.
+TOTAL=$((TOTAL + 1))
+HMK_WHY=""
+HMK_PY_PIN=ae83bf78dc8b4ab7a95deda3b44b5de11cd09d7fb9f3dd6509e572c6360ddb8a
+HMK_SH_PIN=0622309126072be71332a2d6d323540577491995e292e8467ba33d602c91714d
+if [ -f "$DIR/helpers/tmp_headroom.py" ]; then
+    HMK_PY=$(sha256sum < "$DIR/helpers/tmp_headroom.py" | cut -d' ' -f1)
+    [ "$HMK_PY" = "$HMK_PY_PIN" ] || HMK_WHY="$HMK_WHY [tmp_headroom.py sha256 $HMK_PY, want KR's $HMK_PY_PIN]"
+else HMK_WHY="$HMK_WHY [tests/helpers/tmp_headroom.py is missing]"; fi
+if [ -f "$DIR/helpers/test_tmp.sh" ]; then
+    HMK_SH=$(grep -v '^# MLRift copy' "$DIR/helpers/test_tmp.sh" | sha256sum | cut -d' ' -f1)
+    [ "$HMK_SH" = "$HMK_SH_PIN" ] || HMK_WHY="$HMK_WHY [test_tmp.sh without its '# MLRift copy' header: sha256 $HMK_SH, want KR's through kr_name_map.sed $HMK_SH_PIN]"
+    grep -q '^# MLRift copy' "$DIR/helpers/test_tmp.sh" || HMK_WHY="$HMK_WHY [test_tmp.sh has no '# MLRift copy' header naming its KR source]"
+else HMK_WHY="$HMK_WHY [tests/helpers/test_tmp.sh is missing]"; fi
+[ -f "$DIR/helpers/kr_name_map.sed" ] || HMK_WHY="$HMK_WHY [tests/helpers/kr_name_map.sed is missing]"
+if [ -z "$HMK_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_helpers_match_kr: PASS (tmp_headroom.py = KR's bytes; test_tmp.sh = KR's through kr_name_map.sed)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_helpers_match_kr ($HMK_WHY )"
+fi
+
+# suite_abort_removes_scratch: suite_abort removes the run's private scratch
+# directory SUITE_TMP and nothing outside it. Checked in a child shell (its
+# own $$) whose SUITE_TMP is a private P: it fills P, puts a same-pattern
+# sibling next to P (a name-based sweep would take it), starts a writer that
+# keeps re-creating P and a file in it and, once SUITE_ABORT_HOOK TERMs it,
+# goes on for three more 50 ms rounds (suite_abort looks again and removes P
+# until it stays gone), and calls the real suite_abort, taken from this file.
+# P must be gone, the sibling must survive, the exit status is 130.
+TOTAL=$((TOTAL + 1))
+sab_fn=$(sed -n '/^suite_abort() {/,/^}/p' "$DIR/run_tests.sh")
+if [ -z "$sab_fn" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_abort_removes_scratch (run_tests.sh defines no suite_abort())"
+else
+SAB_R=$(mktemp -d "$T0_W/sab.XXXXXX")
+sab_out=$(DIR="$DIR" SUITE_TMP="$SAB_R/p" SAB_R="$SAB_R" bash -c "$sab_fn"'
+echo "pid $$"
+mkdir -p "$SUITE_TMP/mlrc_x_$$.d"
+: > "$SUITE_TMP/mlrc_test_$$"; : > "$SUITE_TMP/mlrc_ir_$$.ll"
+: > "$SAB_R/mlrc_test_$$"
+( trap "n=3" TERM; n=-1; while :; do mkdir -p "$SUITE_TMP"; : > "$SUITE_TMP/x"; if [ "$n" -ge 0 ]; then [ "$n" -eq 0 ] && exit 0; n=$((n - 1)); fi; sleep 0.05; done ) &
+SUITE_ABORT_HOOK="kill -TERM $!"
+sleep 0.1
+suite_abort 130' 2>&1)
+sab_rc=$?
+sleep 0.5
+sab_pid=$(printf '%s\n' "$sab_out" | sed -n 's/^pid //p')
+sab_why=""
+[ -n "$sab_pid" ] || sab_why="$sab_why no child pid;"
+[ "$sab_rc" = 130 ] || sab_why="$sab_why rc=$sab_rc;"
+[ -e "$SAB_R/p" ] && sab_why="$sab_why P left: $(ls -A "$SAB_R/p" | tr '\n' ' ');"
+[ -n "$sab_pid" ] && [ ! -e "$SAB_R/mlrc_test_$sab_pid" ] && sab_why="$sab_why the sibling mlrc_test_<pid> outside P was removed;"
+rm -rf "$SAB_R"
+if [ -z "$sab_why" ]; then
+    PASS=$((PASS + 1)); echo "  suite_abort_removes_scratch: PASS (SUITE_TMP removed although a writer kept re-creating it after SUITE_ABORT_HOOK TERMed it; a sibling outside it kept; exit 130)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_abort_removes_scratch ($sab_why output: $(printf '%s' "$sab_out" | tr '\n' '|' | head -c 160))"
+fi
+fi
+
+# bpe_smoke_writes_under_tmpdir: the two bpe smoke programs that write files
+# (writer_smoke: mlrift_tiny.json and mlrift_escape_test.json; wordcount_smoke:
+# its 6 MiB multi-thread fixture) take the directory from TMPDIR, so under the
+# suite they write inside SUITE_TMP. Static leg: neither source has a /tmp
+# string literal on a non-comment line, and both call getenv("TMPDIR").
+# Dynamic leg (x86_64 hosts, where both run): writer_smoke run with TMPDIR
+# set to a private directory must leave its two files there and must not
+# create or modify /tmp/mlrift_tiny.json or /tmp/mlrift_escape_test.json.
+TOTAL=$((TOTAL + 1))
+BPO_WHY=""
+for BPO_F in writer_smoke wordcount_smoke; do
+    BPO_S="$DIR/bpe/$BPO_F.mlr"
+    grep -nE '"/[t]mp/' "$BPO_S" | grep -vE '^[0-9]+:[[:space:]]*//' > "$T0_W/bpo_lit" && BPO_WHY="$BPO_WHY [$BPO_F.mlr has system-temp-dir string literals at lines $(cut -d: -f1 "$T0_W/bpo_lit" | tr '\n' ' ')]"
+    grep -q 'getenv("TMPDIR")' "$BPO_S" || BPO_WHY="$BPO_WHY [$BPO_F.mlr does not read getenv(\"TMPDIR\")]"
+done
+BPO_OLD="/tmp/mlrift_tiny.json /tmp/mlrift_escape_test.json"
+if [ "$RUN_ARCH" = "x86_64" ]; then
+    BPO_D=$(mktemp -d "$T0_W/bpo.XXXXXX")
+    : > "$T0_W/bpo_stamp"; sleep 1
+    if (cd "$DIR/.." && $MLRC --arch=x86_64 tests/bpe/writer_smoke.mlr -o "$BPO_D/w" > /dev/null 2>&1); then
+        (cd "$DIR/.." && TMPDIR="$BPO_D" timeout 300 "$BPO_D/w" > "$BPO_D/out" 2>&1); BPO_RC=$?
+        [ "$BPO_RC" = 0 ] || BPO_WHY="$BPO_WHY [writer_smoke exit $BPO_RC]"
+        for BPO_N in mlrift_tiny.json mlrift_escape_test.json; do
+            [ -s "$BPO_D/$BPO_N" ] || BPO_WHY="$BPO_WHY [$BPO_N not written under TMPDIR]"
+        done
+        for BPO_O in $BPO_OLD; do
+            if [ -e "$BPO_O" ] && [ "$BPO_O" -nt "$T0_W/bpo_stamp" ]; then
+                BPO_WHY="$BPO_WHY [$BPO_O written by this run]"
+                rm -f "$BPO_O"   # this run wrote it, so it is this run's to remove
+            fi
+        done
+    else BPO_WHY="$BPO_WHY [writer_smoke did not compile]"; fi
+    rm -rf "$BPO_D"
+fi
+rm -f "$T0_W/bpo_stamp" "$T0_W/bpo_lit"
+if [ -z "$BPO_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  bpe_smoke_writes_under_tmpdir: PASS (no system-temp-dir literal; getenv(\"TMPDIR\") in both; writer_smoke's two files under TMPDIR, none in the system temp dir)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: bpe_smoke_writes_under_tmpdir ($BPO_WHY )"
+fi
+
+# suite_no_nested_suite: a suite started with MLR_T0_CHILD set (the marker
+# suite_tmp_headroom_refuses puts on its children) never runs a row: it stops
+# with exit 3 at a guard placed before the first row (after the headroom check,
+# which is where such a child is meant to stop with exit 2). This is the
+# backstop against the recursion a 2026-11-23 red run hit. Static leg: the
+# guard line occurs exactly once, before the first run_test call. Dynamic leg
+# (only when the static leg holds, so a suite without the guard is never
+# started): a child with MLR_T0_CHILD=1, the floors at 0, MLRC=/bin/false and
+# a private MLR_TEST_TMP exits 3 within 20 s, says FATAL, prints no row line
+# and leaves the private directory empty.
+TOTAL=$((TOTAL + 1))
+SNN_WHY=""
+SNN_GUARD='if [ -n "${MLR_T0_CHILD:-}" ]; then echo "FATAL: MLR_T0_CHILD is set: a suite_tmp_headroom_refuses child got past the headroom check; a nested suite never runs rows" >&2; exit 3; fi'
+SNN_AT=$(grep -nxF -- "$SNN_GUARD" "$DIR/run_tests.sh" | cut -d: -f1)
+SNN_FIRST=$(grep -nE '^run_test ' "$DIR/run_tests.sh" | head -1 | cut -d: -f1)
+if [ "$(printf '%s\n' "$SNN_AT" | grep -c .)" != 1 ]; then
+    SNN_WHY=" [the MLR_T0_CHILD guard line occurs $(printf '%s\n' "$SNN_AT" | grep -c .) times, want 1]"
+elif [ -z "$SNN_FIRST" ] || [ "$SNN_AT" -gt "$SNN_FIRST" ]; then
+    SNN_WHY=" [the MLR_T0_CHILD guard (line $SNN_AT) comes after the first row (line $SNN_FIRST)]"
+elif [ -n "${MLR_T0_CHILD:-}" ]; then
+    SNN_WHY=" [this run has MLR_T0_CHILD set and still reached the rows]"
+else
+    SNN_D=$(mktemp -d "$T0_W/snn.XXXXXX")
+    env -u MLR_SUITE_ACTIVE MLR_T0_CHILD=1 MLR_TEST_TMP="$SNN_D" MLR_TEST_MIN_FREE_GIB=0 MLR_TEST_MIN_FREE_INODES=0 MLRC=/bin/false \
+        timeout -k 5 20 bash "$DIR/run_tests.sh" > "$SNN_D.out" 2> "$SNN_D.err" < /dev/null; SNN_RC=$?
+    SNN_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$SNN_D.out")
+    if [ "$SNN_RC" != 3 ] || [ "$SNN_ROWS" != 0 ] || ! grep -q '^FATAL: MLR_T0_CHILD is set' "$SNN_D.err" || [ -n "$(ls -A "$SNN_D")" ]; then
+        SNN_WHY=" [child: rc $SNN_RC, $SNN_ROWS row lines, dir has '$(ls -A "$SNN_D" | tr '\n' ' ')', stderr '$(head -c 160 "$SNN_D.err")']"
+    fi
+    rm -rf "$SNN_D" "$SNN_D.out" "$SNN_D.err"
+fi
+if [ -z "$SNN_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  suite_no_nested_suite: PASS (the MLR_T0_CHILD guard precedes the first row; a marked child exits 3 before any row, nothing created)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_no_nested_suite ($SNN_WHY )"
+fi
+
+# --- inliner: an inlined call keeps the declared types (#670, #683) ---------
+# The AST inliner replaces a call of a one-expression function with the body,
+# substituting the arguments. The copy used to compute with the ARGUMENT's
+# type: an int32 -1 passed to `fn hi(uint64 x) -> uint64 { return x >> 32 }`
+# shifted arithmetically (18446744073709551615 where the call gives
+# 4294967295), and the same for <, /, %, a declared result type, an alias or a
+# type parameter; a float argument stayed a float; a bool or char printed as
+# true / A where the call prints 1 / 65 (#683). The programs are in
+# tests/inline_types/: each prints the inlined call next to a recursive twin
+# (never inlined). A leg with no runner (no qemu for the other 64-bit arch or
+# riscv32, no wine) is named; a row with one is a SKIP (counted as a pass,
+# this suite's convention), never a PASS.
+echo ""
+echo "--- inliner: an inlined call keeps the declared types (#670, #683) ---"
+IVC_FX="$DIR/inline_types"
+IVC_D=$(mktemp -d "$SUITE_TMP/ivc.XXXXXX")
+IVC_QX=$(qemu_bin x86_64 || true); IVC_QA=$(qemu_bin aarch64 || true); IVC_QRV=$(qemu_bin riscv32 || true)
+ivc_runner() {   # <arch>: sets IVC_R (runner prefix, empty = native); 1 when nothing runs it
+    IVC_R=""
+    case $1 in
+        x86_64) [ "$RUN_ARCH" = x86_64 ] && return 0; [ -n "$IVC_QX" ] || return 1; IVC_R=$IVC_QX ;;
+        arm64) [ "$RUN_ARCH" = arm64 ] && return 0; [ -n "$IVC_QA" ] || return 1; IVC_R=$IVC_QA ;;
+        riscv32) [ -n "$IVC_QRV" ] || return 1; IVC_R=$IVC_QRV ;;
+    esac
+    return 0
+}
+ivc_want() {   # <arch> <flags> <program> <expected text>: one leg
+    rm -f "$IVC_D/b"
+    if ! timeout -k 5 60 $MLRC --arch=$1 $2 "$IVC_FX/$3" -o "$IVC_D/b" > "$IVC_D/err" 2>&1; then
+        IVC_RAN=$((IVC_RAN + 1)); IVC_WHY="$IVC_WHY [$3 $1 ${2:-IR}: build failed: $(grep -m1 error "$IVC_D/err" | cut -c1-100)]"; return
+    fi
+    ivc_runner $1 || { IVC_NORUN="$IVC_NORUN $1"; return; }
+    IVC_RAN=$((IVC_RAN + 1))
+    IVC_GOT=$(timeout -k 5 60 $IVC_R "$IVC_D/b" 2>&1)
+    [ "$IVC_GOT" = "$4" ] || IVC_WHY="$IVC_WHY [$3 $1 ${2:-IR}: got '$(printf '%s' "$IVC_GOT" | tr '\n' '|' | cut -c1-160)']"
+}
+ivc_end() {   # <row> <legs wanted> <pass text>
+    IVC_SKIPPED=$(wc -w <<< "$IVC_NORUN")
+    [ $((IVC_RAN + IVC_SKIPPED)) = "$2" ] || IVC_WHY="$IVC_WHY [$IVC_RAN legs ran + $IVC_SKIPPED with no runner, want $2]"
+    if [ -n "$IVC_WHY" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $1$IVC_WHY"
+    elif [ -n "$IVC_NORUN" ]; then
+        SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $1: SKIP ($IVC_RAN legs ran and agreed; no runner for:$IVC_NORUN)"
+    else
+        PASS=$((PASS + 1)); echo "  $1: PASS (all $IVC_RAN legs ran; $3)"
+    fi
+}
+
+# R1. Every back end of both 64-bit arches: signedness (sig), a float
+# argument (float), callers that store through an index or a field (store),
+# names whose signedness is not provable through a type parameter (lv3), the
+# bool/char hint (hint), compares into an unsigned parameter (cmp), a struct
+# given to an integer parameter (struct_int, struct_pass: as before #670,
+# #690; struct_pass also gives a nested-struct field and struct array elements
+# to a type and an integer parameter), a float alias (falias: the value passes
+# through, also for an alias of an alias declared before it, and falias64:
+# through the longest chain the table allows; falias64s/falias64n: the same
+# length ending in a struct and in an undeclared name) and an int64 struct
+# field and a builtin's result through a type or alias parameter (shapes). IR
+# back ends only: float_twin (a --legacy call of a float into an integer
+# parameter segfaults, the #688 mirror), shapesf (an f64 struct field and
+# array element through a type parameter; a --legacy call with an f64 argument
+# after a print segfaults, #729) and the loop-variable
+# programs loopvar, lv, lv2 and lv4 (--legacy types a loop variable unsigned
+# and runs a negative range zero times, the #687 mirror; lv4 also has a `-> w`
+# target nothing declares, which --legacy refuses: #708, and float `->`,
+# destructure and static values). x86_64 only: asmout
+# (an asm out() target keeps its wrapper; MLRift's asm constraints are x86_64
+# registers). riscv32: sig32 (MLRift refuses 64-bit integers there).
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""; IVC_RAN=0; IVC_NORUN=""
+IVC_ST="$(printf '4294967295 4294967295\n4294967295 4294967295\n4294967295 4294967295')"
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
+        ivc_want $IVC_A "$IVC_M" sig.mlr "$(cat "$IVC_FX/sig.expected")"
+        ivc_want $IVC_A "$IVC_M" float.mlr "$(cat "$IVC_FX/float.expected")"
+        ivc_want $IVC_A "$IVC_M" store.mlr "$IVC_ST"
+        ivc_want $IVC_A "$IVC_M" lv3.mlr "$(printf '1 1\n1 1\n1 1 1 1\n1 1\n1 1\n1 1\n1 1\n1 1')"
+        ivc_want $IVC_A "$IVC_M" hint.mlr "$(printf '1 1\n65 65\n1 1\n66 66\n66 66')"
+        ivc_want $IVC_A "$IVC_M" cmp.mlr "$(printf '1\n1\n0\n0\n1\n1\n1')"
+        ivc_want $IVC_A "$IVC_M" struct_int.mlr "10"
+        ivc_want $IVC_A "$IVC_M" struct_pass.mlr "$(printf '9\n9\n9\n8\n7\n9\n8\n7')"
+        ivc_want $IVC_A "$IVC_M" falias.mlr "$(printf '25\n25\n30\n35\n25\n25\n25')"
+        ivc_want $IVC_A "$IVC_M" falias64.mlr "25"
+        ivc_want $IVC_A "$IVC_M" falias64s.mlr "5"
+        ivc_want $IVC_A "$IVC_M" falias64n.mlr "5"
+        ivc_want $IVC_A "$IVC_M" shapes.mlr "$(printf '1 1\n1 1\n1 1\n1 1')"
+        [ "$IVC_M" = "--legacy" ] && continue
+        ivc_want $IVC_A "$IVC_M" shapesf.mlr "$(printf '1 1\n1 1\n1 1')"
+        ivc_want $IVC_A "$IVC_M" float_twin.mlr "$(cat "$IVC_FX/float_twin.expected")"
+        ivc_want $IVC_A "$IVC_M" loopvar.mlr "2 2"
+        ivc_want $IVC_A "$IVC_M" lv.mlr "$(printf '1 1 0 0\n1 1 0 0\n1 1')"
+        ivc_want $IVC_A "$IVC_M" lv2.mlr "1 1 1 1"
+        ivc_want $IVC_A "$IVC_M" lv4.mlr "$(printf '0\n1 1\n1 1\n1 1\n1 1 1 1\n1 1\n1 1')"
+    done
+done
+for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do ivc_want x86_64 "$IVC_M" asmout.mlr "1 1"; done
+ivc_want riscv32 "" sig32.mlr "$(cat "$IVC_FX/sig32.expected")"
+# 2 x (4 x 13 + 3 x 6) + 4 + 1
+ivc_end inliner_param_signedness 145 "x86_64 and arm64 x IR, --legacy, --O0, --no-coalesce; riscv32"
+
+# R2. A struct reaching a type parameter, an integer parameter or a static
+# through an inlined call is left as before #670 (#690), and so are an array,
+# a slice parameter and a struct static given to a type parameter (nsc), and a
+# struct-returning call and a struct literal given to an int64 parameter
+# (scall): each
+# program and its twin (_manual: hand-inlined, or for scall the same calls
+# with uint64 parameters) build to the same bytes, every back end.
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""; IVC_N=0
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
+        for IVC_F in gs3 rs sparam sstatic nsc scall; do
+            rm -f "$IVC_D/m1" "$IVC_D/m2"; IVC_N=$((IVC_N + 1))
+            timeout -k 5 60 $MLRC --arch=$IVC_A $IVC_M "$IVC_FX/$IVC_F.mlr" -o "$IVC_D/m1" > /dev/null 2>&1
+            timeout -k 5 60 $MLRC --arch=$IVC_A $IVC_M "$IVC_FX/${IVC_F}_manual.mlr" -o "$IVC_D/m2" > /dev/null 2>&1
+            { [ -s "$IVC_D/m1" ] && cmp -s "$IVC_D/m1" "$IVC_D/m2"; } || IVC_WHY="$IVC_WHY [$IVC_F.mlr $IVC_A ${IVC_M:-IR}: differs from ${IVC_F}_manual.mlr]"
+        done
+    done
+done
+if [ -z "$IVC_WHY" ] && [ "$IVC_N" = 48 ]; then
+    PASS=$((PASS + 1)); echo "  inliner_struct_unchanged: PASS ($IVC_N builds byte-identical to their twins)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_struct_unchanged ($IVC_N builds)$IVC_WHY"
+fi
+
+# R2b. The skip rules (inline_skip_ok): a wrapper that provably changes
+# nothing is left out, so skip.mlr builds to the bytes of skip_manual.mlr (the
+# same, inlined by hand) on x86_64 and arm64, IR and every --legacy/--O0/
+# --no-coalesce build.
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""; IVC_N=0
+for IVC_A in x86_64 arm64; do
+    for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do
+        rm -f "$IVC_D/m1" "$IVC_D/m2"; IVC_N=$((IVC_N + 1))
+        timeout -k 5 60 $MLRC --arch=$IVC_A $IVC_M "$IVC_FX/skip.mlr" -o "$IVC_D/m1" > /dev/null 2>&1
+        timeout -k 5 60 $MLRC --arch=$IVC_A $IVC_M "$IVC_FX/skip_manual.mlr" -o "$IVC_D/m2" > /dev/null 2>&1
+        { [ -s "$IVC_D/m1" ] && cmp -s "$IVC_D/m1" "$IVC_D/m2"; } || IVC_WHY="$IVC_WHY [skip.mlr $IVC_A ${IVC_M:-IR}: differs from skip_manual.mlr]"
+    done
+done
+if [ -z "$IVC_WHY" ] && [ "$IVC_N" = 8 ]; then
+    PASS=$((PASS + 1)); echo "  inliner_skip_bytes: PASS ($IVC_N builds byte-identical to the hand-inlined twin)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_skip_bytes ($IVC_N builds)$IVC_WHY"
+fi
+
+# R3. xtensa (--emit=ir; nothing runs it here): `hi(n)` and `gt(n)` with an
+# int32 -1 shift logically (2 shr, no sar in main).
+TOTAL=$((TOTAL + 1))
+if ! timeout -k 5 60 $MLRC --arch=xtensa --emit=ir "$IVC_FX/xtensa.mlr" > "$IVC_D/xt.ir" 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_xtensa_shape (--emit=ir failed: $(grep -m1 error "$IVC_D/xt.ir" | cut -c1-100))"
+else
+    IVC_MAIN=$(awk '/^function main:/{f=1} /^function /&&!/^function main:/{f=0} f' "$IVC_D/xt.ir")
+    IVC_SAR=$(grep -cE ' = sar ' <<< "$IVC_MAIN"); IVC_SHR=$(grep -cE ' = shr ' <<< "$IVC_MAIN")
+    if [ "$IVC_SAR" = 0 ] && [ "$IVC_SHR" = 2 ]; then
+        PASS=$((PASS + 1)); echo "  inliner_xtensa_shape: PASS (main: 2 shr, no sar)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: inliner_xtensa_shape (main: $IVC_SAR sar, $IVC_SHR shr; want 0, 2)"
+    fi
+fi
+
+# R4. An --emit=obj object (the legacy back end), read with objdump: t_shr's
+# inlined `shr_u(n)` shifts logically and t_lts's `lt_s(b)` compares signed.
+# (A C caller cannot link it yet: @export functions are local in MLRift
+# objects, #300.)
+# The disassembler is asked whether it reads this x86-64 object, as in
+# many_args_emit_obj_x86: an ARM64 host's objdump is present but cannot, and
+# printed nothing for t_shr and t_lts. A host with none that can is a SKIP.
+TOTAL=$((TOTAL + 1))
+IVC_OD=""; IVC_OBJ=""
+rm -f "$IVC_D/o.o"
+if timeout -k 5 60 $MLRC --arch=x86_64 --emit=obj "$IVC_FX/obj.mlr" -o "$IVC_D/o.o" > /dev/null 2>&1; then
+    IVC_OBJ=1
+    for IVC_C in x86_64-linux-gnu-objdump objdump llvm-objdump; do
+        command -v $IVC_C > /dev/null 2>&1 || continue
+        if $IVC_C -d "$IVC_D/o.o" 2>/dev/null | grep -q 'Disassembly of section .text'; then IVC_OD=$IVC_C; break; fi
+    done
+fi
+if [ -z "$IVC_OBJ" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_obj (--emit=obj failed)"
+elif [ -z "$IVC_OD" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: SKIP (no objdump here reads x86-64)"
+else
+    $IVC_OD -d --no-show-raw-insn "$IVC_D/o.o" > "$IVC_D/o.dis" 2>&1
+    # GNU objdump writes `shr`, llvm-objdump `shrq`: the size suffix is dropped.
+    IVC_F1=$(awk '/<t_shr>:/{f=1;next} /^$/{f=0} f' "$IVC_D/o.dis" | grep -oE '\b(sar|shr)[bwlq]?\b' | cut -c1-3 | tr '\n' ' ')
+    IVC_F2=$(awk '/<t_lts>:/{f=1;next} /^$/{f=0} f' "$IVC_D/o.dis" | grep -oE '\bset[a-z]+\b' | tr '\n' ' ')
+    if [ "$IVC_F1" = "shr " ] && [ "$IVC_F2" = "setl " ]; then
+        PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: PASS (t_shr: shr; t_lts: setl)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_obj (t_shr: '$IVC_F1', want 'shr '; t_lts: '$IVC_F2', want 'setl ')"
+    fi
+fi
+
+# R6. A cycle of type aliases names no type: `type S = S`, `type A = B` /
+# `type B = A`, and a 3-cycle written out of order are refused at the
+# declaration that closes the cycle, with its file, line and name (before #670
+# they compiled, as a 64-bit unsigned integer). A struct's name ends a chain,
+# also one declared after the alias: `struct P` + `type P = P` (same2) and
+# `type Q = P` / `struct P` / `type P = P` (same3, with Q used as an inlined
+# parameter's type) compile as before #670, and same2 still prints 7 and 16.
+# c4 puts an unrelated alias first, so the closing declaration is still the
+# one named; c5's cycle is in an imported module, named by that module's own
+# file and line, and c6's is in the main file after a 6-line import, named by
+# the main file's own line (3, not 10). The alias table's 64-entry limit holds
+# too: 65 aliases are refused (falias64.mlr runs the longest chain the table
+# allows).
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""
+printf 'type S = S\nfn main() {\n    S v = 3\n    println(v)\n    exit(0)\n}\n' > "$IVC_D/c1.mlr"
+printf 'type A = B\ntype B = A\nfn ha(A a) -> uint64 { return a + 1 }\nfn main() {\n    println(ha(24))\n    exit(0)\n}\n' > "$IVC_D/c2.mlr"
+printf 'type X = Y\ntype Z = X\ntype Y = Z\nfn main() {\n    exit(0)\n}\n' > "$IVC_D/c3.mlr"
+printf 'type U = uint64\ntype A = B\ntype B = A\nfn main() {\n    exit(0)\n}\n' > "$IVC_D/c4.mlr"
+printf 'fn h1() -> uint64 { return 1 }\ntype IA = IB\ntype IB = IA\n' > "$IVC_D/cm.mlr"
+printf 'import "cm.mlr"\nfn main() {\n    println(h1())\n    exit(0)\n}\n' > "$IVC_D/c5.mlr"
+printf 'fn h1() -> uint64 { return 1 }\nfn h2() -> uint64 { return 2 }\nfn h3() -> uint64 { return 3 }\nfn h4() -> uint64 { return 4 }\nfn h5() -> uint64 { return 5 }\nfn h6() -> uint64 { return 6 }\n' > "$IVC_D/m6.mlr"
+printf 'import "m6.mlr"\ntype A = B\ntype B = A\nfn main() {\n    println(h1())\n    exit(0)\n}\n' > "$IVC_D/c6.mlr"
+{ for IVC_I in $(seq 1 64); do echo "type M$IVC_I = M$((IVC_I + 1))"; done; printf 'type M65 = f64\nfn main() {\n    exit(0)\n}\n'; } > "$IVC_D/o65.mlr"
+printf 'struct P { uint64 a  uint64 b }\ntype P = P\nfn main() {\n    P p = P { 1, 7 }\n    println(p.b)\n    println(sizeof(P))\n    exit(0)\n}\n' > "$IVC_D/same2.mlr"
+printf 'type Q = P\nstruct P { uint64 a  uint64 b }\ntype P = P\nfn fq(Q q) -> uint64 { return q }\nfn main() {\n    P p = P { 1, 7 }\n    println(fq(p))\n    exit(0)\n}\n' > "$IVC_D/same3.mlr"
+for IVC_P in "c1|c1.mlr:1: error: type alias 'S' is defined in terms of itself" \
+             "c2|c2.mlr:2: error: type alias 'B' is defined in terms of itself" \
+             "c3|c3.mlr:3: error: type alias 'Y' is defined in terms of itself" \
+             "c4|c4.mlr:3: error: type alias 'B' is defined in terms of itself" \
+             "c5|cm.mlr:3: error: type alias 'IB' is defined in terms of itself" \
+             "c6|c6.mlr:3: error: type alias 'B' is defined in terms of itself" \
+             "o65|error: type_alias_table overflow (max 64)"; do
+    IVC_F=${IVC_P%%|*}; IVC_E=${IVC_P#*|}
+    rm -f "$IVC_D/r"
+    if timeout -k 5 60 $MLRC --arch=x86_64 "$IVC_D/$IVC_F.mlr" -o "$IVC_D/r" > /dev/null 2> "$IVC_D/rerr"; then
+        IVC_WHY="$IVC_WHY [$IVC_F.mlr compiled]"
+    elif ! grep -qF "$IVC_E" "$IVC_D/rerr"; then
+        IVC_WHY="$IVC_WHY [$IVC_F.mlr: got '$(head -1 "$IVC_D/rerr" | cut -c1-120)']"
+    fi
+done
+# same3's inlined fq passes the struct through Q, an alias chain that ends at
+# struct P: type_alias_kind must stop there (P is also the alias P = P). Its
+# value is the #690 address on every compiler; the row needs only the build.
+# same2's x86_64 binary runs through ivc_runner (natively on x86_64, else
+# qemu), from inside $IVC_D; with no runner its two runs are not made and the
+# row is a SKIP once everything else agreed. (It used to run the binary
+# directly: on an ARM64 host the shell read the ELF as a script and wrote a
+# stray file into the current directory.)
+IVC_NORUN=""
+ivc_runner x86_64 || IVC_NORUN=" x86_64 (same2 not run)"
+for IVC_M in "" "--legacy"; do
+    for IVC_F in same2 same3; do
+        rm -f "$IVC_D/r"
+        if ! timeout -k 5 60 $MLRC --arch=x86_64 $IVC_M "$IVC_D/$IVC_F.mlr" -o "$IVC_D/r" > /dev/null 2> "$IVC_D/rerr"; then
+            IVC_WHY="$IVC_WHY [$IVC_F.mlr ${IVC_M:-IR}: refused: '$(grep -m1 error "$IVC_D/rerr" | cut -c1-120)']"
+        elif [ "$IVC_F" = same2 ] && [ -z "$IVC_NORUN" ]; then
+            IVC_GOT=$(cd "$IVC_D" && timeout -k 5 60 $IVC_R ./r 2>&1)
+            [ "$IVC_GOT" = "$(printf '7\n16')" ] || IVC_WHY="$IVC_WHY [same2.mlr ${IVC_M:-IR}: got '$(printf '%s' "$IVC_GOT" | tr '\n' '|' | cut -c1-160)']"
+        fi
+    done
+done
+if [ -n "$IVC_WHY" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL: type_alias_cycle_refused$IVC_WHY"
+elif [ -n "$IVC_NORUN" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  type_alias_cycle_refused: SKIP (6 cycles and a 65th alias refused, same2/same3 built; no runner for:$IVC_NORUN)"
+else
+    PASS=$((PASS + 1)); echo "  type_alias_cycle_refused: PASS (6 cycles and a 65th alias refused; a struct ends a chain, IR and --legacy)"
+fi
+
+# R7. A type alias name is declared once (#670): `type A = uint64` then
+# `type A = uint32` compiled before and silently kept the first (lookups take
+# the first entry); so did a redeclaration that would read as a cycle. Both
+# are refused with the file and line of the first declaration, also when it is
+# in an imported module (d3). A struct and an alias may still share a name
+# (R6's same2).
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""
+printf 'type A = uint64\ntype A = uint32\nfn main() {\n    A x = 3\n    println(x)\n    exit(0)\n}\n' > "$IVC_D/d1.mlr"
+printf 'type A = uint64\ntype B = A\n\ntype A = B\nfn main() {\n    exit(0)\n}\n' > "$IVC_D/d2.mlr"
+printf 'type A = uint64\n' > "$IVC_D/dm.mlr"
+printf 'import "dm.mlr"\ntype A = uint32\nfn main() {\n    exit(0)\n}\n' > "$IVC_D/d3.mlr"
+for IVC_P in "d1|d1.mlr:2: error: type alias 'A' is already defined at $IVC_D/d1.mlr:1" \
+             "d2|d2.mlr:4: error: type alias 'A' is already defined at $IVC_D/d2.mlr:1" \
+             "d3|d3.mlr:2: error: type alias 'A' is already defined at $IVC_D/dm.mlr:1"; do
+    IVC_F=${IVC_P%%|*}; IVC_E=${IVC_P#*|}
+    rm -f "$IVC_D/r"
+    if timeout -k 5 60 $MLRC --arch=x86_64 "$IVC_D/$IVC_F.mlr" -o "$IVC_D/r" > /dev/null 2> "$IVC_D/rerr"; then
+        IVC_WHY="$IVC_WHY [$IVC_F.mlr compiled]"
+    elif ! grep -qF "$IVC_E" "$IVC_D/rerr"; then
+        IVC_WHY="$IVC_WHY [$IVC_F.mlr: got '$(head -1 "$IVC_D/rerr" | cut -c1-120)']"
+    fi
+done
+if [ -z "$IVC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  type_alias_redeclared_refused: PASS (3 redeclarations refused with the first declaration's file and line)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: type_alias_redeclared_refused$IVC_WHY"
+fi
+
+# R5. The same programs as Win64 PE under Wine (sig + hint, IR and --legacy).
+# Wine is $MLR_WINE when it is set (set but not an executable file is a
+# FAIL), else `wine` from PATH; none is a SKIP. The prefix is private to the
+# row (never ~/.wine) and its wineserver is stopped before it is removed.
+TOTAL=$((TOTAL + 1))
+IVC_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
+if [ -n "${MLR_WINE+set}" ] && { [ -z "$MLR_WINE" ] || [ ! -f "$MLR_WINE" ] || [ ! -x "$MLR_WINE" ]; }; then
+    FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_windows_wine (MLR_WINE='$MLR_WINE' is not an executable regular file)"
+elif [ -z "$IVC_WINE" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  inliner_param_signedness_windows_wine: SKIP (no wine; set MLR_WINE=<path to wine>)"
+else
+    IVC_WHY=""
+    for IVC_M in "" "--legacy"; do
+        for IVC_P in "sig.mlr|$(cat "$IVC_FX/sig.expected")" "hint.mlr|$(printf '1 1\n65 65\n1 1\n66 66\n66 66')"; do
+            IVC_F=${IVC_P%%|*}; IVC_E=${IVC_P#*|}
+            rm -f "$IVC_D/w.exe"
+            if ! timeout -k 5 60 $MLRC --arch=x86_64 --emit=pe $IVC_M "$IVC_FX/$IVC_F" -o "$IVC_D/w.exe" > /dev/null 2>&1; then
+                IVC_WHY="$IVC_WHY [$IVC_F ${IVC_M:-IR}: --emit=pe failed]"; continue
+            fi
+            IVC_GOT=$(cd "$IVC_D" && WINEPREFIX="$IVC_D/pfx" WINEDEBUG=-all timeout -k 5 120 "$IVC_WINE" ./w.exe 2> /dev/null | tr -d '\r')
+            [ "$IVC_GOT" = "$IVC_E" ] || IVC_WHY="$IVC_WHY [$IVC_F ${IVC_M:-IR}: got '$(printf '%s' "$IVC_GOT" | tr '\n' '|' | cut -c1-120)']"
+        done
+    done
+    # the private prefix's wineserver ends before the prefix is removed
+    IVC_WS="$(dirname "$IVC_WINE")/wineserver"; [ -x "$IVC_WS" ] || IVC_WS=$(command -v wineserver 2> /dev/null || true)
+    [ -n "$IVC_WS" ] && [ -d "$IVC_D/pfx" ] && { WINEPREFIX="$IVC_D/pfx" "$IVC_WS" -k > /dev/null 2>&1; WINEPREFIX="$IVC_D/pfx" "$IVC_WS" -w > /dev/null 2>&1; }
+    if [ -z "$IVC_WHY" ]; then
+        PASS=$((PASS + 1)); echo "  inliner_param_signedness_windows_wine: PASS (sig + hint, IR and --legacy)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_windows_wine$IVC_WHY"
+    fi
+fi
+rm -rf "$IVC_D"
+
+# suite_refuses_inner_suite: run_tests.sh refuses to start inside another run
+# of itself (KernRift's TC shape, ML names). Its first statement refuses with
+# FATAL + exit 2 when MLR_SUITE_ACTIVE is already set; its second exports
+# MLR_SUITE_ACTIVE=$$, which every child inherits. So any inner full suite
+# dies on its first line, while sub-harnesses a row runs (run_nn_tests.sh,
+# the smoke scripts) get the marker and are not refused. The rows that run
+# this file on purpose (suite_tmp_headroom_refuses, suite_no_nested_suite)
+# clear it for their child with env -u. Static leg: the refusal and the
+# export are the first two statements. Dynamic leg (only when the static leg
+# holds, so this row never starts an unguarded suite): with the marker set
+# and MLRC=/bin/false, a child exits 2 at once (well within its 15 s limit),
+# prints the FATAL and no row line, and creates nothing in its TMPDIR.
+TOTAL=$((TOTAL + 1))
+SRI_WHY=""
+SRI_REFUSE='if [ -n "${MLR_SUITE_ACTIVE:-}" ]; then echo "FATAL: tests/run_tests.sh started inside another run of itself (MLR_SUITE_ACTIVE=$MLR_SUITE_ACTIVE); an inner full suite never runs" >&2; exit 2; fi'
+SRI_EXPORT='export MLR_SUITE_ACTIVE=$$'
+SRI_STMTS=$(grep -vE '^[[:space:]]*(#|$)' "$DIR/run_tests.sh" | head -2)
+if [ "$SRI_STMTS" != "$(printf '%s\n%s' "$SRI_REFUSE" "$SRI_EXPORT")" ]; then
+    SRI_WHY=" [the first two statements are not the MLR_SUITE_ACTIVE refusal and export: '$(printf '%s' "$SRI_STMTS" | tr '\n' '|' | cut -c1-120)']"
+else
+    SRI_D=$(mktemp -d "$T0_W/sri.XXXXXX")
+    SRI_T0=$(date +%s)
+    env MLR_SUITE_ACTIVE=outer TMPDIR="$SRI_D" MLR_TEST_TMP="$SRI_D" MLRC=/bin/false \
+        timeout -k 5 15 bash "$DIR/run_tests.sh" > "$SRI_D.out" 2> "$SRI_D.err" < /dev/null; SRI_RC=$?
+    SRI_S=$(( $(date +%s) - SRI_T0 ))
+    SRI_ROWS=$(grep -cE '^  [A-Za-z0-9_]+: (PASS|SKIP)|^FAIL: ' "$SRI_D.out")
+    if [ "$SRI_RC" != 2 ] || [ "$SRI_ROWS" != 0 ] || [ "$SRI_S" -gt 5 ] || ! grep -q '^FATAL: tests/run_tests.sh started inside another run of itself (MLR_SUITE_ACTIVE=outer)' "$SRI_D.err" || [ -n "$(ls -A "$SRI_D")" ]; then
+        SRI_WHY=" [inner suite: rc $SRI_RC after ${SRI_S}s, $SRI_ROWS row lines, dir has '$(ls -A "$SRI_D" | tr '\n' ' ')', stderr '$(head -c 160 "$SRI_D.err")']"
+    fi
+    rm -rf "$SRI_D" "$SRI_D.out" "$SRI_D.err"
+fi
+if [ -z "$SRI_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  suite_refuses_inner_suite: PASS (MLR_SUITE_ACTIVE refusal + export are the first statements; an inner suite exits 2 at once, before any row)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_refuses_inner_suite ($SRI_WHY )"
+fi
+
+# suite_tmp_nothing_outside_root (guard; the last scratch check of the run):
+# nothing this run wrote is left OUTSIDE its SUITE_TMP. Looks for entries
+# directly in /tmp and in the scratch root (outside SUITE_TMP) whose names
+# carry this suite's pid (_<pid>, the naming of every row's scratch), and
+# the runner's old fixed staging names written since the run started. With a
+# SUITE_TMP, it also checks where the implicit temp users write: a python3
+# tempfile and a bare mktemp started from here must land inside SUITE_TMP (they
+# follow the exported TMPDIR; tools/nvptx_coverage.py and
+# tests/perturb_float_static_bits.py clean up after themselves, so a
+# leftover check cannot see them escape -- their temp directory can).
+TOTAL=$((TOTAL + 1))
+STO_LEFT=""
+for STO_D in /tmp "$T0_ROOT"; do
+    [ -n "$STO_D" ] || continue
+    for STO_F in "$STO_D"/*_$$ "$STO_D"/*_$$.* "$STO_D"/*_$$_*; do
+        [ -e "$STO_F" ] && [ "$STO_F" != "${SUITE_TMP:-}" ] && STO_LEFT="$STO_LEFT $STO_F"
+    done
+    # The runner's old fixed staging names (#377) carry no pid: one written
+    # since this run started is this run's (or another fixed-name runner's,
+    # which is the same bug).
+    if [ -n "${SUITE_TMP:-}" ] && [ -f "$SUITE_TMP/run_start.stamp" ]; then
+        for STO_F in "$STO_D"/.mlr-exec "$STO_D"/mlr-exec "$STO_D"/mlr-run.exe; do
+            [ -e "$STO_F" ] && [ "$STO_F" -nt "$SUITE_TMP/run_start.stamp" ] && STO_LEFT="$STO_LEFT $STO_F (a fixed-name runner staging file, written during this run)"
+        done
+    fi
+done
+STO_NOTE="no SUITE_TMP: the temp-directory leg did not run"
+if [ -n "${SUITE_TMP:-}" ]; then
+    STO_PY=$(python3 -I -c 'import tempfile; print(tempfile.gettempdir())' 2> /dev/null)
+    STO_MK=$(mktemp -u 2> /dev/null)
+    case "$STO_PY/" in "$SUITE_TMP"/*) : ;; *) STO_LEFT="$STO_LEFT [python3 tempfile writes to '$STO_PY', not under SUITE_TMP]" ;; esac
+    case "$STO_MK" in "$SUITE_TMP"/*) : ;; *) STO_LEFT="$STO_LEFT [a bare mktemp writes to '$STO_MK', not under SUITE_TMP]" ;; esac
+    STO_NOTE="python3 tempfile and bare mktemp write under SUITE_TMP"
+fi
+if [ -z "$STO_LEFT" ]; then
+    PASS=$((PASS + 1)); echo "  suite_tmp_nothing_outside_root: PASS (no _<suite pid> entry in the system temp dir or the scratch root outside SUITE_TMP; $STO_NOTE)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_nothing_outside_root (left outside SUITE_TMP:$STO_LEFT)"
+fi
+rm -rf "$T0_W"
+
+# --- qemu_resolver_single_site (#769, the port of KernRift #227) ---
+# qemu_bin (tests/helpers/qemu_bin.sh) is the only place a test script turns
+# an arch into a qemu-user binary. Sites used to probe the "-static" name
+# alone, so on a host whose qemu-user ships only plain names (Ubuntu 26.04)
+# their rows skipped (#768, #743). The row fails on any literal
+# qemu-<name>-static left in a tests/**/*.sh script (the Debian package name
+# qemu-user-static is not a binary and is allowed), on any `command -v` probe
+# of a qemu-user binary outside the resolver and outside comments (a second
+# resolver; qemu-system-* probes are not qemu-user), on this file or
+# tests/diff/run.sh not sourcing the resolver, and on a resolver that does not
+# prefer "-static", fall back to the plain name, and print nothing (status 1)
+# when neither exists -- checked against fake binaries on a private PATH.
+TOTAL=$((TOTAL + 1))
+QRS_BAD=""
+QRS_HITS=$(find "$DIR" -type f -name '*.sh' | LC_ALL=C sort | xargs grep -nHE 'qemu-[a-z0-9_]+-static' 2> /dev/null | grep -v 'qemu-user-static' | sed "s|^$DIR/|tests/|" | cut -c1-120 | tr '\n' '|')
+[ -z "$QRS_HITS" ] || QRS_BAD="$QRS_BAD literal sites: $QRS_HITS;"
+QRS_PROBES=$(find "$DIR" -type f -name '*.sh' | LC_ALL=C sort | xargs grep -nHE 'command -v "?qemu-' 2> /dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | grep -v 'qemu-system-' | grep -v "^$DIR/helpers/qemu_bin\.sh:" | sed "s|^$DIR/|tests/|" | cut -c1-120 | tr '\n' '|')
+[ -z "$QRS_PROBES" ] || QRS_BAD="$QRS_BAD own qemu-user probes: $QRS_PROBES;"
+for QRS_F in run_tests.sh diff/run.sh; do
+    grep -q 'helpers/qemu_bin\.sh"' "$DIR/$QRS_F" || QRS_BAD="$QRS_BAD tests/$QRS_F does not source the resolver;"
+done
+QRS_P=$(mktemp -d "$SUITE_TMP/qrs.XXXXXX")
+mkdir -p "$QRS_P/both" "$QRS_P/plain" "$QRS_P/none"
+QRS_S=-static   # spelled apart so this row does not match its own pattern
+QRS_Z=zz9
+for QRS_N in both/qemu-zz9$QRS_S both/qemu-zz9 plain/qemu-zz9; do printf '#!/bin/sh\nexit 0\n' > "$QRS_P/$QRS_N"; chmod +x "$QRS_P/$QRS_N"; done
+QRS_G=$(PATH="$QRS_P/both" qemu_bin $QRS_Z); [ "$QRS_G" = "$QRS_P/both/qemu-zz9$QRS_S" ] || QRS_BAD="$QRS_BAD both names: got '$QRS_G' (want the -static one);"
+QRS_G=$(PATH="$QRS_P/plain" qemu_bin $QRS_Z); [ "$QRS_G" = "$QRS_P/plain/qemu-zz9" ] || QRS_BAD="$QRS_BAD plain name only: got '$QRS_G';"
+QRS_G=$(PATH="$QRS_P/none" qemu_bin $QRS_Z); QRS_RC=$?
+[ -z "$QRS_G" ] && [ "$QRS_RC" = 1 ] || QRS_BAD="$QRS_BAD neither: got '$QRS_G' rc $QRS_RC (want nothing, rc 1);"
+rm -rf "$QRS_P"
+if [ -z "$QRS_BAD" ]; then PASS=$((PASS + 1)); echo "  qemu_resolver_single_site: PASS (no literal -static site or other qemu-user probe in tests/**/*.sh; run_tests.sh and diff/run.sh source qemu_bin, which prefers -static, falls back to the plain name and reports neither)"
+else FAIL=$((FAIL + 1)); echo "FAIL: qemu_resolver_single_site ($QRS_BAD)"; fi
+
+# --- readme_test_count_matches_suite (#652) ---
+# README.md's one "make test     # P/T" line states the suite's row count T.
+# Every other current count claim must say the same P/T:
+# - each "make test  # P/T" line (indented or not) in the TRACKED
+#   CONTRIBUTING.md and docs/*.md (git ls-files, so an ignored or untracked
+#   note -- docs/superpowers/ -- is never read); "tests pass" prose there is
+#   history, not a claim;
+# - each "<P>/<T> tests pass" in README.md that is not marked as history.
+#   Forms seen: commas (1,024/1,024), blanks around the slash (832 / 832),
+#   bold, code or HTML marks after the numbers (**832/832**, <b>832/832</b>),
+#   and any run of blanks or a no-break space (raw, &nbsp;, &#160; or
+#   &#xA0;) between the words.
+# The history marker is explicit, never guessed from headings: a README line
+# is history when it sits between a line that is only "<!-- history -->" and
+# the next line that is only "<!-- /history -->" (the v1.1.0 highlights
+# list), or ends with "<!-- historical -->". Both are invisible when
+# rendered. A marker line may be indented by at most 3 spaces; one indented
+# further (or by a tab) is a code block and is not a marker. Code fences are
+# not parsed: a claim or a marker inside one counts like any other line, so
+# an old count in a fenced example takes either marker.
+# A marker pair hides only what lies between its two lines. These are FAILs:
+# a marker left open, a second open inside an open block, a close with no
+# open, and a line starting with ``` or ~~~ (after up to 3 spaces) inside an
+# open block -- a history block must not span a code fence, which is how a
+# fenced marker example would otherwise hide the prose after it (reported
+# once per block, so an unclosed marker's own line still shows).
+# A trailing CR (a CRLF checkout) is dropped from every line first.
+# Not supported: a claim wrapped across two lines ("832/832" then "tests
+# pass" on the next) is not seen; headings play no part (setext or ATX).
+# CONTRIBUTING.md says the same.
+# Outside a git checkout only README.md is checked, and the PASS line says so.
+# T is a constant of the source text on every host: every row counts whether or
+# not its tool or arch is present (a missing one gives a counted SKIP), and the
+# static leg tests/helpers/count_sites.py proves it -- it parses this file and
+# reports every count that could run a host-dependent number of times, every
+# count that does not resolve exactly once, and every row that can SKIP but
+# prints nothing on its open path. Its fixture pins each rule, both ways. P is
+# PASS on the run the README line was taken from; only T is pinned.
+TOTAL=$((TOTAL + 1))
+RC_WHY=""; RC_GITWHY=""
+RC_LINES=$(tr -d '\r' < "$DIR/../README.md" | grep -E '^[[:space:]]*make test[[:space:]]+#')
+RC_N=$(printf '%s\n' "$RC_LINES" | grep -c .)
+RC_P=$(printf '%s\n' "$RC_LINES" | sed -n 's/^make test[[:space:]][[:space:]]*# \([0-9][0-9]*\)\/\([0-9][0-9]*\)$/\1/p')
+RC_T=$(printf '%s\n' "$RC_LINES" | sed -n 's/^make test[[:space:]][[:space:]]*# \([0-9][0-9]*\)\/\([0-9][0-9]*\)$/\2/p')
+if [ "$RC_N" != "1" ]; then
+    RC_WHY="README.md has $RC_N 'make test  # ...' lines (indented ones included), want exactly one"
+elif [ -z "$RC_P" ] || [ -z "$RC_T" ]; then
+    RC_WHY="README.md's line '$RC_LINES' is not 'make test  # <P>/<T>' at the start of the line"
+elif [ "$RC_T" != "$TOTAL" ]; then
+    RC_WHY="README says $RC_T, the suite has $TOTAL"
+elif [ "$RC_P" -gt "$RC_T" ]; then
+    RC_WHY="README's passed count $RC_P is above its total $RC_T"
+elif RC_GITWHY=$(mlr_git_tree_why "$DIR/.."); RC_DOCS=$( {
+        awk -v nb="$(printf '\302\240')" '{ sub(/\r$/, ""); gsub(nb, " "); gsub(/&nbsp;/, " "); gsub(/&#(160|[xX][aA]0);/, " ") }
+             /^(   |  | )?<!-- history -->[[:space:]]*$/ { if (h) print "README.md:" NR ": a second <!-- history --> inside the one opened at line " h; else { h = NR; hf = 0 }; next }
+             /^(   |  | )?<!-- \/history -->[[:space:]]*$/ { if (!h) print "README.md:" NR ": <!-- /history --> with no <!-- history --> open"; h = 0; next }
+             h && !hf && /^(   |  | )?(```|~~~)/ { print "README.md:" NR ": a history block (opened at line " h ") spans a code fence"; hf = 1 }
+             h || /<!-- historical -->[[:space:]]*$/ { next }
+             { s = $0
+               while (match(s, /[0-9][0-9,]*[[:space:]]*\/[[:space:]]*[0-9][0-9,]*([*_`]|<\/?[A-Za-z][A-Za-z0-9]*>)*[[:space:]]+tests[[:space:]]+pass/)) {
+                 m = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH); gsub(/,/, "", m)
+                 match(m, /[0-9]+/); p = substr(m, RSTART, RLENGTH); m = substr(m, RSTART + RLENGTH)
+                 match(m, /[0-9]+/); print "README.md:" NR ":" p "/" substr(m, RSTART, RLENGTH) " tests pass" } }
+             END { if (h) print "README.md:" h ": <!-- history --> is never closed by <!-- /history -->" }' "$DIR/../README.md"
+        if [ -z "$RC_GITWHY" ]; then
+            mlr_git -C "$DIR/.." ls-files -z -- CONTRIBUTING.md 'docs/*.md' | while IFS= read -r -d '' RC_F; do
+                tr -d '\r' < "$DIR/../$RC_F" | grep -nE '^[[:space:]]*make test[[:space:]]+# [0-9]+/[0-9]+[[:space:]]*$' | sed "s|^|$RC_F:|"
+            done
+        fi
+      } | grep -vE "(:$RC_P/$RC_T tests pass|# $RC_P/$RC_T[[:space:]]*)\$"); [ -n "$RC_DOCS" ]; then
+    RC_WHY="a current count claim disagrees with README's make test line ($RC_P/$RC_T); every 'make test  # P/T' line in the tracked CONTRIBUTING.md and docs/*.md, and every '<P>/<T> tests pass' in README.md not marked <!-- history --> / <!-- historical -->, must say the same (a stray or unclosed marker is named too): $(printf '%s\n' "$RC_DOCS" | head -3 | tr '\n' ' ')"
+elif [ "$SKIP" -gt "$PASS" ]; then
+    RC_WHY="SKIP $SKIP is above PASS $PASS, but a SKIP is counted inside PASS"
+elif ! command -v python3 > /dev/null 2>&1; then
+    RC_WHY="no python3 for tests/helpers/count_sites.py, so the count is unproven on this host"
+else
+    RC_CS=$(python3 "$DIR/helpers/count_sites.py" "$DIR/run_tests.sh" 2>&1); RC_CS_ST=$?
+    RC_FX=$(python3 "$DIR/helpers/count_sites.py" --fixture "$DIR/fixtures/count_sites.txt" 2>&1); RC_FX_ST=$?
+    if [ "$RC_CS_ST" != "0" ]; then
+        RC_WHY="count_sites.py: $(printf '%s\n' "$RC_CS" | tail -1); first: $(printf '%s\n' "$RC_CS" | head -3 | tr '\n' ' ')"
+    elif [ "$RC_FX_ST" != "0" ]; then
+        RC_WHY="count_sites.py fixture: $(printf '%s\n' "$RC_FX" | tail -1); first: $(printf '%s\n' "$RC_FX" | head -3 | tr '\n' ' ')"
+    fi
+fi
+if [ -z "$RC_WHY" ]; then
+    PASS=$((PASS + 1))
+    echo "  readme_test_count_matches_suite: PASS (README and suite both say $TOTAL rows${RC_GITWHY:+; only README.md checked, CONTRIBUTING.md and docs/ need git ls-files: $RC_GITWHY}; count_sites.py: 0 reports, fixture exact)"
+else
+    echo "FAIL: readme_test_count_matches_suite ($RC_WHY)"
+    FAIL=$((FAIL + 1))
+fi
 
 echo ""
 echo "--- inliner: argument side effects survive parameter substitution ---"
@@ -12561,5 +15175,12 @@ rm -f "$INLA_SRC" "$INLA_SIB" "$INLA_BIN"
 
 # --- Summary ---
 echo ""
-echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
+if [ $((PASS + FAIL)) -ne "$TOTAL" ]; then
+    # A row that incremented TOTAL but was never counted as a pass or a failure
+    # (or the reverse) makes every number here untrue. A SKIP is counted inside
+    # PASS, so the two counters cover every row.
+    echo "FAIL: suite_accounting (PASS $PASS + FAIL $FAIL != TOTAL $TOTAL)"
+    FAIL=$((FAIL + 1))
+fi
+echo "=== Results: $PASS/$TOTAL passed ($SKIP skipped), $FAIL failed ==="
 exit $FAIL

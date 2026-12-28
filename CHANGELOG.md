@@ -4,8 +4,163 @@ All notable changes to `mlrc` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- **`scripts/compiler-identity.sh`: does a compiler change move any program?** It builds every `.mlr` under
+  `tests/`, `std/` and `examples/` with two compilers on x86_64, arm64 and riscv32. Each pair whose bytes differ
+  is reported with its rotate-instruction count, and both binaries are run in a bwrap sandbox: no network, no
+  `/sys`, no GPU device nodes, and a self-test that must pass before anything runs;
+  `--check-sandbox` shows the self-test refusing simulated leaks (ordinary files bound at the device paths),
+  and a corpus run does that first. Each target's runner must run a one-line program
+  BASE builds, inside the sandbox, or its target's pairs are
+  reported unverified; OUTDIR must be new or empty and may not hold the checkout or `$HOME`. Sources that touch KFD,
+  amdgpu, MMIO or PCI are compared but never run. Sources neither compiler builds are retried with
+  `--freestanding`, `--target=amdgpu-native` (compile only) and `--target=esp32`; the summary says how many
+  were rescued and how many are not covered. It exits non-zero when a run differs or only one compiler builds a
+  source. Used for the KernRift #711 mirror; the suite does not run it.
+
+- **`--target=amdgpu-native` compiles ordinary kernels, not only recognised
+  ones.** The native AMD backend matched a kernel against a fixed set of
+  shapes and refused everything else. `src/format_amdgpu_general.mlr` lowers
+  the body as written for integer and `f64` kernels: up to 38 parameters,
+  loads and stores, 64-bit integer arithmetic including `/` and `%`,
+  correctly rounded `f64` division, `if`/`else`, `while`, `for a..b`,
+  `break`, `continue`, `return`. Other kernels reach the recognisers as
+  before. `tests/amdgpu_general/check.py` simulates the generated code and
+  compares it with the CPU, without a GPU. A code object now holds up to 256
+  kernels (was 32).
+- **`--target=hip-amd` prints `&&`, `||`, unary `-` `!` `~` and `for a..b`**
+  inside kernels; they used to come out as a C++ syntax error.
+
 ### Fixed
 
+- **`--arch=arm64` with `@dynamic extern` silently wrote an x86-64 executable (#770).** An arm64 Linux build of
+  any program that declared a `@dynamic extern` (directly or through an import such as `std/cuda.mlr`) went
+  through the x86-64-only dynamic-ELF writer: exit 0, no diagnostic, an image arm64 cannot run. It is now refused
+  with `error: @dynamic extern is not supported for arm64 yet (known defect #770; the arm64 PLT/GOT emitter is
+  #772)`, after codegen and call-fixup resolution, so their errors still come first. Other formats and fat builds
+  are unchanged; their unresolved `@dynamic` calls are #774 (docs/LANGUAGE.md section 24).
+- **CI: the macOS jobs never ran (#778).** They asked for the retired `macos-14` image and were cancelled with no
+  steps. `ci.yml`'s Test (macOS) and `cross-platform.yml`'s macOS ARM64 now run on `macos-26`, and macOS x86_64
+  on the native Intel `macos-26-intel` (it used to run its x86_64 binaries under Rosetta).
+- **Tests: one qemu-user resolver (#769).** `tests/helpers/qemu_bin.sh` (KernRift #227) picks
+  `qemu-NAME-static` or plain `qemu-NAME`; every test script and the CI qemu steps use it, and the row
+  `qemu_resolver_single_site` keeps it that way.
+- **The 32-bit rotate rewrite: wrong results on x86_64 and arm64, an optimizer-dependent answer, and an
+  xtensa build failure (KernRift #711, #714, #715 mirror).** The IR optimizer turns `((x >> n) & 0xFFFFFFFF) |
+  ((x << (32 - n)) & 0xFFFFFFFF)` into one 32-bit rotate without checking that x fits in 32 bits: x86_64 and
+  arm64 rotate x's low half, so `x = 0x1E1E1E1EE, n = 4` printed 3994951198 instead of 4263386654 (`--legacy` and
+  `--O0` were right). For n > 32 (`32 - n` negative, undefined) the rewrite made the result depend on the
+  optimizer on x86_64 and arm64, and on xtensa any program with the idiom failed to build ("IR op 137 not yet
+  implemented"). The rewrite now needs x proven 32-bit (the optimizer's 32-bit-clean flag; riscv32 values are
+  always 32-bit) and, on x86_64 and arm64, n proven <= 32 (a constant, or `n & c` with c <= 32); riscv32 shifts
+  take the count mod 32 exactly as its rotate sequence does. It also accepts the exact bare-SHR form when x is
+  proven 32-bit, and no longer runs on xtensa. A rotate over a value not provably 32-bit, or by an unbounded
+  count, is no longer one instruction on x86_64/arm64. 36 new suite rows: fixtures in `tests/rot711/`, built
+  with and without `--O0` (x86_64, arm64, riscv32) and required to print the same, plus the correct value where
+  the input is defined; `tests/helpers/ror_sites.py` checks the rewrite still fires where it is sound and not
+  where it is not; xtensa builds the idiom with and without `--O0`.
+- **`-g` no longer overflows its debug `.symtab`/`.strtab` footer (KernRift
+  #709 mirror).** The footer kept the name offsets in a 512-entry stack
+  array (a unit with more than 512 functions crashed the compiler) and the
+  names in `fn_count * 64 + 64` bytes (longer names ran past them). Both are
+  sized from the functions now, and the writer stops with an internal error
+  if the names ever outgrow their buffer; the ELF64, Mach-O and COFF object
+  writers get the same bound on `.strtab`. The riscv32 object writer's fixed
+  8 KB `.strtab` is sized from the names too (KernRift #697), though
+  `--arch=riscv32 -c` is still refused before it runs.
+- **`@section` names are decoded like string literals (KernRift #701
+  mirror).** `@section(".text.a\x62c")` was listed as `.section
+  .text.a\x62c`; it is `.text.abc` now. A NUL, line feed or carriage return
+  in the name is refused (it is written on one line of the listing).
+- **`@section` past the 1024th is kept (KernRift #710 mirror).** The table
+  of function sections held 1024 entries and dropped every later
+  `@section` without a word; it grows now. The default fat build parses the
+  source once per slice and never reset the table, so each parse added
+  every `@section` again (harmless while capped at 1024; unbounded once it
+  grew); `mlrc lc` also parses twice in one process. `parser_init` resets
+  the table for every parse, `fn_section_set` stops with an internal error
+  if an entry arrives out of source order, and `--debug` on a fat build
+  prints the table's size after the last parse.
+- Rows `debug_footer_many_and_long_names` (3000 functions; 40 x 200- and
+  1500 x 60-character names), `asm_listing_section_escapes` and
+  `asm_listing_section_past_1024` (red before), and
+  `fat_build_section_table_reset` (the table holds one entry per @section
+  function after a fat build) and `lc_fix_migrates_with_section`, with
+  `tests/helpers/obj_gen.py` and `obj_check.py` (the same files as
+  KernRift's).
+- **An inlined call computes with the parameter's and the result's declared
+  types, as the call does (#670, #683; KernRift fix-670 mirror).** The AST
+  inliner substituted the argument with its own type: an int32 -1 passed to
+  `fn hi(uint64 x) -> uint64 { return x >> 32 }` shifted arithmetically
+  (18446744073709551615 where the call gives 4294967295), and the same went for
+  `<`, `/`, `%`, a declared result, an integer alias or a type parameter
+  (including a struct field, an array element or a builtin's result passed
+  there); a float argument stayed a float, and a bool or char printed `true` /
+  `A` where the call prints 1 / 65. x86_64 and arm64 (IR and `--legacy`, ELF and
+  Windows PE), riscv32, and xtensa (checked on its IR). Each substituted
+  argument, body local and result now gets an `IntCoerce` wrapper (AST kind 58)
+  that carries the declared signedness; nothing narrows, since a call does not
+  either. A float alias (`type Real = f64`) passes the value through like the
+  float type; the alias table now records each alias's target, followed when the
+  alias is looked up, so an alias may name one declared after it; a cycle of
+  aliases (`type A = B` / `type B = A`), which names no type, is now a compile
+  error (a struct's name ends a chain, so `struct P` with `type P = P` still
+  names the struct). Also deliberately tighter: a redeclared alias name
+  (`type A = uint64` then `type A = uint32`), which was accepted and silently
+  ignored, is now a compile error naming the first declaration's file and line,
+  also across imported modules. Both new errors give the declaration's own file
+  and line. A struct value (a variable, a nested-struct field or a struct array
+  element) given to an integer parameter or returned through an integer result
+  is left as before (#690, #696). Where a wrapper provably changes nothing (a
+  literal or a variable already of the target's signedness) it is left out, so
+  those sites keep their bytes. The mega-kernel and helper code objects are
+  unchanged. Rows `inliner_param_signedness`, `inliner_struct_unchanged`,
+  `inliner_skip_bytes`, `inliner_xtensa_shape`, `inliner_param_signedness_obj`,
+  `inliner_param_signedness_windows_wine`, `type_alias_cycle_refused`,
+  `type_alias_redeclared_refused`; docs/LANGUAGE.md gains a type-alias section.
+  Not changed here: destructure targets ignore their signed type (#706),
+  `--legacy` refuses an undeclared `-> v` that the IR back ends accept (#708),
+  and a plain function's float-alias parameter still receives the float's bits
+  through a call (#727).
+
+- **`--target=amdgpu-native` no longer compiles a kernel into a different
+  one.** Several shape recognisers accepted a kernel on its outline and
+  ignored its body: any kernel with six parameters and a `while` became
+  `gemm_f32`, and a guarded five-parameter kernel became `relax_step`, with
+  exit status 0. `csr_e_deliver` in `examples/gpu_stage13.mlr` was one such
+  kernel. The recognisers now see only kernels with an `f32`/`f16` value or a
+  marker call, and the fallback shapes only kernels that call nothing it would
+  not emit. Row `amdgpu_native_no_outline_match`.
+- **The test suite keeps every scratch file in one private directory (T0-ML,
+  KernRift #250 mirror).** `tests/run_tests.sh` wrote some 600 literal `/tmp`
+  paths and left files behind on an interrupted run. It now resolves one root
+  (`MLR_TEST_TMP` > `TMPDIR` > `/tmp`, refused with exit 2 when relative,
+  inside the checkout, not exec-capable or oddly named), checks its free space
+  -- quota included -- against `tests/helpers/tmp_headroom_floor.txt`
+  (`MLR_TEST_MIN_FREE_GIB` / `_INODES` override), creates `mlrc_suite.XXXXXX`
+  there, exports it as `TMPDIR`, and removes it at exit and on INT/TERM/HUP.
+  The standalone harnesses, `make test`'s compiler wrapper (now
+  `build/mlrc-test`), `make bootstrap` and the bpe smoke programs follow the
+  same root. The suite refuses to start inside another run of itself
+  (`MLR_SUITE_ACTIVE`). Rows `suite_tmp_*`, `suite_exit_trap_chain`,
+  `suite_abort_removes_scratch`, `suite_no_nested_suite`,
+  `suite_refuses_inner_suite` and `bpe_smoke_writes_under_tmpdir` hold it.
+- **Two `mlr` runs at once no longer share one staging file (#377).** The
+  runner wrote every extracted program to one fixed path, ignoring `TMPDIR` --
+  `/tmp/.mlr-exec` on Linux and macOS, `.\mlr-run.exe` on Windows,
+  `/data/local/tmp/mlr-exec` or `./mlr-exec` on Android -- so a second run
+  started while the first one's program ran failed ("mlr: failed to create
+  temp file") or replaced the bytes the first was about to exec. KernRift's
+  fix is ported: Linux and Android exec from a memfd (no file), else from an
+  exclusive `$TMPDIR/.mlr-exec.<pid>.<n>` unlinked before the exec; macOS
+  runs that file as a child and removes it (SIGCHLD reset so an ignored one
+  cannot turn the status into 0); Windows claims slot `.\mlr-run-<n>.exe` by
+  holding `.\mlr-run-<n>.lock`; Termux writes to the wrapper's per-run
+  `$MLR_EXEC_FALLBACK` file (`packaging/mlr.sh`, which must be installed with
+  `mlr-bin`). `MLR_RUNNER_EXEC=file|fork` and `MLR_RUNNER_TRACE=1` let the
+  suite drive and see each route (rows `runner_exec_paths_are_per_run`,
+  `runner_windows_slots_are_claimed`).
 - **`fn f() -> f32 { return 1.5f }` no longer fails type checking.** Sema
   reported every float literal as `f64` regardless of the `f` suffix, so the
   return-kind check saw f32-declared against f64-actual and rejected it —

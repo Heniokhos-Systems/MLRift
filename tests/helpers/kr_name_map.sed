@@ -1,0 +1,4 @@
+s/KR_TEST__EXEC_PROBE_MODE/MLR_TEST__EXEC_PROBE_MODE/g
+s/KR_TEST_TMP/MLR_TEST_TMP/g
+s/kr_test_root/mlr_test_root/g
+s/KRT_R/MLRT_R/g

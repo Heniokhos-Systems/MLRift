@@ -20,8 +20,15 @@
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$DIR/../.."
+# Scratch under the one scratch root (T0-ML, KernRift #250): $MLR_TEST_TMP,
+# else $TMPDIR, else /tmp (tests/helpers/test_tmp.sh; refuses a bad root,
+# exit 2).
+. "$DIR/../helpers/test_tmp.sh"
+MLRT_R=$(mlr_test_root "$ROOT") || exit 2
+# ...and every plain mktemp (no template) of this script lands there too.
+export TMPDIR="$MLRT_R"
 MLRC="${MLRC:-$ROOT/build/mlrc}"
-TMP="${TMPDIR:-/tmp}/nn_$$"
+TMP="$MLRT_R/nn_$$"
 mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 

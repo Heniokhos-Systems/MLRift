@@ -380,7 +380,7 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     a64_win_iat_fixups = alloc(8192 * 8)
     a64_win_iat_fixup_count = 0
     a64_digit_buf = alloc(32)
-    type_alias_table = alloc(64 * 8)
+    type_alias_table = alloc(64 * 12)
     type_alias_count = 0
     arr_elem_table = alloc(512 * 16)
     arr_elem_count = 0
@@ -460,6 +460,26 @@ fn grow_buf(uint64 old_ptr, uint64 used_bytes, uint64 new_bytes) -> uint64 {
     memcpy(np, old_ptr, used_bytes)
     dealloc(old_ptr)
     return np
+}
+
+// Internal-error backstop for a writer's sized buffer (KernRift #697): run
+// after the last append and before the buffer is copied out, so a corrupt
+// object is never written. The sizing is what prevents an overrun; this says
+// which size computation missed a part if one ever does.
+fn writer_buf_overrun(uint64 who, uint64 what, uint64 used, uint64 cap) {
+    uint8[24] nb
+    write(2, "internal error: ", 16)
+    write(2, who, str_len(who))
+    write(2, " wrote ", 7)
+    uint64 nl = fmt_uint(nb, used)
+    write(2, nb, nl)
+    write(2, " bytes of ", 10)
+    write(2, what, str_len(what))
+    write(2, " into a ", 8)
+    nl = fmt_uint(nb, cap)
+    write(2, nb, nl)
+    write(2, "-byte buffer (its size computation misses a part)\n", 50)
+    exit(1)
 }
 
 // Ensure str_buf can hold at least `need` bytes, doubling geometrically
@@ -675,6 +695,73 @@ fn hex_digit_pair_to_byte(uint64 h1, uint64 h2) -> uint64 {
     else if h2 >= 97 && h2 <= 102 { v2 = h2 - 87 }
     else if h2 >= 65 && h2 <= 70 { v2 = h2 - 55 }
     return v1 * 16 + v2
+}
+
+// Decode an annotation's string argument (the source bytes start..start+len,
+// quotes already trimmed) as a string literal is decoded: escapes and \xHH
+// (KernRift #701). Returns a NUL-terminated copy; its length is
+// ann_str_decoded_len(). The decoded string is never longer than the source,
+// so len + 1 bytes hold it. \xHH needs both digits inside the span (the
+// literal lowering's `si + 2 < tlen` counts the closing quote, which this
+// span does not hold).
+static uint64 ann_str_len = 0
+
+@export
+fn ann_str_decode(uint64 start, uint64 len) -> uint64 {
+    uint64 out = alloc(len + 1)
+    uint64 n = 0
+    uint64 si = 0
+    while si < len {
+        uint64 cp = cg_source + start + si
+        uint64 ch = 0
+        unsafe { *(cp as uint8) -> ch }
+        if ch == 92 && si + 1 < len {
+            si = si + 1
+            uint64 ep = cg_source + start + si
+            uint64 esc = 0
+            unsafe { *(ep as uint8) -> esc }
+            if esc == 120 && si + 2 < len {
+                uint64 h1 = 0
+                uint64 h2 = 0
+                uint64 hp1 = ep + 1
+                uint64 hp2 = ep + 2
+                unsafe { *(hp1 as uint8) -> h1 }
+                unsafe { *(hp2 as uint8) -> h2 }
+                ch = hex_digit_pair_to_byte(h1, h2)
+                si = si + 2
+            } else {
+                uint64 mapped = escape_char_to_byte(esc)
+                if mapped != 0xFFFFFFFFFFFFFFFF { ch = mapped } else { ch = esc }
+            }
+        }
+        uint64 op = out + n
+        uint8 cb = ch
+        unsafe { *(op as uint8) = cb }
+        n = n + 1
+        si = si + 1
+    }
+    uint64 endp = out + n
+    uint8 z = 0
+    unsafe { *(endp as uint8) = z }
+    ann_str_len = n
+    return out
+}
+
+@export
+fn ann_str_decoded_len() -> uint64 { return ann_str_len }
+
+// 1 when the decoded string at p (n bytes) holds byte b.
+@export
+fn ann_str_has_byte(uint64 p, uint64 n, uint64 b) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        uint64 q = p + i
+        uint64 c = 0
+        unsafe { *(q as uint8) -> c }
+        if c == b { return 1 }
+        i = i + 1
+    }
+    return 0
 }
 
 // Parse integer or char literal from token text
@@ -1771,18 +1858,27 @@ fn static_lookup_by_name(uint64 name_str, uint64 name_len) -> uint64 {
 // Type alias table
 // ---------------------------------------------------------------------------
 
+// An entry is 12 bytes: the alias's name token (u32); a u32 whose low 16
+// bits are the target's size and high 16 bits the target's token kind (80..87
+// integers, 94..96 floats, 98/99 bool/char, 1 any other name); and the
+// target's token (u32). The kind and target let the inliner tell a float
+// alias from an integer one (#670, type_alias_kind); the size is all the rest
+// of the compiler reads.
 @export
-fn type_alias_register(uint64 name_tok, uint64 target_size) {
+fn type_alias_register(uint64 name_tok, uint64 target_size, uint64 target_kind, uint64 target_tok) {
     if type_alias_count >= 64 {
         write(2, "error: type_alias_table overflow (max 64)\n", 42)
         exit(1)
     }
-    uint64 entry = type_alias_table + type_alias_count * 8
+    uint64 entry = type_alias_table + type_alias_count * 12
     uint32 nt = name_tok
     unsafe { *(entry as uint32) = nt }
     uint64 e4 = entry + 4
-    uint32 ts = target_size
+    uint32 ts = (target_size & 0xFFFF) | ((target_kind & 0xFFFF) << 16)
     unsafe { *(e4 as uint32) = ts }
+    uint64 e8 = entry + 8
+    uint32 tt = target_tok
+    unsafe { *(e8 as uint32) = tt }
     type_alias_count = type_alias_count + 1
 }
 
@@ -1790,7 +1886,7 @@ fn type_alias_register(uint64 name_tok, uint64 target_size) {
 fn type_alias_lookup(uint64 name_tok) -> uint64 {
     uint64 i = 0
     while i < type_alias_count {
-        uint64 entry = type_alias_table + i * 8
+        uint64 entry = type_alias_table + i * 12
         uint32 stored_tok = 0
         unsafe { *(entry as uint32) -> stored_tok }
         uint64 ws = stored_tok
@@ -1798,11 +1894,116 @@ fn type_alias_lookup(uint64 name_tok) -> uint64 {
             uint64 e4 = entry + 4
             uint32 ts = 0
             unsafe { *(e4 as uint32) -> ts }
-            return ts
+            return ts & 0xFFFF
         }
         i = i + 1
     }
     return 0xFFFFFFFF
+}
+
+// The token kind that the alias `name_tok` finally names (see
+// type_alias_register), or 0xFFFFFFFF when `name_tok` is not an alias. An
+// alias of an alias is followed at query time, so `type A = B` written before
+// `type B = f64` resolves to f64 too. A chain that ends in a name no alias
+// declares answers 0xFFFFFFFF as well, and one that reaches a struct's name
+// answers 1 (no float): a struct ends the chain, so `struct P` + `type P = P`
+// names the struct. The parser refuses a redeclared alias name and a cycle
+// (type_alias_check_cycles), so with at most 64 entries every chain visits each
+// at most once: 64 hits, then one more step for the last target (a struct, a
+// keyword's kind already returned, or a miss). 65 steps; running past them is
+// an internal error, not an answer.
+fn type_alias_kind(uint64 name_tok) -> uint64 {
+    uint64 cur = name_tok
+    uint64 depth = 0
+    while depth <= 64 {
+        if struct_lookup(cur) != 0xFFFFFFFF { return 1 }
+        uint64 hit = 0
+        uint64 kd = 0
+        uint64 nxt = 0
+        uint64 i = 0
+        while i < type_alias_count && hit == 0 {
+            uint64 entry = type_alias_table + i * 12
+            uint32 stored_tok = 0
+            unsafe { *(entry as uint32) -> stored_tok }
+            uint64 ws = stored_tok
+            if tok_text_eq(ws, cur) != 0 {
+                hit = 1
+                uint64 e4 = entry + 4
+                uint32 ts = 0
+                unsafe { *(e4 as uint32) -> ts }
+                kd = ts >> 16
+                uint64 e8 = entry + 8
+                uint32 tt = 0
+                unsafe { *(e8 as uint32) -> tt }
+                nxt = tt
+            }
+            i = i + 1
+        }
+        if hit == 0 { return 0xFFFFFFFF }
+        if kd != 1 { return kd }
+        cur = nxt
+        depth = depth + 1
+    }
+    uint64 m = "internal error: type_alias_kind: an alias chain runs past the table's 64 entries (src/codegen.mlr; #670)\n"
+    write(2, m, str_len(m))
+    exit(1)
+}
+
+// The target token of the alias `name_tok` among the first `limit` entries,
+// or 0 when none of them has that name.
+fn type_alias_target_before(uint64 name_tok, uint64 limit) -> uint64 {
+    uint64 i = 0
+    while i < limit && i < type_alias_count {
+        uint64 entry = type_alias_table + i * 12
+        uint32 stored_tok = 0
+        unsafe { *(entry as uint32) -> stored_tok }
+        uint64 ws = stored_tok
+        if tok_text_eq(ws, name_tok) != 0 {
+            uint64 e8 = entry + 8
+            uint32 tt = 0
+            unsafe { *(e8 as uint32) -> tt }
+            return tt
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// The name token of the declaration of alias `name_tok`, or 0 when no alias
+// has that name.
+fn type_alias_decl_tok(uint64 name_tok) -> uint64 {
+    uint64 i = 0
+    while i < type_alias_count {
+        uint64 entry = type_alias_table + i * 12
+        uint32 stored_tok = 0
+        unsafe { *(entry as uint32) -> stored_tok }
+        uint64 ws = stored_tok
+        if tok_text_eq(ws, name_tok) != 0 { return ws }
+        i = i + 1
+    }
+    return 0
+}
+
+// Entry `i`'s name token, target token and target kind (type_alias_register).
+fn type_alias_entry_name(uint64 i) -> uint64 {
+    uint32 t = 0
+    uint64 e = type_alias_table + i * 12
+    unsafe { *(e as uint32) -> t }
+    return t
+}
+
+fn type_alias_entry_target(uint64 i) -> uint64 {
+    uint32 t = 0
+    uint64 e = type_alias_table + i * 12 + 8
+    unsafe { *(e as uint32) -> t }
+    return t
+}
+
+fn type_alias_entry_kind(uint64 i) -> uint64 {
+    uint32 t = 0
+    uint64 e = type_alias_table + i * 12 + 4
+    unsafe { *(e as uint32) -> t }
+    return t >> 16
 }
 
 // ---------------------------------------------------------------------------
@@ -2250,36 +2451,58 @@ fn fn_register(uint64 name_tok, uint64 code_offset) {
 }
 
 // Per-function `@section("name")` annotation storage. Each entry is 16
-// bytes: u32 fn_name_tok, u32 section_text_start, u32 section_text_len,
-// u32 reserved. Keyed by the function's name token (not its index in
-// fn_table because this may be populated before fn_register runs).
+// bytes: u32 fn_name_tok, u32 decoded name length, u64 pointer to the
+// decoded name (KernRift #701: the name is decoded at capture, so it no
+// longer fits the u32 source offset the entry used to hold). Keyed by the
+// function's name token (not its index in fn_table because this may be
+// populated before fn_register runs). The table grows (KernRift #710): it
+// used to stop at 1024 entries and drop every later @section without a word.
 static uint64 fn_section_table = 0
 static uint64 fn_section_count = 0
+static uint64 fn_section_cap = 0
 
 fn fn_section_init() {
     if fn_section_table == 0 {
-        fn_section_table = alloc(1024 * 16)
+        fn_section_cap = 1024
+        fn_section_table = alloc(fn_section_cap * 16)
     }
 }
 
 @export
-fn fn_section_set(uint64 name_tok, uint64 str_start, uint64 str_len) {
+fn fn_section_set(uint64 name_tok, uint64 name_ptr, uint64 name_len) {
     fn_section_init()
-    if fn_section_count >= 1024 { return }
+    // One parse adds entries in source order, so each name token is past the
+    // last one's. One that is not means a parse ran again without
+    // fn_section_count reset (parser_init resets it; compile_fat and the
+    // living compiler parse more than once) and the table would hold every
+    // @section once per parse.
+    if fn_section_count > 0 {
+        uint64 le = fn_section_table + (fn_section_count - 1) * 16
+        uint32 lt = 0
+        unsafe { *(le as uint32) -> lt }
+        uint64 wlt = lt
+        if name_tok <= wlt {
+            write(2, "internal error: @section table: a function's entry was added twice (fn_section_count not reset before a re-parse)\n", 114)
+            exit(1)
+        }
+    }
+    if fn_section_count >= fn_section_cap {
+        fn_section_table = grow_buf(fn_section_table, fn_section_cap * 16, fn_section_cap * 32)
+        fn_section_cap = fn_section_cap * 2
+    }
     uint64 entry = fn_section_table + fn_section_count * 16
     uint32 nt = name_tok
     unsafe { *(entry as uint32) = nt }
     uint64 e4 = entry + 4
-    uint32 ss = str_start
-    unsafe { *(e4 as uint32) = ss }
+    uint32 sl = name_len
+    unsafe { *(e4 as uint32) = sl }
     uint64 e8 = entry + 8
-    uint32 sl = str_len
-    unsafe { *(e8 as uint32) = sl }
+    unsafe { *(e8 as uint64) = name_ptr }
     fn_section_count = fn_section_count + 1
 }
 
-// Returns the section string's byte range as (start << 32) | len, or
-// 0 if the function has no @section annotation.
+// The function's @section entry as index + 1, or 0 if it has none; read it
+// with fn_section_ptr / fn_section_len.
 @export
 fn fn_section_lookup(uint64 name_tok) -> uint64 {
     uint64 i = 0
@@ -2288,20 +2511,28 @@ fn fn_section_lookup(uint64 name_tok) -> uint64 {
         uint32 stored = 0
         unsafe { *(entry as uint32) -> stored }
         uint64 ws = stored
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 e4 = entry + 4
-            uint32 ss = 0
-            unsafe { *(e4 as uint32) -> ss }
-            uint64 e8 = entry + 8
-            uint32 sl = 0
-            unsafe { *(e8 as uint32) -> sl }
-            uint64 wss = ss
-            uint64 wsl = sl
-            return (wss << 32) | wsl
-        }
+        if tok_text_eq(ws, name_tok) != 0 { return i + 1 }
         i = i + 1
     }
     return 0
+}
+
+// The decoded name of entry `ref` (fn_section_lookup's nonzero result).
+@export
+fn fn_section_ptr(uint64 ref) -> uint64 {
+    uint64 e8 = fn_section_table + (ref - 1) * 16 + 8
+    uint64 v = 0
+    unsafe { *(e8 as uint64) -> v }
+    return v
+}
+
+@export
+fn fn_section_len(uint64 ref) -> uint64 {
+    uint64 e4 = fn_section_table + (ref - 1) * 16 + 4
+    uint32 v = 0
+    unsafe { *(e4 as uint32) -> v }
+    uint64 w = v
+    return w
 }
 
 // PROTOTYPE: hash index over fn_table for resolve_fixups (one probe per
@@ -3024,6 +3255,18 @@ fn fn_ret_float_lookup(uint64 name_tok) -> uint64 {
     return 0
 }
 
+// #670: THE signedness rule for a declared type token, used by every site that
+// tags a value from its declared type: a parameter (ir.mlr), a function's
+// return (parser.mlr) and the inliner's type wrapper (inliner.mlr). A value is
+// signed iff its type token's raw kind is int8..int64 (84..87). An alias token
+// is kind 1, so an alias is unsigned here (#516): one helper, so the call and
+// the inlined copy cannot drift apart when that changes.
+fn type_tok_signed(uint64 type_tok) -> uint64 {
+    uint64 k = tok_kind_at_raw(type_tok)
+    if k >= 84 && k <= 87 { return 1 }
+    return 0
+}
+
 // Record that a function's declared return type is a signed integer.
 fn fn_ret_signed_register(uint64 name_tok) {
     if fn_ret_signed_count >= 512 {
@@ -3195,6 +3438,9 @@ fn legacy_node_is_signed(uint64 node) -> uint64 {
     if node == 0 { return 0 }
     uint32 kind_u32 = ast_kind(node)
     uint64 nk = kind_u32
+    // IntCoerce (58, #670): the inliner's wrapper carries the declared type's
+    // signedness in data2.
+    if nk == 58 { return ast_data2(node) }
     if nk == 32 {
         // Ident — check declared type
         uint32 tok = ast_data1(node)
@@ -3834,6 +4080,37 @@ fn gen_expr(uint64 node) {
         uint32 feh_c = ast_child(node)
         uint64 wfeh_c = feh_c
         gen_expr(wfeh_c)
+        return
+    }
+
+    // IntCoerce (58): the inliner's wrapper where a call would have taken the
+    // declared type (#670). Nothing narrows; the signedness lives in data2 and
+    // is read by legacy_node_is_signed. A float child becomes its bits in rax,
+    // as a float passed to an integer parameter of an @export function does:
+    // expr_is_float 1 = f64 in xmm0, 2 = f32 in xmm0.
+    if kind == 58 {
+        uint32 ic_c = ast_child(node)
+        uint64 wic_c = ic_c
+        gen_expr(wic_c)
+        if expr_is_float == 1 {
+            // movq rax, xmm0: 66 48 0F 7E C0
+            emit_byte(0x66)
+            emit_byte(0x48)
+            emit_byte(0x0F)
+            emit_byte(0x7E)
+            emit_byte(0xC0)
+            rax_invalidate()
+        }
+        if expr_is_float == 2 {
+            // movd eax, xmm0: 66 0F 7E C0 (zero-extends into rax)
+            emit_byte(0x66)
+            emit_byte(0x0F)
+            emit_byte(0x7E)
+            emit_byte(0xC0)
+            rax_invalidate()
+        }
+        expr_is_float = 0
+        expr_is_struct = 0xFFFFFFFF
         return
     }
 
@@ -13324,9 +13601,15 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
     while zi < 24 { emit_byte(0); zi = zi + 1 }
 
     // Build strtab: collect all function names into a temp buffer to know offsets
-    uint64 name_buf = alloc(fn_count * 64 + 64)
+    // KernRift #709: both used to be fixed guesses -- name_buf fn_count * 64
+    // + 64 bytes (longer names ran past it) and name_offsets a 512-entry
+    // STACK array (a unit with more than 512 functions wrote past the frame:
+    // SIGSEGV). name_buf is sized from the names (reloc_strtab_bytes() counts
+    // each fn name's len + 2), name_offsets from the count.
+    uint64 name_buf_cap = reloc_strtab_bytes()
+    uint64 name_buf = alloc(name_buf_cap)
     uint64 name_buf_pos = 1  // offset 0 is \0
-    uint64[512] name_offsets  // strtab offset per function
+    uint64 name_offsets = alloc(fn_count * 8 + 8)  // strtab offset per function
 
     uint64 fi = 0
     while fi < fn_count {
@@ -13357,6 +13640,7 @@ fn emit_elf_debug_footer(uint64 text_start, uint64 input_path) {
         name_buf_pos = name_buf_pos + 1
         fi = fi + 1
     }
+    if name_buf_pos > name_buf_cap { writer_buf_overrun("-g", "the debug .strtab", name_buf_pos, name_buf_cap) }
 
     // Emit Elf64_Sym entries (24 bytes each)
     fi = 0
@@ -13643,7 +13927,8 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     // idx 1: function names from fn_table, each null-terminated
     // We'll also compute symtab entries count.
     // Allocate temp buffer for strtab content
-    uint64 strtab_buf = alloc(reloc_strtab_bytes())
+    uint64 strtab_cap = reloc_strtab_bytes()
+    uint64 strtab_buf = alloc(strtab_cap)
     uint64 strtab_len = 1  // start at 1 (index 0 = null byte)
     uint64 sb0 = strtab_buf
     uint8 nul = 0
@@ -13725,6 +14010,7 @@ fn emit_elf_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             ei = ei + 1
         }
     }
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (ELF64 object)", ".strtab", strtab_len, strtab_cap) }
 
     // Layout:
     // 0x00: ELF header (64 bytes)
@@ -14121,7 +14407,8 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
     //   idx 0: \0 (null)
     //   idx 1: _<fn_name>\0 for each local/main
     //   idx N: _<extern_name>\0 for each extern
-    uint64 strtab_buf = alloc(reloc_strtab_bytes())
+    uint64 strtab_cap = reloc_strtab_bytes()
+    uint64 strtab_buf = alloc(strtab_cap)
     uint64 strtab_len = 1
     uint64 sb0 = strtab_buf
     uint8 nul = 0
@@ -14198,6 +14485,7 @@ fn emit_macho_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
             mei = mei + 1
         }
     }
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (Mach-O object)", ".strtab", strtab_len, strtab_cap) }
 
     // Layout offsets
     uint64 hdr_size = 288  // mach_header + LC_SEGMENT_64 + LC_SYMTAB + LC_DYSYMTAB
@@ -14452,7 +14740,8 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
 
     // Build string table up front so we know its size.
     // String table starts with a 4-byte length field (inclusive of itself).
-    uint64 strtab_buf = alloc(reloc_strtab_bytes())
+    uint64 strtab_cap = reloc_strtab_bytes()
+    uint64 strtab_buf = alloc(strtab_cap)
     uint64 strtab_len = 4  // reserve first 4 bytes for length
     // Store 4 bytes of zeros initially (we'll fill at the end)
     uint64 sb0 = strtab_buf
@@ -14574,6 +14863,7 @@ fn emit_coff_relocatable(uint64 text_len, uint64 data_len, uint64 arch) {
         }
         esi = esi + 1
     }
+    if strtab_len > strtab_cap { writer_buf_overrun("-c (COFF object)", ".strtab", strtab_len, strtab_cap) }
 
     // Now write the 4-byte length into strtab_buf[0..4]
     uint64 sbp0 = strtab_buf
