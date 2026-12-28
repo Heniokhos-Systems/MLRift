@@ -36,13 +36,14 @@ JIT rejects the image and prints its own compile log, which is a clear failure,
 not a silent one.
 
 `x86_64` is required: `std/cuda.mlr` refuses arm64 Linux by name. That refusal
-is partly policy about untested ground and partly a hard blocker today — arm64
-dynamic builds mis-emit an x86-64 ELF, so the binary could not be produced even
-if the refusal were deleted. See the "Refused targets" section of
-[`CUDA_API.md`](CUDA_API.md), which is one of the five places this claim is
-written down; the suite row `cuda_shim_arch_guard_text_and_known_arm64_defect`
-lists all five in its failure text and goes red the day the compiler defect
-closes.
+is partly policy about untested ground and partly a hard blocker today — the
+compiler refuses arm64 builds of any program that uses `@dynamic extern`
+(#770; before that it silently wrote an x86-64 ELF), so the binary could not be
+produced even if the refusal were deleted. See the "Refused targets" section of
+[`CUDA_API.md`](CUDA_API.md); the suite row
+`cuda_shim_arch_guard_text_and_known_arm64_defect` lists every place this claim
+is written down in its failure text and goes red the day an arm64 image is
+produced again.
 
 **A live X/Wayland session is not needed.** Nothing here opens a display; the
 Driver API talks to the driver directly. A headless box or a USB-boot console

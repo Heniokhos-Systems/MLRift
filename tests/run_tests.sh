@@ -8923,6 +8923,27 @@ else
 fi
 rm -f "$LIBM8_SRC"
 
+# #770's refusal of an arm64 Linux build of a @dynamic-extern unit must not
+# HIDE the errors that come before it. It runs after codegen and call-fixup
+# resolution, so a unit that also calls an undefined function still gets
+# "undefined function", and not the #770 text. The first placement (right
+# after codegen, before fixups) replaced that error in 12 example builds.
+A64UF_SRC="$SUITE_TMP/mlr_a64uf_$$.mlr"
+printf '@dynamic extern fn getpid() -> uint64\nfn main() {\n    uint64 p = getpid()\n    no_such_fn_a64uf(p)\n    exit(0)\n}\n' > "$A64UF_SRC"
+for A64UF_L in "" "--legacy"; do
+    TOTAL=$((TOTAL + 1))
+    A64UF_NAME="dynamic_arm64_refusal_keeps_undefined_fn_error${A64UF_L:+_legacy}"
+    A64UF_ERR=$($MLRC --arch=arm64 $A64UF_L "$A64UF_SRC" -o "$MA_BIN" 2>&1); A64UF_ST=$?
+    if [ "$A64UF_ST" != "0" ] && echo "$A64UF_ERR" | grep -q "undefined function 'no_such_fn_a64uf'" \
+       && ! echo "$A64UF_ERR" | grep -q "known defect #770"; then
+        PASS=$((PASS + 1)); echo "  $A64UF_NAME: PASS (undefined function reported, no #770 text)"
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $A64UF_NAME (want exit != 0, \"undefined function 'no_such_fn_a64uf'\" and no #770 text; got exit $A64UF_ST: '$(echo "$A64UF_ERR" | grep -m2 error | tr '\n' ' ')')"
+    fi
+done
+rm -f "$A64UF_SRC"
+
 # The PE import table must carry LoadLibraryA and GetProcAddress. This is the
 # gate on the recomputed .idata offsets: emit them at the wrong place and the
 # names are still in the file, so the check also pins the ILT/IAT entry for
@@ -11003,8 +11024,15 @@ rm -f "$NVX_OUT" "$NVX_OUT.ptx" "$NVX_OUT.co"
 # refusal, or, had the string been present in the image, as a pass. And it could
 # not even be repaired by passing --arch=arm64, because of the compiler defect
 # that cuda_shim_arch_guard_text_and_known_arm64_defect below exists to record.
-# So the row now REQUIRES the built image to match the host and fails loudly
+# So the row REQUIRES the built image to match the host and fails loudly
 # otherwise -- never a silent skip, and never a branch that has never run.
+#
+# ONE NAMED SKIP (#770). The suite on an arm64 host drives $MLRC with
+# --arch=arm64, and an arm64 build of a @dynamic-extern unit is now REFUSED
+# (it used to be the x86-64 mis-emit). When the build fails with the #770 text
+# on an arm64 host and wrote no file, the row is a counted SKIP. Anything else
+# -- an x86-64 image again, a different build error, the refusal on an x86-64
+# host -- stays a FAIL.
 #
 # FALSIFIED by changing the accept-set in cuda_supported() from {1,3} to {3}:
 # all four rows go red on an x86-64 host with the arch refusal in the output.
@@ -11017,7 +11045,8 @@ cuda_elf_row() {
     local NAME="$1"; local SRC="$2"
     local BIN=$SUITE_TMP/cuda_elf_row_$$
     rm -f "$BIN"
-    (cd "$DIR/.." && $MLRC "$SRC" -o "$BIN" >/dev/null 2>&1)
+    local BERR
+    BERR=$(cd "$DIR/.." && $MLRC "$SRC" -o "$BIN" 2>&1 >/dev/null)
     local BRC=$?
     local OUT=""
     local RC=0
@@ -11031,11 +11060,24 @@ cuda_elf_row() {
     fi
     local WHY=""
     local OK=0
-    if [ $BRC -ne 0 ]; then
-        WHY="build failed"
+    if [ $BRC -ne 0 ] && [ "$HOST_ELF_MACHINE" = "183" ] && [ ! -e "$BIN" ] \
+       && echo "$BERR" | grep -q "@dynamic extern is not supported for arm64 yet (known defect #770"; then
+        # #770: an arm64 build of a @dynamic-extern unit is REFUSED until the
+        # arm64 PLT/GOT emitter exists (#772). It used to come out as an x86-64
+        # image (the branch below still catches that). The refusal itself is
+        # what this host can check: named, counted SKIP. On an x86-64 host the
+        # same refusal is a plain build failure.
+        PASS=$((PASS + 1))
+        SKIP=$((SKIP + 1))
+        echo "  $NAME: SKIP (arm64 build refused with the #770 text, as it must be until #772; no image to run)"
+        rm -f "$BIN"
+        return
+    elif [ $BRC -ne 0 ]; then
+        WHY="build failed: $(echo "$BERR" | grep -m1 error)"
     elif [ "$MACH" != "$HOST_ELF_MACHINE" ]; then
         # Loud, never a skip. Two ways to get here and both want a human:
-        # a genuinely cross-built image, or the arm64 dynamic-ELF mis-emit.
+        # a genuinely cross-built image, or the arm64 dynamic-ELF mis-emit
+        # coming back past #770's refusal.
         WHY="built an e_machine=$MACH image on a host that runs $HOST_ELF_MACHINE, so the binary was never executed; see cuda_shim_arch_guard_text_and_known_arm64_defect"
     elif [ $CUDA_HAVE_LIBCUDA -eq 0 ]; then
         if [ $RC -ne 0 ] \
@@ -11196,7 +11238,11 @@ rm -f "$CUPE_BIN"
 TOTAL=$((TOTAL + 1))
 CUEX_BIN=$SUITE_TMP/cuda_shim_elfnames_$$
 rm -f "$CUEX_BIN"
-(cd "$DIR/.." && $MLRC examples/nvptx_jit_probe.mlr -o "$CUEX_BIN" >/dev/null 2>&1)
+# --arch=x86_64 explicitly: the image this row inspects is the x86-64 Linux
+# one, the only Linux target std/cuda.mlr supports. Without it an arm64 host
+# built --arch=arm64 -- which until #770 silently produced this same x86-64
+# image (so the row passed there by accident) and is now refused.
+(cd "$DIR/.." && $MLRC --arch=x86_64 examples/nvptx_jit_probe.mlr -o "$CUEX_BIN" >/dev/null 2>&1)
 CUEX_RC=$?
 CUEX_ELF=$(head -c 4 "$CUEX_BIN" 2>/dev/null | tr -d '\177')
 CUEX_RES=$(cuda_names_in_image "$CUEX_BIN")
@@ -11226,7 +11272,8 @@ rm -f "$CUEX_BIN"
 TOTAL=$((TOTAL + 1))
 CUDL_BIN=$SUITE_TMP/cuda_shim_dyn_$$
 rm -f "$CUDL_BIN"
-(cd "$DIR/.." && $MLRC examples/nvptx_jit_probe.mlr -o "$CUDL_BIN" >/dev/null 2>&1)
+# --arch=x86_64 for the reason given on the row above (#770).
+(cd "$DIR/.." && $MLRC --arch=x86_64 examples/nvptx_jit_probe.mlr -o "$CUDL_BIN" >/dev/null 2>&1)
 CUDL_RC=$?
 CUDL_DYN=$(LC_ALL=C readelf -d "$CUDL_BIN" 2>/dev/null)
 CUDL_LIBC=0
@@ -11259,65 +11306,42 @@ rm -f "$CUDL_BIN"
 
 # THE ARCH GUARD ON A TARGET THAT CANNOT CURRENTLY BE BUILT, LET ALONE RUN.
 #
-# WHAT THIS ROW CLAIMED, AND WHY IT WAS VACUOUS. It built the probe with
-# --arch=arm64 and reported "4/4 refusal strings in the arm64 image". That
-# image is NOT an arm64 image. Any translation unit containing a `@dynamic
-# extern` routes through src/format_elf_dyn.mlr, which is x86-64 only.
-# src/main.mlr's dynamic-ELF gate is `dyn_sym_count_get() > 0 && emit_mode == 0
-# && arch != 2`, and NOTHING IN IT EXCLUDES ARM64.
+# THE HISTORY. This row used to build the probe with --arch=arm64 and report
+# "4/4 refusal strings in the arm64 image". That image was NOT an arm64 image:
+# any unit with a `@dynamic extern` went through src/format_elf_dyn.mlr, which
+# is x86-64 only, and src/main.mlr's dynamic-ELF gate (`dyn_sym_count_get() > 0
+# && emit_mode == 0 && arch != 2`) let arm64 through -- main.mlr's `arch` is
+# x86_64 = 0, arm64 = 1, riscv32 = 2, xtensa = 3, a DIFFERENT enum from
+# get_arch_id()'s, where 2 is arm64 Linux. So `--arch=arm64` came out as
+# e_machine 62. std/cuda.mlr gained its `@dynamic extern`s on the CUDA branch,
+# which is what made these files hit it (fc6b23b's probe was 183). The row
+# then pinned the mis-emit: green meant "still e_machine 62".
 #
-# MIND THE TWO NUMBERING SCHEMES, because they collide exactly here and the
-# obvious reading of that gate is backwards. Every other "2" in this row is
-# get_arch_id()'s, where 2 is arm64 Linux. main.mlr's `arch` is a DIFFERENT
-# enum, set from --arch= at src/main.mlr:5851-5875: x86_64 = 0, arm64 = 1,
-# riscv32 = 2, xtensa = 3. So `arch != 2` excludes riscv32 and lets arm64
-# (which is 1) straight through into the x86-64 emitter. Hence: `--arch=arm64`
-# on such a source emits an ELF whose e_machine is 62 -- x86-64 -- and
-# qemu-aarch64 answers "Invalid ELF image for this architecture". Reproduced minimally: the
-# same three-line program builds as e_machine 183 without the extern and 62
-# with it.
+# #770 REPLACED THE MIS-EMIT WITH A REFUSAL. An arm64 build of a unit that
+# declares a `@dynamic extern` now fails with "@dynamic extern is not
+# supported for arm64 yet (known defect #770; ...)" and writes no file, until
+# the arm64 PLT/GOT emitter exists (#772). The row asserts exactly that:
 #
-# THE DEFECT IS PRE-EXISTING AND IS NOT FIXED HERE -- closing it needs an
-# AArch64 dynamic-ELF emitter (PLT/GOT) and belongs on its own branch -- but
-# THIS BRANCH IS WHAT TRIGGERED IT for these files: std/cuda.mlr had no
-# `@dynamic extern` before, so at the branch point this same build really did
-# produce an AArch64 image. Checked: fc6b23b's probe is e_machine 183, HEAD's
-# is 62.
-#
-# SO THE ROW ASSERTS WHAT IS TRUE TODAY, and says so in its own PASS line:
-#
-#   1. the --arch=arm64 build still mis-emits e_machine 62. Green here means
-#      "the known-broken state is still the state". THE DAY THE COMPILER DEFECT
-#      CLOSES THIS ROW GOES RED, on purpose, with a message saying to replace
-#      the grep with a real execution -- the suite already binds qemu-aarch64
-#      (or qemu-aarch64-static) as $QEMU_A64, so the moment the
-#      image is genuinely AArch64 the guard can be EXECUTED rather than
-#      inspected. That is the signal, and it is the only reason this half of
-#      the row exists.
-#
-#   2. the four refusal strings are in that image. Because of (1) the image is
-#      x86-64, so this proves only that the message survives into a built
-#      image -- it does NOT prove the guard FIRES on arm64, and nothing in this
-#      suite does. cuda_elf_row proves the ACCEPT decision by executing it; the
-#      REFUSE decision is unexecuted everywhere, and that is stated rather than
-#      implied by a row name.
-#
-# AND A CONTROL BUILD, WITHOUT WHICH (1) IS ITSELF VACUOUS. "rc 0, e_machine
-# 62, four strings present" is EXACTLY what a plain --arch=x86_64 build of the
-# same probe would satisfy. So if --arch=arm64 were ever silently ignored -- a
-# flag-parse regression, a change to the Makefile wrapper that drives $MLRC --
-# this row would stay green while measuring nothing it claims to. The QEMU
-# cross-compilation section elsewhere in this file would catch that, but it is
-# SKIPPED ENTIRELY on a host without qemu-aarch64, so it is not a backstop this
-# row may lean on.
-#
-# The control is a unit with NO `@dynamic extern`, built with the same
-# --arch=arm64 through the same $MLRC. It must come out at e_machine 183, and
-# it is checked FIRST: only once --arch=arm64 is proven to still reach the
-# emitter does an e_machine of 62 from the extern unit mean "the dynamic-ELF
-# defect", rather than "the flag did nothing". Falsified by making --arch=arm64
-# a no-op in the compiler: the control drops to 62 and the row goes red on the
-# control, before it looks at the probe at all.
+#   1. CONTROL FIRST. A unit with NO `@dynamic extern`, built --arch=arm64
+#      through the same $MLRC, must be e_machine 183. Without it a refusal
+#      could also mean "--arch=arm64 broke something else"; with it, the
+#      refusal below is about the extern and nothing else. Falsified by making
+#      --arch=arm64 a no-op: the control drops to 62 and the row goes red
+#      before the probe is looked at.
+#   2. THE PROBE IS REFUSED: build rc != 0, no output file, the #770 text on
+#      stderr. If it ever builds again the row goes red, with e_machine 62
+#      ("the silent x86-64 mis-emit is back") or 183 ("#772 landed: stop
+#      checking a refusal and EXECUTE the guard under $QEMU_A64 -- run the
+#      probe, require a non-zero exit plus 'supports x86-64 Windows and x86-64
+#      Linux only'; then update std/cuda.mlr (header and runtime text),
+#      std/exe_path.mlr, docs/CUDA_API.md, docs/CUDA_LINUX_PROCEDURE.md,
+#      docs/LANGUAGE.md section 24 and REPORT.md section 10 in the same
+#      commit").
+#   3. THE FOUR REFUSAL STRINGS SURVIVE INTO A BUILT IMAGE: an --arch=x86_64
+#      build of the probe (rc 0, e_machine 62) contains them. This proves the
+#      message is compiled in; it does NOT prove the guard fires on arm64, and
+#      nothing in this suite does. cuda_elf_row proves the ACCEPT decision by
+#      executing it; the REFUSE decision is unexecuted everywhere.
 TOTAL=$((TOTAL + 1))
 CUAR_CTL_SRC="$DIR/../test_tmp_a64ctl_$$.mlr"
 CUAR_CTL_BIN=$SUITE_TMP/cuda_shim_a64ctl_$$
@@ -11330,48 +11354,63 @@ rm -f "$CUAR_CTL_SRC" "$CUAR_CTL_BIN"
 
 CUAR_BIN=$SUITE_TMP/cuda_shim_a64_$$
 rm -f "$CUAR_BIN"
-(cd "$DIR/.." && $MLRC --arch=arm64 examples/nvptx_jit_probe.mlr -o "$CUAR_BIN" >/dev/null 2>&1)
+CUAR_ERR=$(cd "$DIR/.." && $MLRC --arch=arm64 examples/nvptx_jit_probe.mlr -o "$CUAR_BIN" 2>&1 >/dev/null)
 CUAR_RC=$?
 CUAR_MACH=$(elf_machine "$CUAR_BIN")
+CUAR_REFUSED=0
+if echo "$CUAR_ERR" | grep -qF "error: @dynamic extern is not supported for arm64 yet (known defect #770"; then CUAR_REFUSED=1; fi
+rm -f "$CUAR_BIN"
+
+CUAR_XBIN=$SUITE_TMP/cuda_shim_x64_$$
+rm -f "$CUAR_XBIN"
+(cd "$DIR/.." && $MLRC --arch=x86_64 examples/nvptx_jit_probe.mlr -o "$CUAR_XBIN" >/dev/null 2>&1)
+CUAR_XRC=$?
+CUAR_XMACH=$(elf_machine "$CUAR_XBIN")
 CUAR_N=0
 CUAR_MISS=""
 for CUAR_S in "supports x86-64 Windows and x86-64 Linux only" \
               "1 = x86-64 Linux" \
               "3 = x86-64 Windows" \
               "2 = arm64 Linux"; do
-    if LC_ALL=C grep -aqF "$CUAR_S" "$CUAR_BIN" 2>/dev/null; then
+    if LC_ALL=C grep -aqF "$CUAR_S" "$CUAR_XBIN" 2>/dev/null; then
         CUAR_N=$((CUAR_N + 1))
     else
         CUAR_MISS="$CUAR_MISS [$CUAR_S]"
     fi
 done
+rm -f "$CUAR_XBIN"
 if [ $CUAR_CTL_RC -ne 0 ] || [ "$CUAR_CTL_MACH" != "183" ]; then
-    # Checked BEFORE the probe. Without this the row cannot tell the compiler
-    # defect apart from --arch=arm64 being ignored, and both look like 62.
+    # Checked BEFORE the probe: otherwise a refusal cannot be told apart from
+    # --arch=arm64 failing for some other reason.
     FAIL=$((FAIL + 1))
     echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (control build rc=$CUAR_CTL_RC e_machine=$CUAR_CTL_MACH want 183)"
     echo "      A unit with NO @dynamic extern, built --arch=arm64, did not come out as AArch64."
     echo "      So --arch=arm64 is not reaching the emitter, and nothing this row measures about"
     echo "      the probe below would mean anything. Fix that first; the probe was not inspected."
-elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "62" ] && [ "$CUAR_N" = "4" ]; then
-    PASS=$((PASS + 1))
-    echo "  cuda_shim_arch_guard_text_and_known_arm64_defect: PASS (control unit is AArch64, so --arch=arm64 works; 4/4 refusal strings; the @dynamic-extern unit still mis-emits e_machine 62, the known defect)"
+elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "62" ]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (--arch=arm64 built an e_machine=62 image -- THE SILENT x86-64 MIS-EMIT IS BACK; #770's refusal must fire instead)"
 elif [ $CUAR_RC -eq 0 ] && [ "$CUAR_MACH" = "183" ]; then
     FAIL=$((FAIL + 1))
-    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (e_machine=183 -- THE ARM64 DYNAMIC-ELF DEFECT IS FIXED)"
-    echo "      This row is red BY DESIGN when that happens, and the fix is to stop grepping."
+    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (e_machine=183 -- THE ARM64 @dynamic SUPPORT (#772) HAS LANDED)"
+    echo "      This row is red BY DESIGN when that happens, and the fix is to stop checking a refusal."
     echo "      Build the probe with --arch=arm64, run it under \$QEMU_A64 (qemu-aarch64[-static],"
     echo "      already bound near the ARM64 cross-compilation section), and require a non-zero"
     echo "      exit plus 'supports x86-64 Windows and x86-64 Linux only' -- the arch guard's"
-    echo "      REFUSE decision executed for the first time. FIVE prose sites assert the"
-    echo "      mis-emit and all must change in the same commit: std/cuda.mlr (the header AND"
-    echo "      the runtime refusal text), std/exe_path.mlr, docs/CUDA_API.md (refused targets),"
-    echo "      docs/CUDA_LINUX_PROCEDURE.md (prerequisites) and REPORT.md section 10."
+    echo "      REFUSE decision executed for the first time. SIX prose sites describe the refusal"
+    echo "      and all must change in the same commit: std/cuda.mlr (the header AND the runtime"
+    echo "      refusal text), std/exe_path.mlr, docs/CUDA_API.md (refused targets),"
+    echo "      docs/CUDA_LINUX_PROCEDURE.md (prerequisites), docs/LANGUAGE.md section 24 and"
+    echo "      REPORT.md section 10."
+elif [ $CUAR_RC -ne 0 ] && [ -z "$CUAR_MACH" ] && [ $CUAR_REFUSED -eq 1 ] \
+     && [ $CUAR_XRC -eq 0 ] && [ "$CUAR_XMACH" = "62" ] && [ "$CUAR_N" = "4" ]; then
+    PASS=$((PASS + 1))
+    echo "  cuda_shim_arch_guard_text_and_known_arm64_defect: PASS (control unit is AArch64, so --arch=arm64 works; the @dynamic-extern probe is refused with the #770 text and no file; 4/4 refusal strings in its x86-64 image)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (control e_machine=$CUAR_CTL_MACH ok; probe build rc=$CUAR_RC e_machine=$CUAR_MACH want 62 found=$CUAR_N/4 missing:$CUAR_MISS)"
+    echo "FAIL: cuda_shim_arch_guard_text_and_known_arm64_defect (control e_machine=$CUAR_CTL_MACH ok; arm64 probe rc=$CUAR_RC e_machine='$CUAR_MACH' refusal_text=$CUAR_REFUSED; x86-64 probe rc=$CUAR_XRC e_machine=$CUAR_XMACH found=$CUAR_N/4 missing:$CUAR_MISS)"
+    echo "$CUAR_ERR" | grep -m2 error | sed 's/^/      /'
 fi
-rm -f "$CUAR_BIN"
 
 cuda_elf_row cuda_shim_elf_reaches_libcuda examples/nvptx_jit_probe.mlr
 
@@ -11509,7 +11548,7 @@ fn main() {
 EXEPEOF
 EXEP_BIN=$SUITE_TMP/exe_path_probe_$$
 rm -f "$EXEP_BIN"
-(cd "$DIR/.." && $MLRC $MLRC_FLAGS "$EXEP_SRC" -o "$EXEP_BIN" >/dev/null 2>&1)
+EXEP_ERR=$(cd "$DIR/.." && $MLRC $MLRC_FLAGS "$EXEP_SRC" -o "$EXEP_BIN" 2>&1 >/dev/null)
 EXEP_BRC=$?
 EXEP_OUT=""
 EXEP_RC=0
@@ -11518,7 +11557,16 @@ EXEP_WANT=$(readlink -f "$EXEP_BIN" 2>/dev/null)
 EXEP_P1=$(printf '%s\n' "$EXEP_OUT" | sed -n '1p')
 EXEP_P2=$(printf '%s\n' "$EXEP_OUT" | sed -n '2p')
 EXEP_M=$(printf '%s\n' "$EXEP_OUT" | sed -n '3p')
-if [ $EXEP_BRC -eq 0 ] && [ $EXEP_RC -eq 0 ] \
+if [ $EXEP_BRC -ne 0 ] && [ "$HOST_ELF_MACHINE" = "183" ] && [ ! -e "$EXEP_BIN" ] \
+   && echo "$EXEP_ERR" | grep -qF "error: @dynamic extern is not supported for arm64 yet (known defect #770"; then
+    # #770: std/exe_path.mlr uses @dynamic extern, so an arm64 build is refused
+    # until #772 (it used to come out as an x86-64 image and die with "Exec
+    # format error"). The refusal is what this host can check: named SKIP. On
+    # an x86-64 host the same refusal falls through to the FAIL below.
+    PASS=$((PASS + 1))
+    SKIP=$((SKIP + 1))
+    echo "  exe_path_finds_own_binary: SKIP (arm64 build refused with the #770 text, as it must be until #772; no image to run)"
+elif [ $EXEP_BRC -eq 0 ] && [ $EXEP_RC -eq 0 ] \
    && [ -n "$EXEP_WANT" ] \
    && [ "$EXEP_P1" = "$EXEP_WANT" ] \
    && [ "$EXEP_P2" = "$EXEP_WANT.ptx" ] \
@@ -11526,7 +11574,7 @@ if [ $EXEP_BRC -eq 0 ] && [ $EXEP_RC -eq 0 ] \
     PASS=$((PASS + 1)); echo "  exe_path_finds_own_binary: PASS (own path, appended sidecar, 4/4 marker cases)"
 else
     FAIL=$((FAIL + 1))
-    echo "FAIL: exe_path_finds_own_binary (build rc=$EXEP_BRC run rc=$EXEP_RC path='$EXEP_P1' want='$EXEP_WANT' sidecar='$EXEP_P2' markers='$EXEP_M')"
+    echo "FAIL: exe_path_finds_own_binary (build rc=$EXEP_BRC run rc=$EXEP_RC path='$EXEP_P1' want='$EXEP_WANT' sidecar='$EXEP_P2' markers='$EXEP_M' build_error='$(echo "$EXEP_ERR" | grep -m1 error)')"
 fi
 rm -f "$EXEP_SRC" "$EXEP_BIN"
 

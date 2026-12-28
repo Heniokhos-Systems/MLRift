@@ -1683,6 +1683,32 @@ fn main() {
 }
 ```
 
+### `@dynamic extern fn`
+
+`@dynamic extern fn name(...)` declares a function that the produced
+executable binds at load time from a shared library (libc, libm, libcuda,
+libamdhip64 ...): `mlrc --arch=x86_64` writes a dynamically linked Linux ELF
+with a PLT, a `DT_NEEDED` entry per library and a glibc start stub. No
+external linker is involved.
+
+- Known defects:
+  - `@dynamic extern` is not supported for arm64 yet (#770; the arm64
+    PLT/GOT emitter is #772). An `--arch=arm64` Linux build of a program that
+    declares one, directly or through an import, is refused with
+    `error: @dynamic extern is not supported for arm64 yet (known defect #770;
+    the arm64 PLT/GOT emitter is #772)`. Before the refusal it silently wrote
+    an x86-64 executable.
+  - Only the x86-64 Linux ELF executable links the calls (#774). Every
+    other output -- `--emit=pe`, `--emit=macho`, `--emit=android` and
+    `--emit=obj` on either arch, and every slice of a fat build -- compiles,
+    and a `@dynamic extern` call in it is left unresolved: the program runs
+    and gets a wrong value or crashes when it reaches the call (an x86-64
+    `--emit=pe` or fat build of `examples/libm_smoke.mlr` prints
+    `tanhf(0.5) = 0.5000000`). These are not refused, because a program that
+    reaches its `@dynamic` calls only on x86-64 Linux (`std/exe_path.mlr`
+    guards `readlink` by `get_arch_id()`) works in the other formats. Use
+    `--arch=x86_64` for any program that calls one.
+
 ---
 
 ## 25. Binary formats
