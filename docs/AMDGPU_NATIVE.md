@@ -347,7 +347,7 @@ KFD-via-shim on the same code.
 
 ```
 make build && make bootstrap        # rebuild compiler + verify fixed point
-make test                            # 951/955
+make test                            # 1000/1004
 
 # Per-launcher gate (under shim):
 ./build/mlrc --emit-amdgpu-atomic-demo=/tmp/m1o.co

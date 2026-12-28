@@ -1536,6 +1536,24 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         return ir_lower_expr(wfeh_c_ir)
     }
 
+    // IntCoerce (58): the declared signedness a call would have given where the
+    // inliner put an argument, a body local or a result (#670). Nothing narrows
+    // or widens: a call does not either. A float becomes its bits (the COPY
+    // leaves the fkind INT), as through a call. A value that already has the
+    // type keeps its vreg -- the rotation matcher wants to see both uses of
+    // `x` -- and "the type" includes the plain integer kind: a call's result
+    // carries no bool/char print hint, so neither does the wrapper (#683).
+    if kind == 58 {
+        uint64 cs = ast_data2(node)
+        uint64 icv = ir_lower_expr(ast_child(node))
+        uint64 icfk = ir_vreg_fkind_get(icv)
+        if icfk == FKIND_INT && ir_vreg_signed_get(icv) == cs { return icv }
+        uint64 icd = ir_new_vreg()
+        ir_emit(IR_COPY, icd, icv, 0, 0, ir_current_bb)
+        if cs != 0 { ir_vreg_signed_set(icd, 1) }
+        return icd
+    }
+
     // PtrLoadExpr (56): `*(addr as TYPE)` in expression position — the read
     // half of `*(addr as TYPE) OP= val`. Same lowering as the kind-41
     // statement, minus the destination binding.
@@ -5435,7 +5453,7 @@ fn ir_lower_function(uint64 fn_node) {
             if ptk == 96 { ir_vreg_fkind_set(pvreg, 1) }
             if ptk == 95 { ir_vreg_fkind_set(pvreg, 2) }
             // int8..int64 params are signed, so `a < 0` etc. pick IR_SCMP_*.
-            if ptk == 84 || ptk == 85 || ptk == 86 || ptk == 87 { ir_vreg_signed_set(pvreg, 1) }
+            if type_tok_signed(wpt) != 0 { ir_vreg_signed_set(pvreg, 1) }
             // If param type is a struct, register it so field access works
             uint64 psi = struct_lookup(wpt)
             if psi != 0xFFFFFFFF {
