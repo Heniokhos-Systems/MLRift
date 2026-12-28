@@ -1818,13 +1818,16 @@ fn type_alias_lookup(uint64 name_tok) -> uint64 {
 // type_alias_register), or 0xFFFFFFFF when `name_tok` is not an alias. An
 // alias of an alias is followed at query time, so `type A = B` written before
 // `type B = f64` resolves to f64 too. A chain that ends in a name no alias
-// declares answers 0xFFFFFFFF as well. The parser refuses a cycle
-// (type_alias_target), so with at most 64 entries every chain ends within 64
-// lookups; running past that is an internal error, not an answer.
+// declares answers 0xFFFFFFFF as well, and one that reaches a struct's name
+// answers 1 (no float): a struct ends the chain, so `struct P` + `type P = P`
+// names the struct. The parser refuses a redeclared alias name and a cycle
+// (type_alias_check_cycles), so with at most 64 entries every chain ends within
+// 64 lookups; running past that is an internal error, not an answer.
 fn type_alias_kind(uint64 name_tok) -> uint64 {
     uint64 cur = name_tok
     uint64 depth = 0
     while depth < 64 {
+        if struct_lookup(cur) != 0xFFFFFFFF { return 1 }
         uint64 hit = 0
         uint64 kd = 0
         uint64 nxt = 0
@@ -1857,10 +1860,11 @@ fn type_alias_kind(uint64 name_tok) -> uint64 {
     exit(1)
 }
 
-// The target token of the alias `name_tok`, or 0 when no alias has that name.
-fn type_alias_target(uint64 name_tok) -> uint64 {
+// The target token of the alias `name_tok` among the first `limit` entries,
+// or 0 when none of them has that name.
+fn type_alias_target_before(uint64 name_tok, uint64 limit) -> uint64 {
     uint64 i = 0
-    while i < type_alias_count {
+    while i < limit && i < type_alias_count {
         uint64 entry = type_alias_table + i * 12
         uint32 stored_tok = 0
         unsafe { *(entry as uint32) -> stored_tok }
@@ -1874,6 +1878,43 @@ fn type_alias_target(uint64 name_tok) -> uint64 {
         i = i + 1
     }
     return 0
+}
+
+// The name token of the declaration of alias `name_tok`, or 0 when no alias
+// has that name.
+fn type_alias_decl_tok(uint64 name_tok) -> uint64 {
+    uint64 i = 0
+    while i < type_alias_count {
+        uint64 entry = type_alias_table + i * 12
+        uint32 stored_tok = 0
+        unsafe { *(entry as uint32) -> stored_tok }
+        uint64 ws = stored_tok
+        if tok_text_eq(ws, name_tok) != 0 { return ws }
+        i = i + 1
+    }
+    return 0
+}
+
+// Entry `i`'s name token, target token and target kind (type_alias_register).
+fn type_alias_entry_name(uint64 i) -> uint64 {
+    uint32 t = 0
+    uint64 e = type_alias_table + i * 12
+    unsafe { *(e as uint32) -> t }
+    return t
+}
+
+fn type_alias_entry_target(uint64 i) -> uint64 {
+    uint32 t = 0
+    uint64 e = type_alias_table + i * 12 + 8
+    unsafe { *(e as uint32) -> t }
+    return t
+}
+
+fn type_alias_entry_kind(uint64 i) -> uint64 {
+    uint32 t = 0
+    uint64 e = type_alias_table + i * 12 + 4
+    unsafe { *(e as uint32) -> t }
+    return t >> 16
 }
 
 // ---------------------------------------------------------------------------

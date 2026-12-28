@@ -2027,6 +2027,43 @@ fn parse_fn_decl() -> uint64 {
 }
 
 @export
+// A cycle of type aliases (`type S = S`, `type A = B` / `type B = A`) names no
+// type: refuse it, at the declaration that closes it (#670). Run once every
+// declaration is in, so that a struct declared after an alias counts: a name
+// that is a struct ends a chain (`struct P` + `type P = P` names the struct,
+// as before #670). Entry i is walked through the entries before it only; those
+// are acyclic by then, so the walk ends within i steps, and reaching entry i's
+// own name means entry i closes a cycle.
+fn type_alias_check_cycles() {
+    uint64 i = 0
+    while i < type_alias_count {
+        uint64 nm = type_alias_entry_name(i)
+        uint64 cur = 0
+        if type_alias_entry_kind(i) == 1 { cur = type_alias_entry_target(i) }
+        uint64 steps = 0
+        while cur != 0 && steps <= i {
+            if struct_lookup(cur) != 0xFFFFFFFF { cur = 0 }
+            else if tok_text_eq(cur, nm) != 0 {
+                uint8[32] cyc_nb
+                uint32 cyc_line = tok_line_at(nm)
+                uint64 cyc_wl = cyc_line
+                write(2, "error at line ", 14)
+                uint64 cyc_l = fmt_uint(cyc_nb, cyc_wl)
+                write(2, cyc_nb, cyc_l)
+                write(2, ": type alias '", 14)
+                write(2, cg_source + tok_text_start(nm), tok_text_len(nm))
+                uint64 cyc_m = "' is defined in terms of itself (a cycle of type aliases names no type)\n"
+                write(2, cyc_m, str_len(cyc_m))
+                exit(1)
+            } else {
+                cur = type_alias_target_before(cur, i)
+            }
+            steps = steps + 1
+        }
+        i = i + 1
+    }
+}
+
 fn parse_module() -> uint64 {
     uint64 mod_node = ast_alloc(AstKind.Module)
 
@@ -2629,31 +2666,27 @@ fn parse_module() -> uint64 {
             if wtk == 98 { tsize = 1 }
             if wtk == 99 { tsize = 1 }
             // the kind of an alias of an alias is resolved when it is looked up
-            // (type_alias_kind), so the target may be declared later. A cycle
-            // (`type A = B` / `type B = A`, or `type S = S`) names no type and is
-            // refused here: each alias registered before this one is acyclic, so
-            // the walk from the target ends, and reaching this alias's own name
-            // means this declaration closes a cycle.
-            if wtk == 1 {
-                uint64 cyc_cur = target_tok
-                uint64 cyc_steps = 0
-                while cyc_cur != 0 && cyc_steps <= type_alias_count {
-                    if tok_text_eq(cyc_cur, alias_tok) != 0 {
-                        uint8[32] cyc_nb
-                        uint32 cyc_line = tok_line_at(alias_tok)
-                        uint64 cyc_wl = cyc_line
-                        write(2, "error at line ", 14)
-                        uint64 cyc_l = fmt_uint(cyc_nb, cyc_wl)
-                        write(2, cyc_nb, cyc_l)
-                        write(2, ": type alias '", 14)
-                        write(2, cg_source + tok_text_start(alias_tok), tok_text_len(alias_tok))
-                        uint64 cyc_m = "' is defined in terms of itself (a cycle of type aliases names no type)\n"
-                        write(2, cyc_m, str_len(cyc_m))
-                        exit(1)
-                    }
-                    cyc_cur = type_alias_target(cyc_cur)
-                    cyc_steps = cyc_steps + 1
-                }
+            // (type_alias_kind), so the target may be declared later; cycles are
+            // refused once every declaration is in (type_alias_check_cycles). A
+            // name is declared once: before #670 a second `type A = ...` was
+            // accepted and silently ignored (lookups take the first).
+            uint64 dup_tok = type_alias_decl_tok(alias_tok)
+            if dup_tok != 0 {
+                uint8[32] dup_nb
+                uint32 dup_line = tok_line_at(alias_tok)
+                uint64 dup_wl = dup_line
+                write(2, "error at line ", 14)
+                uint64 dup_l = fmt_uint(dup_nb, dup_wl)
+                write(2, dup_nb, dup_l)
+                write(2, ": type alias '", 14)
+                write(2, cg_source + tok_text_start(alias_tok), tok_text_len(alias_tok))
+                write(2, "' is already defined at line ", 29)
+                uint32 dup_line0 = tok_line_at(dup_tok)
+                uint64 dup_wl0 = dup_line0
+                dup_l = fmt_uint(dup_nb, dup_wl0)
+                write(2, dup_nb, dup_l)
+                write(2, "\n", 1)
+                exit(1)
             }
             type_alias_register(alias_tok, tsize, wtk, target_tok)
         } else if kind == 92 {
@@ -2769,6 +2802,8 @@ fn parse_module() -> uint64 {
             advance_tok()
         }
     }
+
+    type_alias_check_cycles()
 
     // Parse-error gate: if panic-mode recovery fired, report the total and
     // stop — a poisoned AST must never reach sema or codegen. Every compile

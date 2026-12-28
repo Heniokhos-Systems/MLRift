@@ -13969,18 +13969,26 @@ fi
 # R6. A cycle of type aliases names no type: `type S = S`, `type A = B` /
 # `type B = A`, and a 3-cycle written out of order are refused at the
 # declaration that closes the cycle, with its line and name (before #670 they
-# compiled, as a 64-bit unsigned integer). The alias table's 64-entry limit
-# holds too: 65 aliases are refused (falias64.mlr runs the longest chain the
-# table allows).
+# compiled, as a 64-bit unsigned integer). A struct's name ends a chain, also
+# one declared after the alias: `struct P` + `type P = P` (same2) and
+# `type Q = P` / `struct P` / `type P = P` (same3, with Q used as an inlined
+# parameter's type) compile as before #670, and same2 still prints 7 and 16.
+# c4 puts an unrelated alias first, so the closing declaration is still the
+# one named. The alias table's 64-entry limit holds too: 65 aliases are
+# refused (falias64.mlr runs the longest chain the table allows).
 TOTAL=$((TOTAL + 1))
 IVC_WHY=""
 printf 'type S = S\nfn main() {\n    S v = 3\n    println(v)\n    exit(0)\n}\n' > "$IVC_D/c1.mlr"
 printf 'type A = B\ntype B = A\nfn ha(A a) -> uint64 { return a + 1 }\nfn main() {\n    println(ha(24))\n    exit(0)\n}\n' > "$IVC_D/c2.mlr"
 printf 'type X = Y\ntype Z = X\ntype Y = Z\nfn main() {\n    exit(0)\n}\n' > "$IVC_D/c3.mlr"
+printf 'type U = uint64\ntype A = B\ntype B = A\nfn main() {\n    exit(0)\n}\n' > "$IVC_D/c4.mlr"
 { for IVC_I in $(seq 1 64); do echo "type M$IVC_I = M$((IVC_I + 1))"; done; printf 'type M65 = f64\nfn main() {\n    exit(0)\n}\n'; } > "$IVC_D/o65.mlr"
+printf 'struct P { uint64 a  uint64 b }\ntype P = P\nfn main() {\n    P p = P { 1, 7 }\n    println(p.b)\n    println(sizeof(P))\n    exit(0)\n}\n' > "$IVC_D/same2.mlr"
+printf 'type Q = P\nstruct P { uint64 a  uint64 b }\ntype P = P\nfn fq(Q q) -> uint64 { return q }\nfn main() {\n    P p = P { 1, 7 }\n    println(fq(p))\n    exit(0)\n}\n' > "$IVC_D/same3.mlr"
 for IVC_P in "c1|error at line 1: type alias 'S' is defined in terms of itself" \
              "c2|error at line 2: type alias 'B' is defined in terms of itself" \
              "c3|error at line 3: type alias 'Y' is defined in terms of itself" \
+             "c4|error at line 3: type alias 'B' is defined in terms of itself" \
              "o65|error: type_alias_table overflow (max 64)"; do
     IVC_F=${IVC_P%%|*}; IVC_E=${IVC_P#*|}
     rm -f "$IVC_D/r"
@@ -13990,10 +13998,48 @@ for IVC_P in "c1|error at line 1: type alias 'S' is defined in terms of itself" 
         IVC_WHY="$IVC_WHY [$IVC_F.mlr: got '$(head -1 "$IVC_D/rerr" | cut -c1-120)']"
     fi
 done
+# same3's inlined fq passes the struct through Q, an alias chain that ends at
+# struct P: type_alias_kind must stop there (P is also the alias P = P). Its
+# value is the #690 address on every compiler; the row needs only the build.
+for IVC_M in "" "--legacy"; do
+    for IVC_F in same2 same3; do
+        rm -f "$IVC_D/r"
+        if ! timeout -k 5 60 $MLRC --arch=x86_64 $IVC_M "$IVC_D/$IVC_F.mlr" -o "$IVC_D/r" > /dev/null 2> "$IVC_D/rerr"; then
+            IVC_WHY="$IVC_WHY [$IVC_F.mlr ${IVC_M:-IR}: refused: '$(grep -m1 error "$IVC_D/rerr" | cut -c1-120)']"
+        elif [ "$IVC_F" = same2 ] && [ "$(timeout -k 5 60 "$IVC_D/r" 2>&1)" != "$(printf '7\n16')" ]; then
+            IVC_WHY="$IVC_WHY [same2.mlr ${IVC_M:-IR}: got '$(timeout -k 5 60 "$IVC_D/r" 2>&1 | tr '\n' '|')']"
+        fi
+    done
+done
 if [ -z "$IVC_WHY" ]; then
-    PASS=$((PASS + 1)); echo "  type_alias_cycle_refused: PASS (3 cycles and a 65th alias refused)"
+    PASS=$((PASS + 1)); echo "  type_alias_cycle_refused: PASS (4 cycles and a 65th alias refused; a struct ends a chain, IR and --legacy)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: type_alias_cycle_refused$IVC_WHY"
+fi
+
+# R7. A type alias name is declared once (#670): `type A = uint64` then
+# `type A = uint32` compiled before and silently kept the first (lookups take
+# the first entry); so did a redeclaration that would read as a cycle. Both
+# are refused with the line of the first declaration. A struct and an alias
+# may still share a name (R6's same2).
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""
+printf 'type A = uint64\ntype A = uint32\nfn main() {\n    A x = 3\n    println(x)\n    exit(0)\n}\n' > "$IVC_D/d1.mlr"
+printf 'type A = uint64\ntype B = A\n\ntype A = B\nfn main() {\n    exit(0)\n}\n' > "$IVC_D/d2.mlr"
+for IVC_P in "d1|error at line 2: type alias 'A' is already defined at line 1" \
+             "d2|error at line 4: type alias 'A' is already defined at line 1"; do
+    IVC_F=${IVC_P%%|*}; IVC_E=${IVC_P#*|}
+    rm -f "$IVC_D/r"
+    if timeout -k 5 60 $MLRC --arch=x86_64 "$IVC_D/$IVC_F.mlr" -o "$IVC_D/r" > /dev/null 2> "$IVC_D/rerr"; then
+        IVC_WHY="$IVC_WHY [$IVC_F.mlr compiled]"
+    elif ! grep -qF "$IVC_E" "$IVC_D/rerr"; then
+        IVC_WHY="$IVC_WHY [$IVC_F.mlr: got '$(head -1 "$IVC_D/rerr" | cut -c1-120)']"
+    fi
+done
+if [ -z "$IVC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  type_alias_redeclared_refused: PASS (2 redeclarations refused with the first line)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: type_alias_redeclared_refused$IVC_WHY"
 fi
 
 # R5. The same programs as Win64 PE under Wine (sig + hint, IR and --legacy).
