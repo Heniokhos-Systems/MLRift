@@ -11,7 +11,8 @@ All notable changes to `mlrc` are documented in this file.
   is reported with its rotate-instruction count, and both binaries are run in a bwrap sandbox: no network, no
   `/sys`, no GPU device nodes, and a self-test that must pass before anything runs;
   `--check-sandbox` shows the self-test refusing simulated leaks (ordinary files bound at the device paths),
-  and a corpus run does that first. Each qemu must start inside the sandbox, or its target's pairs are
+  and a corpus run does that first. Each target's runner must run a one-line program
+  BASE builds, inside the sandbox, or its target's pairs are
   reported unverified; OUTDIR must be new or empty and may not hold the checkout or `$HOME`. Sources that touch KFD,
   amdgpu, MMIO or PCI are compared but never run. Sources neither compiler builds are retried with
   `--freestanding`, `--target=amdgpu-native` (compile only) and `--target=esp32`; the summary says how many
