@@ -34,6 +34,17 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **The inliner dropped or reordered an argument's side effects (silent miscompile).** A call of a one-expression
+  function was replaced by its body with each argument substituted where its parameter appears. An argument whose
+  parameter the body never used was deleted with its effects (`f(p(), q(), r())` with body `return x` never ran
+  `q()` or `r()`), parameters read out of order swapped their arguments' evaluation, and a parameter on the right
+  of `&&`/`||` made its argument conditional. A call site is now inlined only when every argument is effect-free;
+  otherwise the real call is emitted and evaluates each argument once, in source order. Calls are tried after
+  their arguments, so `f(g(3), 5)` with both inlinable still inlines both. The trade: a field, element, call or
+  struct-literal argument now keeps the real call (an element or field read can fault, so it is not treated as
+  effect-free). One consequence on `--legacy`: a real call that returns a struct through an integer or
+  type-parameter result loses it (0 or a segfault, #696), and some programs that used to be inlined past that
+  now reach it, e.g. `takes(fst(o.inner))`; the IR back ends are unaffected.
 - **`--arch=arm64` with `@dynamic extern` silently wrote an x86-64 executable (#770).** An arm64 Linux build of
   any program that declared a `@dynamic extern` (directly or through an import such as `std/cuda.mlr`) went
   through the x86-64-only dynamic-ELF writer: exit 0, no diagnostic, an image arm64 cannot run. It is now refused
