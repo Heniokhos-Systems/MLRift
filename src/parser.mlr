@@ -2629,7 +2629,32 @@ fn parse_module() -> uint64 {
             if wtk == 98 { tsize = 1 }
             if wtk == 99 { tsize = 1 }
             // the kind of an alias of an alias is resolved when it is looked up
-            // (type_alias_kind), so the target may be declared later
+            // (type_alias_kind), so the target may be declared later. A cycle
+            // (`type A = B` / `type B = A`, or `type S = S`) names no type and is
+            // refused here: each alias registered before this one is acyclic, so
+            // the walk from the target ends, and reaching this alias's own name
+            // means this declaration closes a cycle.
+            if wtk == 1 {
+                uint64 cyc_cur = target_tok
+                uint64 cyc_steps = 0
+                while cyc_cur != 0 && cyc_steps <= type_alias_count {
+                    if tok_text_eq(cyc_cur, alias_tok) != 0 {
+                        uint8[32] cyc_nb
+                        uint32 cyc_line = tok_line_at(alias_tok)
+                        uint64 cyc_wl = cyc_line
+                        write(2, "error at line ", 14)
+                        uint64 cyc_l = fmt_uint(cyc_nb, cyc_wl)
+                        write(2, cyc_nb, cyc_l)
+                        write(2, ": type alias '", 14)
+                        write(2, cg_source + tok_text_start(alias_tok), tok_text_len(alias_tok))
+                        uint64 cyc_m = "' is defined in terms of itself (a cycle of type aliases names no type)\n"
+                        write(2, cyc_m, str_len(cyc_m))
+                        exit(1)
+                    }
+                    cyc_cur = type_alias_target(cyc_cur)
+                    cyc_steps = cyc_steps + 1
+                }
+            }
             type_alias_register(alias_tok, tsize, wtk, target_tok)
         } else if kind == 92 {
             // device NAME at ADDR { FIELD at OFF : TYPE [rw|ro|wo] ... }

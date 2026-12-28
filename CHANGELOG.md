@@ -25,29 +25,30 @@ All notable changes to `mlrc` are documented in this file.
   types, as the call does (#670, #683; KernRift fix-670 mirror).** The AST
   inliner substituted the argument with its own type: an int32 -1 passed to
   `fn hi(uint64 x) -> uint64 { return x >> 32 }` shifted arithmetically
-  (18446744073709551615 where the call gives 4294967295), and the same went
-  for `<`, `/`, `%`, a declared result, an integer alias or a type parameter
+  (18446744073709551615 where the call gives 4294967295), and the same went for
+  `<`, `/`, `%`, a declared result, an integer alias or a type parameter
   (including a struct field, an array element or a builtin's result passed
   there); a float argument stayed a float, and a bool or char printed `true` /
-  `A` where the call prints 1 / 65. x86_64 and arm64 (IR and `--legacy`, ELF
-  and Windows PE), riscv32, and xtensa (checked on its IR). Each substituted
-  argument, body local and result now gets an `IntCoerce` wrapper (AST kind
-  58) that carries the declared signedness; nothing narrows, since a call does
-  not either. A float alias (`type Real = f64`) passes the value through like
-  the float type; the alias table now records each alias's target, followed
-  when the alias is looked up, so an alias may name one declared after it. A
-  struct value (a variable, a nested-struct field or a struct array element)
-  given to an integer parameter or returned through an integer result is left
-  as before (#690, #696). Where a wrapper provably changes nothing (a literal
-  or a variable already of the target's signedness) it is left out, so those
-  sites keep their bytes. The mega-kernel and helper code
-  objects are unchanged. Rows `inliner_param_signedness`,
-  `inliner_struct_unchanged`, `inliner_skip_bytes`, `inliner_xtensa_shape`,
-  `inliner_param_signedness_obj`, `inliner_param_signedness_windows_wine`. Not
-  changed here: destructure targets ignore their signed type (#706),
-  `--legacy` refuses an undeclared `-> v` that the IR back ends accept (#708),
-  and a plain function's float-alias parameter still receives the float's bits
-  through a call (#727).
+  `A` where the call prints 1 / 65. x86_64 and arm64 (IR and `--legacy`, ELF and
+  Windows PE), riscv32, and xtensa (checked on its IR). Each substituted
+  argument, body local and result now gets an `IntCoerce` wrapper (AST kind 58)
+  that carries the declared signedness; nothing narrows, since a call does not
+  either. A float alias (`type Real = f64`) passes the value through like the
+  float type; the alias table now records each alias's target, followed when the
+  alias is looked up, so an alias may name one declared after it; a cycle of
+  aliases (`type A = B` / `type B = A`), which names no type, is now a compile
+  error. A struct value (a variable, a nested-struct field or a struct array
+  element) given to an integer parameter or returned through an integer result
+  is left as before (#690, #696). Where a wrapper provably changes nothing (a
+  literal or a variable already of the target's signedness) it is left out, so
+  those sites keep their bytes. The mega-kernel and helper code objects are
+  unchanged. Rows `inliner_param_signedness`, `inliner_struct_unchanged`,
+  `inliner_skip_bytes`, `inliner_xtensa_shape`, `inliner_param_signedness_obj`,
+  `inliner_param_signedness_windows_wine`, `type_alias_cycle_refused`. Not
+  changed here: destructure targets ignore their signed type (#706), `--legacy`
+  refuses an undeclared `-> v` that the IR back ends accept (#708), and a plain
+  function's float-alias parameter still receives the float's bits through a
+  call (#727).
 
 - **`--target=amdgpu-native` no longer compiles a kernel into a different
   one.** Several shape recognisers accepted a kernel on its outline and

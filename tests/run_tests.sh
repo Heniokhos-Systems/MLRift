@@ -13843,9 +13843,9 @@ ivc_end() {   # <row> <legs wanted> <pass text>
 # given to an integer parameter (struct_int, struct_pass: as before #670,
 # #690; struct_pass also gives a nested-struct field and struct array elements
 # to a type and an integer parameter), a float alias (falias: the value passes
-# through, also for an alias of an alias declared before it; a cycle of
-# aliases resolves to no float) and an int64 struct field and a builtin's
-# result through a type or alias parameter (shapes). IR
+# through, also for an alias of an alias declared before it, and falias64:
+# through the longest chain the table allows) and an int64 struct field and a
+# builtin's result through a type or alias parameter (shapes). IR
 # back ends only: float_twin (a --legacy call of a float into an integer
 # parameter segfaults, the #688 mirror), shapesf (an f64 struct field and
 # array element through a type parameter; a --legacy call with an f64 argument
@@ -13870,6 +13870,7 @@ for IVC_A in x86_64 arm64; do
         ivc_want $IVC_A "$IVC_M" struct_int.mlr "10"
         ivc_want $IVC_A "$IVC_M" struct_pass.mlr "$(printf '9\n9\n9\n8\n7\n9\n8\n7')"
         ivc_want $IVC_A "$IVC_M" falias.mlr "$(printf '25\n25\n30\n35\n25\n25\n25')"
+        ivc_want $IVC_A "$IVC_M" falias64.mlr "25"
         ivc_want $IVC_A "$IVC_M" shapes.mlr "$(printf '1 1\n1 1\n1 1\n1 1')"
         [ "$IVC_M" = "--legacy" ] && continue
         ivc_want $IVC_A "$IVC_M" shapesf.mlr "$(printf '1 1\n1 1\n1 1')"
@@ -13882,8 +13883,8 @@ for IVC_A in x86_64 arm64; do
 done
 for IVC_M in "" "--legacy" "--O0" "--no-coalesce"; do ivc_want x86_64 "$IVC_M" asmout.mlr "1 1"; done
 ivc_want riscv32 "" sig32.mlr "$(cat "$IVC_FX/sig32.expected")"
-# 2 x (4 x 10 + 3 x 6) + 4 + 1
-ivc_end inliner_param_signedness 121 "x86_64 and arm64 x IR, --legacy, --O0, --no-coalesce; riscv32"
+# 2 x (4 x 11 + 3 x 6) + 4 + 1
+ivc_end inliner_param_signedness 129 "x86_64 and arm64 x IR, --legacy, --O0, --no-coalesce; riscv32"
 
 # R2. A struct reaching a type parameter, an integer parameter or a static
 # through an inlined call is left as before #670 (#690), and so are an array,
@@ -13963,6 +13964,36 @@ else
     else
         FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_obj (t_shr: '$IVC_F1', want 'shr '; t_lts: '$IVC_F2', want 'setl ')"
     fi
+fi
+
+# R6. A cycle of type aliases names no type: `type S = S`, `type A = B` /
+# `type B = A`, and a 3-cycle written out of order are refused at the
+# declaration that closes the cycle, with its line and name (before #670 they
+# compiled, as a 64-bit unsigned integer). The alias table's 64-entry limit
+# holds too: 65 aliases are refused (falias64.mlr runs the longest chain the
+# table allows).
+TOTAL=$((TOTAL + 1))
+IVC_WHY=""
+printf 'type S = S\nfn main() {\n    S v = 3\n    println(v)\n    exit(0)\n}\n' > "$IVC_D/c1.mlr"
+printf 'type A = B\ntype B = A\nfn ha(A a) -> uint64 { return a + 1 }\nfn main() {\n    println(ha(24))\n    exit(0)\n}\n' > "$IVC_D/c2.mlr"
+printf 'type X = Y\ntype Z = X\ntype Y = Z\nfn main() {\n    exit(0)\n}\n' > "$IVC_D/c3.mlr"
+{ for IVC_I in $(seq 1 64); do echo "type M$IVC_I = M$((IVC_I + 1))"; done; printf 'type M65 = f64\nfn main() {\n    exit(0)\n}\n'; } > "$IVC_D/o65.mlr"
+for IVC_P in "c1|error at line 1: type alias 'S' is defined in terms of itself" \
+             "c2|error at line 2: type alias 'B' is defined in terms of itself" \
+             "c3|error at line 3: type alias 'Y' is defined in terms of itself" \
+             "o65|error: type_alias_table overflow (max 64)"; do
+    IVC_F=${IVC_P%%|*}; IVC_E=${IVC_P#*|}
+    rm -f "$IVC_D/r"
+    if timeout -k 5 60 $MLRC --arch=x86_64 "$IVC_D/$IVC_F.mlr" -o "$IVC_D/r" > /dev/null 2> "$IVC_D/rerr"; then
+        IVC_WHY="$IVC_WHY [$IVC_F.mlr compiled]"
+    elif ! grep -qF "$IVC_E" "$IVC_D/rerr"; then
+        IVC_WHY="$IVC_WHY [$IVC_F.mlr: got '$(head -1 "$IVC_D/rerr" | cut -c1-120)']"
+    fi
+done
+if [ -z "$IVC_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  type_alias_cycle_refused: PASS (3 cycles and a 65th alias refused)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: type_alias_cycle_refused$IVC_WHY"
 fi
 
 # R5. The same programs as Win64 PE under Wine (sig + hint, IR and --legacy).
