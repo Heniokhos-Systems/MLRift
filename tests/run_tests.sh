@@ -91,6 +91,8 @@ mlr_git_tree_why() {
 # reservation. MLR_TEST_TMP, the two floors and MLR_TEST__EXEC_PROBE_MODE are
 # inputs: read here and unset, so no child inherits them.
 . "$DIR/helpers/test_tmp.sh"
+# qemu_bin: the one qemu-user resolver (#769; row qemu_resolver_single_site).
+. "$DIR/helpers/qemu_bin.sh"
 MLR_TEST_ROOT=$(mlr_test_root "$DIR/..") || exit 2
 MLRT_FLOOR_F="$DIR/helpers/tmp_headroom_floor.txt"
 MLRT_GIB=$(sed -n 's/^min_free_gib[[:space:]]\{1,\}\([0-9]\{1,\}\)[[:space:]]*$/\1/p' "$MLRT_FLOOR_F" 2> /dev/null)
@@ -2903,19 +2905,14 @@ run_test_output "str_escape_newline" 'fn main() { print("a\nb"); exit(0) }' "a
 b"
 
 # --- ARM64 cross-compilation tests via QEMU ---
-QEMU_A64=""
-if command -v qemu-aarch64-static > /dev/null 2>&1; then
-    QEMU_A64="qemu-aarch64-static"
-elif command -v qemu-aarch64 > /dev/null 2>&1; then
-    QEMU_A64="qemu-aarch64"
-fi
+QEMU_A64=$(qemu_bin aarch64 || true)
 
 # The section gate, computed once with the exact condition that used to wrap
 # the whole section. Its rows now count on every host and SKIP when it is closed.
 if [ -n "$QEMU_A64" ] && [ "$ARCH" = "x86_64" ]; then
     A64_SKIP_WHY=""
 elif [ -z "$QEMU_A64" ]; then
-    A64_SKIP_WHY="no qemu-aarch64-static or qemu-aarch64"
+    A64_SKIP_WHY="no qemu-aarch64[-static]"
 else
     A64_SKIP_WHY="host arch $ARCH, not x86_64"
 fi
@@ -7373,7 +7370,7 @@ fi
 # Compile success alone proves nothing here -- the pre-fix compiler compiled
 # this happily and returned the wrong answer. The qemu run is the check that
 # actually discriminates.
-CA_QEMU="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"   # #743
+CA_QEMU="$(qemu_bin aarch64 || true)"   # #743, #769
 TOTAL=$((TOTAL + 1))
 if [ -n "$CA_QEMU" ] && [ -s "$CA_BIN" ]; then
     chmod +x "$CA_BIN"; "$CA_QEMU" "$CA_BIN" >/dev/null 2>&1; CA_RUN=$?
@@ -7383,7 +7380,7 @@ if [ -n "$CA_QEMU" ] && [ -s "$CA_BIN" ]; then
         echo "FAIL: call_args_64_runs_arm64 (returned $CA_RUN, want 65)"; FAIL=$((FAIL + 1))
     fi
 else
-    if [ -z "$CA_QEMU" ]; then CA_WHY="no qemu-aarch64-static or qemu-aarch64"; else CA_WHY="no arm64 binary: call_args_64_accepted_arm64 did not build one"; fi
+    if [ -z "$CA_QEMU" ]; then CA_WHY="no qemu-aarch64[-static]"; else CA_WHY="no arm64 binary: call_args_64_accepted_arm64 did not build one"; fi
     echo "  call_args_64_runs_arm64: SKIP ($CA_WHY)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 # Boundary: 25 args = the first count that needs a 17th stack slot, i.e. the
@@ -8361,7 +8358,7 @@ fi
 # Cross-compile the same program to arm64 and run it under qemu. Without this
 # the whole defect is invisible to an x86_64 runner -- the host check above
 # only ever exercises one backend.
-FCO_QEMU="$(command -v qemu-aarch64-static || command -v qemu-aarch64 || true)"   # #743
+FCO_QEMU="$(qemu_bin aarch64 || true)"   # #743, #769
 TOTAL=$((TOTAL + 1))
 if [ -n "$FCO_QEMU" ]; then
     rm -f "$FCO_BIN"
@@ -8377,7 +8374,7 @@ if [ -n "$FCO_QEMU" ]; then
         echo "FAIL: float_call_operand_position_arm64 (should cross-compile)"; FAIL=$((FAIL + 1))
     fi
 else
-    echo "  float_call_operand_position_arm64: SKIP (no qemu-aarch64-static or qemu-aarch64)"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+    echo "  float_call_operand_position_arm64: SKIP (no qemu-aarch64[-static])"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
 fi
 # Forward reference: the callee is defined AFTER main. Registering the return
 # kind during lowering only caught callees defined earlier, so this form was
@@ -12837,7 +12834,7 @@ rm -f "$NVP_OUT" "$NVP_OUT.ptx"
 TOTAL=$((TOTAL + 1))
 LB_RUNNER=""; LB_NORUN=""
 if [ "$RUN_ARCH" != "x86_64" ]; then
-    LB_RUNNER=$(command -v qemu-x86_64-static || command -v qemu-x86_64 || true)
+    LB_RUNNER=$(qemu_bin x86_64 || true)
     [ -n "$LB_RUNNER" ] || LB_NORUN=1
 fi
 if ! command -v python3 >/dev/null 2>&1; then
@@ -13347,7 +13344,7 @@ rm -f "$FSB_BIN"
 # than a manual tool. Wiring it in matters: the sweep previously existed only
 # in a review session's scratch directory, so its "zero inert" result was a
 # claim nobody could re-check. Requires python3 and, for the arm64 half,
-# qemu-aarch64-static or qemu-aarch64; the script says so rather than
+# qemu-aarch64[-static]; the script says so rather than
 # quietly halving its coverage, and SKIPs here if python3 is absent.
 TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then
@@ -13685,7 +13682,7 @@ SUITE_EXIT_TRAP=$GUARD_SAVED_EXIT_TRAP
 R711_F="$DIR/rot711"
 R711_T="$SUITE_TMP/rot711"
 mkdir -p "$R711_T"
-R711_RV="$(command -v qemu-riscv32-static || command -v qemu-riscv32 || true)"
+R711_RV="$(qemu_bin riscv32 || true)"
 # r711_runner ARCH -> R711_R; returns 1 (the row is a SKIP) when the qemu for
 # ARCH is missing.
 r711_runner() {
@@ -14403,10 +14400,7 @@ echo ""
 echo "--- inliner: an inlined call keeps the declared types (#670, #683) ---"
 IVC_FX="$DIR/inline_types"
 IVC_D=$(mktemp -d "$SUITE_TMP/ivc.XXXXXX")
-IVC_QX=""; IVC_QA=""; IVC_QRV=""
-for IVC_Q in qemu-x86_64-static qemu-x86_64; do [ -z "$IVC_QX" ] && command -v $IVC_Q > /dev/null 2>&1 && IVC_QX=$IVC_Q; done
-for IVC_Q in qemu-aarch64-static qemu-aarch64; do [ -z "$IVC_QA" ] && command -v $IVC_Q > /dev/null 2>&1 && IVC_QA=$IVC_Q; done
-for IVC_Q in qemu-riscv32-static qemu-riscv32; do [ -z "$IVC_QRV" ] && command -v $IVC_Q > /dev/null 2>&1 && IVC_QRV=$IVC_Q; done
+IVC_QX=$(qemu_bin x86_64 || true); IVC_QA=$(qemu_bin aarch64 || true); IVC_QRV=$(qemu_bin riscv32 || true)
 ivc_runner() {   # <arch>: sets IVC_R (runner prefix, empty = native); 1 when nothing runs it
     IVC_R=""
     case $1 in
@@ -14794,6 +14788,40 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_tmp_nothing_outside_root (left outside SUITE_TMP:$STO_LEFT)"
 fi
 rm -rf "$T0_W"
+
+# --- qemu_resolver_single_site (#769, the port of KernRift #227) ---
+# qemu_bin (tests/helpers/qemu_bin.sh) is the only place a test script turns
+# an arch into a qemu-user binary. Sites used to probe the "-static" name
+# alone, so on a host whose qemu-user ships only plain names (Ubuntu 26.04)
+# their rows skipped (#768, #743). The row fails on any literal
+# qemu-<name>-static left in a tests/**/*.sh script (the Debian package name
+# qemu-user-static is not a binary and is allowed), on any `command -v` probe
+# of a qemu-user binary outside the resolver and outside comments (a second
+# resolver; qemu-system-* probes are not qemu-user), on this file or
+# tests/diff/run.sh not sourcing the resolver, and on a resolver that does not
+# prefer "-static", fall back to the plain name, and print nothing (status 1)
+# when neither exists -- checked against fake binaries on a private PATH.
+TOTAL=$((TOTAL + 1))
+QRS_BAD=""
+QRS_HITS=$(find "$DIR" -type f -name '*.sh' | LC_ALL=C sort | xargs grep -nHE 'qemu-[a-z0-9_]+-static' 2> /dev/null | grep -v 'qemu-user-static' | sed "s|^$DIR/|tests/|" | cut -c1-120 | tr '\n' '|')
+[ -z "$QRS_HITS" ] || QRS_BAD="$QRS_BAD literal sites: $QRS_HITS;"
+QRS_PROBES=$(find "$DIR" -type f -name '*.sh' | LC_ALL=C sort | xargs grep -nHE 'command -v "?qemu-' 2> /dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | grep -v 'qemu-system-' | grep -v "^$DIR/helpers/qemu_bin\.sh:" | sed "s|^$DIR/|tests/|" | cut -c1-120 | tr '\n' '|')
+[ -z "$QRS_PROBES" ] || QRS_BAD="$QRS_BAD own qemu-user probes: $QRS_PROBES;"
+for QRS_F in run_tests.sh diff/run.sh; do
+    grep -q 'helpers/qemu_bin\.sh"' "$DIR/$QRS_F" || QRS_BAD="$QRS_BAD tests/$QRS_F does not source the resolver;"
+done
+QRS_P=$(mktemp -d "$SUITE_TMP/qrs.XXXXXX")
+mkdir -p "$QRS_P/both" "$QRS_P/plain" "$QRS_P/none"
+QRS_S=-static   # spelled apart so this row does not match its own pattern
+QRS_Z=zz9
+for QRS_N in both/qemu-zz9$QRS_S both/qemu-zz9 plain/qemu-zz9; do printf '#!/bin/sh\nexit 0\n' > "$QRS_P/$QRS_N"; chmod +x "$QRS_P/$QRS_N"; done
+QRS_G=$(PATH="$QRS_P/both" qemu_bin $QRS_Z); [ "$QRS_G" = "$QRS_P/both/qemu-zz9$QRS_S" ] || QRS_BAD="$QRS_BAD both names: got '$QRS_G' (want the -static one);"
+QRS_G=$(PATH="$QRS_P/plain" qemu_bin $QRS_Z); [ "$QRS_G" = "$QRS_P/plain/qemu-zz9" ] || QRS_BAD="$QRS_BAD plain name only: got '$QRS_G';"
+QRS_G=$(PATH="$QRS_P/none" qemu_bin $QRS_Z); QRS_RC=$?
+[ -z "$QRS_G" ] && [ "$QRS_RC" = 1 ] || QRS_BAD="$QRS_BAD neither: got '$QRS_G' rc $QRS_RC (want nothing, rc 1);"
+rm -rf "$QRS_P"
+if [ -z "$QRS_BAD" ]; then PASS=$((PASS + 1)); echo "  qemu_resolver_single_site: PASS (no literal -static site or other qemu-user probe in tests/**/*.sh; run_tests.sh and diff/run.sh source qemu_bin, which prefers -static, falls back to the plain name and reports neither)"
+else FAIL=$((FAIL + 1)); echo "FAIL: qemu_resolver_single_site ($QRS_BAD)"; fi
 
 # --- readme_test_count_matches_suite (#652) ---
 # README.md's one "make test     # P/T" line states the suite's row count T.
