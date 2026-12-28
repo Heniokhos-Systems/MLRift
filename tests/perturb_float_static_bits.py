@@ -32,11 +32,13 @@ that was already broken.
 Usage:  python3 tests/perturb_float_static_bits.py [path-to-mlrc]
 Default mlrc is ./build/mlrc relative to the repository root.
 
-Requires qemu-aarch64-static or qemu-aarch64 for the two arm64
-configurations; if neither is present, those two are skipped and the script
-says so rather than quietly halving its own coverage.
+Each configuration runs natively on its own arch and under
+qemu-<arch>-static or qemu-<arch> elsewhere; with neither, its two
+configurations are skipped and the script says so rather than quietly
+halving its own coverage.
 """
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -50,17 +52,32 @@ MARKER_OK = b"FLOAT_STATIC_BITS OK"
 MARKER_FAIL = b"FLOAT_STATIC_BITS FAIL"
 
 
+def runner_for(arch):
+    """[] when this host runs `arch` natively, else [qemu-<arch>[-static]],
+    else None (no way to run it here). Used to assume an x86-64 host and exec
+    the x86-64 configurations directly, which failed on ARM64 (#770)."""
+    host = platform.machine().lower()
+    native = {"x86_64": ("x86_64", "amd64"), "arm64": ("aarch64", "arm64")}
+    if host in native[arch]:
+        return []
+    q = "x86_64" if arch == "x86_64" else "aarch64"
+    qemu = shutil.which("qemu-%s-static" % q) or shutil.which("qemu-%s" % q)
+    return [qemu] if qemu else None
+
+
 def configs():
-    out = [("x86_64 ir", ["--arch=x86_64"], []),
-           ("x86_64 legacy", ["--arch=x86_64", "--legacy"], [])]
-    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
-    if qemu:
-        out += [("arm64 ir", ["--arch=arm64"], [qemu]),
-                ("arm64 legacy", ["--arch=arm64", "--legacy"], [qemu])]
-    else:
-        print("WARNING: neither qemu-aarch64-static nor qemu-aarch64 found "
-              "-- the two arm64 configurations are NOT covered by this run.",
-              file=sys.stderr)
+    out = []
+    for arch in ("x86_64", "arm64"):
+        runner = runner_for(arch)
+        if runner is None:
+            q = "x86_64" if arch == "x86_64" else "aarch64"
+            print("WARNING: this host does not run %s and neither "
+                  "qemu-%s-static nor qemu-%s was found -- the two %s "
+                  "configurations are NOT covered by this run." % (arch, q, q, arch),
+                  file=sys.stderr)
+            continue
+        out += [("%s ir" % arch, ["--arch=%s" % arch], runner),
+                ("%s legacy" % arch, ["--arch=%s" % arch, "--legacy"], runner)]
     return out
 
 

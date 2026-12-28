@@ -12571,9 +12571,12 @@ PEF_LG=$SUITE_TMP/pe_freeze_lg_$$.exe
 PEF_IR_WANT=a65926a5168f360e2e3084ca3d121c00
 PEF_LG_WANT=24d3200bfe6e1c4ea15bca1d53a94ba3
 rm -f "$PEF_IR" "$PEF_LG"
-(cd "$DIR/.." && $MLRC --emit=pe "$PEF_SRC" -o "$PEF_IR" >/dev/null 2>&1)
+# --arch=x86_64: the frozen bytes are the x86-64 PE. Without it the build
+# follows the host (the suite's --arch=$ARCH), so an ARM64 host built an ARM64
+# PE and both rows failed there (#770).
+(cd "$DIR/.." && $MLRC --arch=x86_64 --emit=pe "$PEF_SRC" -o "$PEF_IR" >/dev/null 2>&1)
 PEF_IR_RC=$?
-(cd "$DIR/.." && $MLRC --legacy --emit=pe "$PEF_SRC" -o "$PEF_LG" >/dev/null 2>&1)
+(cd "$DIR/.." && $MLRC --arch=x86_64 --legacy --emit=pe "$PEF_SRC" -o "$PEF_LG" >/dev/null 2>&1)
 PEF_LG_RC=$?
 PEF_IR_MZ=$(head -c 2 "$PEF_IR" 2>/dev/null)
 PEF_LG_MZ=$(head -c 2 "$PEF_LG" 2>/dev/null)
@@ -12780,11 +12783,21 @@ rm -f "$NVP_OUT" "$NVP_OUT.ptx"
 # literals is skipped and counted; zero files compared fails, and so does not
 # having compared examples/nvptx_golden_exec.mlr, which imports std modules and
 # is what exercises the dump's primary-file filter. No python3 is a FAIL.
+# The host program is x86-64 (it is compared with the x86-64 dump): on any
+# other host it runs under qemu-x86_64[-static], and with neither the row is
+# a SKIP (#770; it used to exec the x86-64 binary directly and die).
 TOTAL=$((TOTAL + 1))
+LB_RUNNER=""; LB_NORUN=""
+if [ "$RUN_ARCH" != "x86_64" ]; then
+    LB_RUNNER=$(command -v qemu-x86_64-static || command -v qemu-x86_64 || true)
+    [ -n "$LB_RUNNER" ] || LB_NORUN=1
+fi
 if ! command -v python3 >/dev/null 2>&1; then
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (python3 missing -- a missing prerequisite is not a pass)"
 elif [ ! -x "$RR/build/mlrc" ]; then
     FAIL=$((FAIL + 1)); echo "FAIL: nvptx_literal_bits_match_host (no compiler at build/mlrc)"
+elif [ -n "$LB_NORUN" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  nvptx_literal_bits_match_host: SKIP (no qemu-x86_64[-static] to run the x86-64 host program on this $RUN_ARCH host)"
 else
     LB_PY=$(mktemp --suffix=.py "$SUITE_TMP/mlrc_lb.XXXXXX")
     cat > "$LB_PY" <<'PYEOF'
@@ -12912,7 +12925,8 @@ def check(path):
         c = subprocess.run([mlrc, '--arch=x86_64', prog, '-o', exe], capture_output=True, text=True)
         if c.returncode != 0:
             return (rel, 'fail', 'host program did not compile: %s' % c.stderr.strip()[-300:], 0)
-        r = subprocess.run([exe], capture_output=True, text=True)
+        runner = [os.environ['LB_RUNNER']] if os.environ.get('LB_RUNNER') else []
+        r = subprocess.run(runner + [exe], capture_output=True, text=True)
         if r.returncode != 0:
             return (rel, 'fail', 'host program rc=%d' % r.returncode, 0)
         got = r.stdout.split()
@@ -12948,7 +12962,7 @@ print('SUMMARY files=%d compared=%d skipped=%d failed=%d literals=%d importing_f
       % (len(res), len(ok), len(sk), len(fl), sum(r[3] for r in ok), len(imp_ok)))
 sys.exit(0 if (not fl and ok and imp_ok) else 1)
 PYEOF
-    LB_OUT=$(cd "$RR" && LC_ALL=C python3 "$LB_PY" "$(pwd)" "$(pwd)/build/mlrc" 2>&1)
+    LB_OUT=$(cd "$RR" && LC_ALL=C LB_RUNNER="$LB_RUNNER" python3 "$LB_PY" "$(pwd)" "$(pwd)/build/mlrc" 2>&1)
     LB_RC=$?
     LB_SUM=$(printf '%s\n' "$LB_OUT" | grep '^SUMMARY' | tail -1)
     if [ $LB_RC -eq 0 ] && [ -n "$LB_SUM" ]; then
