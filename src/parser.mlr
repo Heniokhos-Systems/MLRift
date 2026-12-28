@@ -2101,8 +2101,28 @@ fn parse_module() -> uint64 {
                     uint64 st_l = tok_len_at(str_tok)
                     // Token text includes the leading and trailing "; trim them.
                     if st_l >= 2 {
-                        ann_section_start = st_s + 1
-                        ann_section_len = st_l - 2
+                        // KernRift #701: decoded as a string literal is
+                        // (escapes, \xHH); it used to be listed byte for byte
+                        // as it appears in the source. The name is written on
+                        // one line of the --emit=asm listing, so a NUL, LF or
+                        // CR in it is refused.
+                        uint64 sec_ptr = ann_str_decode(st_s + 1, st_l - 2)
+                        uint64 sec_len = ann_str_decoded_len()
+                        if (ann_str_has_byte(sec_ptr, sec_len, 0) | ann_str_has_byte(sec_ptr, sec_len, 10) | ann_str_has_byte(sec_ptr, sec_len, 13)) != 0 {
+                            if parse_err_should_report() != 0 {
+                                p_err_reported = p_err_reported + 1
+                                uint8[32] snb
+                                uint32 sec_line = tok_line_at(str_tok)
+                                uint64 wsl = sec_line
+                                write(2, "error at line ", 14)
+                                uint64 snl = fmt_uint(snb, wsl)
+                                write(2, snb, snl)
+                                write(2, ": @section name contains a NUL, line feed or carriage return: it is written on one line of the assembler listing\n", 113)
+                            }
+                            p_err_count = p_err_count + 1
+                        }
+                        ann_section_start = sec_ptr
+                        ann_section_len = sec_len
                     }
                 }
                 while cur_kind() != 11 && cur_kind() != 0 {
@@ -2128,10 +2148,10 @@ fn parse_module() -> uint64 {
             if ann_flags != 0 {
                 ast_set_data4(fn_node, ann_flags)
             }
-            // If the user wrote `@section("name")`, stash the (start, len)
-            // pair in the side-table keyed by the function's name token.
-            // The ELF relocatable writer will read this when it supports
-            // multi-section emission.
+            // If the user wrote `@section("name")`, stash the decoded name
+            // (pointer, length; KernRift #701) in the side-table keyed by the
+            // function's name token. The --emit=asm listing writes it as a
+            // `.section` line; the inliner leaves such functions alone.
             if ann_section_len != 0 {
                 uint32 fn_name_tok = ast_data1(fn_node)
                 uint64 wfn_name = fn_name_tok

@@ -38,7 +38,7 @@ IEEE-754 bytes. Nothing ever loaded them.
 
 `src/codegen.mlr` and `src/codegen_aarch64.mlr` have a table,
 `static_fkinds`, that the parser fills in for `static f64 x` / `static f32 x`
-(`static_set_fkind_last`, `static_fkind_of`, codegen.mlr:1469-1493). Before
+(`static_set_fkind_last`, `static_fkind_of`, codegen.mlr:1556-1580). Before
 this change **only `src/ir.mlr` and `src/analysis.mlr` ever read it** — grep for
 `static_fkind_of` on `9a005a2` returns exactly those two consumers. Both legacy
 backends went straight to `emit_static_load` / `emit_a64_static_load`, which is
@@ -291,7 +291,7 @@ println(v)     // IR: -10.500000        legacy: 10
 println(10.5)  // IR:  10.500000        legacy: 10
 ```
 
-The legacy `print`/`println` handler (`src/codegen.mlr:6245`) has exactly two
+The legacy `print`/`println` handler (`src/codegen.mlr:6347`) has exactly two
 paths, string and integer; the integer path formats whatever is in `rax`. The IR
 backend routes floats through `IR_FMT_F64` (`src/ir.mlr:2789`), a lowered
 runtime routine that the legacy backends have no equivalent of.
@@ -319,7 +319,7 @@ f32 a = 1.5           // IR: 1069547520      legacy: 0
 f32 a = 1.5f          // both: 1069547520
 ```
 
-`src/codegen.mlr:4001` produces an **f64** in `xmm0` for a literal without the
+`src/codegen.mlr:4103` produces an **f64** in `xmm0` for a literal without the
 `f` suffix (only the suffix emits `cvtsd2ss`), and the `f32` declaration then
 stores with `movss`, which writes the **low 32 bits of the f64** — zero for any
 ordinary value. The legacy backends never insert an f64→f32 narrowing (or an
@@ -687,7 +687,7 @@ exactly the same class of divergence. The real distinction is **implementation
 cost**. Narrowing and unification are a handful of calls to conversion helpers
 that already existed. A float formatter is a second hand-emitted `IR_FMT_F64` —
 today an IR op only (`ir.mlr:243/2790/2796/3950`), refused outright by the
-legacy backends (`codegen.mlr:6528`, `codegen_aarch64.mlr:2754`) — reimplemented
+legacy backends (`codegen.mlr:6630`, `codegen_aarch64.mlr:2754`) — reimplemented
 in x86-64 and again in AArch64 machine code and kept bit-compatible down to
 rounding and the `1e18` case. Cost, not shape, is what separates the two
 decisions.
@@ -818,8 +818,8 @@ differential harness could have found them.
 | # | defect | backends | where |
 | --- | --- | --- | --- |
 | 16 | An Index expression is typed uint64, so a float argument or return read from an array element is neither checked nor coerced: `take(a[0])` passes the f32 bits as an f64 denormal | **DEFAULT** + legacy, all four | `analysis.mlr:2323`, checks at `:2379-2383` / `:2693-2697`; or coerce at `IR_ARG` in `ir.mlr` |
-| 17 | An integer initialiser or assignment for a float local stores a stale float register under legacy: `f64 l = 3` → IR `3`, legacy `0` | legacy x86 + arm64 | `codegen.mlr:10036-10046`, `codegen_aarch64.mlr:~5176-5186` |
-| 18 | Float-vs-integer comparison copies the LHS into `xmm1`, so `f64 x = 1.5; x == 1` is TRUE under legacy | legacy x86 + arm64 | `codegen.mlr:5643/5693/5746`, arm64 `~2088-2100` |
+| 17 | An integer initialiser or assignment for a float local stores a stale float register under legacy: `f64 l = 3` → IR `3`, legacy `0` | legacy x86 + arm64 | `codegen.mlr:10138-10148`, `codegen_aarch64.mlr:~5176-5186` |
+| 18 | Float-vs-integer comparison copies the LHS into `xmm1`, so `f64 x = 1.5; x == 1` is TRUE under legacy | legacy x86 + arm64 | `codegen.mlr:5745/5795/5848`, arm64 `~2088-2100` |
 
 All three are pre-existing (each reproduces on `9a005a2`) and all three are
 detailed with reproducers and fix shapes under **Still open** below. #16 is the
@@ -928,7 +928,7 @@ they are here because their code is queued rather than landed.
    fa[0] = 3  /  fs = 3    IR: 3    legacy: 3   (these two do agree)
    ```
 
-   `codegen.mlr:10036-10046` and the arm64 twin at
+   `codegen.mlr:10138-10148` and the arm64 twin at
    `codegen_aarch64.mlr:~5176-5186` store `xmm0`/`d0` for a float-declared slot,
    while an integer initialiser only ever wrote `rax`/`x0` — so the slot gets a
    stale float register. **This is the same class as defect #1**, a value read
@@ -946,7 +946,7 @@ they are here because their code is queued rather than landed.
    ```
 
    When the LHS is a float and the RHS lands in `rax`/`x0` as an integer, the
-   compare arms still do `movsd xmm1, xmm0` (`codegen.mlr:5643/5693/5746`; arm64
+   compare arms still do `movsd xmm1, xmm0` (`codegen.mlr:5745/5795/5848`; arm64
    twin `~2088-2100`), so `xmm1` gets a copy of the LHS and every `==` is a
    comparison of the LHS with itself. `b41c99e` edited exactly these arms to
    unify f32 against f64 and **left `rhs_fk == 0` unhandled** — the fix is

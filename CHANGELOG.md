@@ -21,6 +21,27 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **`-g` no longer overflows its debug `.symtab`/`.strtab` footer (KernRift
+  #709 mirror).** The footer kept the name offsets in a 512-entry stack
+  array (a unit with more than 512 functions crashed the compiler) and the
+  names in `fn_count * 64 + 64` bytes (longer names ran past them). Both are
+  sized from the functions now, and the writer stops with an internal error
+  if the names ever outgrow their buffer; the ELF64, Mach-O and COFF object
+  writers get the same bound on `.strtab`. The riscv32 object writer's fixed
+  8 KB `.strtab` is sized from the names too (KernRift #697), though
+  `--arch=riscv32 -c` is still refused before it runs.
+- **`@section` names are decoded like string literals (KernRift #701
+  mirror).** `@section(".text.a\x62c")` was listed as `.section
+  .text.a\x62c`; it is `.text.abc` now. A NUL, line feed or carriage return
+  in the name is refused (it is written on one line of the listing).
+- **`@section` past the 1024th is kept (KernRift #710 mirror).** The table
+  of function sections held 1024 entries and dropped every later
+  `@section` without a word; it grows now.
+- Rows `debug_footer_many_and_long_names`, `asm_listing_section_escapes` and
+  `asm_listing_section_past_1024` (red before), with
+  `tests/helpers/obj_gen.py` and `obj_check.py` (the same files as
+  KernRift's).
+
 - **`--target=amdgpu-native` no longer compiles a kernel into a different
   one.** Several shape recognisers accepted a kernel on its outline and
   ignored its body: any kernel with six parameters and a `while` became

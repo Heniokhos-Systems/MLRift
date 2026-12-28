@@ -2599,6 +2599,94 @@ else
 fi
 rm -f "$DIR/../test_tmp_nosect_$$.mlr" $SUITE_TMP/mlrc_nosect_$$.s
 
+# asm_listing_section_escapes (KernRift #701): an @section name is a string
+# literal, so its escapes are decoded like any other; it used to be listed as
+# written (`.section .text.a\x62c`). A NUL, line feed or carriage return
+# cannot be written on one line of the listing and is refused. Red: the
+# listing kept the raw escape and the four bad names built.
+TOTAL=$((TOTAL + 1))
+SX_WHY=""
+# \x62 inside the name and at its end (the decoder's \xHH bound).
+for SX_C in '.text.a\x62c:.text.abc' '.text.a\x62:.text.ab'; do
+    printf '@section("%s")\nfn h() -> uint64 { return 2 }\nfn main() { exit(h()) }\n' "${SX_C%%:*}" > $SUITE_TMP/sx_ok.mlr
+    rm -f $SUITE_TMP/sx_ok.s
+    if ! $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sx_ok.mlr -o $SUITE_TMP/sx_ok.s > $SUITE_TMP/sx.err 2>&1; then
+        SX_WHY="$SX_WHY [${SX_C%%:*}: $(grep -m1 "error" $SUITE_TMP/sx.err | cut -c1-120)]"
+    elif ! grep -qxF ".section ${SX_C#*:},\"ax\",@progbits" $SUITE_TMP/sx_ok.s; then
+        SX_WHY="$SX_WHY [${SX_C%%:*}: no '.section ${SX_C#*:},\"ax\",@progbits' line; got: $(grep -m1 '^\.section' $SUITE_TMP/sx_ok.s)]"
+    fi
+done
+for SX_S in 'a\nb' 'a\rb' 'a\x00b' 'a\0b'; do
+    printf '@section("%s")\nfn h() -> uint64 { return 2 }\nfn main() { exit(h()) }\n' "$SX_S" > $SUITE_TMP/sx_bad.mlr
+    rm -f $SUITE_TMP/sx_bad.s
+    $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sx_bad.mlr -o $SUITE_TMP/sx_bad.s > $SUITE_TMP/sx.err 2>&1; SX_RC=$?
+    SX_WANT="error at line 1: @section name contains a NUL, line feed or carriage return: it is written on one line of the assembler listing"
+    if [ $SX_RC != 1 ] || [ -e $SUITE_TMP/sx_bad.s ] || ! grep -qxF "$SX_WANT" $SUITE_TMP/sx.err; then
+        SX_WHY="$SX_WHY [$SX_S: exit $SX_RC, want 1, no output and the refusal at line 1; got: $(head -1 $SUITE_TMP/sx.err | cut -c1-120)]"
+    fi
+done
+if [ -z "$SX_WHY" ]; then PASS=$((PASS + 1)); echo "  asm_listing_section_escapes: PASS (\\x62 decoded inside and at the end; \\n \\r \\x00 \\0 refused)"
+else FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_escapes ($SX_WHY)"; fi
+rm -f $SUITE_TMP/sx_*
+
+if command -v python3 > /dev/null 2>&1; then
+# asm_listing_section_past_1024 (KernRift #710): the @section table held 1024
+# entries and fn_section_set dropped every later one without a word, so
+# function 1025 on lost its .section line. The table grows now. 1100
+# functions, each in its own section, called from main: the listing has a
+# .section line for each. Red: 1024 lines.
+TOTAL=$((TOTAL + 1))
+python3 -I "$DIR/helpers/obj_gen.py" sections 1100 > $SUITE_TMP/sp.mlr
+rm -f $SUITE_TMP/sp.s
+if ! $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sp.mlr -o $SUITE_TMP/sp.s > $SUITE_TMP/sp.err 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 (did not build: $(grep -m1 "error" $SUITE_TMP/sp.err | cut -c1-120))"
+else
+    SP_N=$(grep -c '^\.section \.text\.s[0-9]*,"ax",@progbits$' $SUITE_TMP/sp.s)
+    SP_U=$(grep '^\.section \.text\.s[0-9]*,"ax",@progbits$' $SUITE_TMP/sp.s | sort -u | wc -l)
+    if [ "$SP_N" = 1100 ] && [ "$SP_U" = 1100 ] && grep -qxF '.section .text.s1099,"ax",@progbits' $SUITE_TMP/sp.s; then
+        PASS=$((PASS + 1)); echo "  asm_listing_section_past_1024: PASS (1100 distinct .section lines)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 ($SP_N .section lines, $SP_U distinct, want 1100 each)"
+    fi
+fi
+rm -f $SUITE_TMP/sp.mlr $SUITE_TMP/sp.s $SUITE_TMP/sp.err
+
+# debug_footer_many_and_long_names (KernRift #709): -g's .symtab/.strtab
+# footer kept the name offsets in a 512-entry stack array and the names in
+# fn_count * 64 + 64 bytes, neither bounded. Leg 1: 3000 functions (past
+# 512; each runs a loop, so the inliner keeps it). Leg 2: 40 functions with
+# 200-character names (8 KB of names into 2.6 KB). Each leg must build, run
+# (exit 0) and list every name, well-formed, in .symtab; under the default
+# mmap layout and, when setarch works here, the legacy one (`setarch -L`).
+# Red: leg 1 SIGSEGV in both layouts; leg 2 SIGSEGV under the legacy layout
+# -- under the default layout the overrun lands in buffers the footer no
+# longer reads and the output is right, so there leg 2 guards the hard
+# check (-g's internal error when the names outgrow name_buf).
+DF_LAYOUTS="default"
+setarch "$(uname -m)" -L true > /dev/null 2>&1 && DF_LAYOUTS="default legacy"
+TOTAL=$((TOTAL + 1))
+DF_WHY=""
+for DF_C in "3000 10" "40 200"; do
+    python3 -I "$DIR/helpers/obj_gen.py" loops $DF_C > $SUITE_TMP/df.mlr
+    for DF_L in $DF_LAYOUTS; do
+        DF_PFX=""; [ $DF_L = legacy ] && DF_PFX="setarch $(uname -m) -L"
+        rm -f $SUITE_TMP/df.bin
+        $DF_PFX $MLRC --arch=x86_64 -g $SUITE_TMP/df.mlr -o $SUITE_TMP/df.bin > $SUITE_TMP/df.err 2>&1; DF_RC=$?
+        if [ $DF_RC != 0 ]; then DF_WHY="$DF_WHY [$DF_C $DF_L: exit $DF_RC $(grep -m1 "error" $SUITE_TMP/df.err | cut -c1-100)]"
+        elif ! DF_O=$(python3 -I "$DIR/helpers/obj_check.py" names $SUITE_TMP/df.bin $DF_C 2>&1); then DF_WHY="$DF_WHY [$DF_C $DF_L: $(tail -1 <<< "$DF_O")]"
+        elif [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+            $SUITE_TMP/df.bin; DF_X=$?
+            [ $DF_X = 0 ] || DF_WHY="$DF_WHY [$DF_C $DF_L: the binary exited $DF_X, want 0]"
+        fi
+    done
+done
+if [ -z "$DF_WHY" ]; then PASS=$((PASS + 1)); echo "  debug_footer_many_and_long_names: PASS (3000 functions; 40 x 200-character names; layouts: $DF_LAYOUTS)"
+else FAIL=$((FAIL + 1)); echo "FAIL: debug_footer_many_and_long_names ($DF_WHY)"; fi
+rm -f $SUITE_TMP/df.*
+else
+    echo "  SKIP: asm_listing_section_past_1024, debug_footer_many_and_long_names (no python3)"
+fi
+
 # --- Many-parameter functions ---
 run_test "fn_7args" 'fn sum7(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g) -> uint64 { return a + b + c + d + e + f + g }
 fn main() { exit(sum7(1,2,3,4,5,6,7)) }' 28
