@@ -34,11 +34,13 @@ All notable changes to `mlrc` are documented in this file.
   argument, body local and result now gets an `IntCoerce` wrapper (AST kind
   58) that carries the declared signedness; nothing narrows, since a call does
   not either. A float alias (`type Real = f64`) passes the value through like
-  the float type; the alias table now records each alias's target kind. A
-  struct value given to an integer parameter or returned through an integer
-  result is left as before (#690, #696). Where a wrapper provably changes
-  nothing (a literal or a variable already of the target's signedness) it is
-  left out, so those sites keep their bytes. The mega-kernel and helper code
+  the float type; the alias table now records each alias's target, followed
+  when the alias is looked up, so an alias may name one declared after it. A
+  struct value (a variable, a nested-struct field or a struct array element)
+  given to an integer parameter or returned through an integer result is left
+  as before (#690, #696). Where a wrapper provably changes nothing (a literal
+  or a variable already of the target's signedness) it is left out, so those
+  sites keep their bytes. The mega-kernel and helper code
   objects are unchanged. Rows `inliner_param_signedness`,
   `inliner_struct_unchanged`, `inliner_skip_bytes`, `inliner_xtensa_shape`,
   `inliner_param_signedness_obj`, `inliner_param_signedness_windows_wine`. Not

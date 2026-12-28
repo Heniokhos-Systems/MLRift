@@ -478,7 +478,7 @@ fn inline_param_index(uint64 fn_node, uint64 pname_tok) -> uint64 {
 //     is not cut). data1 = 0; data2 = type_tok_signed.
 //   * Floats and structs are not integers and pass through unchanged.
 //   * An alias of a float type passes through too, as the float type does
-//     (type_alias_kind; an alias of an alias records its target's kind).
+//     (type_alias_kind follows an alias of an alias, declared in any order).
 //   * Any other name (an integer alias, which the call treats as one
 //     unsigned word whatever its target's signedness, or a type parameter,
 //     which is purely syntactic) is wrapped unsigned -- but only when the
@@ -550,8 +550,14 @@ fn inline_skip_ok(uint64 expr, uint64 signed) -> uint64 {
 
 // 1 when `expr` may be a struct value: an Ident one of whose bindings in the
 // caller is struct-typed (a VarDecl with a struct index, a parameter of a
-// struct type) or that is a struct static; a struct literal; or a call of a
-// function declared to return a struct. Unlike KernRift's inliner, MLRift's
+// struct type) or that is a struct static; a struct literal; a call of a
+// function declared to return a struct; a field that some struct declares
+// with a type that is not a scalar keyword (a nested struct, or a name the
+// table could not resolve); or an element of an array one of whose bindings
+// is a struct array (a VarDecl, a slice parameter) or that is a struct static
+// array. The last two are the complements of inline_field_scalar and
+// inline_index_scalar, leaning the other way: what is not provably a scalar
+// is left alone. Unlike KernRift's inliner, MLRift's
 // has no argument-effect guard, so a call or struct literal can reach a
 // parameter here. A struct passed to an integer parameter is left exactly as
 // it was before #670, so such sites keep their bytes. That is NOT the call's
@@ -571,7 +577,12 @@ fn inline_maybe_struct(uint64 expr) -> uint64 {
         if wcrt != 0 && struct_lookup(wcrt) != 0xFFFFFFFF { return 1 }
         return 0
     }
-    if k != 32 { return 0 }
+    if k == 36 {
+        uint32 ft = ast_data2(expr)
+        uint64 wft = ft
+        return inline_field_maybe_struct(wft)
+    }
+    if k != 32 && k != 37 { return 0 }
     uint32 nt = ast_data1(expr)
     uint64 wnt = nt
     inline_ident_class(wnt)
@@ -801,6 +812,22 @@ fn inline_field_scalar(uint64 field_tok) -> uint64 {
         si = si + 1
     }
     return seen
+}
+
+// 1 when some struct declares a field named `field_tok` with a type that is
+// not a scalar keyword: a nested struct (kind 256 + index) or a type name the
+// struct table left unresolved (1). A name no struct declares (an enum
+// variant, a device field) gives 0.
+fn inline_field_maybe_struct(uint64 field_tok) -> uint64 {
+    uint64 si = 0
+    while si < struct_count {
+        if struct_field_size(si, field_tok) != 0 {
+            uint64 ftk = struct_field_type_kind_by_tok(si, field_tok)
+            if iic_kind_class(ftk) == 0 { return 1 }
+        }
+        si = si + 1
+    }
+    return 0
 }
 
 // 1 when indexing the array `name_tok` gives a scalar: its one binding in the

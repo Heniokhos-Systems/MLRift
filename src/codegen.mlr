@@ -380,7 +380,7 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     a64_win_iat_fixups = alloc(8192 * 8)
     a64_win_iat_fixup_count = 0
     a64_digit_buf = alloc(32)
-    type_alias_table = alloc(64 * 8)
+    type_alias_table = alloc(64 * 12)
     type_alias_count = 0
     arr_elem_table = alloc(512 * 16)
     arr_elem_count = 0
@@ -1771,23 +1771,27 @@ fn static_lookup_by_name(uint64 name_str, uint64 name_len) -> uint64 {
 // Type alias table
 // ---------------------------------------------------------------------------
 
-// An entry is 8 bytes: the alias's name token (u32), then a u32 whose low 16
+// An entry is 12 bytes: the alias's name token (u32); a u32 whose low 16
 // bits are the target's size and high 16 bits the target's token kind (80..87
-// integers, 94..96 floats, 98/99 bool/char, 1 any other name). The kind lets
-// the inliner tell a float alias from an integer one (#670); the size is all
-// the rest of the compiler reads.
+// integers, 94..96 floats, 98/99 bool/char, 1 any other name); and the
+// target's token (u32). The kind and target let the inliner tell a float
+// alias from an integer one (#670, type_alias_kind); the size is all the rest
+// of the compiler reads.
 @export
-fn type_alias_register(uint64 name_tok, uint64 target_size, uint64 target_kind) {
+fn type_alias_register(uint64 name_tok, uint64 target_size, uint64 target_kind, uint64 target_tok) {
     if type_alias_count >= 64 {
         write(2, "error: type_alias_table overflow (max 64)\n", 42)
         exit(1)
     }
-    uint64 entry = type_alias_table + type_alias_count * 8
+    uint64 entry = type_alias_table + type_alias_count * 12
     uint32 nt = name_tok
     unsafe { *(entry as uint32) = nt }
     uint64 e4 = entry + 4
     uint32 ts = (target_size & 0xFFFF) | ((target_kind & 0xFFFF) << 16)
     unsafe { *(e4 as uint32) = ts }
+    uint64 e8 = entry + 8
+    uint32 tt = target_tok
+    unsafe { *(e8 as uint32) = tt }
     type_alias_count = type_alias_count + 1
 }
 
@@ -1795,7 +1799,7 @@ fn type_alias_register(uint64 name_tok, uint64 target_size, uint64 target_kind) 
 fn type_alias_lookup(uint64 name_tok) -> uint64 {
     uint64 i = 0
     while i < type_alias_count {
-        uint64 entry = type_alias_table + i * 8
+        uint64 entry = type_alias_table + i * 12
         uint32 stored_tok = 0
         unsafe { *(entry as uint32) -> stored_tok }
         uint64 ws = stored_tok
@@ -1810,24 +1814,45 @@ fn type_alias_lookup(uint64 name_tok) -> uint64 {
     return 0xFFFFFFFF
 }
 
-// The token kind of the alias's target (see type_alias_register), or
-// 0xFFFFFFFF when `name_tok` is not an alias.
+// The token kind that the alias `name_tok` finally names (see
+// type_alias_register), or 0xFFFFFFFF when `name_tok` is not an alias. An
+// alias of an alias is followed at query time, so `type A = B` written before
+// `type B = f64` resolves to f64 too. A chain that ends in a name no alias
+// declares answers 0xFFFFFFFF as well, and the walk stops after 64 steps (the
+// table's size), so a cycle (`type A = B` / `type B = A`) answers 1: neither is
+// a float.
 fn type_alias_kind(uint64 name_tok) -> uint64 {
-    uint64 i = 0
-    while i < type_alias_count {
-        uint64 entry = type_alias_table + i * 8
-        uint32 stored_tok = 0
-        unsafe { *(entry as uint32) -> stored_tok }
-        uint64 ws = stored_tok
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 e4 = entry + 4
-            uint32 ts = 0
-            unsafe { *(e4 as uint32) -> ts }
-            return ts >> 16
+    uint64 cur = name_tok
+    uint64 depth = 0
+    while depth <= 64 {
+        uint64 hit = 0
+        uint64 kd = 0
+        uint64 nxt = 0
+        uint64 i = 0
+        while i < type_alias_count && hit == 0 {
+            uint64 entry = type_alias_table + i * 12
+            uint32 stored_tok = 0
+            unsafe { *(entry as uint32) -> stored_tok }
+            uint64 ws = stored_tok
+            if tok_text_eq(ws, cur) != 0 {
+                hit = 1
+                uint64 e4 = entry + 4
+                uint32 ts = 0
+                unsafe { *(e4 as uint32) -> ts }
+                kd = ts >> 16
+                uint64 e8 = entry + 8
+                uint32 tt = 0
+                unsafe { *(e8 as uint32) -> tt }
+                nxt = tt
+            }
+            i = i + 1
         }
-        i = i + 1
+        if hit == 0 { return 0xFFFFFFFF }
+        if kd != 1 { return kd }
+        cur = nxt
+        depth = depth + 1
     }
-    return 0xFFFFFFFF
+    return 1
 }
 
 // ---------------------------------------------------------------------------

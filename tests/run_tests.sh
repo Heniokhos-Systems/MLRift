@@ -13841,8 +13841,11 @@ ivc_end() {   # <row> <legs wanted> <pass text>
 # names whose signedness is not provable through a type parameter (lv3), the
 # bool/char hint (hint), compares into an unsigned parameter (cmp), a struct
 # given to an integer parameter (struct_int, struct_pass: as before #670,
-# #690), a float alias (falias: the value passes through) and an int64 struct
-# field and a builtin's result through a type or alias parameter (shapes). IR
+# #690; struct_pass also gives a nested-struct field and struct array elements
+# to a type and an integer parameter), a float alias (falias: the value passes
+# through, also for an alias of an alias declared before it; a cycle of
+# aliases resolves to no float) and an int64 struct field and a builtin's
+# result through a type or alias parameter (shapes). IR
 # back ends only: float_twin (a --legacy call of a float into an integer
 # parameter segfaults, the #688 mirror), shapesf (an f64 struct field and
 # array element through a type parameter; a --legacy call with an f64 argument
@@ -13865,8 +13868,8 @@ for IVC_A in x86_64 arm64; do
         ivc_want $IVC_A "$IVC_M" hint.mlr "$(printf '1 1\n65 65\n1 1\n66 66\n66 66')"
         ivc_want $IVC_A "$IVC_M" cmp.mlr "$(printf '1\n1\n0\n0\n1\n1\n1')"
         ivc_want $IVC_A "$IVC_M" struct_int.mlr "10"
-        ivc_want $IVC_A "$IVC_M" struct_pass.mlr "$(printf '9\n9')"
-        ivc_want $IVC_A "$IVC_M" falias.mlr "$(printf '25\n25\n30\n35\n25')"
+        ivc_want $IVC_A "$IVC_M" struct_pass.mlr "$(printf '9\n9\n9\n8\n7\n9\n8\n7')"
+        ivc_want $IVC_A "$IVC_M" falias.mlr "$(printf '25\n25\n30\n35\n25\n25\n25')"
         ivc_want $IVC_A "$IVC_M" shapes.mlr "$(printf '1 1\n1 1\n1 1\n1 1')"
         [ "$IVC_M" = "--legacy" ] && continue
         ivc_want $IVC_A "$IVC_M" shapesf.mlr "$(printf '1 1\n1 1\n1 1')"
