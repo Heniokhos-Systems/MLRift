@@ -40,6 +40,9 @@ All notable changes to `mlrc` are documented in this file.
   with `error: @dynamic extern is not supported for arm64 yet (known defect #770; the arm64 PLT/GOT emitter is
   #772)`, after codegen and call-fixup resolution, so their errors still come first. Other formats and fat builds
   are unchanged; their unresolved `@dynamic` calls are #774 (docs/LANGUAGE.md section 24).
+- **CI: the macOS jobs never ran (#778).** They asked for the retired `macos-14` image and were cancelled with no
+  steps. `ci.yml`'s Test (macOS) and `cross-platform.yml`'s macOS ARM64 now run on `macos-26`, and macOS x86_64
+  on the native Intel `macos-26-intel` (it used to run its x86_64 binaries under Rosetta).
 - **Tests: one qemu-user resolver (#769).** `tests/helpers/qemu_bin.sh` (KernRift #227) picks
   `qemu-NAME-static` or plain `qemu-NAME`; every test script and the CI qemu steps use it, and the row
   `qemu_resolver_single_site` keeps it that way.
