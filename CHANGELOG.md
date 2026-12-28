@@ -36,9 +36,17 @@ All notable changes to `mlrc` are documented in this file.
   in the name is refused (it is written on one line of the listing).
 - **`@section` past the 1024th is kept (KernRift #710 mirror).** The table
   of function sections held 1024 entries and dropped every later
-  `@section` without a word; it grows now.
-- Rows `debug_footer_many_and_long_names`, `asm_listing_section_escapes` and
-  `asm_listing_section_past_1024` (red before), with
+  `@section` without a word; it grows now. The default fat build parses the
+  source once per slice and never reset the table, so each parse added
+  every `@section` again (harmless while capped at 1024; unbounded once it
+  grew). It is reset before each re-parse, as KernRift's fat_pass_reset
+  does, and `fn_section_set` stops with an internal error if an entry
+  arrives out of source order.
+- Rows `debug_footer_many_and_long_names` (3000 functions; 40 x 200- and
+  1500 x 60-character names), `asm_listing_section_escapes` and
+  `asm_listing_section_past_1024` (red before), and
+  `fat_build_section_table_reset` (guards the reset through the internal
+  error), with
   `tests/helpers/obj_gen.py` and `obj_check.py` (the same files as
   KernRift's).
 

@@ -2651,22 +2651,43 @@ else
 fi
 rm -f $SUITE_TMP/sp.mlr $SUITE_TMP/sp.s $SUITE_TMP/sp.err
 
+# fat_build_section_table_reset (KernRift #710 follow-up): the default fat
+# build parses the source once per slice, and nothing reset the @section
+# table between parses, so each parse added every @section again -- capped
+# at 1024 entries before #710, unbounded once the table grew. The count is
+# reset before each re-parse now, and fn_section_set stops with an internal
+# error when an entry arrives out of source order (what a re-parse without
+# the reset produces). 20 @section functions, default fat build: must build.
+TOTAL=$((TOTAL + 1))
+python3 -I "$DIR/helpers/obj_gen.py" sections 20 > $SUITE_TMP/fs.mlr
+rm -f $SUITE_TMP/fs.out
+if "$DIR/../build/mlrc" $SUITE_TMP/fs.mlr -o $SUITE_TMP/fs.out > $SUITE_TMP/fs.err 2>&1 && [ -s $SUITE_TMP/fs.out ] && ! grep -q "internal error" $SUITE_TMP/fs.err; then
+    PASS=$((PASS + 1)); echo "  fat_build_section_table_reset: PASS (20 @section functions, every slice parsed with a fresh table)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: fat_build_section_table_reset ($(grep -m1 "error" $SUITE_TMP/fs.err | cut -c1-140))"
+fi
+rm -f $SUITE_TMP/fs.mlr $SUITE_TMP/fs.out $SUITE_TMP/fs.err
+
 # debug_footer_many_and_long_names (KernRift #709): -g's .symtab/.strtab
 # footer kept the name offsets in a 512-entry stack array and the names in
 # fn_count * 64 + 64 bytes, neither bounded. Leg 1: 3000 functions (past
 # 512; each runs a loop, so the inliner keeps it). Leg 2: 40 functions with
-# 200-character names (8 KB of names into 2.6 KB). Each leg must build, run
-# (exit 0) and list every name, well-formed, in .symtab; under the default
-# mmap layout and, when setarch works here, the legacy one (`setarch -L`).
-# Red: leg 1 SIGSEGV in both layouts; leg 2 SIGSEGV under the legacy layout
-# -- under the default layout the overrun lands in buffers the footer no
-# longer reads and the output is right, so there leg 2 guards the hard
+# 200-character names (8 KB of names into 2.6 KB). Leg 3: 1500 functions
+# with 60-character names -- an offsets table of 512 entries on the heap
+# lets leg 1's overrun land harmlessly, but this one leaves malformed
+# .symtab names (default layout) or SIGSEGV (legacy). Each leg must build,
+# run (exit 0) and list every name, well-formed, in .symtab; under the
+# default mmap layout and, when setarch works here, the legacy one
+# (`setarch -L`; mind #739, which crashes at about 5500 functions there).
+# Red: legs 1 and 3 SIGSEGV in both layouts; leg 2 SIGSEGV under the legacy
+# layout -- under the default layout the overrun lands in buffers the footer
+# no longer reads and the output is right, so there leg 2 guards the hard
 # check (-g's internal error when the names outgrow name_buf).
 DF_LAYOUTS="default"
 setarch "$(uname -m)" -L true > /dev/null 2>&1 && DF_LAYOUTS="default legacy"
 TOTAL=$((TOTAL + 1))
 DF_WHY=""
-for DF_C in "3000 10" "40 200"; do
+for DF_C in "3000 10" "40 200" "1500 60"; do
     python3 -I "$DIR/helpers/obj_gen.py" loops $DF_C > $SUITE_TMP/df.mlr
     for DF_L in $DF_LAYOUTS; do
         DF_PFX=""; [ $DF_L = legacy ] && DF_PFX="setarch $(uname -m) -L"
@@ -2680,7 +2701,7 @@ for DF_C in "3000 10" "40 200"; do
         fi
     done
 done
-if [ -z "$DF_WHY" ]; then PASS=$((PASS + 1)); echo "  debug_footer_many_and_long_names: PASS (3000 functions; 40 x 200-character names; layouts: $DF_LAYOUTS)"
+if [ -z "$DF_WHY" ]; then PASS=$((PASS + 1)); echo "  debug_footer_many_and_long_names: PASS (3000 functions; 40 x 200-character names; 1500 x 60; layouts: $DF_LAYOUTS)"
 else FAIL=$((FAIL + 1)); echo "FAIL: debug_footer_many_and_long_names ($DF_WHY)"; fi
 rm -f $SUITE_TMP/df.*
 else
