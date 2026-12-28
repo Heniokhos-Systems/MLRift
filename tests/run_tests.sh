@@ -2654,19 +2654,40 @@ rm -f $SUITE_TMP/sp.mlr $SUITE_TMP/sp.s $SUITE_TMP/sp.err
 # fat_build_section_table_reset (KernRift #710 follow-up): the default fat
 # build parses the source once per slice, and nothing reset the @section
 # table between parses, so each parse added every @section again -- capped
-# at 1024 entries before #710, unbounded once the table grew. The count is
-# reset before each re-parse now, and fn_section_set stops with an internal
-# error when an entry arrives out of source order (what a re-parse without
-# the reset produces). 20 @section functions, default fat build: must build.
+# at 1024 entries before #710, unbounded once the table grew. parser_init
+# resets the count now, for every parse. 20 @section functions, default fat
+# build with --debug, which prints the table's size after the last parse:
+# it must build and report exactly 20 entries (160 if the 8 parses
+# accumulated; fn_section_set's out-of-order internal error is the backstop).
 TOTAL=$((TOTAL + 1))
 python3 -I "$DIR/helpers/obj_gen.py" sections 20 > $SUITE_TMP/fs.mlr
 rm -f $SUITE_TMP/fs.out
-if "$DIR/../build/mlrc" $SUITE_TMP/fs.mlr -o $SUITE_TMP/fs.out > $SUITE_TMP/fs.err 2>&1 && [ -s $SUITE_TMP/fs.out ] && ! grep -q "internal error" $SUITE_TMP/fs.err; then
-    PASS=$((PASS + 1)); echo "  fat_build_section_table_reset: PASS (20 @section functions, every slice parsed with a fresh table)"
+if "$DIR/../build/mlrc" --debug $SUITE_TMP/fs.mlr -o $SUITE_TMP/fs.out > $SUITE_TMP/fs.err 2>&1 && [ -s $SUITE_TMP/fs.out ] \
+   && ! grep -q "internal error" $SUITE_TMP/fs.err && grep -qx "debug: @section table: 20 entries" $SUITE_TMP/fs.err; then
+    PASS=$((PASS + 1)); echo "  fat_build_section_table_reset: PASS (20 @section functions, table holds 20 after the last slice)"
 else
-    FAIL=$((FAIL + 1)); echo "FAIL: fat_build_section_table_reset ($(grep -m1 "error" $SUITE_TMP/fs.err | cut -c1-140))"
+    FAIL=$((FAIL + 1)); echo "FAIL: fat_build_section_table_reset (want a build and 'debug: @section table: 20 entries'; got: $(grep -m1 "error\|@section table" $SUITE_TMP/fs.err | cut -c1-140))"
 fi
 rm -f $SUITE_TMP/fs.mlr $SUITE_TMP/fs.out $SUITE_TMP/fs.err
+
+# lc_fix_migrates_with_section (KernRift #697 review X1): `mlrc lc --fix`
+# parses the unit, then the rewritten unit, in one process; with the
+# @section table never reset, the second parse tripped fn_section_set's
+# out-of-order internal error and the file was left unmigrated. The legacy
+# pointer read must be rewritten to load32 and the result must run (42).
+TOTAL=$((TOTAL + 1))
+printf '@section(".text.hot")\nfn h() -> u64 { return 2 }\nfn main() {\n    u64 buf = alloc(16)\n    u64 v = 0\n    store32(buf, 40)\n    unsafe { *(buf as u32) -> v }\n    exit(v + h())\n}\n' > $SUITE_TMP/lfs.mlr
+LFS_WHY=""
+if ! $MLRC lc --fix $SUITE_TMP/lfs.mlr > $SUITE_TMP/lfs.err 2>&1; then LFS_WHY="lc --fix failed: $(grep -m1 "error" $SUITE_TMP/lfs.err | cut -c1-140)"
+elif ! grep -q "v = load32(buf)" $SUITE_TMP/lfs.mlr; then LFS_WHY="file was not rewritten"
+elif ! $MLRC $MLRC_FLAGS $SUITE_TMP/lfs.mlr -o $SUITE_TMP/lfs.bin > $SUITE_TMP/lfs.err 2>&1; then LFS_WHY="rewritten file did not compile"
+else
+    chmod +x $SUITE_TMP/lfs.bin; $SUITE_TMP/lfs.bin > /dev/null 2>&1; LFS_X=$?
+    [ $LFS_X = 42 ] || LFS_WHY="rewritten binary exited $LFS_X, want 42"
+fi
+if [ -z "$LFS_WHY" ]; then PASS=$((PASS + 1)); echo "  lc_fix_migrates_with_section: PASS (@section file migrated to load32, runs 42)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lc_fix_migrates_with_section ($LFS_WHY)"; fi
+rm -f $SUITE_TMP/lfs.*
 
 # debug_footer_many_and_long_names (KernRift #709): -g's .symtab/.strtab
 # footer kept the name offsets in a 512-entry stack array and the names in
@@ -11028,7 +11049,7 @@ rm -f "$CUDL_BIN"
 # MIND THE TWO NUMBERING SCHEMES, because they collide exactly here and the
 # obvious reading of that gate is backwards. Every other "2" in this row is
 # get_arch_id()'s, where 2 is arm64 Linux. main.mlr's `arch` is a DIFFERENT
-# enum, set from --arch= at src/main.mlr:5842-5866: x86_64 = 0, arm64 = 1,
+# enum, set from --arch= at src/main.mlr:5851-5875: x86_64 = 0, arm64 = 1,
 # riscv32 = 2, xtensa = 3. So `arch != 2` excludes riscv32 and lets arm64
 # (which is 1) straight through into the x86-64 emitter. Hence: `--arch=arm64`
 # on such a source emits an ELF whose e_machine is 62 -- x86-64 -- and

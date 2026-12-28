@@ -177,7 +177,7 @@ any program that prints an `f64` or a `bool`. *(Identical gap in KernRift.)*
 
 ## 3. The per-OS dispatch shape, and where a new case goes
 
-`target_os` values (assigned around `src/main.mlr:6650`–`6662`; defaults at
+`target_os` values (assigned around `src/main.mlr:6659`–`6662`; defaults at
 `3953`/`4180`/`4440`/`4694`/`4822`/`4951`):
 
 | Value | OS |
@@ -772,7 +772,7 @@ The driver is `ir_optimize()` (`src/ir.mlr:12440`). **There is no
 document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.mlr:11319`, written only at
-`src/main.mlr:6788`) and each backend skips the whole call
+`src/main.mlr:6797`) and each backend skips the whole call
 (`src/ir.mlr:13032`, `src/ir_aarch64.mlr:3218`, `src/ir_riscv.mlr:2330`,
 `src/ir_xtensa.mlr:2891`). Note the spelling: **`--O0`**, two dashes.
 *(Earlier revisions of this file said `-O0`. There is no such flag, and no

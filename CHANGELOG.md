@@ -39,14 +39,15 @@ All notable changes to `mlrc` are documented in this file.
   `@section` without a word; it grows now. The default fat build parses the
   source once per slice and never reset the table, so each parse added
   every `@section` again (harmless while capped at 1024; unbounded once it
-  grew). It is reset before each re-parse, as KernRift's fat_pass_reset
-  does, and `fn_section_set` stops with an internal error if an entry
-  arrives out of source order.
+  grew); `mlrc lc` also parses twice in one process. `parser_init` resets
+  the table for every parse, `fn_section_set` stops with an internal error
+  if an entry arrives out of source order, and `--debug` on a fat build
+  prints the table's size after the last parse.
 - Rows `debug_footer_many_and_long_names` (3000 functions; 40 x 200- and
   1500 x 60-character names), `asm_listing_section_escapes` and
   `asm_listing_section_past_1024` (red before), and
-  `fat_build_section_table_reset` (guards the reset through the internal
-  error), with
+  `fat_build_section_table_reset` (the table holds one entry per @section
+  function after a fat build) and `lc_fix_migrates_with_section`, with
   `tests/helpers/obj_gen.py` and `obj_check.py` (the same files as
   KernRift's).
 
