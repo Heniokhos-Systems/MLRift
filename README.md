@@ -8,6 +8,8 @@ dynamics, sparse CSR ops, plasticity rules) and ships a native
 AMDGCN GPU emitter that talks to `/dev/kfd` directly with zero ROCm
 DSO dependencies on Linux.
 
+<!-- history -->
+
 **v1.1.0 highlights**
 
 - Self-hosted (`build/mlrc` is built from `src/*.mlr` by `build/mlrc`).
@@ -16,6 +18,8 @@ DSO dependencies on Linux.
 - Native AMDGCN backend for gfx1100 + gfx1030; 31 LLM kernels reachable.
 - Four-platform benchmark report — see `benchmarks/BENCHMARKS.md`
   for x86_64 Linux, aarch64 Pi 400, Windows 11 x86_64, and Android arm64.
+
+<!-- /history -->
 
 ## Install
 
@@ -565,7 +569,7 @@ Full runtime API reference: **[`docs/CUDA_API.md`](docs/CUDA_API.md)**.
 
 ```
 make build    # self-compiles build/mlrc (bootstrap committed)
-make test     # 832/832
+make test     # 951/955
 make bootstrap   # verify stage3 == stage4
 mlrc --version
 ```
