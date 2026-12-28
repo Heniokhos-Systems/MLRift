@@ -48,6 +48,35 @@ All notable changes to `mlrc` are documented in this file.
   with and without `--O0` (x86_64, arm64, riscv32) and required to print the same, plus the correct value where
   the input is defined; `tests/helpers/ror_sites.py` checks the rewrite still fires where it is sound and not
   where it is not; xtensa builds the idiom with and without `--O0`.
+- **`-g` no longer overflows its debug `.symtab`/`.strtab` footer (KernRift
+  #709 mirror).** The footer kept the name offsets in a 512-entry stack
+  array (a unit with more than 512 functions crashed the compiler) and the
+  names in `fn_count * 64 + 64` bytes (longer names ran past them). Both are
+  sized from the functions now, and the writer stops with an internal error
+  if the names ever outgrow their buffer; the ELF64, Mach-O and COFF object
+  writers get the same bound on `.strtab`. The riscv32 object writer's fixed
+  8 KB `.strtab` is sized from the names too (KernRift #697), though
+  `--arch=riscv32 -c` is still refused before it runs.
+- **`@section` names are decoded like string literals (KernRift #701
+  mirror).** `@section(".text.a\x62c")` was listed as `.section
+  .text.a\x62c`; it is `.text.abc` now. A NUL, line feed or carriage return
+  in the name is refused (it is written on one line of the listing).
+- **`@section` past the 1024th is kept (KernRift #710 mirror).** The table
+  of function sections held 1024 entries and dropped every later
+  `@section` without a word; it grows now. The default fat build parses the
+  source once per slice and never reset the table, so each parse added
+  every `@section` again (harmless while capped at 1024; unbounded once it
+  grew); `mlrc lc` also parses twice in one process. `parser_init` resets
+  the table for every parse, `fn_section_set` stops with an internal error
+  if an entry arrives out of source order, and `--debug` on a fat build
+  prints the table's size after the last parse.
+- Rows `debug_footer_many_and_long_names` (3000 functions; 40 x 200- and
+  1500 x 60-character names), `asm_listing_section_escapes` and
+  `asm_listing_section_past_1024` (red before), and
+  `fat_build_section_table_reset` (the table holds one entry per @section
+  function after a fat build) and `lc_fix_migrates_with_section`, with
+  `tests/helpers/obj_gen.py` and `obj_check.py` (the same files as
+  KernRift's).
 
 - **`--target=amdgpu-native` no longer compiles a kernel into a different
   one.** Several shape recognisers accepted a kernel on its outline and

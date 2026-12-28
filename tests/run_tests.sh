@@ -2599,6 +2599,136 @@ else
 fi
 rm -f "$DIR/../test_tmp_nosect_$$.mlr" $SUITE_TMP/mlrc_nosect_$$.s
 
+# asm_listing_section_escapes (KernRift #701): an @section name is a string
+# literal, so its escapes are decoded like any other; it used to be listed as
+# written (`.section .text.a\x62c`). A NUL, line feed or carriage return
+# cannot be written on one line of the listing and is refused. Red: the
+# listing kept the raw escape and the four bad names built.
+TOTAL=$((TOTAL + 1))
+SX_WHY=""
+# \x62 inside the name and at its end (the decoder's \xHH bound).
+for SX_C in '.text.a\x62c:.text.abc' '.text.a\x62:.text.ab'; do
+    printf '@section("%s")\nfn h() -> uint64 { return 2 }\nfn main() { exit(h()) }\n' "${SX_C%%:*}" > $SUITE_TMP/sx_ok.mlr
+    rm -f $SUITE_TMP/sx_ok.s
+    if ! $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sx_ok.mlr -o $SUITE_TMP/sx_ok.s > $SUITE_TMP/sx.err 2>&1; then
+        SX_WHY="$SX_WHY [${SX_C%%:*}: $(grep -m1 "error" $SUITE_TMP/sx.err | cut -c1-120)]"
+    elif ! grep -qxF ".section ${SX_C#*:},\"ax\",@progbits" $SUITE_TMP/sx_ok.s; then
+        SX_WHY="$SX_WHY [${SX_C%%:*}: no '.section ${SX_C#*:},\"ax\",@progbits' line; got: $(grep -m1 '^\.section' $SUITE_TMP/sx_ok.s)]"
+    fi
+done
+for SX_S in 'a\nb' 'a\rb' 'a\x00b' 'a\0b'; do
+    printf '@section("%s")\nfn h() -> uint64 { return 2 }\nfn main() { exit(h()) }\n' "$SX_S" > $SUITE_TMP/sx_bad.mlr
+    rm -f $SUITE_TMP/sx_bad.s
+    $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sx_bad.mlr -o $SUITE_TMP/sx_bad.s > $SUITE_TMP/sx.err 2>&1; SX_RC=$?
+    SX_WANT="error at line 1: @section name contains a NUL, line feed or carriage return: it is written on one line of the assembler listing"
+    if [ $SX_RC != 1 ] || [ -e $SUITE_TMP/sx_bad.s ] || ! grep -qxF "$SX_WANT" $SUITE_TMP/sx.err; then
+        SX_WHY="$SX_WHY [$SX_S: exit $SX_RC, want 1, no output and the refusal at line 1; got: $(head -1 $SUITE_TMP/sx.err | cut -c1-120)]"
+    fi
+done
+if [ -z "$SX_WHY" ]; then PASS=$((PASS + 1)); echo "  asm_listing_section_escapes: PASS (\\x62 decoded inside and at the end; \\n \\r \\x00 \\0 refused)"
+else FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_escapes ($SX_WHY)"; fi
+rm -f $SUITE_TMP/sx_*
+
+if command -v python3 > /dev/null 2>&1; then
+# asm_listing_section_past_1024 (KernRift #710): the @section table held 1024
+# entries and fn_section_set dropped every later one without a word, so
+# function 1025 on lost its .section line. The table grows now. 1100
+# functions, each in its own section, called from main: the listing has a
+# .section line for each. Red: 1024 lines.
+TOTAL=$((TOTAL + 1))
+python3 -I "$DIR/helpers/obj_gen.py" sections 1100 > $SUITE_TMP/sp.mlr
+rm -f $SUITE_TMP/sp.s
+if ! $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sp.mlr -o $SUITE_TMP/sp.s > $SUITE_TMP/sp.err 2>&1; then
+    FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 (did not build: $(grep -m1 "error" $SUITE_TMP/sp.err | cut -c1-120))"
+else
+    SP_N=$(grep -c '^\.section \.text\.s[0-9]*,"ax",@progbits$' $SUITE_TMP/sp.s)
+    SP_U=$(grep '^\.section \.text\.s[0-9]*,"ax",@progbits$' $SUITE_TMP/sp.s | sort -u | wc -l)
+    if [ "$SP_N" = 1100 ] && [ "$SP_U" = 1100 ] && grep -qxF '.section .text.s1099,"ax",@progbits' $SUITE_TMP/sp.s; then
+        PASS=$((PASS + 1)); echo "  asm_listing_section_past_1024: PASS (1100 distinct .section lines)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 ($SP_N .section lines, $SP_U distinct, want 1100 each)"
+    fi
+fi
+rm -f $SUITE_TMP/sp.mlr $SUITE_TMP/sp.s $SUITE_TMP/sp.err
+
+# fat_build_section_table_reset (KernRift #710 follow-up): the default fat
+# build parses the source once per slice, and nothing reset the @section
+# table between parses, so each parse added every @section again -- capped
+# at 1024 entries before #710, unbounded once the table grew. parser_init
+# resets the count now, for every parse. 20 @section functions, default fat
+# build with --debug, which prints the table's size after the last parse:
+# it must build and report exactly 20 entries (160 if the 8 parses
+# accumulated; fn_section_set's out-of-order internal error is the backstop).
+TOTAL=$((TOTAL + 1))
+python3 -I "$DIR/helpers/obj_gen.py" sections 20 > $SUITE_TMP/fs.mlr
+rm -f $SUITE_TMP/fs.out
+if "$DIR/../build/mlrc" --debug $SUITE_TMP/fs.mlr -o $SUITE_TMP/fs.out > $SUITE_TMP/fs.err 2>&1 && [ -s $SUITE_TMP/fs.out ] \
+   && ! grep -q "internal error" $SUITE_TMP/fs.err && grep -qx "debug: @section table: 20 entries" $SUITE_TMP/fs.err; then
+    PASS=$((PASS + 1)); echo "  fat_build_section_table_reset: PASS (20 @section functions, table holds 20 after the last slice)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: fat_build_section_table_reset (want a build and 'debug: @section table: 20 entries'; got: $(grep -m1 "error\|@section table" $SUITE_TMP/fs.err | cut -c1-140))"
+fi
+rm -f $SUITE_TMP/fs.mlr $SUITE_TMP/fs.out $SUITE_TMP/fs.err
+
+# lc_fix_migrates_with_section (KernRift #697 review X1): `mlrc lc --fix`
+# parses the unit, then the rewritten unit, in one process; with the
+# @section table never reset, the second parse tripped fn_section_set's
+# out-of-order internal error and the file was left unmigrated. The legacy
+# pointer read must be rewritten to load32 and the result must run (42).
+TOTAL=$((TOTAL + 1))
+printf '@section(".text.hot")\nfn h() -> u64 { return 2 }\nfn main() {\n    u64 buf = alloc(16)\n    u64 v = 0\n    store32(buf, 40)\n    unsafe { *(buf as u32) -> v }\n    exit(v + h())\n}\n' > $SUITE_TMP/lfs.mlr
+LFS_WHY=""
+if ! $MLRC lc --fix $SUITE_TMP/lfs.mlr > $SUITE_TMP/lfs.err 2>&1; then LFS_WHY="lc --fix failed: $(grep -m1 "error" $SUITE_TMP/lfs.err | cut -c1-140)"
+elif ! grep -q "v = load32(buf)" $SUITE_TMP/lfs.mlr; then LFS_WHY="file was not rewritten"
+elif ! $MLRC $MLRC_FLAGS $SUITE_TMP/lfs.mlr -o $SUITE_TMP/lfs.bin > $SUITE_TMP/lfs.err 2>&1; then LFS_WHY="rewritten file did not compile"
+else
+    chmod +x $SUITE_TMP/lfs.bin; $SUITE_TMP/lfs.bin > /dev/null 2>&1; LFS_X=$?
+    [ $LFS_X = 42 ] || LFS_WHY="rewritten binary exited $LFS_X, want 42"
+fi
+if [ -z "$LFS_WHY" ]; then PASS=$((PASS + 1)); echo "  lc_fix_migrates_with_section: PASS (@section file migrated to load32, runs 42)"
+else FAIL=$((FAIL + 1)); echo "FAIL: lc_fix_migrates_with_section ($LFS_WHY)"; fi
+rm -f $SUITE_TMP/lfs.*
+
+# debug_footer_many_and_long_names (KernRift #709): -g's .symtab/.strtab
+# footer kept the name offsets in a 512-entry stack array and the names in
+# fn_count * 64 + 64 bytes, neither bounded. Leg 1: 3000 functions (past
+# 512; each runs a loop, so the inliner keeps it). Leg 2: 40 functions with
+# 200-character names (8 KB of names into 2.6 KB). Leg 3: 1500 functions
+# with 60-character names -- an offsets table of 512 entries on the heap
+# lets leg 1's overrun land harmlessly, but this one leaves malformed
+# .symtab names (default layout) or SIGSEGV (legacy). Each leg must build,
+# run (exit 0) and list every name, well-formed, in .symtab; under the
+# default mmap layout and, when setarch works here, the legacy one
+# (`setarch -L`; mind #739, which crashes at about 5500 functions there).
+# Red: legs 1 and 3 SIGSEGV in both layouts; leg 2 SIGSEGV under the legacy
+# layout -- under the default layout the overrun lands in buffers the footer
+# no longer reads and the output is right, so there leg 2 guards the hard
+# check (-g's internal error when the names outgrow name_buf).
+DF_LAYOUTS="default"
+setarch "$(uname -m)" -L true > /dev/null 2>&1 && DF_LAYOUTS="default legacy"
+TOTAL=$((TOTAL + 1))
+DF_WHY=""
+for DF_C in "3000 10" "40 200" "1500 60"; do
+    python3 -I "$DIR/helpers/obj_gen.py" loops $DF_C > $SUITE_TMP/df.mlr
+    for DF_L in $DF_LAYOUTS; do
+        DF_PFX=""; [ $DF_L = legacy ] && DF_PFX="setarch $(uname -m) -L"
+        rm -f $SUITE_TMP/df.bin
+        $DF_PFX $MLRC --arch=x86_64 -g $SUITE_TMP/df.mlr -o $SUITE_TMP/df.bin > $SUITE_TMP/df.err 2>&1; DF_RC=$?
+        if [ $DF_RC != 0 ]; then DF_WHY="$DF_WHY [$DF_C $DF_L: exit $DF_RC $(grep -m1 "error" $SUITE_TMP/df.err | cut -c1-100)]"
+        elif ! DF_O=$(python3 -I "$DIR/helpers/obj_check.py" names $SUITE_TMP/df.bin $DF_C 2>&1); then DF_WHY="$DF_WHY [$DF_C $DF_L: $(tail -1 <<< "$DF_O")]"
+        elif [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+            $SUITE_TMP/df.bin; DF_X=$?
+            [ $DF_X = 0 ] || DF_WHY="$DF_WHY [$DF_C $DF_L: the binary exited $DF_X, want 0]"
+        fi
+    done
+done
+if [ -z "$DF_WHY" ]; then PASS=$((PASS + 1)); echo "  debug_footer_many_and_long_names: PASS (3000 functions; 40 x 200-character names; 1500 x 60; layouts: $DF_LAYOUTS)"
+else FAIL=$((FAIL + 1)); echo "FAIL: debug_footer_many_and_long_names ($DF_WHY)"; fi
+rm -f $SUITE_TMP/df.*
+else
+    echo "  SKIP: asm_listing_section_past_1024, debug_footer_many_and_long_names (no python3)"
+fi
+
 # --- Many-parameter functions ---
 run_test "fn_7args" 'fn sum7(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g) -> uint64 { return a + b + c + d + e + f + g }
 fn main() { exit(sum7(1,2,3,4,5,6,7)) }' 28
@@ -10919,7 +11049,7 @@ rm -f "$CUDL_BIN"
 # MIND THE TWO NUMBERING SCHEMES, because they collide exactly here and the
 # obvious reading of that gate is backwards. Every other "2" in this row is
 # get_arch_id()'s, where 2 is arm64 Linux. main.mlr's `arch` is a DIFFERENT
-# enum, set from --arch= at src/main.mlr:5842-5866: x86_64 = 0, arm64 = 1,
+# enum, set from --arch= at src/main.mlr:5851-5875: x86_64 = 0, arm64 = 1,
 # riscv32 = 2, xtensa = 3. So `arch != 2` excludes riscv32 and lets arm64
 # (which is 1) straight through into the x86-64 emitter. Hence: `--arch=arm64`
 # on such a source emits an ELF whose e_machine is 62 -- x86-64 -- and
