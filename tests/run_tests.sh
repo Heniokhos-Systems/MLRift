@@ -13978,8 +13978,10 @@ fi
 # parameter's type) compile as before #670, and same2 still prints 7 and 16.
 # c4 puts an unrelated alias first, so the closing declaration is still the
 # one named; c5's cycle is in an imported module, named by that module's own
-# file and line. The alias table's 64-entry limit holds too: 65 aliases are
-# refused (falias64.mlr runs the longest chain the table allows).
+# file and line, and c6's is in the main file after a 6-line import, named by
+# the main file's own line (3, not 10). The alias table's 64-entry limit holds
+# too: 65 aliases are refused (falias64.mlr runs the longest chain the table
+# allows).
 TOTAL=$((TOTAL + 1))
 IVC_WHY=""
 printf 'type S = S\nfn main() {\n    S v = 3\n    println(v)\n    exit(0)\n}\n' > "$IVC_D/c1.mlr"
@@ -13988,6 +13990,8 @@ printf 'type X = Y\ntype Z = X\ntype Y = Z\nfn main() {\n    exit(0)\n}\n' > "$I
 printf 'type U = uint64\ntype A = B\ntype B = A\nfn main() {\n    exit(0)\n}\n' > "$IVC_D/c4.mlr"
 printf 'fn h1() -> uint64 { return 1 }\ntype IA = IB\ntype IB = IA\n' > "$IVC_D/cm.mlr"
 printf 'import "cm.mlr"\nfn main() {\n    println(h1())\n    exit(0)\n}\n' > "$IVC_D/c5.mlr"
+printf 'fn h1() -> uint64 { return 1 }\nfn h2() -> uint64 { return 2 }\nfn h3() -> uint64 { return 3 }\nfn h4() -> uint64 { return 4 }\nfn h5() -> uint64 { return 5 }\nfn h6() -> uint64 { return 6 }\n' > "$IVC_D/m6.mlr"
+printf 'import "m6.mlr"\ntype A = B\ntype B = A\nfn main() {\n    println(h1())\n    exit(0)\n}\n' > "$IVC_D/c6.mlr"
 { for IVC_I in $(seq 1 64); do echo "type M$IVC_I = M$((IVC_I + 1))"; done; printf 'type M65 = f64\nfn main() {\n    exit(0)\n}\n'; } > "$IVC_D/o65.mlr"
 printf 'struct P { uint64 a  uint64 b }\ntype P = P\nfn main() {\n    P p = P { 1, 7 }\n    println(p.b)\n    println(sizeof(P))\n    exit(0)\n}\n' > "$IVC_D/same2.mlr"
 printf 'type Q = P\nstruct P { uint64 a  uint64 b }\ntype P = P\nfn fq(Q q) -> uint64 { return q }\nfn main() {\n    P p = P { 1, 7 }\n    println(fq(p))\n    exit(0)\n}\n' > "$IVC_D/same3.mlr"
@@ -13996,6 +14000,7 @@ for IVC_P in "c1|c1.mlr:1: error: type alias 'S' is defined in terms of itself" 
              "c3|c3.mlr:3: error: type alias 'Y' is defined in terms of itself" \
              "c4|c4.mlr:3: error: type alias 'B' is defined in terms of itself" \
              "c5|cm.mlr:3: error: type alias 'IB' is defined in terms of itself" \
+             "c6|c6.mlr:3: error: type alias 'B' is defined in terms of itself" \
              "o65|error: type_alias_table overflow (max 64)"; do
     IVC_F=${IVC_P%%|*}; IVC_E=${IVC_P#*|}
     rm -f "$IVC_D/r"
@@ -14019,7 +14024,7 @@ for IVC_M in "" "--legacy"; do
     done
 done
 if [ -z "$IVC_WHY" ]; then
-    PASS=$((PASS + 1)); echo "  type_alias_cycle_refused: PASS (5 cycles and a 65th alias refused; a struct ends a chain, IR and --legacy)"
+    PASS=$((PASS + 1)); echo "  type_alias_cycle_refused: PASS (6 cycles and a 65th alias refused; a struct ends a chain, IR and --legacy)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: type_alias_cycle_refused$IVC_WHY"
 fi

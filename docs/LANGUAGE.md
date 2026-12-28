@@ -137,9 +137,10 @@ type Later = uint64
 type PA = P                // an alias of a struct (declared before or after)
 ```
 
-- `type NAME = TARGET` is file-scope. TARGET is a type keyword, another
-  alias, or a struct name; an alias may name one declared later in the
-  program, through any number of aliases. Any other name is accepted
+- `type NAME = TARGET` is a top-level declaration; its name is visible in
+  the whole program, imported modules included. TARGET is a type keyword,
+  another alias, or a struct name; an alias may name one declared later in
+  the program, through any number of aliases. Any other name is accepted
   silently and taken as a 64-bit word (`type J = Nope` compiles).
 - A struct's name ends a chain, so `struct P { ... }` followed by
   `type P = P` names the struct.
