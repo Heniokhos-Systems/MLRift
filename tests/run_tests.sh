@@ -2722,13 +2722,18 @@ if [ -z "$SX_WHY" ]; then PASS=$((PASS + 1)); echo "  asm_listing_section_escape
 else FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_escapes ($SX_WHY)"; fi
 rm -f $SUITE_TMP/sx_*
 
-if command -v python3 > /dev/null 2>&1; then
+# The python3-built rows below (obj_gen.py) are a SKIP without python3; each
+# is counted on every host.
+R697_PY=""; command -v python3 > /dev/null 2>&1 && R697_PY=1
 # asm_listing_section_past_1024 (KernRift #710): the @section table held 1024
 # entries and fn_section_set dropped every later one without a word, so
 # function 1025 on lost its .section line. The table grows now. 1100
 # functions, each in its own section, called from main: the listing has a
 # .section line for each. Red: 1024 lines.
 TOTAL=$((TOTAL + 1))
+if [ -z "$R697_PY" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  asm_listing_section_past_1024: SKIP (no python3)"
+else
 python3 -I "$DIR/helpers/obj_gen.py" sections 1100 > $SUITE_TMP/sp.mlr
 rm -f $SUITE_TMP/sp.s
 if ! $MLRC --emit=asm $MLRC_FLAGS $SUITE_TMP/sp.mlr -o $SUITE_TMP/sp.s > $SUITE_TMP/sp.err 2>&1; then
@@ -2742,6 +2747,7 @@ else
         FAIL=$((FAIL + 1)); echo "FAIL: asm_listing_section_past_1024 ($SP_N .section lines, $SP_U distinct, want 1100 each)"
     fi
 fi
+fi
 rm -f $SUITE_TMP/sp.mlr $SUITE_TMP/sp.s $SUITE_TMP/sp.err
 
 # fat_build_section_table_reset (KernRift #710 follow-up): the default fat
@@ -2753,6 +2759,9 @@ rm -f $SUITE_TMP/sp.mlr $SUITE_TMP/sp.s $SUITE_TMP/sp.err
 # it must build and report exactly 20 entries (160 if the 8 parses
 # accumulated; fn_section_set's out-of-order internal error is the backstop).
 TOTAL=$((TOTAL + 1))
+if [ -z "$R697_PY" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  fat_build_section_table_reset: SKIP (no python3)"
+else
 python3 -I "$DIR/helpers/obj_gen.py" sections 20 > $SUITE_TMP/fs.mlr
 rm -f $SUITE_TMP/fs.out
 if "$DIR/../build/mlrc" --debug $SUITE_TMP/fs.mlr -o $SUITE_TMP/fs.out > $SUITE_TMP/fs.err 2>&1 && [ -s $SUITE_TMP/fs.out ] \
@@ -2760,6 +2769,7 @@ if "$DIR/../build/mlrc" --debug $SUITE_TMP/fs.mlr -o $SUITE_TMP/fs.out > $SUITE_
     PASS=$((PASS + 1)); echo "  fat_build_section_table_reset: PASS (20 @section functions, table holds 20 after the last slice)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: fat_build_section_table_reset (want a build and 'debug: @section table: 20 entries'; got: $(grep -m1 "error\|@section table" $SUITE_TMP/fs.err | cut -c1-140))"
+fi
 fi
 rm -f $SUITE_TMP/fs.mlr $SUITE_TMP/fs.out $SUITE_TMP/fs.err
 
@@ -2801,6 +2811,9 @@ DF_LAYOUTS="default"
 setarch "$(uname -m)" -L true > /dev/null 2>&1 && DF_LAYOUTS="default legacy"
 TOTAL=$((TOTAL + 1))
 DF_WHY=""
+if [ -z "$R697_PY" ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  debug_footer_many_and_long_names: SKIP (no python3)"
+else
 for DF_C in "3000 10" "40 200" "1500 60"; do
     python3 -I "$DIR/helpers/obj_gen.py" loops $DF_C > $SUITE_TMP/df.mlr
     for DF_L in $DF_LAYOUTS; do
@@ -2817,10 +2830,8 @@ for DF_C in "3000 10" "40 200" "1500 60"; do
 done
 if [ -z "$DF_WHY" ]; then PASS=$((PASS + 1)); echo "  debug_footer_many_and_long_names: PASS (3000 functions; 40 x 200-character names; 1500 x 60; layouts: $DF_LAYOUTS)"
 else FAIL=$((FAIL + 1)); echo "FAIL: debug_footer_many_and_long_names ($DF_WHY)"; fi
-rm -f $SUITE_TMP/df.*
-else
-    echo "  SKIP: asm_listing_section_past_1024, debug_footer_many_and_long_names (no python3)"
 fi
+rm -f $SUITE_TMP/df.*
 
 # --- Many-parameter functions ---
 run_test "fn_7args" 'fn sum7(uint64 a, uint64 b, uint64 c, uint64 d, uint64 e, uint64 f, uint64 g) -> uint64 { return a + b + c + d + e + f + g }
@@ -13612,8 +13623,8 @@ R711_F="$DIR/rot711"
 R711_T="$SUITE_TMP/rot711"
 mkdir -p "$R711_T"
 R711_RV="$(command -v qemu-riscv32-static || command -v qemu-riscv32 || true)"
-# r711_runner ARCH -> R711_R; returns 1 (row not run, not counted) when the
-# qemu for ARCH is missing.
+# r711_runner ARCH -> R711_R; returns 1 (the row is a SKIP) when the qemu for
+# ARCH is missing.
 r711_runner() {
     R711_R=""
     case $1 in
@@ -13633,42 +13644,45 @@ r711_out() {
     ( ulimit -c 0; timeout -k 5 60 $R711_R "$b" < /dev/null 2> /dev/null | tr '\n' ','; echo "rc${PIPESTATUS[0]}" ) 2> /dev/null
     rm -f "$b" "$b.err"
 }
-# r711_val_row FIXTURE WANT ARCH...: WANT "" = undefined input, only
-# default == --O0 is checked.
+# r711_val_row FIXTURE WANT ARCH: one row, rot711_<fixture>_<arch>; WANT "" =
+# undefined input, only default == --O0 is checked. A SKIP without the qemu for
+# ARCH, so the row counts on every host.
 r711_val_row() {
-    local fx=$1 want=$2 a row d o
-    shift 2
-    for a in "$@"; do
-        row="rot711_${fx}_$a"
-        r711_runner $a || continue
-        TOTAL=$((TOTAL + 1))
-        d=$(r711_out $a "" "$R711_F/$fx.mlr")
-        o=$(r711_out $a --O0 "$R711_F/$fx.mlr")
-        if [ "$d" != "$o" ]; then
-            FAIL=$((FAIL + 1)); echo "FAIL: $row (default printed '$d', --O0 printed '$o': the optimizer changed the result)"
-        elif [ -n "$want" ] && [ "$d" != "$want" ]; then
-            FAIL=$((FAIL + 1)); echo "FAIL: $row (printed '$d' with and without --O0, want '$want')"
-        else
-            PASS=$((PASS + 1)); echo "  $row: PASS (default == --O0: $d)"
-        fi
-    done
+    TOTAL=$((TOTAL + 1))
+    local fx=$1 want=$2 a=$3 row="rot711_${1}_$3" d o
+    if ! r711_runner $a; then
+        SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $row: SKIP (no runner for $a here)"
+        return
+    fi
+    d=$(r711_out $a "" "$R711_F/$fx.mlr")
+    o=$(r711_out $a --O0 "$R711_F/$fx.mlr")
+    if [ "$d" != "$o" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $row (default printed '$d', --O0 printed '$o': the optimizer changed the result)"
+    elif [ -n "$want" ] && [ "$d" != "$want" ]; then
+        FAIL=$((FAIL + 1)); echo "FAIL: $row (printed '$d' with and without --O0, want '$want')"
+    else
+        PASS=$((PASS + 1)); echo "  $row: PASS (default == --O0: $d)"
+    fi
 }
 R711_W=4263386654
-r711_val_row wide "$R711_W,$R711_W,$R711_W,rc0" x86_64 arm64
-r711_val_row nbig "" x86_64 arm64 riscv32
-r711_val_row formb_wide "$R711_W,$R711_W,rc0" x86_64 arm64
-r711_val_row shl_bare "1017283684025114142,1017283684025114142,1017283684025114142,1017283684025114142,rc0" x86_64 arm64
-r711_val_row diffx "2384338462,2384338462,2384338462,2384338462,rc0" x86_64 arm64
-r711_val_row pos_formb "3720594371,3720594371,3720594371,3720594371,rc0" x86_64 arm64 riscv32
-r711_val_row pos_param "3720594371,rc0" x86_64 arm64 riscv32
-r711_val_row pos_varn "3720594371,rc0" x86_64 arm64 riscv32
-r711_val_row pos_andl "3720594371,rc0" x86_64 arm64 riscv32
-# rot711_ror_<fixture>_<arch>: compile-only, needs python3 (not counted
-# without it, like the qemu-gated rows).
+for R711_A in x86_64 arm64; do r711_val_row wide "$R711_W,$R711_W,$R711_W,rc0" $R711_A; done
+for R711_A in x86_64 arm64 riscv32; do r711_val_row nbig "" $R711_A; done
+for R711_A in x86_64 arm64; do r711_val_row formb_wide "$R711_W,$R711_W,rc0" $R711_A; done
+for R711_A in x86_64 arm64; do r711_val_row shl_bare "1017283684025114142,1017283684025114142,1017283684025114142,1017283684025114142,rc0" $R711_A; done
+for R711_A in x86_64 arm64; do r711_val_row diffx "2384338462,2384338462,2384338462,2384338462,rc0" $R711_A; done
+for R711_A in x86_64 arm64 riscv32; do r711_val_row pos_formb "3720594371,3720594371,3720594371,3720594371,rc0" $R711_A; done
+for R711_A in x86_64 arm64 riscv32; do r711_val_row pos_param "3720594371,rc0" $R711_A; done
+for R711_A in x86_64 arm64 riscv32; do r711_val_row pos_varn "3720594371,rc0" $R711_A; done
+for R711_A in x86_64 arm64 riscv32; do r711_val_row pos_andl "3720594371,rc0" $R711_A; done
+# rot711_ror_<fixture>_<arch>: compile-only, needs python3 (a SKIP without it,
+# like the qemu-gated rows).
 r711_ror_row() {
-    local fx=$1 a=$2 want=$3 row="rot711_ror_${1}_$2" nd no got
-    command -v python3 > /dev/null 2>&1 || return
     TOTAL=$((TOTAL + 1))
+    local fx=$1 a=$2 want=$3 row="rot711_ror_${1}_$2" nd no got
+    if ! command -v python3 > /dev/null 2>&1; then
+        SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $row: SKIP (no python3)"
+        return
+    fi
     if ! r711_build $a "" "$R711_F/$fx.mlr" "$R711_T/d" || ! r711_build $a --O0 "$R711_F/$fx.mlr" "$R711_T/o"; then
         FAIL=$((FAIL + 1)); echo "FAIL: $row (does not build: $(cat "$R711_T/d.err" "$R711_T/o.err" 2> /dev/null | grep -m1 -i error | cut -c1-120))"; return
     fi
@@ -14345,7 +14359,7 @@ ivc_end() {   # <row> <legs wanted> <pass text>
     if [ -n "$IVC_WHY" ]; then
         FAIL=$((FAIL + 1)); echo "FAIL: $1$IVC_WHY"
     elif [ -n "$IVC_NORUN" ]; then
-        PASS=$((PASS + 1)); echo "  $1: SKIP ($IVC_RAN legs ran and agreed; no runner for:$IVC_NORUN)"
+        SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $1: SKIP ($IVC_RAN legs ran and agreed; no runner for:$IVC_NORUN)"
     else
         PASS=$((PASS + 1)); echo "  $1: PASS (all $IVC_RAN legs ran; $3)"
     fi
@@ -14470,7 +14484,7 @@ fi
 # objects, #300.)
 TOTAL=$((TOTAL + 1))
 if ! command -v objdump > /dev/null 2>&1; then
-    PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: SKIP (no objdump)"
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  inliner_param_signedness_obj: SKIP (no objdump)"
 elif ! timeout -k 5 60 $MLRC --arch=x86_64 --emit=obj "$IVC_FX/obj.mlr" -o "$IVC_D/o.o" > /dev/null 2>&1; then
     FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_obj (--emit=obj failed)"
 else
@@ -14582,7 +14596,7 @@ IVC_WINE="${MLR_WINE-$(command -v wine 2>/dev/null || true)}"
 if [ -n "${MLR_WINE+set}" ] && { [ -z "$MLR_WINE" ] || [ ! -f "$MLR_WINE" ] || [ ! -x "$MLR_WINE" ]; }; then
     FAIL=$((FAIL + 1)); echo "FAIL: inliner_param_signedness_windows_wine (MLR_WINE='$MLR_WINE' is not an executable regular file)"
 elif [ -z "$IVC_WINE" ]; then
-    PASS=$((PASS + 1)); echo "  inliner_param_signedness_windows_wine: SKIP (no wine; set MLR_WINE=<path to wine>)"
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  inliner_param_signedness_windows_wine: SKIP (no wine; set MLR_WINE=<path to wine>)"
 else
     IVC_WHY=""
     for IVC_M in "" "--legacy"; do
