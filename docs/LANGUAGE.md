@@ -133,26 +133,34 @@ char bad = 97              // compile error — int literal not assignable
 type Size = uint64         // an alias of a type keyword
 type Real = f64            // a float alias carries the float type
 type Fwd = Later           // may name an alias declared further down
-type Later = uint32
+type Later = uint64
 type PA = P                // an alias of a struct (declared before or after)
 ```
 
 - `type NAME = TARGET` is file-scope. TARGET is a type keyword, another
   alias, or a struct name; an alias may name one declared later in the
-  file, through any number of aliases.
+  program, through any number of aliases. Any other name is accepted
+  silently and taken as a 64-bit word (`type J = Nope` compiles).
 - A struct's name ends a chain, so `struct P { ... }` followed by
   `type P = P` names the struct.
 - A cycle of aliases (`type S = S`, or `type A = B` with `type B = A`) names
-  no type and is a compile error: `type alias 'B' is defined in terms of
-  itself`, at the declaration that closes the cycle.
-- A name is declared once: a second `type A = ...` is a compile error
-  (`type alias 'A' is already defined at line N`). Before this rule the
+  no type and is a compile error at the declaration that closes the cycle:
+  `file.mlr:3: error: type alias 'B' is defined in terms of itself`.
+- A name is declared once across the program, including imported modules: a
+  second `type A = ...` is a compile error that names the first declaration
+  (`type alias 'A' is already defined at other.mlr:1`). Before this rule the
   second declaration was silently ignored.
 - At most 64 aliases per program (`type_alias_table overflow (max 64)`).
-- Known defects: a function parameter typed by a struct alias reads its
-  fields as 0 (#753), and a plain (not inlined) call passes a float-alias
-  argument as the float's bits (#727). Use the struct or float type directly
-  for parameters until they are fixed.
+- Known defects:
+  - An integer alias is a 64-bit word whatever its target: `sizeof` gives 8
+    and nothing narrows, so `type W = uint32` does not wrap at 2^32 (the
+    MLRift twin of KernRift #132).
+  - A function parameter typed by a struct alias reads its fields as 0
+    (#753).
+  - A plain (not inlined) call passes a float-alias argument as the float's
+    bits (#727).
+
+  Use the struct, float or sized integer type directly where these matter.
 
 ---
 

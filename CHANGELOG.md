@@ -40,14 +40,15 @@ All notable changes to `mlrc` are documented in this file.
   error (a struct's name ends a chain, so `struct P` with `type P = P` still
   names the struct). Also deliberately tighter: a redeclared alias name
   (`type A = uint64` then `type A = uint32`), which was accepted and silently
-  ignored, is now a compile error naming the first declaration's line. A struct
-  value (a variable, a nested-struct field or a struct array element) given to
-  an integer parameter or returned through an integer result is left as before
-  (#690, #696). Where a wrapper provably changes nothing (a literal or a
-  variable already of the target's signedness) it is left out, so those sites
-  keep their bytes. The mega-kernel and helper code objects are unchanged. Rows
-  `inliner_param_signedness`, `inliner_struct_unchanged`, `inliner_skip_bytes`,
-  `inliner_xtensa_shape`, `inliner_param_signedness_obj`,
+  ignored, is now a compile error naming the first declaration's file and line,
+  also across imported modules. Both new errors give the declaration's own file
+  and line. A struct value (a variable, a nested-struct field or a struct array
+  element) given to an integer parameter or returned through an integer result
+  is left as before (#690, #696). Where a wrapper provably changes nothing (a
+  literal or a variable already of the target's signedness) it is left out, so
+  those sites keep their bytes. The mega-kernel and helper code objects are
+  unchanged. Rows `inliner_param_signedness`, `inliner_struct_unchanged`,
+  `inliner_skip_bytes`, `inliner_xtensa_shape`, `inliner_param_signedness_obj`,
   `inliner_param_signedness_windows_wine`, `type_alias_cycle_refused`,
   `type_alias_redeclared_refused`; docs/LANGUAGE.md gains a type-alias section.
   Not changed here: destructure targets ignore their signed type (#706),
