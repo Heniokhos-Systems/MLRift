@@ -54,6 +54,13 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **`--legacy` converts a float stored through a float cast (#809).**
+  `unsafe { *(p as f32) = 2.5 }` stored the low half of 2.5's f64 bits
+  (0) on x86_64 and arm64 `--legacy`; the value is now converted to the
+  cast's float kind (narrowed to f32, or widened to f64) as the default
+  backend does, in the plain, compound and `volatile` forms.
+  `ptr_store_float_dest_converts` covers both arches and both backends.
+
 - **A volatile access on arm64's default backend has its own width.**
   `vload8/16/32`, `vstore8/16/32`, a narrow `device` field and the read half
   of `volatile { *(a as T) OP= v }` were a 64-bit `LDAR`/`STLR` whatever the

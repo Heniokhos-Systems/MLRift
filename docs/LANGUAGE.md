@@ -4917,6 +4917,14 @@ fn main() {
 }
 ```
 
+`f32` and `f64` are cast types too. A store converts a float value to
+the cast's float kind, so `unsafe { *(p as f32) = 2.5 }` writes the
+four bytes of `2.5f` and an `f32` value stored through `as f64` is
+widened. An integer value is stored as its raw bits, and a float value
+stored through an integer cast type is stored as its own bits. Both
+backends behave this way. Before #809 the `--legacy` backend wrote the
+low half of the f64 bits instead, which is `0` for `2.5`.
+
 An `unsafe { ... }` block is not a general scope, and
 **it takes exactly one pointer operation, not "one or more" — a second
 statement inside the same block is a parse error**, not a second

@@ -488,6 +488,7 @@ position by position, with an unsuffixed `1.5`:
 | scalar local `f32 a = 1.5` | 1069547520 | **0** | open, legacy only |
 | direct field `s.v = 1.5` | 1069547520 | **0** | open, legacy only |
 | struct literal `S32 { v: 1.5 }` | **0** | **0** | **open, ALL FOUR** |
+| pointer store `unsafe { *(p as f32) = 1.5 }` | 1069547520 | **0** | **FIXED (#809)**: the legacy backends now convert to the cast's float kind, as IR does |
 
 So §8b understated it twice over: two of the six positions were wrong in the
 **default** backend, and one still is.

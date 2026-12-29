@@ -11918,15 +11918,19 @@ fn gen_stmt(uint64 node) {
         // the bits across is the whole fix for `unsafe { *(p as f64) = 2.5 }`,
         // which used to park whatever junk rax held and store THAT.
         //
-        // The signal is the VALUE, not the cast type: the parser strips the
-        // float kind off a store node, and reading it off the value is also
-        // what matches the IR backends, whose IR_STORE writes the raw payload
-        // of the value vreg whatever the cast says. So `*(p as u64) = f64expr`
-        // and `*(p as f64) = intexpr` both keep IR/legacy parity here.
+        // A FLOAT value is first converted to the cast's float kind (data3
+        // bits 0..3: 1 f64, 2 f32), as IR's ir_coerce_float_store does:
+        // `*(p as f32) = 2.5` stored the low half of 2.5's f64 bits, 0
+        // (#809). Then the value's bits cross, whatever the cast: an integer
+        // value is stored raw and `*(p as u64) = f64expr` stores the f64's
+        // bits, both as IR_STORE does.
+        uint32 ps_d3 = ast_data3(node)
+        uint64 ps_dfk = ps_d3 & 15
         if wpsc == 1 {
             gen_expr(wa)
             emit_store_rax_to_stack(compound_temp_slot)
             gen_expr(wv)
+            emit_float_store_convert(ps_dfk)
             emit_float_bits_to_rax(expr_is_float)
             emit_store_rax_to_stack(ps_val_slot)
             emit_load_rax_from_stack(compound_temp_slot)
@@ -11936,6 +11940,7 @@ fn gen_stmt(uint64 node) {
             emit_store_rax_to_stack(ps_addr_slot)
             // Evaluate value → park it
             gen_expr(wv)
+            emit_float_store_convert(ps_dfk)
             emit_float_bits_to_rax(expr_is_float)
             emit_store_rax_to_stack(ps_val_slot)
             // Reload the address so the tail below still finds it in rax

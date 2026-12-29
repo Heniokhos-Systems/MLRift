@@ -11770,6 +11770,68 @@ if $MLRC --arch=$RUN_ARCH "$FR_SRC" -o "$FR_BIN" > /dev/null 2>&1; then
 else
     echo "FAIL: nonlocal_assign_f32_to_f64_widens (should compile)"; FAIL=$((FAIL + 1))
 fi
+# #809: a pointer store converts the value to the cast's float kind. Under
+# --legacy `unsafe { *(p as f32) = 2.5 }` stored the low half of 2.5's f64
+# bits (0) -- IR narrows (ir_coerce_float_store), the legacy backends moved
+# the value's own bits whatever the cast said. Each check reads the stored
+# bits back as an integer; the exit code names the first wrong one:
+# 1 f64 literal into f32, 2 f64 local into f32, 3 f32 local into f64,
+# 4 the compound form, 5 the volatile form, 6 an integer value (raw bits,
+# as IR stores them). Parent compiler: exit 1 on both legacy backends.
+PSF_SRC='fn main() {
+    uint64 p = alloc(64)
+    unsafe { *(p as f32) = 2.5 }
+    uint32 a = 0
+    unsafe { *(p as uint32) -> a }
+    if a != 1075838976 { exit(1) }
+    f64 d = 1.5
+    unsafe { *(p + 4 as f32) = d }
+    unsafe { *(p + 4 as uint32) -> a }
+    if a != 1069547520 { exit(2) }
+    f32 s = 2.5f
+    unsafe { *(p + 8 as f64) = s }
+    uint64 b = 0
+    unsafe { *(p + 8 as uint64) -> b }
+    if b != 4612811918334230528 { exit(3) }
+    unsafe { *(p as f32) += 0.5 }
+    unsafe { *(p as uint32) -> a }
+    if a != 1077936128 { exit(4) }
+    volatile { *(p + 16 as f32) = 1.5 }
+    unsafe { *(p + 16 as uint32) -> a }
+    if a != 1069547520 { exit(5) }
+    unsafe { *(p + 20 as f32) = 7 }
+    unsafe { *(p + 20 as uint32) -> a }
+    if a != 7 { exit(6) }
+    exit(42)
+}'
+printf '%s\n' "$PSF_SRC" > $SUITE_TMP/mlrc_psf_$$.mlr
+for PSF_ARCH in x86_64 arm64; do
+    for PSF_MODE in ir legacy; do
+        TOTAL=$((TOTAL + 1))
+        or_runner $PSF_ARCH
+        if [ -n "$OR_NO" ]; then
+            skip_row "ptr_store_float_dest_converts $PSF_ARCH $PSF_MODE" "$OR_NO"
+            continue
+        fi
+        PSF_FLAG=""
+        [ "$PSF_MODE" = legacy ] && PSF_FLAG="--legacy"
+        rm -f $SUITE_TMP/mlrc_psf_$$
+        PSF_GOT="no binary"
+        if $MLRC --arch=$PSF_ARCH $PSF_FLAG $SUITE_TMP/mlrc_psf_$$.mlr -o $SUITE_TMP/mlrc_psf_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_psf_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_psf_$$
+            PSF_GOT=0
+            $OR_R $SUITE_TMP/mlrc_psf_$$ > /dev/null 2>&1 || PSF_GOT=$?
+        fi
+        if [ "$PSF_GOT" = 42 ]; then
+            echo "  ptr_store_float_dest_converts $PSF_ARCH $PSF_MODE: PASS"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: ptr_store_float_dest_converts $PSF_ARCH $PSF_MODE (exit $PSF_GOT, want 42; 1-6 = the first wrong store, see the comment)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f $SUITE_TMP/mlrc_psf_$$ $SUITE_TMP/mlrc_psf_$$.mlr
 # STRUCT: two different struct types have nothing to convert between, so these
 # stay hard errors. Both were accepted in silence before.
 for NL_CASE in fieldstruct staticstruct; do
