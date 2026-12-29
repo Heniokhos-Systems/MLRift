@@ -14,11 +14,16 @@
 # are `@kernel` goldens that compile to a ~180-byte host stub under all four
 # configs, since a @kernel body is never lowered on the host path, so they
 # have zero discriminating power for this purpose):
-#   examples/silu_avx2_test.mlr  -- f32/f64 math incl. exp/silu; by far the
-#                                    most sensitive member (103-181 KiB)
+#   examples/qwen3_generate_cpu.mlr -- the Qwen3 CPU forward pass (f32
+#                                    matmul, rmsnorm, rope, softmax) plus
+#                                    the BPE tokenizer; by far the largest
+#                                    member (143-220 KiB)
 #   examples/fcmp_nan_smoke.mlr  -- float compares and NaN paths
 #   examples/struct_arrays.mlr   -- structs and struct arrays
 #   examples/slices.mlr          -- slice parameters, load*/store*
+# examples/silu_avx2_test.mlr was the large member until the compiler
+# began refusing @dynamic extern on arm64 (#770): it imports 17 @dynamic
+# symbols, so it no longer builds for the two arm64 configs.
 # No float-printing program belongs in this corpus: --legacy refuses
 # println of a float outright, so such a program would fail two of the four
 # configs by design, not by a real regression.
@@ -63,7 +68,7 @@ while [ $# -gt 0 ]; do
 done
 
 CORPUS=(
-    "examples/silu_avx2_test.mlr"
+    "examples/qwen3_generate_cpu.mlr"
     "examples/fcmp_nan_smoke.mlr"
     "examples/struct_arrays.mlr"
     "examples/slices.mlr"

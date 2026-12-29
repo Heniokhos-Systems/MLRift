@@ -1,0 +1,55 @@
+// MLRift #675: win_load_library / win_get_proc_address with real argument
+// values on x86-64 Windows (run under Wine by legacy_win_builtins_pe_wine,
+// built with --legacy; the IR build prints the same). One line per check,
+// "<letter> OK" or "<letter> BAD":
+//   a  literal DLL name                      -> non-zero handle
+//   b  DLL name in a local                   -> the same handle as a
+//   c  both arguments locals                 -> Sleep's address, non-zero.
+//      `decoy` is declared just before name_local and points at a name
+//      kernel32 does not export, so code that reads name_local 8 bytes off
+//      (a push between the two arguments) gets 0 here.
+//   d  nested builtin in arg 0, user call in arg 1 -> equal to c
+//   e  a win_get_proc_address nested in arg 1 with a DIFFERENT arg 0 (ntdll,
+//      which has no Sleep export, so the inner call is 0 and sel() picks
+//      "Sleep") -> equal to c; one slot shared by both calls hands ntdll to
+//      the outer one and gives 0
+//   f  call_ptr_win64(c, 1), Sleep(1), returns
+//   g  missing DLL                           -> 0
+//   h  missing export (the name held in decoy) -> 0
+fn name_fn() -> u64 {
+    return "Sleep"
+}
+
+fn sel(u64 p) -> u64 {
+    if p == 0 { return "Sleep" }
+    return "NoSuchExport675"
+}
+
+fn check(u64 tag, u64 cond) {
+    write(1, tag, 1)
+    if cond != 0 { println(" OK") } else { println(" BAD") }
+}
+
+fn main() {
+    u64 a = win_load_library("kernel32.dll")
+    check("a", a != 0)
+    u64 dll_local = "kernel32.dll"
+    u64 k = win_load_library(dll_local)
+    check("b", k != 0 && k == a)
+    u64 decoy = "NoSuchExport675"
+    u64 name_local = "Sleep"
+    u64 c = win_get_proc_address(k, name_local)
+    check("c", c != 0)
+    u64 d = win_get_proc_address(win_load_library(dll_local), name_fn())
+    check("d", d != 0 && d == c)
+    u64 nt = win_load_library("ntdll.dll")
+    u64 e = win_get_proc_address(k, sel(win_get_proc_address(nt, "Sleep")))
+    check("e", nt != 0 && e == c)
+    if c != 0 { call_ptr_win64(c, 1) }
+    check("f", c != 0)
+    u64 g = win_load_library("no_such_675.dll")
+    check("g", g == 0)
+    u64 h = win_get_proc_address(k, decoy)
+    check("h", h == 0)
+    exit(0)
+}

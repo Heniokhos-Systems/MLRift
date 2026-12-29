@@ -24,7 +24,7 @@ reasoning for anything non-obvious.
 | `i64` / `i32` / `i16` / `i8`  add / sub / mul overflow | Defined in release; trap under `--debug` | Same semantics as unsigned — two's-complement wrap in release, trap under `--debug`. |
 | Divide / modulo by zero                 | **Undefined** | x86 raises `#DE` (SIGFPE); ARM64 returns 0 for unsigned, traps for signed. No compiler check. |
 | Divide `INT_MIN / -1`                   | **Undefined** | x86 traps; ARM64 produces `INT_MIN`. |
-| Shift by amount `>= bit-width`          | **Undefined** | x86 masks the count mod 64 / 32; ARM64 masks mod 64 / 32. Results differ. |
+| Shift by amount `>= bit-width`          | **Undefined** | x86 masks the count mod 64 / 32; ARM64 masks mod 64 / 32. Results differ between targets. The optimizer's 32-bit rotate rewrite does not change them: `(x >> n) \| (x << (32 - n))`, masked to 32 bits, gives the same result with and without `--O0` for any n, including n > 32 where `32 - n` is a negative count (#714). |
 | Shift by negative amount                | **Undefined** | The count is treated as u64, so "negative" means a huge positive shift. |
 | Signed right-shift of negative          | Defined  | Arithmetic shift (sign-extended). |
 | Integer literal larger than its type    | Defined  | Truncated to the destination type at codegen. No diagnostic. |
@@ -69,11 +69,11 @@ reasoning for anything non-obvious.
 
 | Operation                               | Status   | Notes |
 |-----------------------------------------|----------|-------|
-| `atomic_load` / `atomic_store` (aligned, same size) | Defined | Sequential consistency on both x86 and ARM64 (DMB ISH on ARM, `lock` / `mfence` on x86). |
-| `atomic_cas` success path               | Defined  | Returns 1 on success, 0 on failure. Out-param always written with the current value. |
-| `atomic_add` / `sub` / `and` / `or` / `xor` | Defined | Return the previous value. Sequentially consistent. |
+| `atomic_load` / `atomic_store` (aligned, same size) | Defined | Sequential consistency on both x86 and ARM64. ARM64 uses the acquire/release forms `LDAR` / `STLR` — **not** a `DMB ISH`, which earlier revisions of this table claimed; x86 uses an `xchg` store (implicitly locked: a full barrier) and a `mov` + `mfence` load. |
+| `atomic_cas` success path               | Defined  | `atomic_cas(addr, expected, desired)` — three arguments, no out-parameter. Returns **1** when the swap happened and **0** when it did not; it does **not** return the previous value. Read the current value with a separate `atomic_load` if you need it. An earlier revision of this table described an out-param that has never existed. |
+| `atomic_add` / `sub` / `and` / `or` / `xor` | Defined | Return the previous value. Sequentially consistent — an `LDAXR`/`STLXR` retry loop on ARM64, a `lock`-prefixed instruction on x86. |
 | Data race (non-atomic concurrent access) | **Undefined** | Torn reads / writes observable. |
-| `dmb()` / `dsb()` / `isb()`              | Defined  | Emit the corresponding ARMv8 barrier; no-op on x86. |
+| `dmb()` / `dsb()` / `isb()`              | Defined  | Emit the corresponding ARMv8 barrier (`DMB ISH`, `DSB SY`, `ISB`). On x86 `dmb()` and `dsb()` are `MFENCE` (both backends); only `isb()` is a no-op. |
 | `volatile` load / store                 | Defined  | Not hoisted, not fused, not reordered across other volatiles. No implicit fence — pair with `dmb/dsb/isb` for cross-CPU visibility. |
 
 ## Control flow

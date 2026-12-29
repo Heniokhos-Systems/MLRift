@@ -273,6 +273,7 @@ fn parser_init(uint64 tokens, uint64 count_val) {
     p_err_count = 0
     p_err_reported = 0
     p_last_err_pos = 0xFFFFFFFF
+    fn_section_count = 0  // each parse adds every @section function once (KernRift #697 review X1)
 }
 
 // ---------------------------------------------------------------------------
@@ -1998,7 +1999,7 @@ fn parse_fn_decl() -> uint64 {
         // call's result vreg can be tagged signed at lowering. Done at parse
         // time so the table is complete before any function is lowered.
         uint64 ret_kind_p = tok_kind_at_raw(ret_tok)
-        if ret_kind_p >= 84 && ret_kind_p <= 87 {
+        if type_tok_signed(ret_tok) != 0 {
             fn_ret_signed_register(nt)
         }
         // Same treatment for float returns (96 = f64, 95 = f32). The BinOp
@@ -2024,6 +2025,51 @@ fn parse_fn_decl() -> uint64 {
     ast_set_data3(node, b32)
 
     return node
+}
+
+// `file:line` of token `tok` in its own source file (the import map), as
+// report_error_at prints it: an imported module's declaration names that
+// module and its own line, the main file's names the main file.
+fn type_alias_write_loc(uint64 tok) {
+    uint64 tstart = tok_text_start(tok)
+    uint64 fpath = srcmap_file(tstart)
+    if fpath != 0 { write(2, fpath, str_len(fpath)) }
+    write(2, ":", 1)
+    uint8[24] lb
+    uint64 ll = fmt_uint(lb, srcmap_line(tstart))
+    write(2, lb, ll)
+}
+
+// A cycle of type aliases (`type S = S`, `type A = B` / `type B = A`) names no
+// type: refuse it, at the declaration that closes it (#670). Run once every
+// declaration is in, so that a struct declared after an alias counts: a name
+// that is a struct ends a chain (`struct P` + `type P = P` names the struct,
+// as before #670). Entry i is walked through the entries before it only; those
+// are acyclic by then, so the walk ends within i steps, and reaching entry i's
+// own name means entry i closes a cycle.
+fn type_alias_check_cycles() {
+    uint64 i = 0
+    while i < type_alias_count {
+        uint64 nm = type_alias_entry_name(i)
+        uint64 cur = 0
+        if type_alias_entry_kind(i) == 1 { cur = type_alias_entry_target(i) }
+        uint64 steps = 0
+        while cur != 0 && steps <= i {
+            if struct_lookup(cur) != 0xFFFFFFFF { cur = 0 }
+            else if tok_text_eq(cur, nm) != 0 {
+                type_alias_write_loc(nm)
+                write(2, ": error: type alias '", 21)
+                write(2, cg_source + tok_text_start(nm), tok_text_len(nm))
+                uint64 cyc_m = "' is defined in terms of itself (a cycle of type aliases names no type)\n"
+                write(2, cyc_m, str_len(cyc_m))
+                exit(1)
+            } else {
+                cur = type_alias_target_before(cur, i)
+            }
+            steps = steps + 1
+        }
+        i = i + 1
+    }
 }
 
 @export
@@ -2101,8 +2147,28 @@ fn parse_module() -> uint64 {
                     uint64 st_l = tok_len_at(str_tok)
                     // Token text includes the leading and trailing "; trim them.
                     if st_l >= 2 {
-                        ann_section_start = st_s + 1
-                        ann_section_len = st_l - 2
+                        // KernRift #701: decoded as a string literal is
+                        // (escapes, \xHH); it used to be listed byte for byte
+                        // as it appears in the source. The name is written on
+                        // one line of the --emit=asm listing, so a NUL, LF or
+                        // CR in it is refused.
+                        uint64 sec_ptr = ann_str_decode(st_s + 1, st_l - 2)
+                        uint64 sec_len = ann_str_decoded_len()
+                        if (ann_str_has_byte(sec_ptr, sec_len, 0) | ann_str_has_byte(sec_ptr, sec_len, 10) | ann_str_has_byte(sec_ptr, sec_len, 13)) != 0 {
+                            if parse_err_should_report() != 0 {
+                                p_err_reported = p_err_reported + 1
+                                uint8[32] snb
+                                uint32 sec_line = tok_line_at(str_tok)
+                                uint64 wsl = sec_line
+                                write(2, "error at line ", 14)
+                                uint64 snl = fmt_uint(snb, wsl)
+                                write(2, snb, snl)
+                                write(2, ": @section name contains a NUL, line feed or carriage return: it is written on one line of the assembler listing\n", 113)
+                            }
+                            p_err_count = p_err_count + 1
+                        }
+                        ann_section_start = sec_ptr
+                        ann_section_len = sec_len
                     }
                 }
                 while cur_kind() != 11 && cur_kind() != 0 {
@@ -2128,10 +2194,10 @@ fn parse_module() -> uint64 {
             if ann_flags != 0 {
                 ast_set_data4(fn_node, ann_flags)
             }
-            // If the user wrote `@section("name")`, stash the (start, len)
-            // pair in the side-table keyed by the function's name token.
-            // The ELF relocatable writer will read this when it supports
-            // multi-section emission.
+            // If the user wrote `@section("name")`, stash the decoded name
+            // (pointer, length; KernRift #701) in the side-table keyed by the
+            // function's name token. The --emit=asm listing writes it as a
+            // `.section` line; the inliner leaves such functions alone.
             if ann_section_len != 0 {
                 uint32 fn_name_tok = ast_data1(fn_node)
                 uint64 wfn_name = fn_name_tok
@@ -2615,7 +2681,7 @@ fn parse_module() -> uint64 {
             expect(34)
             // Parse target type keyword — determine size
             uint32 target_kind = cur_kind()
-            advance_tok()
+            uint64 target_tok = advance_tok()
             uint64 tsize = 8
             uint64 wtk = target_kind
             if wtk == 80 { tsize = 1 }
@@ -2628,7 +2694,22 @@ fn parse_module() -> uint64 {
             if wtk == 87 { tsize = 8 }
             if wtk == 98 { tsize = 1 }
             if wtk == 99 { tsize = 1 }
-            type_alias_register(alias_tok, tsize)
+            // the kind of an alias of an alias is resolved when it is looked up
+            // (type_alias_kind), so the target may be declared later; cycles are
+            // refused once every declaration is in (type_alias_check_cycles). A
+            // name is declared once: before #670 a second `type A = ...` was
+            // accepted and silently ignored (lookups take the first).
+            uint64 dup_tok = type_alias_decl_tok(alias_tok)
+            if dup_tok != 0 {
+                type_alias_write_loc(alias_tok)
+                write(2, ": error: type alias '", 21)
+                write(2, cg_source + tok_text_start(alias_tok), tok_text_len(alias_tok))
+                write(2, "' is already defined at ", 24)
+                type_alias_write_loc(dup_tok)
+                write(2, "\n", 1)
+                exit(1)
+            }
+            type_alias_register(alias_tok, tsize, wtk, target_tok)
         } else if kind == 92 {
             // device NAME at ADDR { FIELD at OFF : TYPE [rw|ro|wo] ... }
             advance_tok()
@@ -2742,6 +2823,8 @@ fn parse_module() -> uint64 {
             advance_tok()
         }
     }
+
+    type_alias_check_cycles()
 
     // Parse-error gate: if panic-mode recovery fired, report the total and
     // stop — a poisoned AST must never reach sema or codegen. Every compile

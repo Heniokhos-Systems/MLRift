@@ -1094,10 +1094,10 @@ fn emit_asm_listing(uint64 output_path, uint64 arch, uint64 text_start, uint64 s
         // listing round-trips cleanly through an external assembler.
         uint64 sect_info = fn_section_lookup(fn_tok)
         if sect_info != 0 {
-            uint64 sect_start = (sect_info >> 32) & 0xFFFFFFFF
-            uint64 sect_len = sect_info & 0xFFFFFFFF
+            // The table holds the name decoded, as a string literal is (#701).
+            uint64 sect_ptr = fn_section_ptr(sect_info)
             write(fd, "\n.section ", 10)
-            write(fd, source + sect_start, sect_len)
+            write(fd, sect_ptr, fn_section_len(sect_info))
             if arch == 0 {
                 write(fd, ",\"ax\",@progbits\n", 16)
             } else {
@@ -2885,6 +2885,35 @@ fn nvptx_dump_literals(uint64 source, uint64 tcount, uint64 input_path) {
     }
 }
 
+// @dynamic extern on arm64 Linux ELF: REFUSED until there is an arm64 PLT/GOT
+// emitter (#770; the emitter itself is #772).
+//
+// The only writer that links @dynamic call sites is the dynamic-ELF branch in
+// compile() (format_elf_dyn), and it emits x86-64 code: a _start stub that
+// calls __libc_start_main, x86 PLT stubs, an x86-64 e_machine. Its gate keyed
+// on emit_mode 0 alone, so an --arch=arm64 build of any unit that registered a
+// @dynamic symbol (declared directly or through an import) came out as an
+// x86-64 executable, exit 0, no diagnostic. A refusal that names the defect is
+// the honest answer until #772 lands.
+//
+// Deliberately NOT refused here: the other arm64 formats and fat builds. They
+// emit native code; their @dynamic call sites are left unresolved, which is the
+// SAME on x86-64 (--emit=pe/macho/android/obj and every fat slice: #774), and a
+// program that only reaches its @dynamic calls on the x86-64 Linux slice
+// (std/exe_path.mlr guards readlink by get_arch_id) works on the others today.
+fn dyn_arm64_elf_refuse(uint64 n) {
+    uint64 h = "error: @dynamic extern is not supported for arm64 yet (known defect #770; the arm64 PLT/GOT emitter is #772)\n"
+    write(2, h, str_len(h))
+    uint64 a = "  this unit declares "
+    write(2, a, str_len(a))
+    uint8[24] nb
+    uint64 nl = fmt_uint(nb, n)
+    write(2, nb, nl)
+    uint64 b = " @dynamic extern symbol(s) (directly or through an import), and the only\n  writer that links them emits x86-64 code: an --arch=arm64 Linux build came out\n  as an x86-64 executable. Build with --arch=x86_64, or remove the @dynamic\n  declarations.\n"
+    write(2, b, str_len(b))
+    exit(1)
+}
+
 // arch: 0=x86_64, 1=arm64
 // emit: 0=elfexe, 1=machoexe, 2=peexe, 3=obj (ELF relocatable), 5=asm listing, 6=ir dump
 fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode) {
@@ -3629,6 +3658,17 @@ fn compile(uint64 input_path, uint64 output_path, uint64 arch, uint64 emit_mode)
     } else {
         resolve_fixups_a64()
         resolve_fnaddr_fixups_a64()
+    }
+
+    // #770: an arm64 Linux ELF build of a unit with ANY registered @dynamic
+    // symbol would take the x86-64 dynamic-ELF writer below. Refused here,
+    // after codegen AND call-fixup resolution and before anything is laid out
+    // or written, so the diagnostics those give (the 8-float-argument
+    // ceiling, an undefined function) still come first and unchanged; the
+    // refusal replaces only the x86-64 image that used to be written.
+    if arch == 1 && emit_mode == 0 {
+        uint64 dyn_n_a64 = dyn_sym_count_get()
+        if dyn_n_a64 > 0 { dyn_arm64_elf_refuse(dyn_n_a64) }
     }
 
     // Emit string data BEFORE static data so trailing zero bytes from
@@ -5747,6 +5787,15 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
     emit_raw_bytes(arm_wm_comp, arm_wm_comp_len)
 
     codegen_write_output(output_path)
+    if debug_mode != 0 {
+        // --debug: the @section table after the last slice's parse, one
+        // entry per @section function (pinned by fat_build_section_table_reset).
+        uint8[24] fsb
+        write(2, "debug: @section table: ", 23)
+        uint64 fsl = fmt_uint(fsb, fn_section_count)
+        write(2, fsb, fsl)
+        write(2, " entries\n", 9)
+    }
 
     uint8[64] nb
     uint64 msg = "fat binary: x86_64("
@@ -5817,6 +5866,28 @@ fn compile_fat(uint64 input_path, uint64 output_path) {
 // Statics set by _start trampoline
 static uint64 cli_argc = 0
 static uint64 cli_argv = 0
+
+// The value of the environment variable `prefix` (which includes its '='),
+// from the initial environment block the kernel put after argv[argc] = NULL;
+// 0 when it is absent. POSIX hosts only: on Windows cli_argv is the parsed
+// GetCommandLineA buffer, with nothing after it. Unlike /proc/self/environ
+// it has no size cap and needs no file. (KernRift's initial_env_value.)
+fn initial_env_value(uint64 prefix, uint64 plen) -> uint64 {
+    if get_target_os() == 2 { return 0 }
+    uint64 i = cli_argc + 1
+    uint64 ep = cli_argv + i * 8
+    uint64 e = 0
+    unsafe { *(ep as uint64) -> e }
+    while e != 0 {
+        uint64 k = 0
+        while k < plen && load8(e + k) == load8(prefix + k) { k = k + 1 }
+        if k == plen { return e + plen }
+        i = i + 1
+        ep = cli_argv + i * 8
+        unsafe { *(ep as uint64) -> e }
+    }
+    return 0
+}
 
 // Living compiler CLI options
 static uint64 lc_ci_mode = 0
@@ -7393,6 +7464,30 @@ fn main() {
                 write(1, "  --version                 show version\n", 41)
                 write(1, "  --help, -h                show this help\n", 43)
                 exit(0)
+            } else if str_eq_full(arg, "--selftest-syscall-nr") != 0 {
+                // Internal, undocumented in --help, test-only (KernRift #620):
+                // map every caller number through every syscall-number table.
+                ir_syscall_nr_selftest()
+            } else if str_starts_with(arg, "--selftest-syscall-nr=", 22) != 0 {
+                // ... or one number, <table>:<os>:<nr>; an unmapped one stops
+                // with the tables' internal error (exit 1).
+                ir_syscall_nr_selftest_one(arg + 22)
+            } else if str_eq_full(arg, "--test-darwin-ticks-to-ns") != 0 {
+                // Internal, undocumented in --help, test-only (KernRift #621):
+                // accept the hidden builtin __mlr_darwin_ticks_to_ns(ticks,
+                // numer, denom), which runs the arithmetic tail of macOS
+                // time_ns (emit_x86/emit_a64_darwin_ticks_to_ns) on any x86_64
+                // or arm64 target, so tests/fixtures/darwin_ticks_to_ns.mlr
+                // can check those exact bytes on Linux against a 128-bit
+                // reference. Refused without MLRC_TEST__DARWIN_TICKS=1, so no
+                // build picks up the name by accident.
+                uint64 dtv = initial_env_value("MLRC_TEST__DARWIN_TICKS=", 24)
+                if dtv == 0 || str_eq_full(dtv, "1") == 0 {
+                    uint64 dtm = "mlrc: --test-darwin-ticks-to-ns is a test flag and needs MLRC_TEST__DARWIN_TICKS=1\n"
+                    write(2, dtm, str_len(dtm))
+                    exit(1)
+                }
+                cg_test_darwin_ticks = 1
             } else if str_starts_with(arg, "--version", 9) != 0 {
                 uint64 msg = "mlrc 1.1.0 (MLRift — built on KernRift v2.8.33)\n"
                 write(1, msg, 50)

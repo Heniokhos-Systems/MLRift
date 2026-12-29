@@ -487,6 +487,7 @@ fn _kfd_scan_nodes(uint64 want, uint64 verbose) -> uint64 {
 // never falls back to a hardcoded path or to "node 0", because opening the
 // wrong device silently is the bug this function exists to prevent.
 fn _kfd_select_device() {
+    _kfd_wedge_timeout_from_env()
     uint64 dbg = 0
     uint64 dbg_env = sys_getenv("MLRIFT_KFD_DEBUG")
     if dbg_env != 0 { dbg = 1 }
@@ -796,6 +797,25 @@ static uint64 KFD_WEDGE_TIMEOUT_NS = 5000000000   // 5 s; csr_build kernels can 
 static uint64 KFD_WEDGE_CHECK_SPINS = 1048576     // 2^20 — check time_now() every ~1 M spins
 
 fn kfd_wedge_seen() -> uint64 { return _kfd_wedge_seen }
+
+// MLRIFT_KFD_WEDGE_MS overrides the wedge watchdog (default 5000 ms).
+// Accepted range 1000..600000 ms; anything else dies. A longer limit
+// helps when a process holds most of VRAM on a GPU that also drives a
+// desktop: graphics allocations can make the kernel evict and restore the
+// process's buffers, pausing its queues for several seconds without any
+// hang, which the 5 s default reports as a wedge.
+fn _kfd_wedge_timeout_from_env() {
+    uint64 e = sys_getenv("MLRIFT_KFD_WEDGE_MS")
+    if e == 0 { return }
+    uint64 ms = _kfd_parse_dec(e, 16, 0)
+    if ms == KFD_SYS_NOT_FOUND || ms < 1000 || ms > 600000 {
+        kfd_die("kfd_init: MLRIFT_KFD_WEDGE_MS must be a decimal 1000..600000", 0)
+    }
+    KFD_WEDGE_TIMEOUT_NS = ms * 1000000
+    _kfd_eprint_str("kfd_init: wedge watchdog = ")
+    _kfd_eprint_u64(ms)
+    _kfd_eprint_str(" ms (MLRIFT_KFD_WEDGE_MS)\n")
+}
 
 // Emit a one-shot wedge diagnostic and set the global flag.  Subsequent
 // detections are silenced (one cluster of REMOVE_QUEUE waits all hit the

@@ -1,0 +1,373 @@
+// examples/nvptx_slice2_ref.mlr — CPU references and input generators for
+// examples/nvptx_slice2_exec.mlr (and the generators also for
+// examples/nvptx_slice2_csr_lif_exec.mlr).
+//
+// WHY THE REFERENCES LIVE HERE AND NOT IN THE LAUNCHER. The same rule as
+// examples/nvptx_golden_ref.mlr: a reference written beside the kernel it
+// checks can arrive as a copy of the device text, and then a wrong answer
+// shared by both sides passes. So the launcher imports this module and this
+// module never holds a @kernel (the suite row nvptx_ref_modules_have_no_kernel
+// enforces that). The references below are written independently of the
+// kernels in tests/golden/nvptx_slice2_*.mlr: loops are host loops over the
+// lanes, control flow is restructured where that is natural (no early return,
+// flags instead of break/continue), and every f64 operation is its own
+// statement in the order the kernel's expression evaluates it.
+//
+// THE REFERENCE IS THE HOST'S OWN SEMANTICS. src/ir.mlr lowers each f64 op to
+// one SSE instruction rounded to nearest (its IR_FFMA peephole is a mulsd then
+// an addsd, never a fused multiply-add), int_to_f64 is a SIGNED cvtsi2sd, and
+// f64_to_int truncates and saturates (NaN -> 0, >= 2^63 -> 2^63-1, < -2^63 ->
+// -2^63). s2r_known_answers() pins a handful of those host results to
+// constants derived by hand, so the reference itself is checked before any
+// GPU lane is compared against it.
+
+// ---------------------------------------------------------------------------
+// Bits <-> f64, NaN test
+// ---------------------------------------------------------------------------
+
+fn s2r_bits_f64(u64 b) -> f64 {
+    u64 s = alloc(8)
+    if s == 0 {
+        print("[s2ref] out of memory\n")
+        exit(1)
+    }
+    store64(s, b)
+    f64 v = 0.0
+    unsafe { *(s as f64) -> v }
+    dealloc(s)
+    return v
+}
+
+fn s2r_f64_bits(f64 v) -> u64 {
+    u64 s = alloc(8)
+    if s == 0 {
+        print("[s2ref] out of memory\n")
+        exit(1)
+    }
+    unsafe { *(s as f64) = v }
+    u64 b = load64(s)
+    dealloc(s)
+    return b
+}
+
+// Exponent all ones and a nonzero fraction.
+fn s2r_is_nan64(u64 b) -> u64 {
+    u64 e = (b >> 52) & 0x7FF
+    u64 f = b & 0xFFFFFFFFFFFFF
+    if e == 0x7FF && f != 0 { return 1 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic inputs
+// ---------------------------------------------------------------------------
+
+static u64 s2r_lcg_state = 0x9E3779B97F4A7C15
+
+fn s2r_seed(u64 s) {
+    s2r_lcg_state = s
+}
+
+// 64-bit LCG (Knuth's MMIX constants); the high half is the better half, so
+// the output folds it down.
+fn s2r_rand64() -> u64 {
+    s2r_lcg_state = s2r_lcg_state * 6364136223846793005 + 1442695040888963407
+    u64 x = s2r_lcg_state
+    return x ^ (x >> 29)
+}
+
+// Uniform in [0, 1): 53 random bits scaled by 2^-53 (both steps exact).
+fn s2r_unit() -> f64 {
+    u64 m = s2r_rand64() >> 11
+    f64 v = int_to_f64(m)
+    f64 r = v * s2r_bits_f64(0x3CA0000000000000)    // 2^-53
+    return r
+}
+
+// Uniform in [lo, hi).
+fn s2r_uniform(f64 lo, f64 hi) -> f64 {
+    f64 u = s2r_unit()
+    f64 w = hi - lo
+    f64 t = u * w
+    f64 r = lo + t
+    return r
+}
+
+// Sixteen f64 bit patterns that exercise the edges of IEEE double: signed
+// zeros, infinities, a quiet NaN, the smallest and largest subnormals, the
+// smallest normal, the largest finite value, values whose quotients and
+// products round, and 2^63 / -2^63 / just past them for f64_to_int.
+fn s2r_special(u64 i) -> u64 {
+    u64 k = i % 16
+    if k == 0 { return 0x0000000000000000 }    // +0
+    if k == 1 { return 0x8000000000000000 }    // -0
+    if k == 2 { return 0x7FF0000000000000 }    // +inf
+    if k == 3 { return 0xFFF0000000000000 }    // -inf
+    if k == 4 { return 0x7FF8000000000000 }    // quiet NaN
+    if k == 5 { return 0x0000000000000001 }    // smallest subnormal
+    if k == 6 { return 0x000FFFFFFFFFFFFF }    // largest subnormal
+    if k == 7 { return 0x0010000000000000 }    // smallest normal
+    if k == 8 { return 0x7FEFFFFFFFFFFFFF }    // largest finite
+    if k == 9 { return 0x3FF0000000000000 }    // 1.0
+    if k == 10 { return 0xBFF0000000000000 }   // -1.0
+    if k == 11 { return 0x4008000000000000 }   // 3.0
+    if k == 12 { return 0x3FB999999999999A }   // 0.1
+    if k == 13 { return 0x43E0000000000000 }   // 2^63
+    if k == 14 { return 0xC3E0000000000000 }   // -2^63
+    return 0xC3E0000000000001                  // just below -2^63
+}
+
+// ---------------------------------------------------------------------------
+// References, one per slice-2 kernel. Each writes only lanes i < n; the caller
+// prefills the output with 0xFF bytes exactly as it prefills the device
+// buffer, so the canary lanes compare equal only if the kernel left them.
+// ---------------------------------------------------------------------------
+
+// s2_f64_arith: six f64 results per lane at out + i*48.
+fn s2r_f64_arith(u64 a_buf, u64 b_buf, u64 out_buf, u64 n, f64 k) {
+    u64 i = 0
+    while i < n {
+        f64 a = 0.0
+        f64 b = 0.0
+        u64 pa = a_buf + i * 8
+        u64 pb = b_buf + i * 8
+        unsafe { *(pa as f64) -> a }
+        unsafe { *(pb as f64) -> b }
+        f64 r0 = a + b
+        f64 r1 = a - b
+        f64 r2 = a * b
+        f64 r3 = a / b
+        f64 m = a * b
+        f64 r4 = m + k
+        f64 d = a - b
+        f64 s = a + b
+        f64 ds = d * s
+        f64 r5 = ds / k
+        u64 q = out_buf + i * 48
+        store64(q, s2r_f64_bits(r0))
+        store64(q + 8, s2r_f64_bits(r1))
+        store64(q + 16, s2r_f64_bits(r2))
+        store64(q + 24, s2r_f64_bits(r3))
+        store64(q + 32, s2r_f64_bits(r4))
+        store64(q + 40, s2r_f64_bits(r5))
+        i = i + 1
+    }
+}
+
+// s2_convert: [f64_to_int(a), int_to_f64(u), int_to_f64(i) * 0.5,
+// f64_to_int(int_to_f64(u) / 3.0)] per lane at out + i*32.
+fn s2r_convert(u64 a_buf, u64 u_buf, u64 out_buf, u64 n) {
+    u64 i = 0
+    while i < n {
+        f64 a = 0.0
+        u64 pa = a_buf + i * 8
+        unsafe { *(pa as f64) -> a }
+        u64 u = load64(u_buf + i * 8)
+        u64 t = f64_to_int(a)
+        f64 c = int_to_f64(u)
+        f64 fi = int_to_f64(i)
+        f64 r = fi * 0.5
+        f64 c3 = c / 3.0
+        u64 m = f64_to_int(c3)
+        u64 q = out_buf + i * 32
+        store64(q, t)
+        store64(q + 8, s2r_f64_bits(c))
+        store64(q + 16, s2r_f64_bits(r))
+        store64(q + 24, m)
+        i = i + 1
+    }
+}
+
+// s2_compare: a bitmask of compare outcomes per lane at out + i*8. The
+// outcomes are computed from the IEEE rules directly -- every ordered compare
+// is false when either side is NaN, `!=` is true -- rather than by the host's
+// own compare instructions, so a host compare bug cannot hide a device one.
+fn s2r_compare(u64 a_buf, u64 b_buf, u64 h_buf, u64 out_buf, u64 n) {
+    u64 i = 0
+    while i < n {
+        u64 ab = load64(a_buf + i * 8)
+        u64 bb = load64(b_buf + i * 8)
+        u64 hb = load32(h_buf + i * 4)
+        u64 nan = s2r_is_nan64(ab) | s2r_is_nan64(bb)
+        u64 ca = s2r_order(ab)
+        u64 cb = s2r_order(bb)
+        u64 m = 0
+        if nan == 0 {
+            if ca == cb { m = m + 1 }
+            if ca < cb { m = m + 4 }
+            if ca <= cb { m = m + 8 }
+            if ca > cb { m = m + 16 }
+            if ca >= cb { m = m + 32 }
+            if ca < cb && cb < s2r_order(0x3FF0000000000000) { m = m + 64 }
+            if ca > cb { m = m + 128 }
+        } else {
+            m = m + 2
+            if s2r_is_nan64(ab) != 0 { m = m + 128 }
+        }
+        if ca != cb && nan == 0 { m = m + 2 }
+        // a < 0.0 / a > 0.0 / neither (zero or NaN)
+        if s2r_is_nan64(ab) == 0 && ca < s2r_order(0) {
+            m = m + 256
+        } else if s2r_is_nan64(ab) == 0 && ca > s2r_order(0) {
+            m = m + 512
+        } else {
+            m = m + 1024
+        }
+        // h < 0.5 and (h is NaN or h >= 2.0), on the f32 bits
+        u64 hnan = 0
+        if ((hb >> 23) & 0xFF) == 0xFF && (hb & 0x7FFFFF) != 0 { hnan = 1 }
+        u64 ch = s2r_order32(hb)
+        if hnan == 0 && ch < s2r_order32(0x3F000000) { m = m + 2048 }
+        if hnan != 0 || ch >= s2r_order32(0x40000000) { m = m + 4096 }
+        store64(out_buf + i * 8, m)
+        i = i + 1
+    }
+}
+
+// A monotone integer key for a non-NaN double: equal keys for +0 and -0,
+// otherwise key order is numeric order. Offset so every key is unsigned.
+fn s2r_order(u64 b) -> u64 {
+    u64 mag = b & 0x7FFFFFFFFFFFFFFF
+    if (b >> 63) != 0 {
+        return 0x8000000000000000 - mag
+    }
+    return 0x8000000000000000 + mag
+}
+
+fn s2r_order32(u64 b) -> u64 {
+    u64 mag = b & 0x7FFFFFFF
+    if ((b >> 31) & 1) != 0 {
+        return 0x80000000 - mag
+    }
+    return 0x80000000 + mag
+}
+
+// s2_loops: lanes with i % 7 == 3 write 77 to slot 0 and nothing else; every
+// other lane writes [acc, fs, r] at out + i*24. Restructured with flags.
+fn s2r_loops(u64 out_buf, u64 n, u64 lim) {
+    u64 i = 0
+    while i < n {
+        u64 q = out_buf + i * 24
+        if i % 7 == 3 {
+            store64(q, 77)
+        } else {
+            u64 acc = 0
+            f64 fs = 0.0
+            u64 r = 0
+            u64 stop = 0
+            while stop == 0 && r < lim {
+                r = r + 1
+                if r % 3 != 0 {
+                    u64 cmax = i % 11 + 1      // c runs 0..min(r, i%11+1)-1
+                    if r < cmax { cmax = r }
+                    u64 c = 0
+                    while c < cmax {
+                        acc = acc + r * c + i
+                        f64 fc = int_to_f64(c)
+                        f64 fr = int_to_f64(r)
+                        f64 qt = fc / fr
+                        fs = fs + qt
+                        c = c + 1
+                    }
+                    if acc > 20000 { stop = 1 }
+                }
+            }
+            store64(q, acc)
+            store64(q + 8, s2r_f64_bits(fs))
+            store64(q + 16, r)
+        }
+        i = i + 1
+    }
+}
+
+// s2_many_params: 14 uint64 and 14 f64 parameters, each echoed plus the lane
+// index, then one f64 and one uint64 combination, at out + i*240. `pv` holds
+// the 30 parameter values in kernel order as raw 64-bit slots (f64 slots hold
+// the double's bits), exactly what the launcher hands cuLaunchKernel.
+fn s2r_many_params(u64 out_buf, u64 n, u64 pv) {
+    u64 i = 0
+    while i < n {
+        u64 q = out_buf + i * 240
+        f64 x = int_to_f64(i)
+        u64 k = 0
+        while k < 14 {
+            u64 pk = load64(pv + (2 + 2 * k) * 8)
+            store64(q + k * 8, pk + i)
+            f64 fk = s2r_bits_f64(load64(pv + (3 + 2 * k) * 8))
+            f64 sk = fk + x
+            store64(q + 112 + k * 8, s2r_f64_bits(sk))
+            k = k + 1
+        }
+        f64 q0 = s2r_bits_f64(load64(pv + 3 * 8))
+        f64 q1 = s2r_bits_f64(load64(pv + 5 * 8))
+        f64 q12 = s2r_bits_f64(load64(pv + 27 * 8))
+        f64 q13 = s2r_bits_f64(load64(pv + 29 * 8))
+        f64 m01 = q0 * q1
+        f64 d = q12 / q13
+        f64 s = m01 - d
+        store64(q + 224, s2r_f64_bits(s))
+        u64 p0 = load64(pv + 2 * 8)
+        u64 p1 = load64(pv + 4 * 8)
+        u64 p12 = load64(pv + 26 * 8)
+        u64 p13 = load64(pv + 28 * 8)
+        u64 t = p0 * p1 + p12 / (p13 | 1)
+        store64(q + 232, t)
+        i = i + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Known answers: the host semantics the references rely on, against constants
+// derived by hand. Returns the number of failures (each one is printed).
+// ---------------------------------------------------------------------------
+
+fn s2r_ka(u64 name, u64 got, u64 want) -> u64 {
+    if got == want { return 0 }
+    print("  known answer ")
+    print_str(name)
+    print(": host gives ")
+    print(got)
+    print(", expected ")
+    print(want)
+    print("\n")
+    return 1
+}
+
+fn s2r_known_answers() -> u64 {
+    u64 bad = 0
+    f64 one = s2r_bits_f64(0x3FF0000000000000)
+    f64 three = s2r_bits_f64(0x4008000000000000)
+    f64 third = one / three
+    bad = bad + s2r_ka("1/3", s2r_f64_bits(third), 0x3FD5555555555555)
+    f64 p1 = s2r_bits_f64(0x3FB999999999999A)
+    f64 p2 = s2r_bits_f64(0x3FC999999999999A)
+    f64 p3 = p1 + p2
+    bad = bad + s2r_ka("0.1+0.2", s2r_f64_bits(p3), 0x3FD3333333333334)
+    // (1 + 2^-30) * (1 - 2^-30) = 1 - 2^-60 exactly, which rounds to 1.0, so
+    // a*b + (-1) is +0 when rounded twice and -2^-60 when fused.
+    f64 fa = s2r_bits_f64(0x3FF0000000400000)
+    f64 fb = s2r_bits_f64(0x3FEFFFFFFF800000)
+    f64 fm = fa * fb
+    f64 fk = s2r_bits_f64(0xBFF0000000000000)
+    f64 fr = fm + fk
+    bad = bad + s2r_ka("unfused a*b+k", s2r_f64_bits(fr), 0)
+    // Subnormals are kept, ties round to even: 2^-1074 * 0.5 is a tie between
+    // 0 and 2^-1074 (-> 0); 2^-1074 * 1.5 a tie between 1 and 2 ulps (-> 2).
+    f64 ms = s2r_bits_f64(0x0000000000000001)
+    f64 h = ms * 0.5
+    bad = bad + s2r_ka("minsub*0.5", s2r_f64_bits(h), 0)
+    f64 h3 = ms * 1.5
+    bad = bad + s2r_ka("minsub*1.5", s2r_f64_bits(h3), 2)
+    f64 big = s2r_bits_f64(0x7E37E43C8800759C)       // 1e300
+    bad = bad + s2r_ka("f64_to_int(1e300)", f64_to_int(big), 0x7FFFFFFFFFFFFFFF)
+    f64 nbig = s2r_bits_f64(0xFE37E43C8800759C)      // -1e300
+    bad = bad + s2r_ka("f64_to_int(-1e300)", f64_to_int(nbig), 0x8000000000000000)
+    f64 qn = s2r_bits_f64(0x7FF8000000000000)
+    bad = bad + s2r_ka("f64_to_int(NaN)", f64_to_int(qn), 0)
+    f64 m275 = s2r_bits_f64(0xC006000000000000)      // -2.75
+    bad = bad + s2r_ka("f64_to_int(-2.75)", f64_to_int(m275), 0xFFFFFFFFFFFFFFFE)
+    // int_to_f64 is signed: 0x8000000000000001 is -2^63 + 1, which rounds to -2^63.
+    f64 sg = int_to_f64(0x8000000000000001)
+    bad = bad + s2r_ka("int_to_f64(0x8000000000000001)", s2r_f64_bits(sg), 0xC3E0000000000000)
+    return bad
+}

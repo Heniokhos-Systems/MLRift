@@ -8,14 +8,18 @@ dynamics, sparse CSR ops, plasticity rules) and ships a native
 AMDGCN GPU emitter that talks to `/dev/kfd` directly with zero ROCm
 DSO dependencies on Linux.
 
+<!-- history -->
+
 **v1.1.0 highlights**
 
 - Self-hosted (`build/mlrc` is built from `src/*.mlr` by `build/mlrc`).
-- 832/832 tests pass, self-host fixed point holds.
+- 1024/1024 tests pass, self-host fixed point holds.
 - 8-target fat binary (`.mlrbo`) — Linux/macOS/Windows/Android × x86_64/arm64.
 - Native AMDGCN backend for gfx1100 + gfx1030; 31 LLM kernels reachable.
 - Four-platform benchmark report — see `benchmarks/BENCHMARKS.md`
   for x86_64 Linux, aarch64 Pi 400, Windows 11 x86_64, and Android arm64.
+
+<!-- /history -->
 
 ## Install
 
@@ -442,7 +446,7 @@ all in MLRift's `_emit_gemv_coop_bf16_padded_strided_inline`
 (`src/format_amdgpu_megakernel.mlr:991-1170`).  Full per-slice notes
 in `docs/bench_2026-05-13.md`.
 
-## NVIDIA GPU backend (slice 1)
+## NVIDIA GPU backend (slices 1 and 2)
 
 `--target=nvptx` emits a **PTX sidecar** next to the host binary — build
 `x.mlr -o x` and you also get `x.ptx` — which the host program JITs at run
@@ -488,7 +492,24 @@ which would probably work and has never been tried.
   `qknorm_f32.mlr`'s `rmsnorm_f32`, alone — three launchers is the floor, because
   the eleven stage-2 files carry only six distinct kernel names.
 
-All seven print GREEN and exit 0 on:
+All seven print GREEN and exit 0 on the machines in the table below. Two more
+launchers cover slice 2; both print GREEN and exit 0 on the same RTX 5080
+Laptop GPU (sm_120), Windows native and WSL2 (driver 621.47 for the CSR LIF
+run):
+
+- `examples/nvptx_slice2_exec.mlr` executes five kernels covering f64
+  parameters and arithmetic (including division, an FMA discriminator and every
+  pair of sixteen IEEE edge values), `int_to_f64` / `f64_to_int`, f64 and f32
+  compares joined by `&&` / `||`, if/else, nested while loops with break and
+  continue, early return, `tid_x()` over a multi-block grid, and a
+  30-parameter kernel — each against an independent CPU reference AND the same
+  kernel run on the CPU.
+- `examples/nvptx_slice2_csr_lif_exec.mlr` executes the large slice-2 kernel,
+  a batched leaky integrate-and-fire network over a padded CSR synapse list
+  (one network instance per thread, all IEEE f64, 31 parameters), in four
+  variants of size and flags, against the same kernel run on the CPU.
+
+The seven slice-1 launchers print GREEN and exit 0 on:
 
 | | GPU / driver | library | status |
 |---|---|---|---|
@@ -511,17 +532,25 @@ re-certifying itself.
 
 **Scope, plainly.** Slice 1 lowers `@kernel` functions with uint64
 parameters and no return type, built from: uint64/f32 locals, integer and f32
-arithmetic, unsafe f32 load/store, `if` guards (no `else`) including nested
-ones, `block_idx_x()` / `tid_local_x()` / `block_dim_x()`, the
+arithmetic, unsafe f32 load/store, `if` guards including nested ones,
+`block_idx_x()` / `tid_local_x()` / `block_dim_x()`, the
 `block_idx_x() * N + tid_local_x()` index form, `block_idx_y()`, uint64
 marker locals, `relu_f32()` on an f32 argument, and `exp_f32()`, `silu()` and
-`silu_f32()` on an f32 argument. Float arithmetic follows the host
-compiler's float semantics (HOST FLOAT SEMANTICS in `src/format_ptx.mlr`) —
-f64 intermediates where a bare float literal meets an f32, and `.rn` on every
-float op so the driver cannot contract to an FMA. Anything else (loops,
-`else`, float compares in an `if`, other calls, f64 locals, f16 pointers,
-signed integers, ...) is **refused at compile time with a named reason**, not
-silently miscompiled. The emitter is host-agnostic and emits the same PTX on
+`silu_f32()` on an f32 argument (plus the stage-2 LLM intrinsics listed in
+`docs/CUDA_API.md`). **Slice 2** adds f64 parameters and locals, f64
+arithmetic, unsafe f64 and uint64 load/store, `int_to_f64()` (signed, as the
+host's `cvtsi2sd`) and `f64_to_int()` (truncating, with the host's saturation),
+`if`/`else` and `else if`, `while` with `break` and `continue`, early
+`return`, conditions comparing uint64, f32 or f64 values joined by `&&` and
+`||` (`!=` is unordered, as x86's `ucomisd`), and `tid_x()` as the global index
+`ctaid.x * ntid.x + tid.x`. Float arithmetic follows the host compiler's float
+semantics (HOST FLOAT SEMANTICS in `src/format_ptx.mlr`) — f64 intermediates
+where a bare float literal meets an f32, and `.rn` on every float op so the
+driver cannot contract to an FMA. Anything else (`for` ranges, other calls,
+f32 parameters, narrow integer types, f16 pointers, signed integers, a compare
+or mix of uint64 with a float, f64 atomics, barriers in a kernel that also
+loops or returns early, ...) is **refused at compile time with a named
+reason**, not silently miscompiled. The emitter is host-agnostic and emits the same PTX on
 every platform; only the runtime shim knows which OS it is on. What has run on
 hardware is exactly the table above: Windows 11 native and Ubuntu 24.04 under
 WSL2 on one RTX 5080 Laptop, not native Linux.
@@ -540,7 +569,7 @@ Full runtime API reference: **[`docs/CUDA_API.md`](docs/CUDA_API.md)**.
 
 ```
 make build    # self-compiles build/mlrc (bootstrap committed)
-make test     # 832/832
+make test     # 1116/1120
 make bootstrap   # verify stage3 == stage4
 mlrc --version
 ```

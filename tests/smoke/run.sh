@@ -10,7 +10,7 @@
 #                    cross-compile + host-run, or "--arch=arm64 --emit=android"
 #                    for Android)
 #   SMOKE_RUNNER=<cmd>  — wrapper to invoke binaries under (e.g.
-#                         "qemu-aarch64-static" for ARM64 via emulation).
+#                         "qemu-aarch64" (or its -static build) for ARM64 via emulation).
 #
 # Expected exit code for each test is encoded in a single-line comment at
 # the top of each .mlr as "// expected: <N>". Defaults to 0.
@@ -18,6 +18,13 @@
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$DIR/.." && pwd)"
+# Scratch under the one scratch root (T0-ML, KernRift #250): $MLR_TEST_TMP,
+# else $TMPDIR, else /tmp (tests/helpers/test_tmp.sh; refuses a bad root,
+# exit 2).
+. "$DIR/../helpers/test_tmp.sh"
+MLRT_R=$(mlr_test_root "$REPO") || exit 2
+# ...and every plain mktemp (no template) of this script lands there too.
+export TMPDIR="$MLRT_R"
 MLRC="${MLRC:-$REPO/../build/mlrc2}"
 # Default resolution: prefer build/mlrc2 if MLRC wasn't explicitly set and
 # the default doesn't exist.
@@ -61,7 +68,7 @@ for src in "$DIR"/*.mlr; do
     TOTAL=$((TOTAL + 1))
     expected="$(grep -oE '// expected:[[:space:]]*[0-9]+' "$src" | head -1 | grep -oE '[0-9]+$')"
     expected="${expected:-0}"
-    out="$(mktemp /tmp/mlrc_smoke_${name}_XXXX)"
+    out="$(mktemp "$MLRT_R"/mlrc_smoke_${name}_XXXX)"
     rm -f "$out"
     build_log="$(mktemp)"
     if ! $MLRC $MLRC_FLAGS "$src" -o "$out" > "$build_log" 2>&1; then

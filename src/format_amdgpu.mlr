@@ -76,7 +76,7 @@ static uint64 target_amdgpu_native = 0
 //   kt_text_vaddr[i] — kd-to-entry delta lives in KD offset 0x10
 
 static uint64 KT_STRIDE = 112
-static uint64 KT_MAX    = 32
+static uint64 KT_MAX    = 256
 static uint64 kt_buf    = 0
 static uint64 kt_count  = 0
 
@@ -166,11 +166,10 @@ fn amd_buf_len() -> uint64 { return amd_len }
 
 fn amd_init() {
     if amd_buf == 0 {
-        // 256 KB: the code-object buffer must hold a kernel's whole .text
-        // plus all ELF sections, and asm_text_cap is already 131072 for the
-        // ~40 KB backward-training megakernels — 64 KB here was too small for
-        // the very kernels the text buffer was enlarged to hold.
-        amd_cap = 262144
+        // Holds the .text of every kernel in the module plus all ELF
+        // sections. One kernel can use up to asm_text_cap (128 KB), and a
+        // module can carry dozens.
+        amd_cap = 4194304
         amd_buf = alloc(amd_cap)
     }
     amd_len = 0
@@ -362,6 +361,23 @@ fn mp_false() { amd_byte(0xC2) }
 // as "no kernargs" — same as the M1a nop kernel.
 static uint64 AMD_ARG_KIND_GLOBAL_BUFFER = 0
 static uint64 AMD_ARG_KIND_BY_VALUE      = 1
+// Implicit arguments the runtime fills in after the explicit ones. They must
+// follow in this order, which is the layout of the code object v5 ABI.
+static uint64 AMD_ARG_KIND_HIDDEN_BLOCK_COUNT_X = 2
+static uint64 AMD_ARG_KIND_HIDDEN_BLOCK_COUNT_Y = 3
+static uint64 AMD_ARG_KIND_HIDDEN_BLOCK_COUNT_Z = 4
+static uint64 AMD_ARG_KIND_HIDDEN_GROUP_SIZE_X  = 5
+static uint64 AMD_ARG_KIND_HIDDEN_GROUP_SIZE_Y  = 6
+static uint64 AMD_ARG_KIND_HIDDEN_GROUP_SIZE_Z  = 7
+
+fn amd_arg_hidden_name(uint64 kind) -> uint64 {
+    if kind == 2 { return "hidden_block_count_x" }
+    if kind == 3 { return "hidden_block_count_y" }
+    if kind == 4 { return "hidden_block_count_z" }
+    if kind == 5 { return "hidden_group_size_x" }
+    if kind == 6 { return "hidden_group_size_y" }
+    return "hidden_group_size_z"
+}
 
 fn amd_arg_size_at(uint64 desc, uint64 i) -> uint64 {
     uint64 p = desc + i * 16
@@ -423,6 +439,8 @@ fn amd_emit_metadata_body() -> uint64 {
                 uint64 rem = aoff - (aoff / sz) * sz
                 if rem != 0 { aoff = aoff + sz - rem }
             }
+            // The implicit block starts on an 8-byte boundary.
+            if kind == AMD_ARG_KIND_HIDDEN_BLOCK_COUNT_X { aoff = (aoff + 7) / 8 * 8 }
             if kind == AMD_ARG_KIND_GLOBAL_BUFFER {
                 mp_fixmap(4)
                 mp_str_lit(".address_space"); mp_str_lit("global")
@@ -433,7 +451,9 @@ fn amd_emit_metadata_body() -> uint64 {
                 mp_fixmap(3)
                 mp_str_lit(".offset");        mp_uint(aoff)
                 mp_str_lit(".size");          mp_uint(sz)
-                mp_str_lit(".value_kind");    mp_str_lit("by_value")
+                mp_str_lit(".value_kind")
+                if kind == AMD_ARG_KIND_BY_VALUE { mp_str_lit("by_value") }
+                else { mp_str_lit(amd_arg_hidden_name(kind)) }
             }
             aoff = aoff + sz
             aai  = aai + 1
@@ -16119,6 +16139,7 @@ fn amdgpu_diag_flush(uint64 kname_ptr, uint64 nl) -> uint64 {
     write(2, "mlrc: amdgpu-native: no lowerer matched kernel `", 48)
     write(2, kname_ptr, nl)
     write(2, "`\n", 2)
+    agc_report_refusal()
     if amdgpu_diag_reason_len != 0 {
         write(2, "mlrc: amdgpu-native:   the generic sentinel/tid fallback rejected it: ", 70)
         write(2, amdgpu_diag_reason_ptr, amdgpu_diag_reason_len)
@@ -22733,106 +22754,10 @@ fn amdgpu_lower_kernel_to_table(uint64 fn_node, uint64 source) -> uint64 {
     return rc
 }
 
-fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
-    // Kernel name.
-    uint32 name_tok = ast_data1(fn_node)
-    uint64 ns = tok_text_start(name_tok)
-    uint64 nl = tok_text_len(name_tok)
-    uint64 kname_ptr = source + ns
-
-    // ── noesis_60m_gpu @kernel routing ────────────────────────────────
-    // The four kernels in examples/noesis_60m_gpu.mlr have rich bodies
-    // (atomics, branches, multi-arg layouts) that the structural
-    // recognisers below don't cover. Detect them by name and route to
-    // dedicated emitters that produce ISA matching the noesis launcher's
-    // kernarg packing (see examples/noesis_60m_gpu_launch.mlr).
-    //
-    // SCOPE NOTE: this branch implements decay_step natively. lif_step,
-    // delivery_step, and csr_build still flow through hipcc — they need
-    // primitives our gfx1100 encoder doesn't yet have (f64 division
-    // via Newton + div_fixup; v_mul_lo_u64 + 64-bit unsigned modulo;
-    // global_store_b8; v_add_co_u32 + carry chain for 64-bit address
-    // arithmetic; CAS-retry loop with backwards-branch patching). Each
-    // is in-scope for a follow-up but not deliverable in one session
-    // without high silent-corruption risk. See /tmp/native_lowering_report.md
-    // for the design plans of the missing three.
-    if tok_matches(name_tok, "decay_step", 10) != 0 {
-        return amdgpu_lower_noesis_decay(kname_ptr, nl)
-    }
-    // STALE AS WRITTEN (corrected 2026-08-22): this used to say the three
-    // not-yet-native kernels warn and return 2 (= "skip"), letting the .co
-    // carry only the kernels that DO lower, with the launcher resolving the
-    // rest from a fallback .co via NOESIS_CSR_CO_PATH. All three now route
-    // to real emitters below, and NO lowerer returns 2 any more — grep it:
-    // the only `return 2` left in this file is emit_amdgpu_from_module's
-    // file_open failure. The skip contract is documented but unimplemented;
-    // emit_amdgpu_from_module still honours it if it is ever reintroduced.
-    if tok_matches(name_tok, "lif_step", 8) != 0 {
-        return amdgpu_lower_noesis_lif(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "delivery_step", 13) != 0 {
-        return amdgpu_lower_noesis_delivery(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "csr_build", 9) != 0 {
-        return amdgpu_lower_noesis_csr_build(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "_kfd_copy_u64", 13) != 0 {
-        return amdgpu_lower_kfd_copy_u64(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "adamw_step_f32", 14) != 0 {
-        return amdgpu_lower_adamw_step_f32(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "row_scale_f32", 13) != 0 {
-        return amdgpu_lower_row_scale_f32(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "repack_abw_to_baw_f32", 21) != 0 {
-        return amdgpu_lower_repack_abw_to_baw_f32(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "transpose_f32", 13) != 0 {
-        return amdgpu_lower_transpose_f32(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "gate_bwd_bs_f32", 15) != 0 {
-        return amdgpu_lower_gate_bwd_bs_f32(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "gate_bwd_dgrad_f32", 18) != 0 {
-        return amdgpu_lower_gate_bwd_dgrad_f32(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "wzma_fwd_tail", 13) != 0 {
-        return amdgpu_lower_wzma_fwd_tail(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "wzma_bwd_pre_logits", 19) != 0 {
-        return amdgpu_lower_wzma_bwd_pre_logits(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "wzma_bwd_pre_grad", 17) != 0 {
-        return amdgpu_lower_wzma_bwd_pre_grad(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "wzma_bwd_pre", 12) != 0 {
-        return amdgpu_lower_wzma_bwd_pre(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "wzma_bwd_uv", 11) != 0 {
-        return amdgpu_lower_wzma_bwd_uv(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "wzma_bwd_embed", 14) != 0 {
-        return amdgpu_lower_wzma_bwd_embed(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "wzma_bwd_reduce", 15) != 0 {
-        return amdgpu_lower_wzma_bwd_reduce(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "wzma_train_bwd", 14) != 0 {
-        return amdgpu_lower_wzma_train_bwd(kname_ptr, nl)
-    }
-    if tok_matches(name_tok, "wzma_train_mega", 15) != 0 {
-        return amdgpu_lower_wzma_train_mega(kname_ptr, nl)
-    }
-
-    // ── Slice 4.19.11: qwen3 mega-kernel byte-wrapper removed ─────────
-    // The byte-wrapper recognizer (slice 4.18 amdgpu_lower_qwen3_megakernel)
-    // was deleted along with build/native_megakernel/*.bin; the v2 AST-walker
-    // (recognize_megakernel_swiglu_dense_gqa in format_amdgpu_megakernel.mlr)
-    // is now the sole emit path, invoked via the dedicated CLI flag
-    // `--emit-amdgpu-qwen3-megakernel-v2=PATH` rather than module-level
-    // `--target=amdgpu-native` dispatch.
-
+// The structural recognisers, most specific first. Returns 0 when one lowered
+// the kernel, 1 when none matched, 5 when one claimed it and reported an error.
+fn amdgpu_probe_recognisers(uint64 fn_node, uint64 source,
+                            uint64 kname_ptr, uint64 nl) -> uint64 {
     // ── Phase 3a-2: AST-walking 2-input pointwise recogniser ──────────
     // Catches the (a_ptr, b_ptr, out_ptr, n) shape with `r = a OP b`
     // body — owns residual_add_f32.
@@ -22853,12 +22778,6 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
     // Catches the 3-param `out = silu(in)` shape — owns silu_f32.
     uint64 si_rc = amdgpu_lower_silu_f32_3a(fn_node, source, kname_ptr, nl)
     if si_rc == 0 { return 0 }
-
-    // ── Phase 3a-6: AST-walking bf16→f32 type-cast recogniser ─────────
-    // Catches the 3-param `out_u32 = u32(in_u16) << 16` shape — owns
-    // bf16_to_f32.
-    uint64 bf_rc = amdgpu_lower_bf16_to_f32_3a(fn_node, source, kname_ptr, nl)
-    if bf_rc == 0 { return 0 }
 
     // ── Slice 2c: AST-walking fused qknorm + rope_qk (8 params).  Must
     //    run BEFORE qknorm_3b/rope_qwen3_3c so the marker wins.
@@ -23101,8 +23020,143 @@ fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
     // we can handle it. See docs/PHASE3_DESIGN.md.
     uint64 pw_rc = amdgpu_lower_pointwise_3a(fn_node, source, kname_ptr, nl)
     if pw_rc == 0 { return 0 }
+    return 1
+}
+
+fn amdgpu_lower_kernel_to_table_probe(uint64 fn_node, uint64 source) -> uint64 {
+    // Kernel name.
+    uint32 name_tok = ast_data1(fn_node)
+    uint64 ns = tok_text_start(name_tok)
+    uint64 nl = tok_text_len(name_tok)
+    uint64 kname_ptr = source + ns
+
+    // ── noesis_60m_gpu @kernel routing ────────────────────────────────
+    // The four kernels in examples/noesis_60m_gpu.mlr have rich bodies
+    // (atomics, branches, multi-arg layouts) that the structural
+    // recognisers below don't cover. Detect them by name and route to
+    // dedicated emitters that produce ISA matching the noesis launcher's
+    // kernarg packing (see examples/noesis_60m_gpu_launch.mlr).
+    //
+    // SCOPE NOTE: this branch implements decay_step natively. lif_step,
+    // delivery_step, and csr_build still flow through hipcc — they need
+    // primitives our gfx1100 encoder doesn't yet have (f64 division
+    // via Newton + div_fixup; v_mul_lo_u64 + 64-bit unsigned modulo;
+    // global_store_b8; v_add_co_u32 + carry chain for 64-bit address
+    // arithmetic; CAS-retry loop with backwards-branch patching). Each
+    // is in-scope for a follow-up but not deliverable in one session
+    // without high silent-corruption risk. See /tmp/native_lowering_report.md
+    // for the design plans of the missing three.
+    if tok_matches(name_tok, "decay_step", 10) != 0 {
+        return amdgpu_lower_noesis_decay(kname_ptr, nl)
+    }
+    // STALE AS WRITTEN (corrected 2026-08-22): this used to say the three
+    // not-yet-native kernels warn and return 2 (= "skip"), letting the .co
+    // carry only the kernels that DO lower, with the launcher resolving the
+    // rest from a fallback .co via NOESIS_CSR_CO_PATH. All three now route
+    // to real emitters below, and NO lowerer returns 2 any more — grep it:
+    // the only `return 2` left in this file is emit_amdgpu_from_module's
+    // file_open failure. The skip contract is documented but unimplemented;
+    // emit_amdgpu_from_module still honours it if it is ever reintroduced.
+    if tok_matches(name_tok, "lif_step", 8) != 0 {
+        return amdgpu_lower_noesis_lif(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "delivery_step", 13) != 0 {
+        return amdgpu_lower_noesis_delivery(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "csr_build", 9) != 0 {
+        return amdgpu_lower_noesis_csr_build(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "_kfd_copy_u64", 13) != 0 {
+        return amdgpu_lower_kfd_copy_u64(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "adamw_step_f32", 14) != 0 {
+        return amdgpu_lower_adamw_step_f32(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "row_scale_f32", 13) != 0 {
+        return amdgpu_lower_row_scale_f32(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "repack_abw_to_baw_f32", 21) != 0 {
+        return amdgpu_lower_repack_abw_to_baw_f32(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "transpose_f32", 13) != 0 {
+        return amdgpu_lower_transpose_f32(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "gate_bwd_bs_f32", 15) != 0 {
+        return amdgpu_lower_gate_bwd_bs_f32(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "gate_bwd_dgrad_f32", 18) != 0 {
+        return amdgpu_lower_gate_bwd_dgrad_f32(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "wzma_fwd_tail", 13) != 0 {
+        return amdgpu_lower_wzma_fwd_tail(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "wzma_bwd_pre_logits", 19) != 0 {
+        return amdgpu_lower_wzma_bwd_pre_logits(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "wzma_bwd_pre_grad", 17) != 0 {
+        return amdgpu_lower_wzma_bwd_pre_grad(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "wzma_bwd_pre", 12) != 0 {
+        return amdgpu_lower_wzma_bwd_pre(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "wzma_bwd_uv", 11) != 0 {
+        return amdgpu_lower_wzma_bwd_uv(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "wzma_bwd_embed", 14) != 0 {
+        return amdgpu_lower_wzma_bwd_embed(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "wzma_bwd_reduce", 15) != 0 {
+        return amdgpu_lower_wzma_bwd_reduce(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "wzma_train_bwd", 14) != 0 {
+        return amdgpu_lower_wzma_train_bwd(kname_ptr, nl)
+    }
+    if tok_matches(name_tok, "wzma_train_mega", 15) != 0 {
+        return amdgpu_lower_wzma_train_mega(kname_ptr, nl)
+    }
+
+    // ── Phase 3a-6: AST-walking bf16→f32 type-cast recogniser ─────────
+    // Catches the 3-param `out_u32 = u32(in_u16) << 16` shape — owns
+    // bf16_to_f32. Runs ahead of the general lowering because it is the one
+    // hand-tuned kernel made only of integer operations.
+    uint64 bf_rc = amdgpu_lower_bf16_to_f32_3a(fn_node, source, kname_ptr, nl)
+    if bf_rc == 0 { return 0 }
+
+    // ── General lowering (format_amdgpu_general.mlr) ──────────────────
+    // Compiles the body as written, for any kernel inside its subset. It runs
+    // ahead of the structural recognisers because several of those accept a
+    // kernel on its outline alone (parameter count, presence of a loop) and
+    // emit fixed code for it. They keep every kernel that uses f32, f16 or
+    // shared memory, which this lowering refuses.
+    if amdgpu_lower_general(fn_node, kname_ptr, nl) == 0 { return 0 }
+
+    // ── Slice 4.19.11: qwen3 mega-kernel byte-wrapper removed ─────────
+    // The byte-wrapper recognizer (slice 4.18 amdgpu_lower_qwen3_megakernel)
+    // was deleted along with build/native_megakernel/*.bin; the v2 AST-walker
+    // (recognize_megakernel_swiglu_dense_gqa in format_amdgpu_megakernel.mlr)
+    // is now the sole emit path, invoked via the dedicated CLI flag
+    // `--emit-amdgpu-qwen3-megakernel-v2=PATH` rather than module-level
+    // `--target=amdgpu-native` dispatch.
+
+    // ── Structural recognisers ───────────────────────────────────────
+    // Each emits fixed code for one f32/f16 kernel of the LLM path, and
+    // several accept a kernel on its outline alone: gemm_f32 took any six
+    // parameters and a `while`, whatever the body did. So they only see
+    // kernels that contain an f32 or f16 value or one of their marker calls.
+    uint64 contents = agc_scan_kernel(fn_node)
+    if (contents & (AGC_HAS_F32 | AGC_HAS_MARKER)) != 0 {
+        uint64 rec_rc = amdgpu_probe_recognisers(fn_node, source, kname_ptr, nl)
+        if rec_rc != 1 { return rec_rc }
+    }
     if tok_matches(name_tok, "spike_reduce", 12) != 0 {
         return amdgpu_lower_noesis_spike_reduce(kname_ptr, nl)
+    }
+
+    // The shapes below check a kernel's outline and trust its body, so they
+    // must not see one that calls anything they would not emit.
+    if (contents & AGC_HAS_CALL) != 0 {
+        amdgpu_diag_note_reason("it calls a function", 19)
+        return 1
     }
 
     // Param list — 1 or 2 params. If there are 2, the 2nd is taken

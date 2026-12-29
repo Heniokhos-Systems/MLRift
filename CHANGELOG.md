@@ -4,8 +4,309 @@ All notable changes to `mlrc` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- **`scripts/compiler-identity.sh`: does a compiler change move any program?** It builds every `.mlr` under
+  `tests/`, `std/` and `examples/` with two compilers on x86_64, arm64 and riscv32. Each pair whose bytes differ
+  is reported with its rotate-instruction count, and both binaries are run in a bwrap sandbox: no network, no
+  `/sys`, no GPU device nodes, and a self-test that must pass before anything runs;
+  `--check-sandbox` shows the self-test refusing simulated leaks (ordinary files bound at the device paths),
+  and a corpus run does that first. Each target's runner must run a one-line program
+  BASE builds, inside the sandbox, or its target's pairs are
+  reported unverified; OUTDIR must be new or empty and may not hold the checkout or `$HOME`. Sources that touch KFD,
+  amdgpu, MMIO or PCI are compared but never run. Sources neither compiler builds are retried with
+  `--freestanding`, `--target=amdgpu-native` (compile only) and `--target=esp32`; the summary says how many
+  were rescued and how many are not covered. It exits non-zero when a run differs or only one compiler builds a
+  source. Used for the KernRift #711 mirror; the suite does not run it.
+
+- **`--target=amdgpu-native` compiles ordinary kernels, not only recognised
+  ones.** The native AMD backend matched a kernel against a fixed set of
+  shapes and refused everything else. `src/format_amdgpu_general.mlr` lowers
+  the body as written for integer and `f64` kernels: up to 38 parameters,
+  loads and stores, 64-bit integer arithmetic including `/` and `%`,
+  correctly rounded `f64` division, `if`/`else`, `while`, `for a..b`,
+  `break`, `continue`, `return`. Other kernels reach the recognisers as
+  before. `tests/amdgpu_general/check.py` simulates the generated code and
+  compares it with the CPU, without a GPU. A code object now holds up to 256
+  kernels (was 32).
+- **`--target=hip-amd` prints `&&`, `||`, unary `-` `!` `~` and `for a..b`**
+  inside kernels; they used to come out as a C++ syntax error.
+
 ### Fixed
 
+- **The inliner dropped or reordered an argument's side effects (silent miscompile).** A call of a one-expression
+  function was replaced by its body with each argument substituted where its parameter appears. An argument whose
+  parameter the body never used was deleted with its effects (`f(p(), q(), r())` with body `return x` never ran
+  `q()` or `r()`), parameters read out of order swapped their arguments' evaluation, and a parameter on the right
+  of `&&`/`||` made its argument conditional. A call site is now inlined only when every argument is effect-free;
+  otherwise the real call is emitted and evaluates each argument once, in source order. Calls are tried after
+  their arguments, so `f(g(3), 5)` with both inlinable still inlines both. The trade: a field, element, call or
+  struct-literal argument now keeps the real call (an element or field read can fault, so it is not treated as
+  effect-free). One consequence on `--legacy`: a real call that returns a struct through an integer or
+  type-parameter result loses it (0 or a segfault, #696), and some programs that used to be inlined past that
+  now reach it, e.g. `takes(fst(o.inner))`; the IR back ends are unaffected.
+- **`--arch=arm64` with `@dynamic extern` silently wrote an x86-64 executable (#770).** An arm64 Linux build of
+  any program that declared a `@dynamic extern` (directly or through an import such as `std/cuda.mlr`) went
+  through the x86-64-only dynamic-ELF writer: exit 0, no diagnostic, an image arm64 cannot run. It is now refused
+  with `error: @dynamic extern is not supported for arm64 yet (known defect #770; the arm64 PLT/GOT emitter is
+  #772)`, after codegen and call-fixup resolution, so their errors still come first. Other formats and fat builds
+  are unchanged; their unresolved `@dynamic` calls are #774 (docs/LANGUAGE.md section 24).
+- **CI: the macOS jobs never ran (#778).** They asked for the retired `macos-14` image and were cancelled with no
+  steps. `ci.yml`'s Test (macOS) and `cross-platform.yml`'s macOS ARM64 now run on `macos-26`, and macOS x86_64
+  on the native Intel `macos-26-intel` (it used to run its x86_64 binaries under Rosetta).
+- **Tests: one qemu-user resolver (#769).** `tests/helpers/qemu_bin.sh` (KernRift #227) picks
+  `qemu-NAME-static` or plain `qemu-NAME`; every test script and the CI qemu steps use it, and the row
+  `qemu_resolver_single_site` keeps it that way.
+- **The 32-bit rotate rewrite: wrong results on x86_64 and arm64, an optimizer-dependent answer, and an
+  xtensa build failure (KernRift #711, #714, #715 mirror).** The IR optimizer turns `((x >> n) & 0xFFFFFFFF) |
+  ((x << (32 - n)) & 0xFFFFFFFF)` into one 32-bit rotate without checking that x fits in 32 bits: x86_64 and
+  arm64 rotate x's low half, so `x = 0x1E1E1E1EE, n = 4` printed 3994951198 instead of 4263386654 (`--legacy` and
+  `--O0` were right). For n > 32 (`32 - n` negative, undefined) the rewrite made the result depend on the
+  optimizer on x86_64 and arm64, and on xtensa any program with the idiom failed to build ("IR op 137 not yet
+  implemented"). The rewrite now needs x proven 32-bit (the optimizer's 32-bit-clean flag; riscv32 values are
+  always 32-bit) and, on x86_64 and arm64, n proven <= 32 (a constant, or `n & c` with c <= 32); riscv32 shifts
+  take the count mod 32 exactly as its rotate sequence does. It also accepts the exact bare-SHR form when x is
+  proven 32-bit, and no longer runs on xtensa. A rotate over a value not provably 32-bit, or by an unbounded
+  count, is no longer one instruction on x86_64/arm64. 36 new suite rows: fixtures in `tests/rot711/`, built
+  with and without `--O0` (x86_64, arm64, riscv32) and required to print the same, plus the correct value where
+  the input is defined; `tests/helpers/ror_sites.py` checks the rewrite still fires where it is sound and not
+  where it is not; xtensa builds the idiom with and without `--O0`.
+- **`-g` no longer overflows its debug `.symtab`/`.strtab` footer (KernRift
+  #709 mirror).** The footer kept the name offsets in a 512-entry stack
+  array (a unit with more than 512 functions crashed the compiler) and the
+  names in `fn_count * 64 + 64` bytes (longer names ran past them). Both are
+  sized from the functions now, and the writer stops with an internal error
+  if the names ever outgrow their buffer; the ELF64, Mach-O and COFF object
+  writers get the same bound on `.strtab`. The riscv32 object writer's fixed
+  8 KB `.strtab` is sized from the names too (KernRift #697), though
+  `--arch=riscv32 -c` is still refused before it runs.
+- **`@section` names are decoded like string literals (KernRift #701
+  mirror).** `@section(".text.a\x62c")` was listed as `.section
+  .text.a\x62c`; it is `.text.abc` now. A NUL, line feed or carriage return
+  in the name is refused (it is written on one line of the listing).
+- **`@section` past the 1024th is kept (KernRift #710 mirror).** The table
+  of function sections held 1024 entries and dropped every later
+  `@section` without a word; it grows now. The default fat build parses the
+  source once per slice and never reset the table, so each parse added
+  every `@section` again (harmless while capped at 1024; unbounded once it
+  grew); `mlrc lc` also parses twice in one process. `parser_init` resets
+  the table for every parse, `fn_section_set` stops with an internal error
+  if an entry arrives out of source order, and `--debug` on a fat build
+  prints the table's size after the last parse.
+- Rows `debug_footer_many_and_long_names` (3000 functions; 40 x 200- and
+  1500 x 60-character names), `asm_listing_section_escapes` and
+  `asm_listing_section_past_1024` (red before), and
+  `fat_build_section_table_reset` (the table holds one entry per @section
+  function after a fat build) and `lc_fix_migrates_with_section`, with
+  `tests/helpers/obj_gen.py` and `obj_check.py` (the same files as
+  KernRift's).
+- **An inlined call computes with the parameter's and the result's declared
+  types, as the call does (#670, #683; KernRift fix-670 mirror).** The AST
+  inliner substituted the argument with its own type: an int32 -1 passed to
+  `fn hi(uint64 x) -> uint64 { return x >> 32 }` shifted arithmetically
+  (18446744073709551615 where the call gives 4294967295), and the same went for
+  `<`, `/`, `%`, a declared result, an integer alias or a type parameter
+  (including a struct field, an array element or a builtin's result passed
+  there); a float argument stayed a float, and a bool or char printed `true` /
+  `A` where the call prints 1 / 65. x86_64 and arm64 (IR and `--legacy`, ELF and
+  Windows PE), riscv32, and xtensa (checked on its IR). Each substituted
+  argument, body local and result now gets an `IntCoerce` wrapper (AST kind 58)
+  that carries the declared signedness; nothing narrows, since a call does not
+  either. A float alias (`type Real = f64`) passes the value through like the
+  float type; the alias table now records each alias's target, followed when the
+  alias is looked up, so an alias may name one declared after it; a cycle of
+  aliases (`type A = B` / `type B = A`), which names no type, is now a compile
+  error (a struct's name ends a chain, so `struct P` with `type P = P` still
+  names the struct). Also deliberately tighter: a redeclared alias name
+  (`type A = uint64` then `type A = uint32`), which was accepted and silently
+  ignored, is now a compile error naming the first declaration's file and line,
+  also across imported modules. Both new errors give the declaration's own file
+  and line. A struct value (a variable, a nested-struct field or a struct array
+  element) given to an integer parameter or returned through an integer result
+  is left as before (#690, #696). Where a wrapper provably changes nothing (a
+  literal or a variable already of the target's signedness) it is left out, so
+  those sites keep their bytes. The mega-kernel and helper code objects are
+  unchanged. Rows `inliner_param_signedness`, `inliner_struct_unchanged`,
+  `inliner_skip_bytes`, `inliner_xtensa_shape`, `inliner_param_signedness_obj`,
+  `inliner_param_signedness_windows_wine`, `type_alias_cycle_refused`,
+  `type_alias_redeclared_refused`; docs/LANGUAGE.md gains a type-alias section.
+  Not changed here: destructure targets ignore their signed type (#706),
+  `--legacy` refuses an undeclared `-> v` that the IR back ends accept (#708),
+  and a plain function's float-alias parameter still receives the float's bits
+  through a call (#727).
+
+- **`--legacy` and `--emit=obj` build programs that use `win_load_library` /
+  `win_get_proc_address` (#675).** Both legacy backends refused the two
+  builtins anywhere in a program, even in an arm a constant OS test never
+  takes. `--emit=obj` always goes through the legacy backends, so after the
+  Windows sleep below every `--legacy` or `-c` build of a `std/time.mlr`
+  importer failed. The legacy backends now do what the default backend does:
+  the arguments are evaluated, in order; x86-64 Windows calls `LoadLibraryA` /
+  `GetProcAddress` (the handle waits in a frame slot of its own while the
+  name is evaluated, so names held in locals and nested calls work); every
+  other target, Windows arm64 included, gets 0. A Windows COFF object
+  (`--emit=obj --target=windows`) is accepted, but its import calls carry no
+  relocation yet (#678), so such an object does not run. A `-c` build of a
+  `std/io.mlr` importer (for example `examples/nvptx_add_smoke.mlr`) still
+  fails, now with "undefined function 'str_cat'": `std/io.mlr` calls
+  `str_cat` without importing `std/string.mlr`, and an object keeps every
+  function (#680). Rows:
+  `legacy_win_builtins_off_windows_{x86_64,arm64}`,
+  `legacy_win_builtins_evaluate_args_{x86_64,arm64}`,
+  `win_builtins_obj_off_windows_{x86_64,arm64}`,
+  `win_builtins_coff_obj_windows_{x86_64,arm64}`,
+  `legacy_win_builtins_pe_wine` (eight checks under Wine: literals, locals,
+  nested calls), `legacy_win_builtins_arm64_pe_and_macho_build`,
+  `legacy_win_builtins_arm64_lower_to_zero`, `legacy_win_builtins_fat_windows`,
+  `legacy_win_builtins_user_extern_wins` and
+  `time_monotonic_and_sleep_windows_wine_legacy`
+  (`tests/fixtures/win_builtins_*.mlr`). The two rows that pinned the
+  refusal, `win_load_library_legacy_refused_{x86_64,arm64}`, now build and run
+  the same program as `win_load_library_legacy_builds_{x86_64,arm64}`.
+  Counts 1010 -> 1024.
+- **`std/time.mlr` sleeps on Windows (KernRift #643a).** On Windows the
+  sleep made no call at all and returned at once (and before the #619
+  mirror below, `time_now()` read a zeroed buffer). Windows x86_64 now calls
+  kernel32's `Sleep(ms)`, looked up once through `win_load_library` /
+  `win_get_proc_address` and called with `call_ptr_win64`; the request is
+  rounded up to milliseconds and clamped to `0xFFFFFFFE` (`0xFFFFFFFF` is
+  INFINITE), and the loop sleeps whatever an early wake-up left. Windows
+  arm64, where `win_load_library` is a constant 0, busy-waits on
+  `time_ns()`: the sleep lasts as long as asked but keeps a CPU core busy,
+  and returns at once if the clock reads 0 (unwitnessed: no Windows arm64
+  run). docs/getting-started.md says so. Rows: `time_ms_of_ns_{x86_64,arm64}`
+  and `_windows_wine` (`tests/fixtures/time_ms_of_ns.mlr`, KernRift's
+  cases), `time_monotonic_and_sleep_windows_wine`,
+  `time_sleep_next_windows_wine` and `time_sleep_windows_arm64_spins` (the
+  arm64 PE builds; the IR shows which slice looks `Sleep` up). Counts
+  1003 -> 1009 (1010 with `wine_prefixes_stopped_before_removal`).
+- **`std/time.mlr` sleeps on macOS and resumes after a signal (KernRift
+  #619, #642).** `time_now()` passed Linux's `clock_gettime` number and the
+  sleeps Linux's `nanosleep` on every target; on macOS 228 is another call
+  (arm64: `time_now()` was always 0; x86_64: SIGSYS) and 35 is not a sleep,
+  so sleeps returned at once. `time_now()` is now the `time_ns()` builtin
+  on every target (no allocation; on Linux the same CLOCK_MONOTONIC the GPU
+  watchdogs in `std/hip_kfd.mlr`, `kfd_phase1.mlr` and `kfd_pm4.mlr` had).
+  A sleep makes one OS call per pass and asks the clock what is left, so a
+  sleep cut short by a signal sleeps the rest (it used to return early):
+  `nanosleep` on Linux and Android, `select` with a timeout in
+  microseconds, rounded up, on macOS. A sleep that can't sleep returns
+  early: when the call fails with anything but `EINTR` the sleep returns at
+  once instead of spinning (Windows: the entry above). If the clock reads 0
+  or goes backwards, the sleep
+  makes one full-length call and stops. `time_sleep_ms` of a count whose
+  nanoseconds do not fit in 64 bits sleeps 2^64-1 ns instead of a wrapped
+  count. Rows: `time_monotonic_and_sleep_*` and `time_sleep_next_*`
+  (`tests/fixtures/time_sleep_next.mlr`: the loop's two decisions) on
+  x86_64 and arm64, IR and `--legacy`; `time_now_is_time_ns_in_hip_kfd_build`
+  (IR and listing, no GPU run); `time_sleep_eintr_resumes_x86_64` and
+  `time_sleep_einval_stops_x86_64` (strace injects the error; CI installs
+  strace); `syscall_nums_time_mlr_per_target`; the allow-list entries for
+  the old numbers are gone. `tests/macos_errno/run_macos.sh` runs
+  `mac_time_basic_*` and `mac_w_sleep_*` (unwitnessed on real macOS).
+  Counts 991 -> 1003.
+- **`time_ns()` on macOS is monotonic (KernRift #621).** It was
+  `gettimeofday`, a wall clock that jumps when the clock is set. It is now
+  `mach_absolute_time` scaled by the timebase, on all four backends (IR and
+  `--legacy`, x86_64 and arm64), with two raw traps:
+  `gettimeofday(NULL, NULL, &mabs)`, which writes `mach_absolute_time`
+  through its third argument, and Mach trap 89 `mach_timebase_info_trap`.
+  The result is `(mabs / denom) * numer + ((mabs % denom) * numer) / denom`,
+  unsigned, so it cannot overflow before the true value does. It returns 0
+  when either trap fails or the denominator is 0, and on kernels before
+  macOS 10.12, which do not report `mach_absolute_time`. One helper per arch
+  emits the arithmetic (`emit_x86_darwin_ticks_to_ns`,
+  `emit_a64_darwin_ticks_to_ns`); the sequence is KernRift's, minus its
+  errno fix-up after gettimeofday (MLRift has none yet, KernRift #622).
+  Hidden test switch, not in `--help`: `--test-darwin-ticks-to-ns` (refused
+  without `MLRC_TEST__DARWIN_TICKS=1`) makes
+  `__mlr_darwin_ticks_to_ns(ticks, numer, denom)` a builtin (IR op 153;
+  KernRift's 155) that runs exactly that helper, on x86_64 and arm64 only
+  (riscv32 and xtensa: a located error). Rows: `macos_time_ns_*`
+  (`tests/helpers/macho_time_ns.py`, KernRift's file, decodes every field of
+  the sequence; 12 mutants, each red in its own field; selftest 105),
+  `macos_ticks_to_ns_*` (`tests/fixtures/darwin_ticks_to_ns.mlr` on Linux,
+  natively and under qemu, against Python's exact integers, with a
+  spilled-operand case; refusals; the env gate) and
+  `macos_time_ns_helper_link_*` (the fixture's helper bytes are the bytes at
+  every macOS site). `tests/macos_errno/gtod.mlr` checks on a real Mac that
+  time_ns is non-zero, does not go back, and moves within 10% of the wall
+  clock over a 200 ms `select()` sleep; `tests/smoke/gtod_sentinel.mlr` no
+  longer expects a wall-clock value on macOS. MLRift's macOS binaries are
+  unwitnessed on real macOS. Counts 981 -> 991.
+- **macOS `time_ns()` passes gettimeofday's third argument (KernRift
+  #618).** Darwin's gettimeofday is `(tp, tzp, uint64_t
+  *mach_absolute_time)` and XNU writes the third pointer when it is
+  non-NULL. Every macOS `time_ns()` -- IR and `--legacy`, x86_64 and arm64,
+  so `-c` objects too -- zeroed only the first two, leaving rdx / x2 holding
+  whatever the previous call put there: real XNU then wrote 8 bytes of
+  mach_absolute_time through it (or failed with EFAULT, ignored), and
+  iDroid's ikernel faulted on it. The third argument is now 0, the timeval
+  is zeroed before the call, a failed call returns 0 instead of whatever the
+  timeval holds, and on arm64 tv_usec (an int32 followed by 4 padding bytes)
+  is read with a 32-bit load. Witnesses: the `macos_time_ns_*` rows
+  (`tests/helpers/macho_time_ns.py` decodes the sequence, with in-place
+  mutants; `tests/helpers/mlrbo_slices.py` extracts the fat binary's
+  slices) and `tests/smoke/gtod_sentinel.mlr`, which the smoke loops run on
+  macOS: arg 3 points at a sentinel that the old code let the kernel
+  overwrite. The mac-x64 smoke runs on x86 XNU in cross-platform.yml's
+  macOS x86_64 job (`macos-26-intel`, #778) and under Rosetta in ci.yml's
+  Test (macOS) job.
+- **`--target=amdgpu-native` no longer compiles a kernel into a different
+  one.** Several shape recognisers accepted a kernel on its outline and
+  ignored its body: any kernel with six parameters and a `while` became
+  `gemm_f32`, and a guarded five-parameter kernel became `relax_step`, with
+  exit status 0. `csr_e_deliver` in `examples/gpu_stage13.mlr` was one such
+  kernel. The recognisers now see only kernels with an `f32`/`f16` value or a
+  marker call, and the fallback shapes only kernels that call nothing it would
+  not emit. Row `amdgpu_native_no_outline_match`.
+- **The test suite keeps every scratch file in one private directory (T0-ML,
+  KernRift #250 mirror).** `tests/run_tests.sh` wrote some 600 literal `/tmp`
+  paths and left files behind on an interrupted run. It now resolves one root
+  (`MLR_TEST_TMP` > `TMPDIR` > `/tmp`, refused with exit 2 when relative,
+  inside the checkout, not exec-capable or oddly named), checks its free space
+  -- quota included -- against `tests/helpers/tmp_headroom_floor.txt`
+  (`MLR_TEST_MIN_FREE_GIB` / `_INODES` override), creates `mlrc_suite.XXXXXX`
+  there, exports it as `TMPDIR`, and removes it at exit and on INT/TERM/HUP.
+  The standalone harnesses, `make test`'s compiler wrapper (now
+  `build/mlrc-test`), `make bootstrap` and the bpe smoke programs follow the
+  same root. The suite refuses to start inside another run of itself
+  (`MLR_SUITE_ACTIVE`). Rows `suite_tmp_*`, `suite_exit_trap_chain`,
+  `suite_abort_removes_scratch`, `suite_no_nested_suite`,
+  `suite_refuses_inner_suite` and `bpe_smoke_writes_under_tmpdir` hold it.
+- **Two `mlr` runs at once no longer share one staging file (#377).** The
+  runner wrote every extracted program to one fixed path, ignoring `TMPDIR` --
+  `/tmp/.mlr-exec` on Linux and macOS, `.\mlr-run.exe` on Windows,
+  `/data/local/tmp/mlr-exec` or `./mlr-exec` on Android -- so a second run
+  started while the first one's program ran failed ("mlr: failed to create
+  temp file") or replaced the bytes the first was about to exec. KernRift's
+  fix is ported: Linux and Android exec from a memfd (no file), else from an
+  exclusive `$TMPDIR/.mlr-exec.<pid>.<n>` unlinked before the exec; macOS
+  runs that file as a child and removes it (SIGCHLD reset so an ignored one
+  cannot turn the status into 0); Windows claims slot `.\mlr-run-<n>.exe` by
+  holding `.\mlr-run-<n>.lock`; Termux writes to the wrapper's per-run
+  `$MLR_EXEC_FALLBACK` file (`packaging/mlr.sh`, which must be installed with
+  `mlr-bin`). `MLR_RUNNER_EXEC=file|fork` and `MLR_RUNNER_TRACE=1` let the
+  suite drive and see each route (rows `runner_exec_paths_are_per_run`,
+  `runner_windows_slots_are_claimed`).
+- **`atomic_store` changed the variable it stored (#102, x86_64).** The IR
+  backend lowered it to `lock xchg [ptr], val`, and `xchg` swaps: the old memory
+  word landed in the value's own register, so code that used the value after the
+  call read what had been in memory before. It is now `xchg` through a scratch
+  register -- still sequentially consistent, value untouched.
+- **`atomic_add` changed its delta operand (#101, x86_64).** `lock xadd` returned
+  the old value in the delta's own register (`v = 6; old = atomic_add(p, v);
+  v * 100 + old` was 4040, not 640). `atomic_sub` was safe; both now share one
+  lowering through a scratch register.
+- **`atomic_cas` through a spilled pointer swapped at a wild address (#351,
+  x86_64).** A pointer not held in a register was reloaded into rax and then
+  overwritten by the expected value (register pressure, or a static's address
+  hoisted out of a CAS loop) -- a crash. arm64 and `--legacy` were correct.
+- **arm64 `atomic_cas` with operands in far stack slots reported failure.** A
+  desired value in a spill slot more than 32 KiB up was reloaded through x11,
+  which already held the expected value, so the compare ran against an address.
+  Mirror of KernRift F1, as is the x86_64 and arm64 scratch-register cleanup in
+  the same change.
 - **`fn f() -> f32 { return 1.5f }` no longer fails type checking.** Sema
   reported every float literal as `f64` regardless of the `f` suffix, so the
   return-kind check saw f32-declared against f64-actual and rejected it —
@@ -27,6 +328,61 @@ All notable changes to `mlrc` are documented in this file.
     `fn f() -> f64 { return 1.5f }`, which previously compiled and was a
     silent miscompile: the callee left f32 bits in `xmm0` and a non-inlined
     caller read them as `f64` (returned `0.0` for `1.5f`).
+
+- **Syscall-number tables stop on a number they have no entry for
+  (KernRift #620, #646).** The macOS arms mapped 228 to Darwin 228
+  (fgetattrlist) and 257 (openat) to open with the arguments shifted, and
+  every table passed an unknown number through. Those entries, abstract 15
+  and the riscv32 entries no caller passes are gone; a missing number is
+  "internal error: <table> has no <OS> number for Linux syscall <n>".
+  Output is byte-identical for every program tried. Hidden test switch,
+  not in `--help`: `--selftest-syscall-nr[=<table>:<os>:<nr>]`.
+
+- **The Windows runner row uses a private Wine prefix (#659).**
+  `runner_windows_slots_are_claimed` ran plain `wine` in the user's
+  `~/.wine`; it now runs in its own prefix under the suite's scratch
+  directory. Row `wine_launches_use_a_private_prefix`. Each row that has a
+  private prefix now stops its wineserver (`-k`, then `-w`) before it removes
+  the prefix: removed under a live server, a prefix whose wineboot hung kept
+  its wineserver, wineboot and services running after the suite ended,
+  holding the suite's inherited fds, so a `run_in_slot` slot stayed taken.
+  Row `wine_prefixes_stopped_before_removal`.
+
+- **`--emit=ir` names both targets of a `br_cond` and the callee of a
+  `call` (KernRift C5).** A `br_cond` line showed only the block taken when
+  the condition is non-zero; the other one (the block's `succ0`) was not
+  printed. It is now `br_cond vC, bbT, bbE`, and a call is `call @62 nr_x`
+  instead of `call @62`. Row `ir_dump_names_both_targets_and_callee`
+  (`tests/fixtures/ir_dump_cfg.mlr`).
+
+- **The syscall numbers are checked against tables (KernRift #620 L1/L2
+  mirror).** tests/data/darwin_sysnums.txt and linux_sysnums.txt list every
+  number the compiler, std, the runner and mlrc use, with who uses each;
+  tests/helpers/macho_trap_numbers.py checks the trap immediates of macOS
+  images, tests/helpers/ir_syscall_raw_nums.py the numbers that reach
+  `syscall_raw` (a constant pass over `--emit=ir`), for macOS and Linux /
+  Android x86_64 and arm64. Both helpers are KernRift's files. Known wrong
+  numbers are on `allow` / `trap` lines naming their bug: #619 (std/time.mlr
+  on macOS), #662 (`save_proposal_override`), #663 (std/thread.mlr) and
+  #664 (src/format_hip.mlr): Linux x86_64 numbers off that target; std/sys.mlr's
+  device API (register #5). New fixture tests/fixtures/std_together.mlr.
+  12 rows, `syscall_nums_*` and `linux_sysnums_agree_with_compiler`.
+
+- **Real-macOS probes and their runner (#651).** tests/macos_errno/ gains
+  darwin_nums.mlr (the Darwin numbers, by `syscall_raw`; MLRift's copy of
+  KernRift's, judging the positive errno MLRift returns until #622),
+  gtod.mlr (#618), time_basic.mlr (the #619 row), build.sh and
+  run_macos.sh (12 rows per arch, also x86_64 under Rosetta). ci.yml's
+  Linux job builds them and the macOS job runs them last. UNWITNESSED on
+  real macOS: no MLRift CI run since. Host rows
+  `macos_probes_build_and_runner_parses`,
+  `run_macos_judge_reports_probe_fail`,
+  `macos_time_basic_probe_passes_on_linux`; the probes join the
+  syscall-number rows' build set.
+  The Darwin table's entries the probe uses are pinned to KernRift's
+  real-macOS transcripts (tests/data/darwin_probe/via-kr/, KernRift CI run
+  51704561526; KR binaries, not ML), checked by the shared
+  tests/helpers/darwin_probe_check.py (rows `darwin_probe_*`).
 
 ### Breaking
 

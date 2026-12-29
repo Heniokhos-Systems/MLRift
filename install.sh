@@ -85,10 +85,11 @@ chmod +x "$INSTALL_DIR/mlrc"
 echo "Downloading $MLR_ASSET..."
 if [ "$IS_TERMUX" = "1" ]; then
     # Termux on Android 14+ denies raw execve of files in
-    # /data/data/com.termux/. The runner extracts the slice and exits 120;
-    # the canonical packaging/mlr.sh shell wrapper catches that and re-execs
-    # ./mlr-exec from the user's shell context (where Termux's libc
-    # LD_PRELOAD makes execve succeed). Install both mlr-bin and mlr.
+    # /data/data/com.termux/. The runner writes the slice to the per-run
+    # file the canonical packaging/mlr.sh shell wrapper made for it and exits
+    # 120; the wrapper runs that file from the user's shell context (where
+    # Termux's libc LD_PRELOAD makes execve succeed) and removes it. Install
+    # both mlr-bin and mlr.
     curl -sL -o "$INSTALL_DIR/mlr-bin" "$BASE/$MLR_ASSET"
     chmod +x "$INSTALL_DIR/mlr-bin"
     curl -sL -o "$INSTALL_DIR/mlr" \
