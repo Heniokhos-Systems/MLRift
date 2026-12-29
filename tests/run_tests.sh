@@ -18730,7 +18730,7 @@ rm -f "$TLJ_SRC" "$TLJ_BIN"
 # 93c1053 / MLRift 9f8ecd9; positive controls are marked as such.
 echo ""
 echo "--- lexer / import-scanner parity (ANCHOR LEXIMP) ---"
-LIP_D="$DIR/../test_tmp_leximp_$$"
+LIP_D="$SUITE_TMP/leximp"
 rm -rf "$LIP_D"; mkdir -p "$LIP_D"
 
 # THE COMPILER IS NAMED BY AN ABSOLUTE PATH. Every row cds into its probe
@@ -18761,8 +18761,8 @@ LIP_ROOT="$(cd "$DIR/.." && pwd)"
 # lip_err <name> <want>: compiles $LIP_D/<name>/m.mlr (from inside that
 # directory) and wants a refusal whose first stderr line is exactly <want>.
 lip_err() {
-    local name="$1"; local want="$2"
     TOTAL=$((TOTAL + 1))
+    local name="$1"; local want="$2"
     local d="$LIP_D/$name"
     local out st first
     out=$(cd "$d" && "$LIP_CC" $MLRC_FLAGS "m.mlr" -o "$d/a.out" 2>&1); st=$?
@@ -18782,8 +18782,8 @@ lip_err() {
 # lip_lines <name> <first> <count> <want>: like lip_err, but stderr lines
 # <first>..<first+count-1>, joined by newlines, must equal <want>.
 lip_lines() {
-    local name="$1"; local from="$2"; local cnt="$3"; local want="$4"
     TOTAL=$((TOTAL + 1))
+    local name="$1"; local from="$2"; local cnt="$3"; local want="$4"
     local d="$LIP_D/$name"
     local out st got
     out=$(cd "$d" && "$LIP_CC" $MLRC_FLAGS "m.mlr" -o "$d/a.out" 2>&1); st=$?
@@ -18799,8 +18799,8 @@ lip_lines() {
 }
 # lip_run <name> <want stdout> <want exit> [extra flags]: compiles and RUNS.
 lip_run() {
-    local name="$1"; local want="$2"; local wexit="$3"; local extra="$4"
     TOTAL=$((TOTAL + 1))
+    local name="$1"; local want="$2"; local wexit="$3"; local extra="$4"
     local d="$LIP_D/$name"
     if (cd "$d" && "$LIP_CC" $MLRC_FLAGS $extra "m.mlr" -o "$d/a.out" > "$d/cc.log" 2>&1); then
         local got gexit
@@ -18862,39 +18862,33 @@ lip_run lip_fstr_escapes "$(printf 't\tn\\5q"zA{}')" 0 --legacy
 #      R2: the same f-string built for arm64 and RUN -- the legacy arm64
 #      lowering is a third copy of the segment loop, and nothing executed it
 #      (reverting its fstr_part_bake call left every row green). Natively on an
-#      aarch64 host, else under qemu-aarch64; skipped, not counted, without one.
+#      aarch64 host, else under qemu-aarch64 (qemu_bin); a counted skip without one.
 LIP_A64_RUN=""
 if [ "$(uname -m)" = "aarch64" ]; then
     LIP_A64_RUN="direct"
-elif command -v qemu-aarch64-static > /dev/null 2>&1; then
-    LIP_A64_RUN="qemu-aarch64-static"
-elif command -v qemu-aarch64 > /dev/null 2>&1; then
-    LIP_A64_RUN="qemu-aarch64"
+else
+    LIP_A64_RUN="$(qemu_bin aarch64 || true)"
 fi
-if [ -n "$LIP_A64_RUN" ]; then
-    for lip_mode in ir legacy; do
-        TOTAL=$((TOTAL + 1))
-        lip_d="$LIP_D/lip_fstr_escapes"
-        lip_x=""; [ "$lip_mode" = "legacy" ] && lip_x="--legacy"
-        if (cd "$lip_d" && "$LIP_CC" --arch=arm64 $lip_x m.mlr -o "$lip_d/a64.out" > "$lip_d/a64.log" 2>&1); then
-            if [ "$LIP_A64_RUN" = "direct" ]; then lip_got=$("$lip_d/a64.out"); lip_ge=$?
-            else lip_got=$("$LIP_A64_RUN" "$lip_d/a64.out"); lip_ge=$?; fi
-            if [ "$lip_got" = "$(printf 't\tn\\5q"zA{}')" ] && [ "$lip_ge" = "0" ]; then
-                PASS=$((PASS + 1))
-            else
-                echo "FAIL: lip_fstr_escapes_arm64_$lip_mode (got '$lip_got' exit $lip_ge)"
-                FAIL=$((FAIL + 1))
-            fi
+for lip_mode in ir legacy; do
+    TOTAL=$((TOTAL + 1))
+    lip_d="$LIP_D/lip_fstr_escapes"
+    lip_x=""; [ "$lip_mode" = "legacy" ] && lip_x="--legacy"
+    if [ -z "$LIP_A64_RUN" ]; then
+        skip_row lip_fstr_escapes_arm64_$lip_mode "no aarch64 host and no qemu-aarch64"
+    elif (cd "$lip_d" && "$LIP_CC" --arch=arm64 $lip_x m.mlr -o "$lip_d/a64.out" > "$lip_d/a64.log" 2>&1); then
+        if [ "$LIP_A64_RUN" = "direct" ]; then lip_got=$("$lip_d/a64.out"); lip_ge=$?
+        else lip_got=$("$LIP_A64_RUN" "$lip_d/a64.out"); lip_ge=$?; fi
+        if [ "$lip_got" = "$(printf 't\tn\\5q"zA{}')" ] && [ "$lip_ge" = "0" ]; then
+            PASS=$((PASS + 1)); echo "  lip_fstr_escapes_arm64_$lip_mode: PASS"
         else
-            echo "FAIL: lip_fstr_escapes_arm64_$lip_mode (did not compile: $(head -1 "$lip_d/a64.log"))"
+            echo "FAIL: lip_fstr_escapes_arm64_$lip_mode (got '$lip_got' exit $lip_ge)"
             FAIL=$((FAIL + 1))
         fi
-    done
-else
-    for lip_mode in ir legacy; do
-        TOTAL=$((TOTAL + 1)); skip_row lip_fstr_escapes_arm64_$lip_mode "no aarch64 host and no qemu-aarch64"
-    done
-fi
+    else
+        echo "FAIL: lip_fstr_escapes_arm64_$lip_mode (did not compile: $(head -1 "$lip_d/a64.log"))"
+        FAIL=$((FAIL + 1))
+    fi
+done
 #      An embedded NUL is part of the segment on EVERY backend: the composed
 #      string is "a\0b5", which print() ends at the NUL -- so "a". A lowering
 #      that measured the segment with strlen would copy only "a" and write the
@@ -19105,32 +19099,42 @@ lip_lines lip_diag_undeclared 1 3 "m.mlr:2:14: error: use of undeclared identifi
 #      bytes were read, so a HOME entry straddling byte 4096 was cut (and
 #      str_len ran off the end of the buffer), and one past it was never seen:
 #      the $HOME stdlib directory silently dropped out of the search path.
-if [ -r /proc/self/environ ]; then
-    lip_h="$LIP_D/home"
-    mkdir -p "$lip_h/fake/.local/share/mlrift/std" "$lip_h/w"
-    printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/mlrift/std/zzleximp.mlr"
-    printf 'import "std/zzleximp.mlr"\nfn main() {\n    exit(zz_helper())\n}\n' > "$lip_h/w/m.mlr"
-    for lip_pad in 4085 5000; do
-        TOTAL=$((TOTAL + 1))
-        lip_p=$(head -c $lip_pad /dev/zero | tr '\0' 'a')
-        if (cd "$lip_h/w" && env -i PAD=$lip_p HOME="$lip_h/fake" "$LIP_CC" $MLRC_FLAGS m.mlr -o a.out > /dev/null 2>&1) &&
-           (cd "$lip_h/w" && ./a.out); [ "$?" = "9" ]; then
-            PASS=$((PASS + 1))
-        else
-            echo "FAIL: lip_home_past_4096_pad$lip_pad (the \$HOME stdlib import did not resolve)"
-            FAIL=$((FAIL + 1))
-        fi
-    done
-fi
+lip_h="$LIP_D/home"
+mkdir -p "$lip_h/fake/.local/share/mlrift/std" "$lip_h/w"
+printf 'fn zz_helper() -> uint64 { return 9 }\n' > "$lip_h/fake/.local/share/mlrift/std/zzleximp.mlr"
+printf 'import "std/zzleximp.mlr"\nfn main() {\n    exit(zz_helper())\n}\n' > "$lip_h/w/m.mlr"
+for lip_pad in 4085 5000; do
+    TOTAL=$((TOTAL + 1))
+    lip_p=$(head -c $lip_pad /dev/zero | tr '\0' 'a')
+    if [ ! -r /proc/self/environ ]; then
+        skip_row lip_home_past_4096_pad$lip_pad "no /proc/self/environ"
+    elif (cd "$lip_h/w" && env -i PAD=$lip_p HOME="$lip_h/fake" "$LIP_CC" $MLRC_FLAGS m.mlr -o a.out > /dev/null 2>&1) &&
+       (cd "$lip_h/w" && ./a.out); [ "$?" = "9" ]; then
+        PASS=$((PASS + 1)); echo "  lip_home_past_4096_pad$lip_pad: PASS"
+    else
+        echo "FAIL: lip_home_past_4096_pad$lip_pad (the \$HOME stdlib import did not resolve)"
+        FAIL=$((FAIL + 1))
+    fi
+done
 
 # 116. A short read of a module is refused, not compiled truncated. sysfs
 #      reports st_size 4096 for a file whose read returns a few bytes, which is
-#      exactly a short read; skipped (not counted) where that file is absent.
+#      exactly a short read; a counted skip where that file is absent.
 lip_sysf=/sys/kernel/mm/transparent_hugepage/enabled
+lip_sr_want="error: short read on 'sysf.mlr': the file ended before the size it reported, so this module is truncated. Refusing rather than compiling source that was never written"
+TOTAL=$((TOTAL + 1))
 if [ -r "$lip_sysf" ] && [ "$(stat -L -c %s "$lip_sysf")" -gt "$(wc -c < "$lip_sysf")" ]; then
     lip_src lip_short_read m.mlr 'import "sysf.mlr"\nfn main() {\n    exit(0)\n}\n'
     ln -s "$lip_sysf" "$LIP_D/lip_short_read/sysf.mlr"
-    lip_err lip_short_read "error: short read on 'sysf.mlr': the file ended before the size it reported, so this module is truncated. Refusing rather than compiling source that was never written"
+    lip_sr_out=$(cd "$LIP_D/lip_short_read" && "$LIP_CC" $MLRC_FLAGS m.mlr -o a.out 2>&1); lip_sr_st=$?
+    if [ "$lip_sr_st" != "0" ] && [ "$(printf '%s\n' "$lip_sr_out" | head -1)" = "$lip_sr_want" ]; then
+        PASS=$((PASS + 1)); echo "  lip_short_read: PASS"
+    else
+        echo "FAIL: lip_short_read (exit $lip_sr_st: $(printf '%s\n' "$lip_sr_out" | head -1))"
+        FAIL=$((FAIL + 1))
+    fi
+else
+    skip_row lip_short_read "no sysfs file that reports more bytes than it reads"
 fi
 
 # R2. The compiler builds from src/main.mlr through its imports, and that is the
@@ -19157,18 +19161,18 @@ else
 fi
 
 # R2. This block is the generator's output, byte for byte.
+TOTAL=$((TOTAL + 1))
 if command -v python3 > /dev/null 2>&1; then
-    TOTAL=$((TOTAL + 1))
     lip_have=$(sed -n '/^# --- lexer \/ import-scanner parity (ANCHOR LEXIMP) /,/^# --- end of lexer \/ import-scanner parity (ANCHOR LEXIMP END) ---$/p' "$DIR/run_tests.sh")
     lip_want=$(python3 "$DIR/gen_leximp_block.py" mlr)
     if [ -n "$lip_want" ] && [ "$lip_have" = "$lip_want" ]; then
-        PASS=$((PASS + 1))
+        PASS=$((PASS + 1)); echo "  lip_block_is_generated: PASS"
     else
         echo "FAIL: lip_block_is_generated (run_tests.sh's LEXIMP block differs from python3 tests/gen_leximp_block.py mlr)"
         FAIL=$((FAIL + 1))
     fi
 else
-    TOTAL=$((TOTAL + 1)); skip_row lip_block_is_generated "no python3"
+    skip_row lip_block_is_generated "no python3"
 fi
 rm -rf "$LIP_D"
 # --- end of lexer / import-scanner parity (ANCHOR LEXIMP END) ---
