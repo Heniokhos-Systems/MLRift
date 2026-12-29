@@ -1019,7 +1019,7 @@ it needs real AMD GPU hardware dispatch, which this reference is never
 verified against directly), and `--arch=xtensa` — but only as
 `--freestanding`: plain `--arch=xtensa` and `--arch=xtensa --emit=obj`
 both fail ("not yet implemented") — and none of these are covered by
-this claim. `&&` and `||` still short-circuit (`src/ir.mlr:3642` and
+this claim. `&&` and `||` still short-circuit (`src/ir.mlr:3652` and
 `:3649`) — verified separately: `0==1 && rhs()==1` never calls `rhs()`
 — so the right operand of those may not run at all.
 
@@ -4923,11 +4923,14 @@ the four bytes of `2.5f` and an `f32` value stored through `as f64` is
 widened. Through `as f16` a float value is stored as its f16 bits, the
 ones `f32_to_f16` gives (`1.5` writes `0x3E00`); an f16 is an integer
 bit pattern in this language, so a load through `as f16` gives those
-bits back. An integer value is stored as its raw bits, and a float value
+bits back. A compound store through `as f16` does its arithmetic on the
+value: `*(p as f16) += 1.0` on `1.5` leaves `2.5` (`0x4100`). An integer
+value is stored as its raw bits, and a float value
 stored through an integer cast type is stored as its own bits. Both
 backends behave this way. Before #809 the `--legacy` backend wrote the
 low half of the f64 bits instead, which is `0` for `2.5`, and before
-#810 every backend wrote `0` through `as f16`.
+#810 every backend wrote `0` through `as f16` (and, before #105/#106,
+the compound form added to the bit pattern).
 
 An `unsafe { ... }` block is not a general scope, and
 **it takes exactly one pointer operation, not "one or more" — a second

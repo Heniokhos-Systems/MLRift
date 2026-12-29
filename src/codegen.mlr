@@ -3492,6 +3492,37 @@ fn emit_unify_float_pair(uint64 lhs_fk, uint64 rhs_fk) -> uint64 {
 // Without this an f64 value stored into an f32 slot wrote the LOW 32 BITS of
 // the f64 -- zero for any ordinary value -- which is why `f32[N] a; a[0] = 1.5`
 // read back 0. Same rule ir_coerce_float_store applies on the IR side.
+// f16 bits in eax -> that value as an f32 in xmm0: the f16_to_f32
+// builtin's conversion, also used by the read half of a compound store
+// through `as f16` (#105/#106).
+fn emit_eax_f16_to_f32_xmm0() {
+    // rax = f16 bits (u16 value)
+    // sign: (rax >> 15) & 1 → bit 31 of f32
+    // mov ecx, eax — save f16 bits
+    emit_byte(0x89); emit_byte(0xC1)
+    // sign: shl eax, 16; and eax, 0x80000000
+    emit_byte(0xC1); emit_byte(0xE0); emit_byte(16)
+    emit_byte(0x25); emit_u32_le(0x80000000)
+    // mov edx, eax — save sign
+    emit_byte(0x89); emit_byte(0xC2)
+    // exp: mov eax, ecx; shr eax, 10; and eax, 0x1F; add eax, 112
+    emit_byte(0x89); emit_byte(0xC8)
+    emit_byte(0xC1); emit_byte(0xE8); emit_byte(10)
+    emit_byte(0x25); emit_u32_le(0x1F)
+    emit_byte(0x05); emit_u32_le(112)
+    // shl eax, 23; or edx, eax
+    emit_byte(0xC1); emit_byte(0xE0); emit_byte(23)
+    emit_byte(0x09); emit_byte(0xC2)
+    // mantissa: mov eax, ecx; and eax, 0x3FF; shl eax, 13
+    emit_byte(0x89); emit_byte(0xC8)
+    emit_byte(0x25); emit_u32_le(0x3FF)
+    emit_byte(0xC1); emit_byte(0xE0); emit_byte(13)
+    // or eax, edx — f32 bits
+    emit_byte(0x09); emit_byte(0xD0)
+    // movd xmm0, eax: 66 0F 6E C0
+    emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0)
+}
+
 // f32 in xmm0 -> its f16 bits in eax (upper rax zero): the f32_to_f16
 // builtin's conversion, also used by a store through `as f16` (#810).
 // IEEE 754: f32 = sign(1) exp(8,bias=127) mant(23)
@@ -4639,11 +4670,19 @@ fn gen_expr(uint64 node) {
         // arithmetic, and this backend does float arithmetic in xmm0. Saying
         // nothing here is what made `*(p as f64) += 1.5` come out as the bare
         // RHS: the BinOp saw an integer LHS and never took its float path.
-        // f16 (3) stays integer on purpose — see the kind-41 note.
+        // f16 (3): this node is only ever the read half of `OP=`, whose
+        // arithmetic is on the VALUE, so the bits become an f32 (as
+        // f16_to_f32 gives it) and the store converts back (#105/#106,
+        // #810). A plain `-> x` load (kind 41) keeps the bit pattern.
         uint64 wple_fk = wple_d3 & 15
         if wple_fk == 1 || wple_fk == 2 {
             emit_rax_bits_to_xmm0(wple_fk)
             expr_is_float = wple_fk
+            return
+        }
+        if wple_fk == 3 {
+            emit_eax_f16_to_f32_xmm0()
+            expr_is_float = 2
             return
         }
         expr_is_float = 0
@@ -9738,31 +9777,7 @@ fn gen_expr(uint64 node) {
             uint32 first_arg = ast_child(node)
             uint64 wfa = first_arg
             gen_expr(wfa)
-            // rax = f16 bits (u16 value)
-            // sign: (rax >> 15) & 1 → bit 31 of f32
-            // mov ecx, eax — save f16 bits
-            emit_byte(0x89); emit_byte(0xC1)
-            // sign: shl eax, 16; and eax, 0x80000000
-            emit_byte(0xC1); emit_byte(0xE0); emit_byte(16)
-            emit_byte(0x25); emit_u32_le(0x80000000)
-            // mov edx, eax — save sign
-            emit_byte(0x89); emit_byte(0xC2)
-            // exp: mov eax, ecx; shr eax, 10; and eax, 0x1F; add eax, 112
-            emit_byte(0x89); emit_byte(0xC8)
-            emit_byte(0xC1); emit_byte(0xE8); emit_byte(10)
-            emit_byte(0x25); emit_u32_le(0x1F)
-            emit_byte(0x05); emit_u32_le(112)
-            // shl eax, 23; or edx, eax
-            emit_byte(0xC1); emit_byte(0xE0); emit_byte(23)
-            emit_byte(0x09); emit_byte(0xC2)
-            // mantissa: mov eax, ecx; and eax, 0x3FF; shl eax, 13
-            emit_byte(0x89); emit_byte(0xC8)
-            emit_byte(0x25); emit_u32_le(0x3FF)
-            emit_byte(0xC1); emit_byte(0xE0); emit_byte(13)
-            // or eax, edx — f32 bits
-            emit_byte(0x09); emit_byte(0xD0)
-            // movd xmm0, eax: 66 0F 6E C0
-            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0)
+            emit_eax_f16_to_f32_xmm0()
             expr_is_float = 2
             return
         }

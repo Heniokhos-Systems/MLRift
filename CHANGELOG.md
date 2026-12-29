@@ -65,6 +65,12 @@ All notable changes to `mlrc` are documented in this file.
   writes `0x3E00`, the bits `f32_to_f16` gives (an f64 is narrowed to
   f32 first). An integer value is still stored raw.
   `ptr_store_f16_dest_converts` covers both arches and both backends.
+- **A compound store through `as f16` works on the value (#105, #106).**
+  `*(p as f16) += 1.0` added 1.0 to the bit pattern: 1.5 became 15872
+  (IR) or 15360 (`--legacy`), and `*= 2.0` gave 0 or 16384. The read half
+  is now the f16's f32 value (as `f16_to_f32` gives it) and the store
+  converts back (#810), so 1.5 += 1.0 is 2.5 on all four backends, in
+  the `volatile` form too. `ptr_compound_f16_is_value_arith` covers them.
 
 - **A volatile access on arm64's default backend has its own width.**
   `vload8/16/32`, `vstore8/16/32`, a narrow `device` field and the read half

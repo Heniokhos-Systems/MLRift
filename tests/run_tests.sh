@@ -11888,6 +11888,60 @@ for PHF_ARCH in x86_64 arm64; do
     done
 done
 rm -f $SUITE_TMP/mlrc_phf_$$ $SUITE_TMP/mlrc_phf_$$.mlr
+# #105/#106: `*(p as f16) OP= v` does its arithmetic on the f16's VALUE:
+# the read half became an f32 (f16_to_f32), the store converts back
+# (#810). The read half was the raw bit pattern, so 1.5 += 1.0 gave 15872
+# (IR) or 15360 (legacy) and *= 2.0 gave 0 or 16384. Exit codes: 1 `+=`,
+# 2 `*=`, 3 the volatile form, 4 `-=` to a negative value. Parent compiler
+# (with #810): exit 1 on all four.
+PCH_SRC='fn main() {
+    uint64 p = alloc(64)
+    uint16 a = 0
+    unsafe { *(p as f16) = 1.5 }
+    unsafe { *(p as f16) += 1.0 }
+    unsafe { *(p as uint16) -> a }
+    if a != 16640 { exit(1) }
+    unsafe { *(p as f16) *= 2.0 }
+    unsafe { *(p as uint16) -> a }
+    if a != 17664 { exit(2) }
+    volatile { *(p + 2 as f16) = 1.5 }
+    volatile { *(p + 2 as f16) += 1.0 }
+    unsafe { *(p + 2 as uint16) -> a }
+    if a != 16640 { exit(3) }
+    unsafe { *(p + 4 as f16) = 1.5 }
+    unsafe { *(p + 4 as f16) -= 3.5 }
+    unsafe { *(p + 4 as uint16) -> a }
+    if a != 49152 { exit(4) }
+    exit(42)
+}'
+printf '%s\n' "$PCH_SRC" > $SUITE_TMP/mlrc_pch_$$.mlr
+for PCH_ARCH in x86_64 arm64; do
+    for PCH_MODE in ir legacy; do
+        TOTAL=$((TOTAL + 1))
+        or_runner $PCH_ARCH
+        if [ -n "$OR_NO" ]; then
+            skip_row "ptr_compound_f16_is_value_arith $PCH_ARCH $PCH_MODE" "$OR_NO"
+            continue
+        fi
+        PCH_FLAG=""
+        [ "$PCH_MODE" = legacy ] && PCH_FLAG="--legacy"
+        rm -f $SUITE_TMP/mlrc_pch_$$
+        PCH_GOT="no binary"
+        if $MLRC --arch=$PCH_ARCH $PCH_FLAG $SUITE_TMP/mlrc_pch_$$.mlr -o $SUITE_TMP/mlrc_pch_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_pch_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_pch_$$
+            PCH_GOT=0
+            $OR_R $SUITE_TMP/mlrc_pch_$$ > /dev/null 2>&1 || PCH_GOT=$?
+        fi
+        if [ "$PCH_GOT" = 42 ]; then
+            echo "  ptr_compound_f16_is_value_arith $PCH_ARCH $PCH_MODE: PASS"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: ptr_compound_f16_is_value_arith $PCH_ARCH $PCH_MODE (exit $PCH_GOT, want 42; 1-4 = the first wrong compound, see the comment)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f $SUITE_TMP/mlrc_pch_$$ $SUITE_TMP/mlrc_pch_$$.mlr
 # STRUCT: two different struct types have nothing to convert between, so these
 # stay hard errors. Both were accepted in silence before.
 for NL_CASE in fieldstruct staticstruct; do
@@ -21065,8 +21119,8 @@ csh_check() {   # <tag> <want rc> <grep -F pattern...>: --check on the copy as i
 csh_doc="$CSH_D/docs/IR_REFERENCE.md"
 cp "$csh_doc" "$CSH_D/doc.orig"
 csh_check control 0
-printf '\nbackwards (`src/ir.mlr:20`\342\200\223`10`) and past the end (`src/ir.mlr:100000014`)\n' >> "$csh_doc"
-csh_check shapes 1 "src/ir.mlr:20-10 runs backwards" "src/ir.mlr:100000014 is past the end of the file"
+printf '\nbackwards (`src/ir.mlr:20`\342\200\223`10`) and past the end (`src/ir.mlr:100000024`)\n' >> "$csh_doc"
+csh_check shapes 1 "src/ir.mlr:20-10 runs backwards" "src/ir.mlr:100000024 is past the end of the file"
 csh_code=$(grep -n '^fn ir_opt_cse_is_pure' "$DIR/../src/ir.mlr" | cut -d: -f1)
 csh_other=$(grep -n '^fn ir_opt_dce(' "$DIR/../src/ir.mlr" | cut -d: -f1)
 cp "$CSH_D/doc.orig" "$csh_doc"
@@ -21098,7 +21152,7 @@ grep -qF "src/ir.mlr:1 " "$CSH_D/tests/$(basename "$CITE_MANIFEST")" \
 csh_check srccontrol 0
 sed -i '1s/$/ \/\/ (edited)/' "$CSH_D/src/ir.mlr"
 printf '// And ir.mlr:%s.\n' 99999999 >> "$CSH_D/src/main.mlr"
-csh_check src 1 "src/ir.mlr:1 moved" "src/ir.mlr:100000014 is past the end of the file"
+csh_check src 1 "src/ir.mlr:1 moved" "src/ir.mlr:100000024 is past the end of the file"
 if [ -z "$CSH_WHY" ]; then
     PASS=$((PASS + 1)); echo "  ir_reference_citations_refuses_bad_shapes: PASS (backwards range, out-of-range line, comment-that-is-code, citation outside its named function, moved and out-of-range .md and src->src citations all fail --check; an example diagnostic and a line named at a commit are not citations; the real prose passes)"
 else
