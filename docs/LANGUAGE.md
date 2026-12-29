@@ -289,8 +289,7 @@ everywhere a literal is required. `static u64 s = sizeof(u64)` is refused
 float literal`), `u8[sizeof(u32)] arr` is a parse error
 (`expected ']', got '('`), and — worse — `const u64 K = sizeof(u64)`
 compiles clean and silently evaluates to **0**, not 8 (the same
-silent-zero family as an `0b`-prefixed binary literal evaluating to 0,
-below). Use a plain integer literal in any of those three
+silent-zero family as a capital-`0X` literal evaluating to 0, below). Use a plain integer literal in any of those three
 positions instead of `sizeof`.
 
 `type Alias = TargetType` declares a name-only alias, but it is **not
@@ -362,6 +361,7 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
 
 - Decimal: `42`, `1000000`
 - Hex: `0x1000`, `0xDEADBEEF`
+- Binary: `0b1010` (10), in every position an integer literal is accepted
 - An integer literal must **fit in 64 bits**: anything above
   18446744073709551615 (`0xFFFFFFFFFFFFFFFF`, 64 binary ones) -- a 65th
   binary digit, a 17th significant hex digit, a decimal value of 2^64 or more
@@ -664,11 +664,10 @@ whatever block introduced it.
 
 Don't rely on either behavior: treat a name declared inside a block as
 dead once the block ends (matching IR, and forward-compatible if
-`--legacy`'s scoping is ever changed to match it), and don't assume
-the default backend will catch every such use — the "Assignment to an
-undeclared name is accepted" section below has a case (a name that was
-never declared anywhere at all, not even inside a block) where the
-default backend does *not* catch it.
+`--legacy`'s scoping is ever changed to match it). A name that was never
+declared anywhere at all is a different case: assigning to it is an error
+on both backends (see "Assignment to an undeclared name is an error"
+below).
 
 **A `for` loop's own induction variable is a further exception to "IR
 really does pop the block's scope" above — it is not treated as a name
@@ -745,45 +744,21 @@ not part of the block-scoping split above:
   If you need two variables with the same name in the same function,
   rename one of them.
 
-### Assignment to an undeclared name is accepted
+### Assignment to an undeclared name is an error
 
-<!-- fence: undeclared-assign-accepted -->
+<!-- fence: undeclared-assign-refused -->
 ```mlr
-some_typo = 42     // no error -- 'some_typo' was never declared
+some_typo = 42     // error: 'some_typo' was never declared
 println(some_typo)
 ```
 
-On the **default (IR) backend**, this compiles and runs, printing `42`
-— there is no check that the left-hand side of a bare
-assignment refers to an already-declared local. A misspelled variable
-name is silently treated as valid code instead of being rejected; watch
-for this especially after renaming a variable, since only one of the two
-spellings needs a live declaration for the mistake to go unnoticed.
-
-**This "silently accepted" is only true on the default backend, and
-even there the full picture is narrower than it first looks.**
-`--legacy` does *not* share the gap, but the
-rejection is narrower than "the assignment is refused": `some_typo = 42`
-on its own, with nothing ever reading `some_typo` afterward, compiles
-clean under `--legacy` too. The error only fires **at the read** —
-`println(some_typo)` is what triggers
-`error: use of undeclared identifier 'some_typo'` under `--legacy`; the
-assignment line itself is accepted silently on both backends, and it is
-only trying to *use* the never-declared name afterward that `--legacy`
-catches. The two backends disagree here in the opposite direction from
-the scoping case above — `--legacy` is the stricter one this time, but
-only once you try to read the value back. Don't rely on either backend
-to catch a typo'd assignment for you; the safe assumption is "the
-default backend will let this through, and so will `--legacy` if you
-never read the misspelled name again."
-
-The identical source, compiled with `--legacy`, is refused at the read:
-
-<!-- fence: undeclared-assign-refused-on-legacy -->
-```mlr
-some_typo = 42     // the assignment itself is still accepted here too
-println(some_typo) // but --legacy refuses this read: 'some_typo' was never declared
-```
+A bare assignment whose left-hand side is not a declared local, static or
+parameter is refused at the assignment, on both backends and both
+architectures: `error: assignment to undeclared variable 'some_typo'
+(declare it with a type first)`. It does not matter whether the name is
+read afterwards -- `some_typo = 42` on its own is refused too -- so a
+misspelled variable name, or one left behind by a rename, cannot become a
+silent new variable. Declare it with a type (`u64 some_typo = 42`).
 
 ---
 
@@ -3892,8 +3867,8 @@ Where a local array lives depends on the backend, on its size, and on
 whether its element type is a struct. `--legacy` puts every local array
 on the real stack. The default backend puts a local array whose element
 type is a scalar type on the real stack only while `element_size *
-count` is **4096 bytes or less** (`u8[4096]` is on the stack; `u8[4097]` is not); past that, and for a
-zero-length array, it takes the same heap allocation struct locals use
+count` is **4096 bytes or less** (`u8[4096]` is on the stack; `u8[4097]` is not); past that,
+it takes the same heap allocation struct locals use
 (§7), a fresh `mmap` for every declaration that is never freed. A
 function that declares a small array and returns its address returns
 the same address on every call, on both backends:
@@ -4192,220 +4167,49 @@ are supported and indexing is scaled automatically — `counters[5]` reads
 
 Static arrays are zero-initialized by the loader.
 
-### Array sizes: named constants, zero length, and character literals
+### Array sizes
 
-**An array size must be a literal digit sequence. A `const` name in its
-place compiles, and gives an array whose size depends on the letters of
-the name.** The declared value of the constant plays no part: `const u64 A = 16`
-and `const u64 A = 100` both size an array at the same wrong number. The
-size below is the address gap from the array to the next static, which
-should be 16 in every case here:
+**The size of every array -- local or static, scalar or struct element --
+must be an integer literal (decimal, `0x`, or `0b`) greater than zero.**
+Anything else is refused at the size, on both backends:
 
-<!-- fence: const-array-size-names-ir -->
+- A named constant, and that includes a `const` (see
+  [§10](#10-static-variables-and-constants)), even though a `const` is a
+  compile-time integer constant elsewhere. So is a character literal
+  (`u8['A']`). The error is "array size must be an integer literal (named
+  constants, including `const`, are not accepted here)":
+
+<!-- fence: const-array-size-refused -->
 ```mlr
 const u64 N = 16
-const u64 AB = 16
-const u64 SIZE = 16
 static u8[N] a
-static u8[AB] b
-static u8[SIZE] c
-static u8[8] tail
 
 fn main() {
-    u64 pa = a
-    u64 pb = b
-    u64 pc = c
-    u64 pt = tail
-    println(pb - pa)
-    println(pc - pb)
-    println(pt - pc)
     exit(0)
 }
 ```
 
-<!-- fence: const-array-size-names-legacy -->
+- A zero size (`u8[0] b`, `u8[0x0] b`), static or local: "array size must
+  be greater than zero":
+
+<!-- fence: zero-length-array-refused -->
 ```mlr
-const u64 N = 16
-const u64 AB = 16
-const u64 SIZE = 16
-static u8[N] a
-static u8[AB] b
-static u8[SIZE] c
-static u8[8] tail
+static u64[0] a
 
 fn main() {
-    u64 pa = a
-    u64 pb = b
-    u64 pc = c
-    u64 pt = tail
-    println(pb - pa)
-    println(pc - pb)
-    println(pt - pc)
     exit(0)
 }
 ```
 
-Gaps of `32`, `192` and `37944` for the names `N`, `AB` and `SIZE`. `QQ`
-gives `368`, and `BUF_SIZE` gives `219707944`:
+- A declaration whose total size is over 1,000,000,000 bytes: "array is
+  too large to compile".
 
-<!-- fence: const-array-size-static-garbage-ir -->
-```mlr
-const u64 QQ = 16
-static u8[QQ] a
-static u8[8] marker
-
-fn main() {
-    u64 pa = a
-    u64 pm = marker
-    println(pm - pa)
-    exit(0)
-}
-```
-
-<!-- fence: const-array-size-static-garbage-legacy -->
-```mlr
-const u64 QQ = 16
-static u8[QQ] a
-static u8[8] marker
-
-fn main() {
-    u64 pa = a
-    u64 pm = marker
-    println(pm - pa)
-    exit(0)
-}
-```
-
-The array is not the size the source says, so indexing inside the size
-you wrote can be indexing outside the array. With `A` the gap is 24, and
-`a[24]` lands on the next static:
-
-<!-- fence: const-array-size-overwrite-ir -->
-```mlr
-const u64 A = 16
-static u8[A] a
-static u8[8] marker
-
-fn main() {
-    a[24] = 200
-    println(marker[0])
-    exit(0)
-}
-```
-
-<!-- fence: const-array-size-overwrite-legacy -->
-```mlr
-const u64 A = 16
-static u8[A] a
-static u8[8] marker
-
-fn main() {
-    a[24] = 200
-    println(marker[0])
-    exit(0)
-}
-```
-
-Some names are large enough to be fatal. The size of a `BUF_SIZE` array
-is the 219,707,944-byte gap above, and a local `u8[BUF_SIZE]` runs on the
-default backend and segfaults at run time under `--legacy`, where the
-frame does not fit on the stack:
-
-<!-- fence: const-array-size-bufsize-local-ir -->
-```mlr
-const u64 BUF_SIZE = 16
-
-fn main() {
-    u8[BUF_SIZE] a
-    a[0] = 1
-    println(a[0])
-    exit(0)
-}
-```
-
-<!-- fence: const-array-size-bufsize-local-legacy -->
-```mlr
-const u64 BUF_SIZE = 16
-
-fn main() {
-    u8[BUF_SIZE] a
-    a[0] = 1
-    println(a[0])
-    exit(0)
-}
-```
-
-**Some const names, and a character literal, crash the compiler
-outright, and the compiler does not stop by itself.** The size is
-computed from the letters of the name (or from the quote characters of
-the literal) and can come out enormous. `mlrc` then keeps allocating
-memory for it until something stops the process. With a memory cap
-(`ulimit -v`) the allocation fails and `mlrc` dies with a segfault
-(exit status 139, which is a product of the cap, not something the
-input does by itself); the resident memory it reaches grows with the
-cap (hundreds of MB to over 1 GB under a 2 GB cap). **With no cap it
-grows without bound and takes the machine down. Never compile such code
-without a cap.** `static u8[MAX_BUFFER_LEN] a` and the character literal
-`static u8['A'] buf` both do this on every config, and so does the
-lower-case `buf_size`, while `BUF_SIZE`, which has the same length,
-compiles (its array needs 219,707,944 bytes of zero-filled memory at
-load, per the gap above, while the executable file itself is tiny). What decides it is the computed value, not the length of the
-name. Each `mlrc` command below is capped and exits with status 139
-where the text says so, which the `test` lines check:
-
-<!-- fence: array-size-compiler-crash -->
-```sh
-sh -c "printf 'const u64 MAX_BUFFER_LEN = 16 ' > long_name.mlr"
-sh -c "printf 'static u8[MAX_BUFFER_LEN] a' >> long_name.mlr"
-sh -c "( ulimit -v 2000000; timeout 20 mlrc long_name.mlr --arch=x86_64 -o out ) ; test $? -eq 139"
-sh -c "printf 'static u8[\047A\047] buf' > char_lit.mlr"
-sh -c "( ulimit -v 2000000; timeout 20 mlrc char_lit.mlr --arch=x86_64 -o out ) ; test $? -eq 139"
-sh -c "printf 'const u64 buf_size = 16 static u8[buf_size] a fn main() { exit(0) }' > lower.mlr"
-sh -c "( ulimit -v 2000000; timeout 20 mlrc lower.mlr --arch=x86_64 -o out ) ; test $? -eq 139"
-sh -c "printf 'const u64 BUF_SIZE = 16 static u8[BUF_SIZE] a fn main() { exit(0) }' > upper.mlr"
-sh -c "( ulimit -v 2000000; timeout 20 mlrc upper.mlr --arch=x86_64 -o upper_out ) ; r=$? ; rm -f upper_out ; test $r -eq 0"
-```
-
-The character-literal crash is specific to statics. A *local*
-`u8['A']` compiles and gets its 65 bytes (the gap to the next local is 72
-on the default backend, 65 rounded up to a multiple of 8, and 80 under
-`--legacy`, which puts 8 bytes of slack after every local array):
-
-<!-- fence: char-literal-local-size-ir -->
-```mlr
-fn probe() -> u64 {
-    u8['A'] a
-    u8[8] marker
-    u64 pa = a
-    u64 pm = marker
-    return pm - pa
-}
-
-fn main() {
-    println(probe())
-    exit(0)
-}
-```
-
-<!-- fence: char-literal-local-size-legacy -->
-```mlr
-fn probe() -> u64 {
-    u8['A'] a
-    u8[8] marker
-    u64 pa = a
-    u64 pm = marker
-    return pm - pa
-}
-
-fn main() {
-    println(probe())
-    exit(0)
-}
-```
-
-The same 8 bytes of slack are why a `const`-sized *local* array shows a
-different gap per backend. With the correct literal size `u8[16]` the
-gap is 16 on the default backend and 24 under `--legacy`:
+A literal size gives exactly that many elements, in any base: `u8[16]`,
+`u8[0x10]` and `u8[0b10000]` are the same array. On the default backend
+the gap from a local array to the next local is the array's size rounded
+up to a multiple of 8; `--legacy` puts 8 more bytes of slack after every
+local array. With `u8[16]` the gap is 16 on the default backend and 24
+under `--legacy`:
 
 <!-- fence: array-local-literal-gap-ir -->
 ```mlr
@@ -4439,168 +4243,6 @@ fn main() {
 }
 ```
 
-and with `QQ`, the wrong size is `368` on the default backend and `376`
-under `--legacy` (`368` plus the same 8):
-
-<!-- fence: const-array-size-local-garbage-ir -->
-```mlr
-const u64 QQ = 16
-
-fn probe() -> u64 {
-    u8[QQ] a
-    u8[8] marker
-    u64 pa = a
-    u64 pm = marker
-    return pm - pa
-}
-
-fn main() {
-    println(probe())
-    exit(0)
-}
-```
-
-<!-- fence: const-array-size-local-garbage-legacy -->
-```mlr
-const u64 QQ = 16
-
-fn probe() -> u64 {
-    u8[QQ] a
-    u8[8] marker
-    u64 pa = a
-    u64 pm = marker
-    return pm - pa
-}
-
-fn main() {
-    println(probe())
-    exit(0)
-}
-```
-
-**A zero-length array declaration is accepted, and what it does depends
-on where it is declared.** A *static* `u64[0]` is not an array: the name
-becomes a scalar located at the address of the *next* static declared
-after it. Reading it reads that static's storage:
-
-<!-- fence: zero-length-static-aliases-next-ir -->
-```mlr
-static u64[0] a
-static u64[4] b
-
-fn main() {
-    b[0] = 5
-    println(a)
-    exit(0)
-}
-```
-
-<!-- fence: zero-length-static-aliases-next-legacy -->
-```mlr
-static u64[0] a
-static u64[4] b
-
-fn main() {
-    b[0] = 5
-    println(a)
-    exit(0)
-}
-```
-
-`5`: `a` reads `b[0]`. The declaration also erases the next static's
-initializer, which reads `0`; a static declared *before* the zero-length
-one is unaffected:
-
-<!-- fence: zero-length-static-erases-next-init-ir -->
-```mlr
-static u64 before = 777
-static u64[0] a
-static u64 next = 999
-
-fn main() {
-    println(before)
-    println(next)
-    exit(0)
-}
-```
-
-<!-- fence: zero-length-static-erases-next-init-legacy -->
-```mlr
-static u64 before = 777
-static u64[0] a
-static u64 next = 999
-
-fn main() {
-    println(before)
-    println(next)
-    exit(0)
-}
-```
-
-`777` and `0`, not `777` and `999`. Writing through the zero-length name
-overwrites the next static on the default backend, and crashes the
-program under `--legacy`:
-
-<!-- fence: zero-length-static-write-ir -->
-```mlr
-static u64[0] a
-static u64 next = 999
-
-fn main() {
-    a[0] = 12345
-    println(next)
-    exit(0)
-}
-```
-
-<!-- fence: zero-length-static-write-legacy -->
-```mlr
-static u64[0] a
-static u64 next = 999
-
-fn main() {
-    a[0] = 12345
-    println(next)
-    exit(0)
-}
-```
-
-A *local* `u64[0]` is an ordinary address: nonzero, fresh on every call
-on the default backend (a zero-length array is not on the stack path
-there) and the same slot every call under `--legacy`. Do not declare a
-zero-length static array.
-
-<!-- fence: zero-length-local-address-ir -->
-```mlr
-fn probe() -> u64 {
-    u64[0] a
-    return a
-}
-
-fn main() {
-    u64 a0 = probe()
-    u64 a1 = probe()
-    println(a0 != 0)
-    println(a0 != a1)
-    exit(0)
-}
-```
-
-<!-- fence: zero-length-local-address-legacy -->
-```mlr
-fn probe() -> u64 {
-    u64[0] a
-    return a
-}
-
-fn main() {
-    u64 a0 = probe()
-    u64 a1 = probe()
-    println(a0 != 0)
-    println(a0 != a1)
-    exit(0)
-}
-```
 ### Struct arrays
 
 Fixed-size arrays of struct instances work both locally and statically:
@@ -4622,19 +4264,6 @@ fn main() {
 Element indexing uses the struct's full size as stride. `pts[i].field` is
 a first-class syntax that reads and writes the `field` at the correct
 offset within element `i`.
-
-### Array sizes
-
-The size of every array -- local or static, scalar or struct element -- must
-be an integer literal (decimal, `0x`, or `0b`) greater than zero. A named
-constant is refused, and that includes a `const` (see
-[§10](#10-static-variables-and-constants)), even though a `const` is a
-compile-time integer constant elsewhere: `const u64 N = 4` then `u8[N] a`
-is an error, "array size must be an integer literal (named constants,
-including `const`, are not accepted here)". A zero size is refused too
-(`u8[0] b`, `u8[0x0] b`: "array size must be greater than zero"). A
-declaration whose total size is over 1,000,000,000 bytes is refused as too
-large to compile.
 
 ---
 
@@ -5089,19 +4718,18 @@ fn main() {
 
 Malformed literal forms are accepted too, in a `const` and in a
 `static` alike, with the same wrong values: `0X1F` (capital `X`) is
-`0`, `0b1010` is `0`, `1_0` is `1`, and `0x_1F` is `72`, a value that
-reading only the first token does not explain:
+`0`, `1_0` is `1`, and `0x_1F` is `72`, a value that reading only the
+first token does not explain. (`0b1010` is not one of them: it is a
+binary literal, `10`, everywhere.)
 
 <!-- fence: const-malformed-literals-ir -->
 ```mlr
 const u64 A = 0X1F
-const u64 B = 0b1010
 const u64 C = 1_0
 const u64 D = 0x_1F
 
 fn main() {
     println(A)
-    println(B)
     println(C)
     println(D)
     exit(0)
@@ -5111,13 +4739,11 @@ fn main() {
 <!-- fence: const-malformed-literals-legacy -->
 ```mlr
 const u64 A = 0X1F
-const u64 B = 0b1010
 const u64 C = 1_0
 const u64 D = 0x_1F
 
 fn main() {
     println(A)
-    println(B)
     println(C)
     println(D)
     exit(0)
@@ -5127,13 +4753,11 @@ fn main() {
 <!-- fence: static-malformed-literals-ir -->
 ```mlr
 static u64 A = 0X1F
-static u64 B = 0b1010
 static u64 C = 1_0
 static u64 D = 0x_1F
 
 fn main() {
     println(A)
-    println(B)
     println(C)
     println(D)
     exit(0)
@@ -5143,21 +4767,19 @@ fn main() {
 <!-- fence: static-malformed-literals-legacy -->
 ```mlr
 static u64 A = 0X1F
-static u64 B = 0b1010
 static u64 C = 1_0
 static u64 D = 0x_1F
 
 fn main() {
     println(A)
-    println(B)
     println(C)
     println(D)
     exit(0)
 }
 ```
 
-In an ordinary local initializer the same three spellings are refused,
-each as a stray identifier after a `0` or `1`:
+In an ordinary local initializer the same spellings are refused, each
+as a stray identifier after a `0`, `1` or `0x`:
 
 <!-- fence: local-0x1f-refused -->
 ```mlr
@@ -5177,17 +4799,9 @@ fn main() {
 }
 ```
 
-<!-- fence: local-0b1010-refused -->
-```mlr
-fn main() {
-    u64 a = 0b1010
-    println(a)
-    exit(0)
-}
-```
-
-`use of undeclared identifier 'X1F'`, `'_0'` and `'b1010'`. Write
-decimal or lower-case `0x` literals, and put computed values in code.
+`use of undeclared identifier 'X1F'` and `'_0'` (and `'_1F'` for
+`0x_1F`). Write decimal, lower-case `0x` or `0b` literals, and put
+computed values in code.
 
 ---
 
@@ -5577,9 +5191,10 @@ sh -c 'mlrc live.mlr --arch=arm64 --legacy -o f4 && qemu-aarch64-static ./f4; te
 ```
 
 **The destination of a block load may be undeclared on the default backend, and
-is an error on `--legacy`.** This is the same split as an undeclared assignment
-(§3): the default backend declares the name implicitly, as the float above;
-`--legacy` refuses it as soon as it is used:
+is an error on `--legacy`.** A plain assignment to an undeclared name is an
+error on both backends (§3), but a block load's destination is not checked the
+same way: the default backend declares the name implicitly, as the float
+above; `--legacy` refuses it as soon as it is used:
 
 <!-- fence: volatile-block-undeclared-dest -->
 ```sh
@@ -5882,28 +5497,16 @@ sh -c 'mlrc bool.mlr --arch=arm64 --legacy -o q14a && mlrc u8.mlr --arch=arm64 -
 sh -c 'mlrc i8.mlr --arch=arm64 --legacy -o q15a && mlrc u8.mlr --arch=arm64 --legacy -o q15b && cmp -s q15a q15b'
 ```
 
-**The base address must be a literal, and an identifier is not an error.**
-`device D at BASE` with `const u64 BASE = 4096` compiles, but the base it uses
-is **not** 4096: the generated code differs from `device D at 4096` on every
-configuration.
+**The base address and every field offset must be integer literals**
+(decimal, `0x` or `0b`: `device D at 0b1000000000000` is `device D at 4096`).
+A named constant, `const` included, is refused on every configuration:
+`error: expected an integer literal here (named constants, including
+`const`, are not accepted in this position)`.
 
-<!-- fence: device-const-base-ignored -->
-```sh
-sh -c "printf 'const u64 BASE = 4096 device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > lit.mlr"
-sh -c "printf 'const u64 BASE = 4096 device D at BASE { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > cbase.mlr"
-sh -c 'mlrc lit.mlr --arch=x86_64 -o p16a && mlrc cbase.mlr --arch=x86_64 -o p16b && test -s p16a && test -s p16b && ! cmp -s p16a p16b'
-sh -c 'mlrc lit.mlr --arch=x86_64 --legacy -o p17a && mlrc cbase.mlr --arch=x86_64 --legacy -o p17b && test -s p17a && test -s p17b && ! cmp -s p17a p17b'
-sh -c 'mlrc lit.mlr --arch=arm64 -o p18a && mlrc cbase.mlr --arch=arm64 -o p18b && test -s p18a && test -s p18b && ! cmp -s p18a p18b'
-sh -c 'mlrc lit.mlr --arch=arm64 --legacy -o p19a && mlrc cbase.mlr --arch=arm64 --legacy -o p19b && test -s p19a && test -s p19b && ! cmp -s p19a p19b'
-```
-
-A binary (`0b…`) or underscore-separated (`0x1_000`) literal is refused,
-because the lexer reads `0` and then an identifier; the same holds for a field
-offset (`A at 0b100`). The three refusals:
-
-<!-- fence: device-binary-address-refused -->
+<!-- fence: device-const-base-refused -->
 ```mlr
-device D at 0b1000 {
+const u64 BASE = 4096
+device D at BASE {
     A at 0 : u32
 }
 
@@ -5911,22 +5514,14 @@ fn main() {
     exit(0)
 }
 ```
+
+An underscore-separated literal (`0x1_000`) is refused too, because the lexer
+reads `0x1` and then the identifier `_000`; the same holds for a field offset:
 
 <!-- fence: device-underscore-address-refused -->
 ```mlr
 device D at 0x1_000 {
     A at 0 : u32
-}
-
-fn main() {
-    exit(0)
-}
-```
-
-<!-- fence: device-binary-offset-refused -->
-```mlr
-device D at 4096 {
-    A at 0b100 : u32
 }
 
 fn main() {
@@ -6845,7 +6440,8 @@ source suggests it does. `@builtin_fallback` marks such a body as deliberate
 the error off for that function. It does not make the body win: calls still
 reach the built-in. The name must be spelt exactly.
 
-```kr
+<!-- fence: annotation-builtin-fallback -->
+```mlr
 @builtin_fallback
 fn str_len(uint64 s) -> uint64 {
     // used only when an older compiler builds this file
