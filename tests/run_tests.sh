@@ -12039,6 +12039,43 @@ for PIE_ARCH in x86_64 arm64; do
     done
 done
 rm -f $SUITE_TMP/mlrc_pie_$$ $SUITE_TMP/mlrc_pie_$$.mlr
+# #814: an f16 local, assignment, field, static (initialiser and
+# assignment), array element, struct literal, parameter and `->`
+# destination store the f16 bits of a float value on every backend.
+# Only a pointer store through `as f16` (#810) converted; the rest
+# kept the f64/f32 bits or the integer value (1.5 read back as 1 or
+# 0x3FF8000000000000 instead of 0x3E00). tests/f16_destinations.mlr
+# checks 13 positions x {1.5, 0.0, 1e-5 (subnormal), 100000.0 (inf)};
+# exit 1-52 = the first wrong check, see the comment in the file.
+# Parent compiler: exit 1 on all four backends.
+F16D_SRC="$DIR/f16_destinations.mlr"
+for F16D_ARCH in x86_64 arm64; do
+    for F16D_MODE in ir legacy; do
+        TOTAL=$((TOTAL + 1))
+        or_runner $F16D_ARCH
+        if [ -n "$OR_NO" ]; then
+            skip_row "f16_destinations_convert $F16D_ARCH $F16D_MODE" "$OR_NO"
+            continue
+        fi
+        F16D_FLAG=""
+        [ "$F16D_MODE" = legacy ] && F16D_FLAG="--legacy"
+        rm -f $SUITE_TMP/mlrc_f16d_$$
+        F16D_GOT="no binary"
+        if $MLRC --arch=$F16D_ARCH $F16D_FLAG "$F16D_SRC" -o $SUITE_TMP/mlrc_f16d_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_f16d_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_f16d_$$
+            F16D_GOT=0
+            $OR_R $SUITE_TMP/mlrc_f16d_$$ > /dev/null 2>&1 || F16D_GOT=$?
+        fi
+        if [ "$F16D_GOT" = 42 ]; then
+            echo "  f16_destinations_convert $F16D_ARCH $F16D_MODE: PASS"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: f16_destinations_convert $F16D_ARCH $F16D_MODE (exit $F16D_GOT, want 42; 1-52 = the first wrong check, see tests/f16_destinations.mlr)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f $SUITE_TMP/mlrc_f16d_$$
 # STRUCT: two different struct types have nothing to convert between, so these
 # stay hard errors. Both were accepted in silence before.
 for NL_CASE in fieldstruct staticstruct; do
@@ -21216,8 +21253,8 @@ csh_check() {   # <tag> <want rc> <grep -F pattern...>: --check on the copy as i
 csh_doc="$CSH_D/docs/IR_REFERENCE.md"
 cp "$csh_doc" "$CSH_D/doc.orig"
 csh_check control 0
-printf '\nbackwards (`src/ir.mlr:20`\342\200\223`10`) and past the end (`src/ir.mlr:99999979`)\n' >> "$csh_doc"
-csh_check shapes 1 "src/ir.mlr:20-10 runs backwards" "src/ir.mlr:99999979 is past the end of the file"
+printf '\nbackwards (`src/ir.mlr:20`\342\200\223`10`) and past the end (`src/ir.mlr:99999999`)\n' >> "$csh_doc"
+csh_check shapes 1 "src/ir.mlr:20-10 runs backwards" "src/ir.mlr:99999999 is past the end of the file"
 csh_code=$(grep -n '^fn ir_opt_cse_is_pure' "$DIR/../src/ir.mlr" | cut -d: -f1)
 csh_other=$(grep -n '^fn ir_opt_dce(' "$DIR/../src/ir.mlr" | cut -d: -f1)
 cp "$CSH_D/doc.orig" "$csh_doc"
@@ -21249,7 +21286,7 @@ grep -qF "src/ir.mlr:1 " "$CSH_D/tests/$(basename "$CITE_MANIFEST")" \
 csh_check srccontrol 0
 sed -i '1s/$/ \/\/ (edited)/' "$CSH_D/src/ir.mlr"
 printf '// And ir.mlr:%s.\n' 99999999 >> "$CSH_D/src/main.mlr"
-csh_check src 1 "src/ir.mlr:1 moved" "src/ir.mlr:99999979 is past the end of the file"
+csh_check src 1 "src/ir.mlr:1 moved" "src/ir.mlr:99999999 is past the end of the file"
 if [ -z "$CSH_WHY" ]; then
     PASS=$((PASS + 1)); echo "  ir_reference_citations_refuses_bad_shapes: PASS (backwards range, out-of-range line, comment-that-is-code, citation outside its named function, moved and out-of-range .md and src->src citations all fail --check; an example diagnostic and a line named at a commit are not citations; the real prose passes)"
 else

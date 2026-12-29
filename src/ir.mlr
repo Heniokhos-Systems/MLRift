@@ -961,6 +961,7 @@ fn ir_slice_len_get(uint64 name_tok) -> uint64 {
 // snapshot and loop-header merge code index it directly.
 static uint64 ir_var_nstart = 0   // u32 × 1024: source offset of entry's name
 static uint64 ir_var_nlen = 0     // u32 × 1024: length of entry's name
+static uint64 ir_var_f16 = 0      // u8 × 1024: entry declared f16 (#814)
 
 // PROTOTYPE: builtin-call prefilter. The Call lowering used to run ~79
 // sequential tok_matches string compares per call site before falling
@@ -1129,6 +1130,7 @@ fn ir_var_map_init() {
         ir_var_map = cg_alloc(1024 * 8)
         ir_var_nstart = cg_alloc(1024 * 4)
         ir_var_nlen = cg_alloc(1024 * 4)
+        ir_var_f16 = cg_alloc(1024)
     }
     ir_var_map_count = 0
     ir_slice_len_count = 0
@@ -1204,7 +1206,32 @@ fn ir_var_set(uint64 name_tok, uint64 vreg) {
     uint64 lp = ir_var_nlen + ir_var_map_count * 4
     uint32 nl32 = tok_text_len(name_tok)
     unsafe { *(lp as uint32) = nl32 }
+    uint64 fp = ir_var_f16 + ir_var_map_count
+    uint8 nf = 0
+    unsafe { *(fp as uint8) = nf }
     ir_var_map_count = ir_var_map_count + 1
+}
+
+// An f16 variable is an integer vreg (the bit pattern), so its vreg says
+// nothing about the declared type; this flag does. A declaration (and a
+// parameter) sets it, so an assignment can convert a float value to the
+// f16 bits (#814).
+fn ir_var_f16_mark(uint64 name_tok, uint64 flag) {
+    uint64 fi = ir_var_find(name_tok)
+    if fi == 0xFFFFFFFF { return }
+    uint64 fp = ir_var_f16 + fi
+    uint8 f8 = flag
+    unsafe { *(fp as uint8) = f8 }
+}
+
+fn ir_var_is_f16(uint64 name_tok) -> uint64 {
+    uint64 fi = ir_var_find(name_tok)
+    if fi == 0xFFFFFFFF { return 0 }
+    uint64 fp = ir_var_f16 + fi
+    uint8 f8 = 0
+    unsafe { *(fp as uint8) -> f8 }
+    uint64 r = f8
+    return r
 }
 
 // Snapshot the IR var map into the DWARF debug_var_table. Called
@@ -1513,6 +1540,7 @@ fn ir_is_pow2(uint64 v) -> uint64 {
 // local-assign path always had the conversion; these did not.
 fn ir_coerce_float_store(uint64 val_v, uint64 ftk) -> uint64 {
     uint64 vfk = ir_vreg_fkind_get(val_v)
+    if ftk == 94 { return ir_coerce_f16_store(val_v) }
     if ftk == 95 && vfk == 1 {
         uint64 nv = ir_new_vreg()
         ir_emit(IR_F64TOF32, nv, val_v, 0, 0, ir_current_bb)
@@ -4258,6 +4286,8 @@ fn ir_lower_stmt(uint64 node) {
            vd_type_kind == 86 || vd_type_kind == 87 { vd_signed = 1 }
         if winit != 0 {
             uint64 val = ir_lower_expr(winit)
+            // `f16 x = <float>` holds the value's f16 bits (#814).
+            if vd_type_kind == 94 { val = ir_coerce_f16_store(val) }
             uint64 fk_from_val = ir_vreg_fkind_get(val)
             // If declared type is f32 but init produced f64 (common for
             // `f32 x = 6.9`), emit a narrowing conversion so the stored
@@ -4332,6 +4362,9 @@ fn ir_lower_stmt(uint64 node) {
             if vd_signed != 0 { ir_vreg_signed_set(zero, 1) }
             ir_var_set(name_tok, zero)
         }
+        uint64 vd_is16 = 0
+        if vd_type_kind == 94 { vd_is16 = 1 }
+        ir_var_f16_mark(name_tok, vd_is16)
         return
     }
 
@@ -4344,6 +4377,11 @@ fn ir_lower_stmt(uint64 node) {
         // Check if the variable exists as a local first (locals shadow statics)
         uint64 wnt = name_tok
         uint64 local_vreg = ir_var_get(wnt)
+        if local_vreg != 0xFFFFFFFF && ir_var_is_f16(wnt) != 0 {
+            // an f16 local takes a float value's f16 bits (#814)
+            val = ir_coerce_f16_store(val)
+            val_fk = ir_vreg_fkind_get(val)
+        }
         if local_vreg != 0xFFFFFFFF {
             // Integer → f64 for `f64_var = some_int_var`. Only
             // triggers when the RHS is a bare Ident (AST kind 32)
@@ -4419,6 +4457,7 @@ fn ir_lower_stmt(uint64 node) {
             uint64 st_dk = 0
             if st_fk == 1 { st_dk = 96 }
             if st_fk == 2 { st_dk = 95 }
+            if st_fk == 3 { st_dk = 94 }
             if st_dk != 0 { val = ir_coerce_float_store(val, st_dk) }
             ir_emit(IR_STATIC_STORE, 0, val, 0, st_off, ir_current_bb)
             return
@@ -4944,9 +4983,13 @@ fn ir_lower_stmt(uint64 node) {
             }
             ir_vreg_signed_set(dest_v, 1)
         }
-        // Bind dest variable
+        // Bind dest variable. An undeclared dest of an `as f16` load is
+        // an f16 variable from here on, as --legacy registers it (#814).
         uint32 dest_tok = ast_data2(node)
+        uint64 pl_new = 0
+        if ir_var_find(dest_tok) == 0xFFFFFFFF { pl_new = 1 }
         ir_var_set(dest_tok, dest_v)
+        if pl_new == 1 && fk == 3 { ir_var_f16_mark(dest_tok, 1) }
         return
     }
 
@@ -5070,6 +5113,7 @@ fn ir_lower_stmt(uint64 node) {
             uint64 st_efk = arr_elem_fkind_lookup(warrt)
             if st_efk == 1 { val_v = ir_coerce_float_store(val_v, 96) }
             if st_efk == 2 { val_v = ir_coerce_float_store(val_v, 95) }
+            if st_efk == 3 { val_v = ir_coerce_float_store(val_v, 94) }
             // Store element with correct width
             ir_emit(IR_STORE, elem_sz, addr_v, val_v, 0, ir_current_bb)
             return
@@ -5630,6 +5674,7 @@ fn ir_lower_function(uint64 fn_node) {
             uint64 ptk = tok_kind_at_raw(wpt)
             if ptk == 96 { ir_vreg_fkind_set(pvreg, 1) }
             if ptk == 95 { ir_vreg_fkind_set(pvreg, 2) }
+            if ptk == 94 { ir_var_f16_mark(pname, 1) }
             // int8..int64 params are signed, so `a < 0` etc. pick IR_SCMP_*.
             if type_tok_signed(wpt) != 0 { ir_vreg_signed_set(pvreg, 1) }
             // If param type is a struct, register it so field access works
@@ -14522,7 +14567,7 @@ fn ir_emit_x86_function(uint64 fn_node) {
 
     // Record the function's float return kind so later callers can
     // tag their IR_CALL result vreg with the right fkind (mirrors
-    // gen_function's legacy registration at src/codegen.mlr:12176).
+    // gen_function's legacy registration at src/codegen.mlr:12204).
     // Without this, `f64_fn() * local_f64` picks IR_MUL instead of
     // IR_FMUL inside the BinOp lowering.
     uint32 ir_fn_name_tok = ast_data1(fn_node)

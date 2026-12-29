@@ -81,6 +81,16 @@ All notable changes to `mlrc` are documented in this file.
   as `--legacy` already did. Stores and compound stores through
   `as f16` use the same conversions. `f16_conversions_are_ieee` covers
   0.0, -0.0, a subnormal, overflow, NaN and the builtins on all four.
+- **Every `f16` destination stores f16 bits (#814).** Only a pointer
+  store through `as f16` converted; an `f16` local's initialiser or
+  assignment, a struct field, a static (initialiser and assignment), an
+  array element, a struct literal, an `f16` parameter and an undeclared
+  `->` destination kept the f64/f32 bits or the integer value, so
+  `f16 h = 1.5` was not `0x3E00`. All of them now go through the
+  `f32_to_f16` conversion on all four backends.
+  `f16_destinations_convert` checks 13 positions at 1.5, 0.0, a
+  subnormal and overflow. With #809 and the f16 compound fix this
+  closes #106.
 
 - **A volatile access on arm64's default backend has its own width.**
   `vload8/16/32`, `vstore8/16/32`, a narrow `device` field and the read half

@@ -1019,7 +1019,7 @@ it needs real AMD GPU hardware dispatch, which this reference is never
 verified against directly), and `--arch=xtensa` — but only as
 `--freestanding`: plain `--arch=xtensa` and `--arch=xtensa --emit=obj`
 both fail ("not yet implemented") — and none of these are covered by
-this claim. `&&` and `||` still short-circuit (`src/ir.mlr:3652` and
+this claim. `&&` and `||` still short-circuit (`src/ir.mlr:3680` and
 `:3649`) — verified separately: `0==1 && rhs()==1` never calls `rhs()`
 — so the right operand of those may not run at all.
 
@@ -6005,6 +6005,13 @@ sh -c 'mlrc par.mlr --arch=arm64 -o q2 && qemu-aarch64-static ./q2 | paste -sd" 
 MLRift supports IEEE 754 floating-point types: `f32` (single, 32-bit),
 `f64` (double, 64-bit), and `f16` (half, 16-bit, storage-only — no
 arithmetic, use `f16_to_f32` / `f32_to_f16` for conversion).
+A float value written into any `f16` destination is stored as its f16
+bits, the ones `f32_to_f16` gives: an `f16` local's initialiser or
+assignment, a struct field, a static's initialiser or assignment, an
+array element, a struct literal field, an `f16` parameter and an
+undeclared `->` destination bound to an f16 load. `f16 h = 1.5` holds
+`0x3E00` on every backend; before #814 these kept the f64/f32 bits or
+the integer value, and only a store through `as f16` converted.
 
 ### Literals
 

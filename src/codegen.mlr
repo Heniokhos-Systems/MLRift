@@ -2383,6 +2383,14 @@ fn fkind_from_type_kind(uint64 type_kind) -> uint64 {
     return 0
 }
 
+// The kind a STORE converts a float value to: fkind_from_type_kind plus
+// f16 (94 -> 3), whose value is stored as its f16 bits (#814). Only the
+// store sites use it; everything else keeps f16 on the integer path.
+fn store_fkind_of_type(uint64 type_kind) -> uint64 {
+    if type_kind == 94 { return 3 }
+    return fkind_from_type_kind(type_kind)
+}
+
 // Same, starting from a declaration's type TOKEN.
 fn type_tok_fkind(uint64 type_tok) -> uint64 {
     uint64 p = cg_tokens + type_tok * 16
@@ -3496,7 +3504,10 @@ fn emit_unify_float_pair(uint64 lhs_fk, uint64 rhs_fk) -> uint64 {
 // builtin and the read half of a compound store through `as f16`
 // (#105/#106) use it; IEEE-exact since #813.
 fn emit_eax_f16_to_f32_xmm0() {
+    // rcx and rdx survive, as in emit_xmm0_f32_to_f16_eax
+    emit_byte(0x51); emit_byte(0x52)
     emit_x86_f16_to_f32_bits()
+    emit_byte(0x5A); emit_byte(0x59)
     // movd xmm0, eax: 66 0F 6E C0
     emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0)
 }
@@ -3600,7 +3611,11 @@ fn emit_x86_f16_to_f32_bits() {
 fn emit_xmm0_f32_to_f16_eax() {
     // movd eax, xmm0: 66 0F 7E C0
     emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0)
+    // rcx and rdx survive: a field store has its address parked in rcx
+    // when emit_rax_float_convert runs (push rcx; push rdx ... pop; pop)
+    emit_byte(0x51); emit_byte(0x52)
     emit_x86_f32_to_f16_bits()
+    emit_byte(0x5A); emit_byte(0x59)
 }
 
 // A float value stored through `as f16` (#810): narrowed to f32, then
@@ -3620,6 +3635,9 @@ fn emit_f16_store_convert(uint64 dst_fk) {
 
 fn emit_float_store_convert(uint64 dst_fk) {
     if expr_is_float == 0 { return }
+    // f16 (3): narrowed to f32, then its IEEE f16 bits in eax; an integer
+    // from here on (#810/#814).
+    if dst_fk == 3 { emit_f16_store_convert(3); return }
     if dst_fk == 2 && expr_is_float == 1 {
         // cvtsd2ss xmm0, xmm0: F2 0F 5A C0
         emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)
@@ -3637,13 +3655,25 @@ fn emit_float_store_convert(uint64 dst_fk) {
 // converted bits back in rax. The field-write paths park the value's bits and
 // only learn the destination field's type after the address expression has
 // run, so they cannot use emit_float_store_convert (which works on xmm0
-// before the crossing). Touches rax/xmm0 only -- every caller has the
-// destination address parked in rcx by then.
+// before the crossing). Touches rax/xmm0 only (the f16 arm saves rcx and
+// rdx around its sequence) -- every caller has the destination address
+// parked in rcx by then.
 fn emit_rax_float_convert(uint64 src_fk, uint64 dst_fk) {
     if src_fk == 0 { return }
     if dst_fk == 0 { return }
     if src_fk == dst_fk { return }
     emit_rax_bits_to_xmm0(src_fk)
+    if dst_fk == 3 {
+        // an f16 destination (#814): narrow to f32, then the f16 bits in
+        // eax, as emit_f16_store_convert does
+        if src_fk == 1 {
+            // cvtsd2ss xmm0, xmm0: F2 0F 5A C0
+            emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)
+        }
+        emit_xmm0_f32_to_f16_eax()
+        rax_invalidate()
+        return
+    }
     if dst_fk == 2 {
         // cvtsd2ss xmm0, xmm0: F2 0F 5A C0
         emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)
@@ -4866,7 +4896,7 @@ fn gen_expr(uint64 node) {
             } else {
                 slit_ftk = struct_field_type_kind(si, fidx)
             }
-            emit_float_store_convert(fkind_from_type_kind(slit_ftk))
+            emit_float_store_convert(store_fkind_of_type(slit_ftk))
             // If expr produced a float, move xmm0 bits into rax
             if expr_is_float == 1 {
                 // movq rax, xmm0: 66 48 0F 7E C0
@@ -10947,7 +10977,7 @@ fn gen_stmt(uint64 node) {
             // xmm0 -- the low half of an f64 mantissa, i.e. zero. That is why
             // `f32 a = 1.5` read back 0 under --legacy while the IR backend
             // (ir_coerce_float_store) was correct.
-            emit_float_store_convert(fkind_from_type_kind(wtype))
+            emit_float_store_convert(store_fkind_of_type(wtype))
             if is_float_type(wtype) != 0 {
                 if is_f32_type(wtype) != 0 {
                     emit_store_xmm0_f32(offset)
@@ -11001,7 +11031,7 @@ fn gen_stmt(uint64 node) {
                         // rax held; and it needs the same narrowing every other
                         // field write does.
                         gen_expr(wval)
-                        emit_float_store_convert(fkind_from_type_kind(struct_field_type_kind_by_tok(sia_w, field_tok)))
+                        emit_float_store_convert(store_fkind_of_type(struct_field_type_kind_by_tok(sia_w, field_tok)))
                         emit_float_bits_to_rax(expr_is_float)
                         emit_store_rax_to_stack(saf_slot)
                         // Reload the index for the scaling below
@@ -11072,7 +11102,7 @@ fn gen_stmt(uint64 node) {
                         }
                         emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1) // mov rcx, rax
                         emit_load_rax_from_stack(nfw_slot)
-                        emit_rax_float_convert(nfw_vfk, fkind_from_type_kind(struct_field_type_kind_by_tok(nsi_w, field_tok)))
+                        emit_rax_float_convert(nfw_vfk, store_fkind_of_type(struct_field_type_kind_by_tok(nsi_w, field_tok)))
                         if nfsz_w == 1 {
                             emit_byte(0x88); emit_byte(0x01)
                         } else if nfsz_w == 2 {
@@ -11160,7 +11190,7 @@ fn gen_stmt(uint64 node) {
                 // rax = address. Load value from temp, store
                 emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1) // mov rcx, rax (addr)
                 emit_load_rax_from_stack(temp_slot_0)
-                emit_rax_float_convert(fw_vfk, fkind_from_type_kind(struct_field_type_kind_by_tok(si, field_tok)))
+                emit_rax_float_convert(fw_vfk, store_fkind_of_type(struct_field_type_kind_by_tok(si, field_tok)))
                 // Store based on field size
                 if fsz == 1 {
                     emit_byte(0x88); emit_byte(0x01) // mov %al, (%rcx)
@@ -11228,7 +11258,7 @@ fn gen_stmt(uint64 node) {
         if offset != 0xFFFFFFFF {
             uint64 vtype_a = var_type_lookup(name_tok)
             // Same narrowing/widening the declaration needs.
-            emit_float_store_convert(fkind_from_type_kind(vtype_a))
+            emit_float_store_convert(store_fkind_of_type(vtype_a))
             if is_float_type(vtype_a) != 0 {
                 if is_f32_type(vtype_a) != 0 {
                     emit_store_xmm0_f32(offset)
@@ -12017,7 +12047,6 @@ fn gen_stmt(uint64 node) {
             emit_store_rax_to_stack(compound_temp_slot)
             gen_expr(wv)
             emit_float_store_convert(ps_dfk)
-            emit_f16_store_convert(ps_dfk)
             emit_float_bits_to_rax(expr_is_float)
             emit_store_rax_to_stack(ps_val_slot)
             emit_load_rax_from_stack(compound_temp_slot)
@@ -12028,7 +12057,6 @@ fn gen_stmt(uint64 node) {
             // Evaluate value → park it
             gen_expr(wv)
             emit_float_store_convert(ps_dfk)
-            emit_f16_store_convert(ps_dfk)
             emit_float_bits_to_rax(expr_is_float)
             emit_store_rax_to_stack(ps_val_slot)
             // Reload the address so the tail below still finds it in rax
