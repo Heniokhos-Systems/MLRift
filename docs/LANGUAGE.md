@@ -250,7 +250,7 @@ inside the unsafe pointer-cast syntax (§11) — so `u64 y = x as u64`
 fails with `error: use of undeclared identifier 'as'`, not a narrower
 diagnostic. The actual way around the rejection needs no cast and no
 arithmetic: the literal-type tag lives only on a literal AST node
-(`src/analysis.mlr:1608`), so any plain variable reference already
+(`src/analysis.mlr:1567`), so any plain variable reference already
 carries none — `char tmp = 'A'; bool b = tmp` compiles clean (IR prints
 `true`, `--legacy` prints the raw byte `65`, per the backend split
 above).
@@ -816,7 +816,7 @@ silent new variable. Declare it with a type (`u64 some_typo = 42`).
 ## 4. Operators
 
 Expressions are parsed with a Pratt parser. The precedence levels below are
-read directly off `binop_precedence` in `src/parser.mlr:779-806` — every
+read directly off `binop_precedence` in `src/parser.mlr:969-996` — every
 `if kind == N { return LEVEL }` branch in that function, not a list copied
 from anywhere else — from loosest to tightest:
 
@@ -834,7 +834,7 @@ from anywhere else — from loosest to tightest:
 Prefix `!`, `~`, `-` (logical not, bitwise not, negation) aren't part of
 this numbered scheme at all: `parse_primary()` consumes a unary operator's
 operand with a direct recursive call to itself before precedence climbing
-ever starts (`src/parser.mlr:387-397`), so they bind tighter than every
+ever starts (`src/parser.mlr:587-597`), so they bind tighter than every
 binary operator above, unconditionally.
 
 This table contradicts what a C background predicts on three points at
@@ -1012,7 +1012,7 @@ the four host configurations tested here: `--arch=x86_64`,
 qemu-user ships only the plain `qemu-aarch64`, as Ubuntu 26.04's does,
 `make doc-check` links it under the suffixed name). This repo also
 builds `--target=nvptx`, `macos`, `windows`, `android`, `--arch=riscv32`,
-`--target=amdgpu-native` (real, `src/main.mlr:7515`, but not run here —
+`--target=amdgpu-native` (real, `src/main.mlr:7875`, but not run here —
 it needs real AMD GPU hardware dispatch, which this reference is never
 verified against directly), and `--arch=xtensa` — but only as
 `--freestanding`: plain `--arch=xtensa` and `--arch=xtensa --emit=obj`

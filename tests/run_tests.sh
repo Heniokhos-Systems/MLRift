@@ -8652,7 +8652,7 @@ rm -rf "$FGN"
 
 # The set of targets and the set of BACKENDS a run actually compared must be
 # stated, not inferred. `--emit=obj` is gated OUT of the IR path
-# (src/main.mlr:3419,:3428), so an object comparison alone checks the LEGACY
+# (src/main.mlr:3779,:3788), so an object comparison alone checks the LEGACY
 # backend -- not the one that ships. A unit with an entry point is therefore
 # also linked and compared on the IR backend; a unit without one cannot be,
 # and has to say so. riscv32/xtensa were named only in source comments.
