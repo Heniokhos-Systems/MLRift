@@ -214,9 +214,22 @@ fn emit_a64_mov(uint64 rd, uint64 rn) {
 // Offsets past 4095*8 = 32760 bytes don't fit imm12: the overflow bit lands in
 // the L (load) field and silently turns the STR into an LDR (H12). Fall back to
 // a register-offset STR via x16 (x17 if x16 is the data/base reg).
+// A load/store whose offset the scaled imm12 form cannot hold (not a
+// multiple of the access size): offset into x16 (x17 if x16 is in use),
+// then the register-offset form `op` Rt, [Rn, Xm] (#820).
+fn emit_a64_reg_offset_ls(uint64 op, uint64 rt, uint64 rn, uint64 offset) {
+    uint64 scr = 16
+    if rt == 16 || rn == 16 { scr = 17 }
+    emit_a64_mov_imm(scr, offset)
+    emit_a64(op | (scr << 16) | (rn << 5) | rt)
+}
+
 fn emit_a64_str(uint64 rt, uint64 rn, uint64 offset) {
     uint64 imm12 = offset / 8
-    if imm12 > 4095 {
+    // An offset that is not a multiple of 8 cannot be scaled: it used to
+    // be truncated, so a field at +4 was written at +0 (#820). Take the
+    // register-offset form, as a too-large offset does.
+    if imm12 > 4095 || (offset & 7) != 0 {
         uint64 scr = 16
         if rt == 16 || rn == 16 { scr = 17 }
         emit_a64_mov_imm(scr, offset)
@@ -231,7 +244,8 @@ fn emit_a64_str(uint64 rt, uint64 rn, uint64 offset) {
 // LDR Xt, [Xn, #imm12*8] (load 64-bit, unsigned offset)
 fn emit_a64_ldr(uint64 rt, uint64 rn, uint64 offset) {
     uint64 imm12 = offset / 8
-    if imm12 > 4095 {
+    // unscalable offset: register-offset form (#820, see emit_a64_str)
+    if imm12 > 4095 || (offset & 7) != 0 {
         uint64 scr = 16
         if rn == 16 { scr = 17 }
         emit_a64_mov_imm(scr, offset)
@@ -258,6 +272,10 @@ fn emit_a64_ldrb(uint64 rt, uint64 rn, uint64 offset) {
 // LDRH Wt, [Xn, #imm12*2] (load halfword, unsigned offset)
 fn emit_a64_ldrh(uint64 rt, uint64 rn, uint64 offset) {
     uint64 imm12 = offset / 2
+    if (offset & 1) != 0 {
+        emit_a64_reg_offset_ls(0x78606800, rt, rn, offset)   // LDRH Wt, [Xn, Xm]
+        return
+    }
     uint64 insn = 0x79400000 | (imm12 << 10) | (rn << 5) | rt
     emit_a64(insn)
 }
@@ -265,6 +283,10 @@ fn emit_a64_ldrh(uint64 rt, uint64 rn, uint64 offset) {
 // STRH Wt, [Xn, #imm12*2] (store halfword, unsigned offset)
 fn emit_a64_strh(uint64 rt, uint64 rn, uint64 offset) {
     uint64 imm12 = offset / 2
+    if (offset & 1) != 0 {
+        emit_a64_reg_offset_ls(0x78206800, rt, rn, offset)   // STRH Wt, [Xn, Xm]
+        return
+    }
     uint64 insn = 0x79000000 | (imm12 << 10) | (rn << 5) | rt
     emit_a64(insn)
 }
@@ -272,6 +294,10 @@ fn emit_a64_strh(uint64 rt, uint64 rn, uint64 offset) {
 // LDR Wt, [Xn, #imm12*4] (load 32-bit, unsigned offset)
 fn emit_a64_ldr32(uint64 rt, uint64 rn, uint64 offset) {
     uint64 imm12 = offset / 4
+    if (offset & 3) != 0 {
+        emit_a64_reg_offset_ls(0xB8606800, rt, rn, offset)   // LDR Wt, [Xn, Xm]
+        return
+    }
     uint64 insn = 0xB9400000 | (imm12 << 10) | (rn << 5) | rt
     emit_a64(insn)
 }
@@ -279,6 +305,10 @@ fn emit_a64_ldr32(uint64 rt, uint64 rn, uint64 offset) {
 // STR Wt, [Xn, #imm12*4] (store 32-bit, unsigned offset)
 fn emit_a64_str32(uint64 rt, uint64 rn, uint64 offset) {
     uint64 imm12 = offset / 4
+    if (offset & 3) != 0 {
+        emit_a64_reg_offset_ls(0xB8206800, rt, rn, offset)   // STR Wt, [Xn, Xm]
+        return
+    }
     uint64 insn = 0xB9000000 | (imm12 << 10) | (rn << 5) | rt
     emit_a64(insn)
 }
@@ -1036,6 +1066,17 @@ fn emit_a64_static_store(uint64 data_offset) {
 // ---------------------------------------------------------------------------
 // AArch64 expression codegen — result in x0
 // ---------------------------------------------------------------------------
+
+// Legacy arm64: evaluate a BinOp operand; an f16 one (f16v != 0) becomes
+// its f32 value in s0, as the `*(p as f16) OP= v` read half does (#814).
+fn gen_expr_a64_arith(uint64 node, uint64 f16v) {
+    gen_expr_a64(node)
+    if f16v != 0 {
+        emit_a64(0x1E270000)  // fmov s0, w0
+        emit_a64(0x1EE24000)  // fcvt s0, h0
+        expr_is_float_a64 = 2
+    }
+}
 
 fn gen_expr_a64(uint64 node) {
     expr_is_struct_a64 = 0xFFFFFFFF
@@ -1957,7 +1998,16 @@ fn gen_expr_a64(uint64 node) {
             return
         }
 
-        gen_expr_a64(wlhs)
+        // An f16 operand of + - * / is its value, not its bits (#814).
+        uint64 bo_l16 = 0
+        uint64 bo_r16 = 0
+        if binop_is_value_arith(node) != 0 {
+            bo_l16 = node_is_f16_value(wlhs, 0)
+            uint32 bo_rn = ast_data2(node)
+            uint64 wbo_rn = bo_rn
+            bo_r16 = node_is_f16_value(wbo_rn, 0)
+        }
+        gen_expr_a64_arith(wlhs, bo_l16)
         uint64 lhs_is_float_b = expr_is_float_a64
         // Save lhs to temp slot
         uint64 binop_temp = var_count * 8
@@ -1975,7 +2025,7 @@ fn gen_expr_a64(uint64 node) {
             }
             uint32 rhs_idx = ast_data2(node)
             uint64 wrhs = rhs_idx
-            gen_expr_a64(wrhs)
+            gen_expr_a64_arith(wrhs, bo_r16)
             uint64 rhs_is_float_b = expr_is_float_a64
             // RHS in d0/s0 → move to d1/s1, using the RHS's OWN kind. Using the
             // LHS's kind here moved the wrong half of the register whenever the
@@ -2020,7 +2070,7 @@ fn gen_expr_a64(uint64 node) {
 
         uint32 rhs_idx = ast_data2(node)
         uint64 wrhs = rhs_idx
-        gen_expr_a64(wrhs)
+        gen_expr_a64_arith(wrhs, bo_r16)
         // x0 = rhs. Load lhs into x9
         emit_a64_mov(9, 0)
         emit_a64_load_x0(binop_temp)

@@ -12045,9 +12045,10 @@ rm -f $SUITE_TMP/mlrc_pie_$$ $SUITE_TMP/mlrc_pie_$$.mlr
 # Only a pointer store through `as f16` (#810) converted; the rest
 # kept the f64/f32 bits or the integer value (1.5 read back as 1 or
 # 0x3FF8000000000000 instead of 0x3E00). tests/f16_destinations.mlr
-# checks 13 positions x {1.5, 0.0, 1e-5 (subnormal), 100000.0 (inf)};
-# exit 1-52 = the first wrong check, see the comment in the file.
-# Parent compiler: exit 1 on all four backends.
+# checks 13 positions x {1.5, 0.0, 1e-5 (subnormal), 100000.0 (inf)},
+# then a local f16 array element at the same four values; exit 1-56 =
+# the first wrong check, see the comment in the file. Parent compiler
+# (774bdbf): exit 1 on all four backends; a2ecce0 failed 53-56.
 F16D_SRC="$DIR/f16_destinations.mlr"
 for F16D_ARCH in x86_64 arm64; do
     for F16D_MODE in ir legacy; do
@@ -12070,12 +12071,81 @@ for F16D_ARCH in x86_64 arm64; do
             echo "  f16_destinations_convert $F16D_ARCH $F16D_MODE: PASS"
             PASS=$((PASS + 1))
         else
-            echo "FAIL: f16_destinations_convert $F16D_ARCH $F16D_MODE (exit $F16D_GOT, want 42; 1-52 = the first wrong check, see tests/f16_destinations.mlr)"
+            echo "FAIL: f16_destinations_convert $F16D_ARCH $F16D_MODE (exit $F16D_GOT, want 42; 1-56 = the first wrong check, see tests/f16_destinations.mlr)"
             FAIL=$((FAIL + 1))
         fi
     done
 done
 rm -f $SUITE_TMP/mlrc_f16d_$$
+# #814/#106: an f16 operand of + - * / is its value, and the float
+# result stored back into an f16 destination is its f16 bits. 1.5 then
+# `x = x + 1.0`, `+= 1.0`, `-= 0.5`, `*= 2.0`, `/= 2.0` into an f16
+# local, field, static, static array element, local array element,
+# nested field, struct array element field and parameter; f16 OP f16,
+# `2.0 * x` and an f16 product into an f32 local. Before: the f16 BITS
+# took part (IR stored f64 bits into the f16, --legacy a wrong f16),
+# exit 1 on all four backends; tests/f16_arith.mlr lists the checks.
+F16A_SRC="$DIR/f16_arith.mlr"
+for F16A_ARCH in x86_64 arm64; do
+    for F16A_MODE in ir legacy; do
+        TOTAL=$((TOTAL + 1))
+        or_runner $F16A_ARCH
+        if [ -n "$OR_NO" ]; then
+            skip_row "f16_arith_is_value $F16A_ARCH $F16A_MODE" "$OR_NO"
+            continue
+        fi
+        F16A_FLAG=""
+        [ "$F16A_MODE" = legacy ] && F16A_FLAG="--legacy"
+        rm -f $SUITE_TMP/mlrc_f16a_$$
+        F16A_GOT="no binary"
+        if $MLRC --arch=$F16A_ARCH $F16A_FLAG "$F16A_SRC" -o $SUITE_TMP/mlrc_f16a_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_f16a_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_f16a_$$
+            F16A_GOT=0
+            $OR_R $SUITE_TMP/mlrc_f16a_$$ > /dev/null 2>&1 || F16A_GOT=$?
+        fi
+        if [ "$F16A_GOT" = 42 ]; then
+            echo "  f16_arith_is_value $F16A_ARCH $F16A_MODE: PASS"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: f16_arith_is_value $F16A_ARCH $F16A_MODE (exit $F16A_GOT, want 42; 1-43 = the first wrong check, see tests/f16_arith.mlr)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f $SUITE_TMP/mlrc_f16a_$$
+# #820: a struct literal stores a float field that follows a narrower
+# field at its own offset. arm64 --legacy truncated the unscalable +4
+# of an 8-byte store to +0, so `B { 7, 1.5, 9 }` with {uint32, f16,
+# uint16} overwrote a and left h zero (f32 alike). Before: exit 1 on
+# arm64 --legacy, the other three passed.
+SLFO_SRC="$DIR/struct_literal_float_offset.mlr"
+for SLFO_ARCH in x86_64 arm64; do
+    for SLFO_MODE in ir legacy; do
+        TOTAL=$((TOTAL + 1))
+        or_runner $SLFO_ARCH
+        if [ -n "$OR_NO" ]; then
+            skip_row "struct_literal_float_offset $SLFO_ARCH $SLFO_MODE" "$OR_NO"
+            continue
+        fi
+        SLFO_FLAG=""
+        [ "$SLFO_MODE" = legacy ] && SLFO_FLAG="--legacy"
+        rm -f $SUITE_TMP/mlrc_slfo_$$
+        SLFO_GOT="no binary"
+        if $MLRC --arch=$SLFO_ARCH $SLFO_FLAG "$SLFO_SRC" -o $SUITE_TMP/mlrc_slfo_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_slfo_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_slfo_$$
+            SLFO_GOT=0
+            $OR_R $SUITE_TMP/mlrc_slfo_$$ > /dev/null 2>&1 || SLFO_GOT=$?
+        fi
+        if [ "$SLFO_GOT" = 42 ]; then
+            echo "  struct_literal_float_offset $SLFO_ARCH $SLFO_MODE: PASS"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: struct_literal_float_offset $SLFO_ARCH $SLFO_MODE (exit $SLFO_GOT, want 42; 1-12 = the first wrong check, see tests/struct_literal_float_offset.mlr)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f $SUITE_TMP/mlrc_slfo_$$
 # STRUCT: two different struct types have nothing to convert between, so these
 # stay hard errors. Both were accepted in silence before.
 for NL_CASE in fieldstruct staticstruct; do

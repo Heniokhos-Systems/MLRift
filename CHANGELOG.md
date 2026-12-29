@@ -81,16 +81,29 @@ All notable changes to `mlrc` are documented in this file.
   as `--legacy` already did. Stores and compound stores through
   `as f16` use the same conversions. `f16_conversions_are_ieee` covers
   0.0, -0.0, a subnormal, overflow, NaN and the builtins on all four.
-- **Every `f16` destination stores f16 bits (#814).** Only a pointer
-  store through `as f16` converted; an `f16` local's initialiser or
-  assignment, a struct field, a static (initialiser and assignment), an
-  array element, a struct literal, an `f16` parameter and an undeclared
-  `->` destination kept the f64/f32 bits or the integer value, so
+- **Every `f16` destination stores f16 bits, and f16 arithmetic works
+  on the value (#814).** Only a pointer store through `as f16`
+  converted; an `f16` local's initialiser or assignment, a struct
+  field, a static (initialiser and assignment), a static or local array
+  element, a struct literal, an `f16` parameter and an undeclared `->`
+  destination kept the f64/f32 bits or the integer value, so
   `f16 h = 1.5` was not `0x3E00`. All of them now go through the
-  `f32_to_f16` conversion on all four backends.
-  `f16_destinations_convert` checks 13 positions at 1.5, 0.0, a
-  subnormal and overflow. With #809 and the f16 compound fix this
-  closes #106.
+  `f32_to_f16` conversion on all four backends. In `+ - * /` and their
+  `OP=` forms an f16 local, parameter, field, static or array element
+  is now read as its value (as `*(p as f16) += v` already was), so
+  `h += 1.0` on 1.5 is 2.5 instead of the default backend storing f64
+  bits into the f16. Bitwise operators, shifts, `%` and comparisons keep
+  the bits. `f16_destinations_convert` (13 positions at 1.5, 0.0, a
+  subnormal and overflow, plus local arrays) and `f16_arith_is_value`
+  (43 checks) cover them. With #809 and the f16 pointer compound fix
+  this closes #106.
+- **arm64 `--legacy`: an unscalable load/store offset is no longer
+  truncated (#820).** The scaled-immediate helpers dropped the low bits
+  of an offset that was not a multiple of the access size, so a struct
+  literal's float field after a narrower one (`{uint32, f16, uint16}`,
+  `{uint32, f32, uint32}`) was written at offset 0 over the first field.
+  They now use the register-offset form. `struct_literal_float_offset`
+  covers it.
 
 - **A volatile access on arm64's default backend has its own width.**
   `vload8/16/32`, `vstore8/16/32`, a narrow `device` field and the read half

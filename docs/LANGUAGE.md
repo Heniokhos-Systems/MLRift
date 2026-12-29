@@ -134,7 +134,7 @@ ignored — useful when you want to write multiple statements on one line.
 | `int16`   | 2 B   | `i16` | Signed 16-bit                 |
 | `int32`   | 4 B   | `i32` | Signed 32-bit                 |
 | `int64`   | 8 B   | `i64` | Signed 64-bit                 |
-| `f16`     | 2 B   |              | IEEE 754 half-precision (storage only on ARM64) |
+| `f16`     | 2 B   |              | IEEE 754 half-precision, held as its bit pattern (§15) |
 | `f32`     | 4 B   | `float`      | IEEE 754 single-precision — full arithmetic, literals `1.5f` |
 | `f64`     | 8 B   | `double`     | IEEE 754 double-precision — full arithmetic, default for float literals (`1.5`, `2e10`, `3.14`) |
 | `bool`    | 1 B   |       | `true` / `false` (strict, since v2.8.3) |
@@ -1019,7 +1019,7 @@ it needs real AMD GPU hardware dispatch, which this reference is never
 verified against directly), and `--arch=xtensa` — but only as
 `--freestanding`: plain `--arch=xtensa` and `--arch=xtensa --emit=obj`
 both fail ("not yet implemented") — and none of these are covered by
-this claim. `&&` and `||` still short-circuit (`src/ir.mlr:3680` and
+this claim. `&&` and `||` still short-circuit (`src/ir.mlr:3694` and
 `:3649`) — verified separately: `0==1 && rhs()==1` never calls `rhs()`
 — so the right operand of those may not run at all.
 
@@ -6003,15 +6003,25 @@ sh -c 'mlrc par.mlr --arch=arm64 -o q2 && qemu-aarch64-static ./q2 | paste -sd" 
 ## 15. Floating-point types
 
 MLRift supports IEEE 754 floating-point types: `f32` (single, 32-bit),
-`f64` (double, 64-bit), and `f16` (half, 16-bit, storage-only — no
-arithmetic, use `f16_to_f32` / `f32_to_f16` for conversion).
-A float value written into any `f16` destination is stored as its f16
+`f64` (double, 64-bit), and `f16` (half, 16-bit). An `f16` is held as
+its bit pattern; `f16_to_f32` / `f32_to_f16` convert explicitly.
+A float value written into an `f16` destination is stored as its f16
 bits, the ones `f32_to_f16` gives: an `f16` local's initialiser or
-assignment, a struct field, a static's initialiser or assignment, an
-array element, a struct literal field, an `f16` parameter and an
-undeclared `->` destination bound to an f16 load. `f16 h = 1.5` holds
-`0x3E00` on every backend; before #814 these kept the f64/f32 bits or
-the integer value, and only a store through `as f16` converted.
+assignment, a struct field, a static's initialiser or assignment, a
+static or local array element, a struct literal field, an `f16`
+parameter and an undeclared `->` destination bound to an f16 load.
+`f16 h = 1.5` holds `0x3E00` on every backend.
+In `+`, `-`, `*` and `/` (and `+=`, `-=`, `*=`, `/=`) an `f16` local,
+parameter, field, scalar static or array element is read as its value,
+the f32 `f16_to_f32` gives, so with `h = 1.5`, `h = h + 1.0` and
+`h += 1.0` both leave `2.5` (`0x4100`), and `f32 p = h * h` is `2.25`.
+Bitwise operators, shifts, `%` and comparisons still see the bit
+pattern, and so does a plain read: storing `h` through `as uint64`
+writes `0x3E00`. Keep the other operand a float: an integer operand in
+float arithmetic is not converted, for `f32` and `f64` as much as for
+`f16` (`f32 y = x + 1` with `x = 1.5f` is not `2.5` on any backend, an
+open defect). Before #814 only a store through `as f16` converted, and
+arithmetic used the bits.
 
 ### Literals
 

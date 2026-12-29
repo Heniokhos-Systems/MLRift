@@ -1560,6 +1560,14 @@ fn ir_coerce_float_store(uint64 val_v, uint64 ftk) -> uint64 {
 // IR_F32TOF16 (the f32_to_f16 builtin's op) gives its f16 bits as an
 // integer, which is what an f16 is in this language. An integer value
 // (already an f16 bit pattern) is stored raw.
+// f16 bits in an integer vreg -> that value as an f32 vreg (#814).
+fn ir_f16_value(uint64 bits_v) -> uint64 {
+    uint64 hv = ir_new_vreg()
+    ir_emit(IR_F16TOF32, hv, bits_v, 0, 0, ir_current_bb)
+    ir_vreg_fkind_set(hv, 2)
+    return hv
+}
+
 fn ir_coerce_f16_store(uint64 val_v) -> uint64 {
     uint64 vfk = ir_vreg_fkind_get(val_v)
     if vfk != 1 && vfk != 2 { return val_v }
@@ -1875,6 +1883,12 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         uint32 rhs_node = ast_data2(node)
         uint64 lhs = ir_lower_expr(lhs_node)
         uint64 rhs = ir_lower_expr(rhs_node)
+        // An f16 operand of + - * / is its value, the f32 f16_to_f32
+        // gives, not its bits (#814; node_is_f16_value has the rule).
+        if binop_is_value_arith(node) != 0 {
+            if node_is_f16_value(lhs_node, 1) != 0 { lhs = ir_f16_value(lhs) }
+            if node_is_f16_value(rhs_node, 1) != 0 { rhs = ir_f16_value(rhs) }
+        }
         uint64 dest = ir_new_vreg()
         uint64 op_kind = tok_kind_at_raw(op_tok)
         // Check if LHS is float-typed
@@ -14567,7 +14581,7 @@ fn ir_emit_x86_function(uint64 fn_node) {
 
     // Record the function's float return kind so later callers can
     // tag their IR_CALL result vreg with the right fkind (mirrors
-    // gen_function's legacy registration at src/codegen.mlr:12204).
+    // gen_function's legacy registration at src/codegen.mlr:12325).
     // Without this, `f64_fn() * local_f64` picks IR_MUL instead of
     // IR_FMUL inside the BinOp lowering.
     uint32 ir_fn_name_tok = ast_data1(fn_node)
