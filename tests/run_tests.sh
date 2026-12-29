@@ -18909,7 +18909,7 @@ lip_err() {
         echo "  got:  $first"
         FAIL=$((FAIL + 1))
     else
-        PASS=$((PASS + 1))
+        PASS=$((PASS + 1)); echo "  $name: PASS"
     fi
 }
 # lip_lines <name> <first> <count> <want>: like lip_err, but stderr lines
@@ -18922,7 +18922,7 @@ lip_lines() {
     out=$(cd "$d" && "$LIP_CC" $MLRC_FLAGS "m.mlr" -o "$d/a.out" 2>&1); st=$?
     got=$(printf '%s\n' "$out" | tail -n +"$from" | head -"$cnt")
     if [ "$st" != "0" ] && [ "$got" = "$want" ]; then
-        PASS=$((PASS + 1))
+        PASS=$((PASS + 1)); echo "  $name: PASS"
     else
         echo "FAIL: $name (exit $st, wrong lines $from..+$cnt)"
         printf '  want: %s\n' "$want"
@@ -18939,7 +18939,7 @@ lip_run() {
         local got gexit
         got=$("$d/a.out" 2>/dev/null); gexit=$?
         if [ "$got" = "$want" ] && [ "$gexit" = "$wexit" ]; then
-            PASS=$((PASS + 1))
+            PASS=$((PASS + 1)); echo "  $name: PASS"
         else
             echo "FAIL: $name (want '$want' exit $wexit, got '$got' exit $gexit)"
             FAIL=$((FAIL + 1))
@@ -19084,7 +19084,7 @@ lip_src lip_ptx_bin_literal m.mlr '@kernel\nfn k(uint64 out) {\n    uint64 v = 0
 TOTAL=$((TOTAL + 1))
 lip_out=$(cd "$LIP_D/lip_ptx_bin_literal" && "$LIP_CC" $MLRC_FLAGS --target=nvptx m.mlr -o k.out 2>&1); lip_st=$?
 if [ "$lip_st" = "0" ] && grep -Eq '^ *mov\.u64 %rd[0-9]+, 182;$' "$LIP_D/lip_ptx_bin_literal/k.out.ptx" 2>/dev/null; then
-    PASS=$((PASS + 1))
+    PASS=$((PASS + 1)); echo "  lip_ptx_bin_literal: PASS"
 else
     echo "FAIL: lip_ptx_bin_literal (exit $lip_st, want 'mov.u64 %rdN, 182;' in the .ptx: $(printf '%s\n' "$lip_out" | grep -m1 error))"
     FAIL=$((FAIL + 1))
@@ -19155,7 +19155,7 @@ printf 'fn helper() -> uint64 { return 7 }\n' > "$LIP_D/lip_import_absolute/lib/
 printf 'import "%s/lib/aux.mlr"\nfn main() {\n    exit(helper())\n}\n' "$(cd "$LIP_D/lip_import_absolute" && pwd)" > "$LIP_D/lip_import_absolute/sub/m.mlr"
 TOTAL=$((TOTAL + 1))
 if (cd "$LIP_D/lip_import_absolute" && "$LIP_CC" $MLRC_FLAGS sub/m.mlr -o a.out > cc.log 2>&1) && (cd "$LIP_D/lip_import_absolute" && ./a.out); [ "$?" = "7" ]; then
-    PASS=$((PASS + 1))
+    PASS=$((PASS + 1)); echo "  lip_import_absolute: PASS"
 else
     echo "FAIL: lip_import_absolute ($(head -1 "$LIP_D/lip_import_absolute/cc.log"))"
     FAIL=$((FAIL + 1))
@@ -19198,7 +19198,7 @@ printf 'fn fb() -> uint64 {\n    uint64 unused_q = 3\n    return 2\n}\n' > "$LIP
 TOTAL=$((TOTAL + 1))
 lip_out=$(cd "$LIP_D/lip_line_after_imports" && "$LIP_CC" $MLRC_FLAGS m.mlr -o a.out 2>&1)
 if printf '%s\n' "$lip_out" | grep -q "^b\.mlr:2:12: warning: unused variable (prefix with _ to suppress) 'unused_q'$"; then
-    PASS=$((PASS + 1))
+    PASS=$((PASS + 1)); echo "  lip_line_after_imports: PASS"
 else
     echo "FAIL: lip_line_after_imports (want the warning at b.mlr:2:12, got: $(printf '%s\n' "$lip_out" | grep unused_q))"
     FAIL=$((FAIL + 1))
@@ -19286,7 +19286,7 @@ else
     if (cd "$LIP_ROOT" && "$LIP_CC" $MLRC_FLAGS src/main.mlr -o "$LIP_D/selfhost_imp" > /dev/null 2>&1) &&
        "$LIP_CC" $MLRC_FLAGS "$LIP_D/selfhost_cat.mlr" -o "$LIP_D/selfhost_cat" > /dev/null 2>&1 &&
        cmp -s "$LIP_D/selfhost_imp" "$LIP_D/selfhost_cat"; then
-        PASS=$((PASS + 1))
+        PASS=$((PASS + 1)); echo "  lip_selfhost_via_imports: PASS"
     else
         echo "FAIL: lip_selfhost_via_imports (src/main.mlr via imports did not build, or differs from the concatenation)"
         FAIL=$((FAIL + 1))
