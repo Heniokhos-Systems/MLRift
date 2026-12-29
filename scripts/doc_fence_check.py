@@ -1371,12 +1371,13 @@ def check_import_order_refusal(mlrc, workdir):
     """Empirically proves, on every run, that a real std import used by name
     (str_len is a compiler *builtin* on both backends and would give a false
     pass here -- str_cat is a genuine std/string.mlr-only function, per
-    langaudit-core.md's own re-tested probe) is silently unresolved when
-    placed after a declaration, and resolved fine when placed first. This is
-    the exact fact `build_fragment_source`'s fixed emit order depends on;
-    if a future compiler change ever makes import placement stop mattering,
-    this fails loudly rather than the wrapper's ordering silently becoming
-    unnecessary and nobody noticing.
+    langaudit-core.md's own re-tested probe) is refused when placed after a
+    declaration (the compiler names the misplaced import and ignores it),
+    and resolved fine when placed first. This is the exact fact
+    `build_fragment_source`'s fixed emit order depends on; if a future
+    compiler change ever makes import placement stop mattering, this fails
+    loudly rather than the wrapper's ordering silently becoming unnecessary
+    and nobody noticing.
     """
     tmpdir = Path(tempfile.mkdtemp(prefix="import-order-selftest-", dir=workdir))
     good_src = tmpdir / "import_first.mlr"
@@ -1404,13 +1405,14 @@ def check_import_order_refusal(mlrc, workdir):
     rc, out, err = run_cmd([mlrc, str(bad_src), "--arch=x86_64", "-o", str(bad_out)])
     if rc == 0:
         return False, (
-            "import-after-declaration was expected to FAIL to compile (undefined function "
-            f"'str_cat'), but it compiled clean (rc=0). Either the compiler no longer has "
+            "import-after-declaration was expected to FAIL to compile (the misplaced "
+            f"import refused), but it compiled clean (rc=0). Either the compiler no longer has "
             f"this footgun (good news, but the doc's warning about it and this wrapper's "
             f"fixed emit order both need revisiting), or something else changed."
         )
-    if "undefined function" not in err:
-        return False, f"import-after-declaration failed as expected, but not with 'undefined function': {err!r}"
+    want = "`import` must precede every declaration in its file"
+    if want not in err:
+        return False, f"import-after-declaration failed as expected, but not with {want!r}: {err!r}"
     return True, f"control: 'ab' printed; import-after-declaration: rc={rc}, stderr={err.strip()!r}"
 
 

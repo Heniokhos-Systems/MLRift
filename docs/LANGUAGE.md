@@ -117,19 +117,6 @@ closed.
 Statements do not require trailing semicolons. Semicolons are accepted and
 ignored — useful when you want to write multiple statements on one line.
 
-Block comments work as shown above, but two real, verified holes remain:
-
-- A function body containing **only** a block comment fails to parse:
-  `fn f() { /* only */ }` → `error at line 1: unexpected token in
-  expression`. This is specifically about the comment's content, not an
-  empty body — `fn f() { }` (nothing at all between the braces) compiles
-  clean.
-- A `/* ... */` block comment placed anywhere before a file's `import`
-  statements silently defeats the import scanner: every import after it is
-  never processed, and the only symptom is an unrelated `undefined
-  function` error somewhere else in the file, with nothing pointing at the
-  comment. §17 covers the full import-placement picture.
-
 ---
 
 ## 2. Types
@@ -332,9 +319,8 @@ everywhere a literal is required. `static u64 s = sizeof(u64)` is refused
 (`error at line 1: a static initialiser must be an integer, character or
 float literal`), `u8[sizeof(u32)] arr` is a parse error
 (`expected ']', got '('`), and — worse — `const u64 K = sizeof(u64)`
-compiles clean and silently evaluates to **0**, not 8 (the same
-silent-zero family as a capital-`0X` literal evaluating to 0, below). Use a plain integer literal in any of those three
-positions instead of `sizeof`.
+compiles clean and silently evaluates to **0**, not 8. Use a plain
+integer literal in any of those three positions instead of `sizeof`.
 
 `type Alias = TargetType` declares a name-only alias, but it is **not
 transparent**: it always resolves to a full 8-byte scalar slot, whatever
@@ -4554,50 +4540,59 @@ fn tick() {
 
 Static variables live in the data section for the lifetime of the
 program, zero-filled by the loader before `main` runs. An `= value`
-initializer is read by its first token, and it falls into one of
-three cases:
+initializer must be a single literal, and it falls into one of three
+cases:
 
 **1. A single literal, of the same kind as the static's declared type,
 is baked into the data section and read back correctly.** A literal is
 not narrowed to the static's width: `static u8 b = 300` reads back
 `300`, not `44`.
 
-<!-- fence: static-init-scalar-and-truncation-ir -->
+<!-- fence: static-init-scalar-ir -->
 ```mlr
 static u64 counter = 42
-static u64 truncated = 1 + 1
 static u8 wide = 300
 
 fn main() {
     println(counter)
-    println(truncated)
     println(wide)
     exit(0)
 }
 ```
 
-<!-- fence: static-init-scalar-and-truncation-legacy -->
+<!-- fence: static-init-scalar-legacy -->
 ```mlr
 static u64 counter = 42
-static u64 truncated = 1 + 1
 static u8 wide = 300
 
 fn main() {
     println(counter)
-    println(truncated)
     println(wide)
     exit(0)
 }
 ```
 
-**2. Anything after that first literal token is silently dropped, not
-evaluated.** `truncated`'s initializer is the expression `1 + 1`; only
-the `1` is taken, so it reads `1`, not `2`. A leading `-` belongs to the
-literal and is kept, and `true` is accepted and reads `1`:
+**2. An expression is a compile error, not a truncated value.**
+`static u64 truncated = 1 + 1` used to keep only the `1`, silently; the
+`+` is now refused as text that cannot start a declaration
+(`expected a declaration at top level (...), got '+'`):
+
+<!-- fence: static-init-expression-refused -->
+```mlr
+static u64 truncated = 1 + 1
+
+fn main() {
+    println(truncated)
+    exit(0)
+}
+```
+
+A leading `-` belongs to the literal and is kept, and `true` is accepted
+and reads `1`:
 
 <!-- fence: static-init-sign-and-bool-ir -->
 ```mlr
-static i64 a = -1 + 3
+static i64 a = -1
 static i64 b = -7
 static bool t = true
 
@@ -4611,7 +4606,7 @@ fn main() {
 
 <!-- fence: static-init-sign-and-bool-legacy -->
 ```mlr
-static i64 a = -1 + 3
+static i64 a = -1
 static i64 b = -7
 static bool t = true
 
@@ -4624,8 +4619,7 @@ fn main() {
 ```
 
 `println` prints the bit patterns of `-1` and `-7` as unsigned
-numbers, `18446744073709551615` and `18446744073709551609`; `-1 + 3`
-reads `-1`.
+numbers, `18446744073709551615` and `18446744073709551609`.
 
 **3. Anything else is a hard compile error, not a silent zero.** That
 covers a first token that is a name (a `const` or another `static`) or
@@ -4723,36 +4717,21 @@ const u64 UART_BASE = 0x3F201000
 ```
 
 `const` creates a compile-time integer constant. At use sites the value is
-inlined — there is no runtime storage. Only a single decimal or `0x`
-literal is safe as its value. Everything else measured compiles without
-a diagnostic and gives a wrong value, and unlike a `static` initializer
-none of it is refused. An expression keeps only its first literal:
+inlined — there is no runtime storage. Its value must be a single
+literal. An expression is refused, as for a `static` (it used to keep
+only its first literal, so `5 * 2` was `5`):
 
-<!-- fence: const-multiply-first-token-ir -->
+<!-- fence: const-expression-refused -->
 ```mlr
 const u64 X = 5 * 2
-const u64 Y = 0x1F
 
 fn main() {
     println(X)
-    println(Y)
     exit(0)
 }
 ```
 
-<!-- fence: const-multiply-first-token-legacy -->
-```mlr
-const u64 X = 5 * 2
-const u64 Y = 0x1F
-
-fn main() {
-    println(X)
-    println(Y)
-    exit(0)
-}
-```
-
-`5`, not `10`; a plain `0x1F` is `31`. A name or a `sizeof` as the value gives `0`, where the
+A name or a `sizeof` as the value still compiles and gives `0`, where the
 same name as a `static` initializer is a hard error:
 
 <!-- fence: const-name-and-sizeof-silent-zero-ir -->
@@ -4781,13 +4760,13 @@ fn main() {
 }
 ```
 
-Malformed literal forms are accepted too, in a `const` and in a
-`static` alike, with the same wrong values: `0X1F` (capital `X`) is
-`0`, `1_0` is `1`, and `0x_1F` is `72`, a value that reading only the
-first token does not explain. (`0b1010` is not one of them: it is a
-binary literal, `10`, everywhere.)
+The number forms are the lexer's (§2 Literals), the same in a `const`,
+a `static` and a local: `0X1F` (capital `X`) is `31`, `1_0` is `10`,
+and `0x_1F` is `31`, a separator being allowed straight after the
+prefix. (These used to give `0`, `1` and `72` here, and a local
+initializer refused them.)
 
-<!-- fence: const-malformed-literals-ir -->
+<!-- fence: const-number-forms-ir -->
 ```mlr
 const u64 A = 0X1F
 const u64 C = 1_0
@@ -4801,7 +4780,7 @@ fn main() {
 }
 ```
 
-<!-- fence: const-malformed-literals-legacy -->
+<!-- fence: const-number-forms-legacy -->
 ```mlr
 const u64 A = 0X1F
 const u64 C = 1_0
@@ -4815,7 +4794,7 @@ fn main() {
 }
 ```
 
-<!-- fence: static-malformed-literals-ir -->
+<!-- fence: static-number-forms-ir -->
 ```mlr
 static u64 A = 0X1F
 static u64 C = 1_0
@@ -4829,7 +4808,7 @@ fn main() {
 }
 ```
 
-<!-- fence: static-malformed-literals-legacy -->
+<!-- fence: static-number-forms-legacy -->
 ```mlr
 static u64 A = 0X1F
 static u64 C = 1_0
@@ -4843,30 +4822,20 @@ fn main() {
 }
 ```
 
-In an ordinary local initializer the same spellings are refused, each
-as a stray identifier after a `0`, `1` or `0x`:
+In an ordinary local initializer they give the same values:
 
-<!-- fence: local-0x1f-refused -->
+<!-- fence: local-number-forms -->
 ```mlr
 fn main() {
     u64 a = 0X1F
+    u64 c = 1_0
     println(a)
+    println(c)
     exit(0)
 }
 ```
 
-<!-- fence: local-1_0-refused -->
-```mlr
-fn main() {
-    u64 a = 1_0
-    println(a)
-    exit(0)
-}
-```
-
-`use of undeclared identifier 'X1F'` and `'_0'` (and `'_1F'` for
-`0x_1F`). Write decimal, lower-case `0x` or `0b` literals, and put
-computed values in code.
+Put computed values in code: a `const` or `static` takes one literal.
 
 ---
 
@@ -4966,7 +4935,7 @@ fn main() {
 }
 ```
 
-The real diagnostic: `expected '}', got token`, pointing at the second
+The real diagnostic: `expected '}', got '*'`, pointing at the second
 statement's own line. An empty block and a statement that is not a
 pointer operation are parse errors as well:
 
@@ -4988,7 +4957,7 @@ fn main() {
 }
 ```
 
-`expected token, got '}'` for the empty block, and `expected token, got
+`expected '*', got '}'` for the empty block, and `expected '*', got
 identifier 'x'` for the assignment. Write two separate `unsafe { ... }`
 blocks where two operations are needed, as the load-and-store example
 above does.
@@ -5580,19 +5549,8 @@ fn main() {
 }
 ```
 
-An underscore-separated literal (`0x1_000`) is refused too, because the lexer
-reads `0x1` and then the identifier `_000`; the same holds for a field offset:
-
-<!-- fence: device-underscore-address-refused -->
-```mlr
-device D at 0x1_000 {
-    A at 0 : u32
-}
-
-fn main() {
-    exit(0)
-}
-```
+An underscore-separated literal (`0x1_000`) works there as anywhere
+else.
 
 Device blocks sit on top of the volatile builtins — there is no hidden
 mechanism, just a convenient named-register syntax.

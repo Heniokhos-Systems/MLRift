@@ -95,6 +95,23 @@ All notable changes to `mlrc` are documented in this file.
 - **An integer literal that does not fit 64 bits is an error** in every
   base ("integer literal does not fit in 64 bits"); `18446744073709551616`
   used to compile to a wrapped value.
+- **The lexer and import scanner match KernRift's.** Number literals take
+  `0X` as well as `0x`, and `_` as a digit separator in every base and in
+  floats (`1_000_000`, `0xFF_FF`, `1_0.5`); a prefix with no digits (`0x`,
+  `0x_`) is malformed. A number glued to a letter, a stray digit or a quote
+  (`5x`, `0b1012`, `10.5fx`) is one malformed literal instead of a number
+  plus an identifier. f-string segments take the escapes a plain string
+  takes on every backend (`\n` printed as backslash-n, `{{` as two braces).
+  Each imported file is lexed on its own, so an unterminated literal is
+  reported in its own file instead of swallowing the importer. `#lang` is
+  accepted on the first line of every file. An import path is read the way
+  the lexer reads a string; a backslash, a line end, a NUL or an empty path
+  in it is an error (`import ""` crashed the compiler), and importing a
+  directory is an error instead of a crash.
+- **Diagnostics name the right place.** Parse errors, semantic warnings
+  and errors, "undefined function" and "use of undeclared identifier"
+  print `file:line:col`, the source line and a caret; after an import the
+  line used to count from the start of the joined sources.
 - **A character literal holds exactly one character or one escape.**
   `'AB'` compiled to 65, `''` to 39 and a multi-byte UTF-8 character to its
   first byte, silently; each is now a located error.
@@ -507,6 +524,25 @@ All notable changes to `mlrc` are documented in this file.
   are `0644 & ~umask` when new and keep their bits `& 0777` when they exist.
 - **A character literal of more than one character and an integer literal
   over 64 bits are errors** (see Fixed).
+- **Text at top level that cannot start a declaration is an error**
+  ("expected a declaration at top level (...), got <token>"). It was
+  skipped one token at a time, which compiled a `fn` written inside a
+  top-level `/* ... */` (there are no block comments), dropped an
+  annotation cut off from its `fn`, turned `static uint32 table[8]` into one
+  scalar, and dropped everything after the first token of a `static` or
+  `const` initializer (`static u64 x = 1 + 1` was 1, `const u64 X = 5 * 2`
+  was 5). A `;` between declarations is still a separator.
+- **An annotation that applies to nothing is an error**: one before a
+  declaration it does not apply to, an unknown name (`@nakdd` used to read
+  as `@naked`), `@` with no name, one at the end of a file, and unclosed
+  arguments.
+- **An `import` after a declaration is an error** ("`import` must precede
+  every declaration in its file"); it was dropped silently, even for a file
+  that does not exist.
+- **An escape outside the grammar's set is an error** (`invalid escape`),
+  and `\x` needs exactly two hex digits, in strings, characters and
+  f-strings.
+- **Glued and malformed number literals are errors** (see Fixed).
 
 - **CLI flag values (`--arch=`, `--emit=`, `--target=`, `--target-arch=`) now
   match exactly instead of by prefix.** Previously `str_starts_with` accepted
