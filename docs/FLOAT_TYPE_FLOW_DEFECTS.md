@@ -38,7 +38,7 @@ IEEE-754 bytes. Nothing ever loaded them.
 
 `src/codegen.mlr` and `src/codegen_aarch64.mlr` have a table,
 `static_fkinds`, that the parser fills in for `static f64 x` / `static f32 x`
-(`static_set_fkind_last`, `static_fkind_of`, codegen.mlr:1560-1587). Before
+(`static_set_fkind_last`, `static_fkind_of`, codegen.mlr:1728-1755). Before
 this change **only `src/ir.mlr` and `src/analysis.mlr` ever read it** — grep for
 `static_fkind_of` on `9a005a2` returns exactly those two consumers. Both legacy
 backends went straight to `emit_static_load` / `emit_a64_static_load`, which is
@@ -120,7 +120,7 @@ float path.
 and the `ss`/`s` forms for f32.
 
 **Why subtraction and not a sign-bit flip**, which would be one instruction:
-`src/ir.mlr:2042-2050` lowers float negate as `IR_FSUB(float_zero, src)`, with
+`src/ir.mlr:2058-2066` lowers float negate as `IR_FSUB(float_zero, src)`, with
 an explicit comment that `IR_NEG` would corrupt IEEE bits. A sign-bit flip
 disagrees with that on `-0.0` (`0.0 - 0.0` is `+0.0`; a flip gives `-0.0`) and
 on NaN payloads. Backend *agreement* is the property under test, so the legacy
@@ -133,8 +133,8 @@ a deliberate non-fix.
 One sentence each, as required.
 
 * **x86_64 IR (`src/ir.mlr` → `src/ir.mlr` x86 lowering)** — has **neither**
-  defect: it reads `static_fkind_of` at `ir.mlr:4361` (scalar statics) and
-  `arr_elem_fkind_lookup` at `ir.mlr:3868` (arrays), and lowers float negate as
+  defect: it reads `static_fkind_of` at `ir.mlr:4385` (scalar statics) and
+  `arr_elem_fkind_lookup` at `ir.mlr:3884` (arrays), and lowers float negate as
   `IR_FSUB(0.0, src)`; pre-fix it scores 35/35 on the new absolute-value gate.
 * **aarch64 IR (`src/ir_aarch64.mlr`)** — has **neither** defect, and cannot:
   it consumes the same architecture-independent IR that `src/ir.mlr` builds, so
@@ -291,9 +291,9 @@ println(v)     // IR: -10.500000        legacy: 10
 println(10.5)  // IR:  10.500000        legacy: 10
 ```
 
-The legacy `print`/`println` handler (`src/codegen.mlr:6776`) has exactly two
+The legacy `print`/`println` handler (`src/codegen.mlr:7086`) has exactly two
 paths, string and integer; the integer path formats whatever is in `rax`. The IR
-backend routes floats through `IR_FMT_F64` (`src/ir.mlr:2851`), a lowered
+backend routes floats through `IR_FMT_F64` (`src/ir.mlr:2867`), a lowered
 runtime routine that the legacy backends have no equivalent of.
 
 **Why elsewhere:** this is not a missing register crossing, it is a missing
@@ -319,7 +319,7 @@ f32 a = 1.5           // IR: 1069547520      legacy: 0
 f32 a = 1.5f          // both: 1069547520
 ```
 
-`src/codegen.mlr:4444` produces an **f64** in `xmm0` for a literal without the
+`src/codegen.mlr:4733` produces an **f64** in `xmm0` for a literal without the
 `f` suffix (only the suffix emits `cvtsd2ss`), and the `f32` declaration then
 stores with `movss`, which writes the **low 32 bits of the f64** — zero for any
 ordinary value. The legacy backends never insert an f64→f32 narrowing (or an
@@ -366,7 +366,7 @@ returns an integer-typed value, unchanged.
 
 Suggested landing spot: extend `arr_elem_table` with a fkind column beside
 `elem_size`, set it from the declaration's type token, and have the three Index
-paths (`ir.mlr:3868`, `codegen.mlr` kind 37, `codegen_aarch64.mlr` kind 37) read
+paths (`ir.mlr:3884`, `codegen.mlr` kind 37, `codegen_aarch64.mlr` kind 37) read
 it the way they already read `static_fkind_of`.
 
 ## 9. Files changed
@@ -660,14 +660,14 @@ plumbing. For **scalar** float locals they do not — the type checker rejects a
 float-kind mismatch there:
 
 ```
-error: argument float kind does not match parameter type      (analysis.mlr:2381-2385)
-error: return value float kind does not match declared type   (analysis.mlr:2695-2699)
+error: argument float kind does not match parameter type      (analysis.mlr:2646-2650)
+error: return value float kind does not match declared type   (analysis.mlr:3033-3037)
 ```
 
 > **CORRECTION (round 4).** The sentence this section originally carried —
 > "the type checker already refuses a float-kind mismatch there in every
 > backend" — is **FALSE as a general claim**, and it was load-bearing for the
-> scoping argument. It holds only for scalar operands. `analysis.mlr:2325` types
+> scoping argument. It holds only for scalar operands. `analysis.mlr:2558` types
 > **every Index expression as uint64** (`if wkind == 37 { return 83 }`), so
 > `tc_is_float_kind(actual)` is false for `a[0]` and neither check above ever
 > fires. `call_ptr` is unchecked by design. See defect **#16** in the register:
@@ -686,8 +686,8 @@ much: it applies *equally* to the `println(float)` refusal I kept, which creates
 exactly the same class of divergence. The real distinction is **implementation
 cost**. Narrowing and unification are a handful of calls to conversion helpers
 that already existed. A float formatter is a second hand-emitted `IR_FMT_F64` —
-today an IR op only (`ir.mlr:243/2851/2857/4011`), refused outright by the
-legacy backends (`codegen.mlr:6896`, `codegen_aarch64.mlr:2836`) — reimplemented
+today an IR op only (`ir.mlr:243/2867/2873/4027`), refused outright by the
+legacy backends (`codegen.mlr:7206`, `codegen_aarch64.mlr:2921`) — reimplemented
 in x86-64 and again in AArch64 machine code and kept bit-compatible down to
 rounding and the `1e18` case. Cost, not shape, is what separates the two
 decisions.
@@ -817,9 +817,9 @@ differential harness could have found them.
 
 | # | defect | backends | where |
 | --- | --- | --- | --- |
-| 16 | An Index expression is typed uint64, so a float argument or return read from an array element is neither checked nor coerced: `take(a[0])` passes the f32 bits as an f64 denormal | **DEFAULT** + legacy, all four | `analysis.mlr:2325`, checks at `:2381-2385` / `:2695-2699`; or coerce at `IR_ARG` in `ir.mlr` |
-| 17 | An integer initialiser or assignment for a float local stores a stale float register under legacy: `f64 l = 3` → IR `3`, legacy `0` | legacy x86 + arm64 | `codegen.mlr:10466-10482` (assignment: `:10751-10759`), `codegen_aarch64.mlr:5297-5311` |
-| 18 | Float-vs-integer comparison copies the LHS into `xmm1`, so `f64 x = 1.5; x == 1` is TRUE under legacy | legacy x86 + arm64 | `codegen.mlr:6012/6062/6115`, arm64 `2171-2183` |
+| 16 | An Index expression is typed uint64, so a float argument or return read from an array element is neither checked nor coerced: `take(a[0])` passes the f32 bits as an f64 denormal | **DEFAULT** + legacy, all four | `analysis.mlr:2558`, checks at `:2381-2385` / `:2695-2699`; or coerce at `IR_ARG` in `ir.mlr` |
+| 17 | An integer initialiser or assignment for a float local stores a stale float register under legacy: `f64 l = 3` → IR `3`, legacy `0` | legacy x86 + arm64 | `codegen.mlr:10781-10797` (assignment: `:11066-11074`), `codegen_aarch64.mlr:5406-5420` |
+| 18 | Float-vs-integer comparison copies the LHS into `xmm1`, so `f64 x = 1.5; x == 1` is TRUE under legacy | legacy x86 + arm64 | `codegen.mlr:6307/6357/6410`, arm64 `2246-2258` |
 
 All three are pre-existing (each reproduces on `9a005a2`) and all three are
 detailed with reproducers and fix shapes under **Still open** below. #16 is the
@@ -900,7 +900,7 @@ they are here because their code is queued rather than landed.
    of the two. *Location: `analysis.mlr` binop type rule.*
 4. **#16 — an Index expression is typed uint64, so float args and returns from
    an array element are never checked OR coerced. DEFAULT-backend silent wrong
-   value.** `analysis.mlr:2325` returns kind 83 for every Index node, so the
+   value.** `analysis.mlr:2558` returns kind 83 for every Index node, so the
    float-kind checks at `:2381-2385` (argument) and `:2695-2699` (return) cannot
    fire, and nothing coerces afterwards:
 
@@ -928,8 +928,8 @@ they are here because their code is queued rather than landed.
    fa[0] = 3  /  fs = 3    IR: 3    legacy: 3   (these two do agree)
    ```
 
-   `codegen.mlr:10466-10482` (an assignment: `:10751-10759`) and the arm64 twin
-   at `codegen_aarch64.mlr:5297-5311` store `xmm0`/`d0` for a float-declared
+   `codegen.mlr:10781-10797` (an assignment: `:11066-11074`) and the arm64 twin
+   at `codegen_aarch64.mlr:5406-5420` store `xmm0`/`d0` for a float-declared
    slot, while an integer initialiser only ever wrote `rax`/`x0` — so the slot
    gets a stale float register. **This is the same class as defect #1**, a value
    read from the register the other class lives in. Both behaviours are
@@ -947,8 +947,8 @@ they are here because their code is queued rather than landed.
    ```
 
    When the LHS is a float and the RHS lands in `rax`/`x0` as an integer, the
-   compare arms still do `movsd xmm1, xmm0` (`codegen.mlr:6012/6062/6115`; arm64
-   twin `2171-2183`), so `xmm1` gets a copy of the LHS and every `==` is a
+   compare arms still do `movsd xmm1, xmm0` (`codegen.mlr:6307/6357/6410`; arm64
+   twin `2246-2258`), so `xmm1` gets a copy of the LHS and every `==` is a
    comparison of the LHS with itself. `b41c99e` edited exactly these arms to
    unify f32 against f64 and **left `rhs_fk == 0` unhandled** — the fix is
    almost certainly one more branch in `emit_unify_float_pair`'s callers, either
@@ -1012,7 +1012,7 @@ exactly as reported:
 
 | claim | verified |
 | --- | --- |
-| Index expressions bypass the arg/return float-kind check | `take(a[0])` and `return a[0]` yield `1069547520` in **all four** backends (want `4609434218613702656`); `analysis.mlr:2325` is `if wkind == 37 { return 83 }` |
+| Index expressions bypass the arg/return float-kind check | `take(a[0])` and `return a[0]` yield `1069547520` in **all four** backends (want `4609434218613702656`); `analysis.mlr:2558` is `if wkind == 37 { return 83 }` |
 | `f64 l = 3` diverges | IR `3 3 3 3`, legacy `0 0 3 3` on **both** arches — the declaration and the assignment diverge, the array-element and static forms agree |
 | arm64 legacy packs struct literals | `T2 { 1, 2 }` → `a=2 y=0`; `T { 1, 1.5, 2 }` → `bits32(v) = 4177920` = `1069547520 >> 8`; aligned `Al { 1.5, 2 }` correct; field *assignment* correct in all four |
 | float-vs-integer compare | `f64 x = 1.5`: `x == 1` and `x == 2` both TRUE under legacy, FALSE under IR; `x > 1` FALSE under legacy, TRUE under IR — both arches |
