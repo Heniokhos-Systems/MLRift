@@ -11942,6 +11942,103 @@ for PCH_ARCH in x86_64 arm64; do
     done
 done
 rm -f $SUITE_TMP/mlrc_pch_$$ $SUITE_TMP/mlrc_pch_$$.mlr
+# #813: the f16 conversions are IEEE (round to nearest even, +-0,
+# subnormals, overflow to inf, NaN) on every backend. x86_64 (both
+# backends) and arm64 IR only rebiased the exponent: 0.0 stored 0x4000
+# (2.0), 100000.0 a NaN, f16_to_f32(0) gave 2^-15; arm64 --legacy's fcvt
+# was right. Exit code = the first wrong check: 1-7 stores through
+# `as f16` (0.0, -0.0, 1e-5 -> 168, 100000.0 and 65520.0 -> inf, NaN ->
+# 0x7E00, 65504 stays 0x7BFF), 8-13 the builtins (f32_to_f16 of 0.0f,
+# -0.0f and 2^-24; f16_to_f32 of 0, 1, 0x7C00), 14 a compound on zero.
+# Parent compiler: exit 1 on x86_64 IR, x86_64 legacy and arm64 IR;
+# arm64 legacy (hardware fcvt) already passed.
+PIE_SRC='fn main() {
+    uint64 p = alloc(64)
+    uint64 q = alloc(16)
+    uint16 a = 0
+    uint32 w = 0
+    unsafe { *(p as f16) = 0.0 }
+    unsafe { *(p as uint16) -> a }
+    if a != 0 { exit(1) }
+    f64 nz = 0.0
+    unsafe { *(q as uint64) = 9223372036854775808 }
+    unsafe { *(q as f64) -> nz }
+    unsafe { *(p as f16) = nz }
+    unsafe { *(p as uint16) -> a }
+    if a != 32768 { exit(2) }
+    unsafe { *(p as f16) = 0.00001 }
+    unsafe { *(p as uint16) -> a }
+    if a != 168 { exit(3) }
+    unsafe { *(p as f16) = 100000.0 }
+    unsafe { *(p as uint16) -> a }
+    if a != 31744 { exit(4) }
+    unsafe { *(p as f16) = 65520.0 }
+    unsafe { *(p as uint16) -> a }
+    if a != 31744 { exit(5) }
+    f64 qn = 0.0
+    unsafe { *(q as uint64) = 9221120237041090560 }
+    unsafe { *(q as f64) -> qn }
+    unsafe { *(p as f16) = qn }
+    unsafe { *(p as uint16) -> a }
+    if a != 32256 { exit(6) }
+    unsafe { *(p as f16) = 65504.0 }
+    unsafe { *(p as uint16) -> a }
+    if a != 31743 { exit(7) }
+    if f32_to_f16(0.0f) != 0 { exit(8) }
+    f32 nzf = 0.0f
+    unsafe { *(q as uint32) = 2147483648 }
+    unsafe { *(q as f32) -> nzf }
+    if f32_to_f16(nzf) != 32768 { exit(9) }
+    f32 tiny = 0.0f
+    unsafe { *(q as uint32) = 864026624 }
+    unsafe { *(q as f32) -> tiny }
+    if f32_to_f16(tiny) != 1 { exit(10) }
+    f32 r = f16_to_f32(0)
+    unsafe { *(q as f32) = r }
+    unsafe { *(q as uint32) -> w }
+    if w != 0 { exit(11) }
+    r = f16_to_f32(1)
+    unsafe { *(q as f32) = r }
+    unsafe { *(q as uint32) -> w }
+    if w != 864026624 { exit(12) }
+    r = f16_to_f32(31744)
+    unsafe { *(q as f32) = r }
+    unsafe { *(q as uint32) -> w }
+    if w != 2139095040 { exit(13) }
+    unsafe { *(p as f16) = 0.0 }
+    unsafe { *(p as f16) += 0.0 }
+    unsafe { *(p as uint16) -> a }
+    if a != 0 { exit(14) }
+    exit(42)
+}'
+printf '%s\n' "$PIE_SRC" > $SUITE_TMP/mlrc_pie_$$.mlr
+for PIE_ARCH in x86_64 arm64; do
+    for PIE_MODE in ir legacy; do
+        TOTAL=$((TOTAL + 1))
+        or_runner $PIE_ARCH
+        if [ -n "$OR_NO" ]; then
+            skip_row "f16_conversions_are_ieee $PIE_ARCH $PIE_MODE" "$OR_NO"
+            continue
+        fi
+        PIE_FLAG=""
+        [ "$PIE_MODE" = legacy ] && PIE_FLAG="--legacy"
+        rm -f $SUITE_TMP/mlrc_pie_$$
+        PIE_GOT="no binary"
+        if $MLRC --arch=$PIE_ARCH $PIE_FLAG $SUITE_TMP/mlrc_pie_$$.mlr -o $SUITE_TMP/mlrc_pie_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_pie_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_pie_$$
+            PIE_GOT=0
+            $OR_R $SUITE_TMP/mlrc_pie_$$ > /dev/null 2>&1 || PIE_GOT=$?
+        fi
+        if [ "$PIE_GOT" = 42 ]; then
+            echo "  f16_conversions_are_ieee $PIE_ARCH $PIE_MODE: PASS"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: f16_conversions_are_ieee $PIE_ARCH $PIE_MODE (exit $PIE_GOT, want 42; 1-14 = the first wrong conversion, see the comment)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f $SUITE_TMP/mlrc_pie_$$ $SUITE_TMP/mlrc_pie_$$.mlr
 # STRUCT: two different struct types have nothing to convert between, so these
 # stay hard errors. Both were accepted in silence before.
 for NL_CASE in fieldstruct staticstruct; do
@@ -21119,8 +21216,8 @@ csh_check() {   # <tag> <want rc> <grep -F pattern...>: --check on the copy as i
 csh_doc="$CSH_D/docs/IR_REFERENCE.md"
 cp "$csh_doc" "$CSH_D/doc.orig"
 csh_check control 0
-printf '\nbackwards (`src/ir.mlr:20`\342\200\223`10`) and past the end (`src/ir.mlr:100000024`)\n' >> "$csh_doc"
-csh_check shapes 1 "src/ir.mlr:20-10 runs backwards" "src/ir.mlr:100000024 is past the end of the file"
+printf '\nbackwards (`src/ir.mlr:20`\342\200\223`10`) and past the end (`src/ir.mlr:99999979`)\n' >> "$csh_doc"
+csh_check shapes 1 "src/ir.mlr:20-10 runs backwards" "src/ir.mlr:99999979 is past the end of the file"
 csh_code=$(grep -n '^fn ir_opt_cse_is_pure' "$DIR/../src/ir.mlr" | cut -d: -f1)
 csh_other=$(grep -n '^fn ir_opt_dce(' "$DIR/../src/ir.mlr" | cut -d: -f1)
 cp "$CSH_D/doc.orig" "$csh_doc"
@@ -21152,7 +21249,7 @@ grep -qF "src/ir.mlr:1 " "$CSH_D/tests/$(basename "$CITE_MANIFEST")" \
 csh_check srccontrol 0
 sed -i '1s/$/ \/\/ (edited)/' "$CSH_D/src/ir.mlr"
 printf '// And ir.mlr:%s.\n' 99999999 >> "$CSH_D/src/main.mlr"
-csh_check src 1 "src/ir.mlr:1 moved" "src/ir.mlr:100000024 is past the end of the file"
+csh_check src 1 "src/ir.mlr:1 moved" "src/ir.mlr:99999979 is past the end of the file"
 if [ -z "$CSH_WHY" ]; then
     PASS=$((PASS + 1)); echo "  ir_reference_citations_refuses_bad_shapes: PASS (backwards range, out-of-range line, comment-that-is-code, citation outside its named function, moved and out-of-range .md and src->src citations all fail --check; an example diagnostic and a line named at a commit are not citations; the real prose passes)"
 else

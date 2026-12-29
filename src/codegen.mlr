@@ -3493,66 +3493,114 @@ fn emit_unify_float_pair(uint64 lhs_fk, uint64 rhs_fk) -> uint64 {
 // the f64 -- zero for any ordinary value -- which is why `f32[N] a; a[0] = 1.5`
 // read back 0. Same rule ir_coerce_float_store applies on the IR side.
 // f16 bits in eax -> that value as an f32 in xmm0: the f16_to_f32
-// builtin's conversion, also used by the read half of a compound store
-// through `as f16` (#105/#106).
+// builtin and the read half of a compound store through `as f16`
+// (#105/#106) use it; IEEE-exact since #813.
 fn emit_eax_f16_to_f32_xmm0() {
-    // rax = f16 bits (u16 value)
-    // sign: (rax >> 15) & 1 → bit 31 of f32
-    // mov ecx, eax — save f16 bits
-    emit_byte(0x89); emit_byte(0xC1)
-    // sign: shl eax, 16; and eax, 0x80000000
-    emit_byte(0xC1); emit_byte(0xE0); emit_byte(16)
-    emit_byte(0x25); emit_u32_le(0x80000000)
-    // mov edx, eax — save sign
-    emit_byte(0x89); emit_byte(0xC2)
-    // exp: mov eax, ecx; shr eax, 10; and eax, 0x1F; add eax, 112
-    emit_byte(0x89); emit_byte(0xC8)
-    emit_byte(0xC1); emit_byte(0xE8); emit_byte(10)
-    emit_byte(0x25); emit_u32_le(0x1F)
-    emit_byte(0x05); emit_u32_le(112)
-    // shl eax, 23; or edx, eax
-    emit_byte(0xC1); emit_byte(0xE0); emit_byte(23)
-    emit_byte(0x09); emit_byte(0xC2)
-    // mantissa: mov eax, ecx; and eax, 0x3FF; shl eax, 13
-    emit_byte(0x89); emit_byte(0xC8)
-    emit_byte(0x25); emit_u32_le(0x3FF)
-    emit_byte(0xC1); emit_byte(0xE0); emit_byte(13)
-    // or eax, edx — f32 bits
-    emit_byte(0x09); emit_byte(0xD0)
+    emit_x86_f16_to_f32_bits()
     // movd xmm0, eax: 66 0F 6E C0
     emit_byte(0x66); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0)
 }
 
-// f32 in xmm0 -> its f16 bits in eax (upper rax zero): the f32_to_f16
-// builtin's conversion, also used by a store through `as f16` (#810).
-// IEEE 754: f32 = sign(1) exp(8,bias=127) mant(23)
-//           f16 = sign(1) exp(5,bias=15)  mant(10)
+// f32 bits in eax -> IEEE f16 bits in eax (round to nearest even; +-0,
+// subnormals, overflow to inf, inf and NaN). Clobbers ecx, edx, flags.
+// Generated layout: the rel8 jumps are computed, not hand-summed.
+fn emit_x86_f32_to_f16_bits() {
+    emit_byte(0x89); emit_byte(0xC2)   // mov edx, eax
+    emit_byte(0xC1); emit_byte(0xEA); emit_byte(0x10)   // shr edx, 16
+    emit_byte(0x81); emit_byte(0xE2); emit_byte(0x00); emit_byte(0x80); emit_byte(0x00); emit_byte(0x00)   // and edx, 0x8000  (sign)
+    emit_byte(0x25); emit_byte(0xFF); emit_byte(0xFF); emit_byte(0xFF); emit_byte(0x7F)   // and eax, 0x7FFFFFFF  (|x|)
+    emit_byte(0x3D); emit_byte(0x00); emit_byte(0x00); emit_byte(0x80); emit_byte(0x7F)   // cmp eax, 0x7F800000
+    emit_byte(0x73); emit_byte(0x22)   // jae infnan
+    emit_byte(0x3D); emit_byte(0x00); emit_byte(0xF0); emit_byte(0x7F); emit_byte(0x47)   // cmp eax, 0x477FF000  (rounds to >= 65520)
+    emit_byte(0x73); emit_byte(0x39)   // jae ovf
+    emit_byte(0x3D); emit_byte(0x00); emit_byte(0x00); emit_byte(0x80); emit_byte(0x38)   // cmp eax, 0x38800000  (2^-14)
+    emit_byte(0x72); emit_byte(0x39)   // jb sub
+    emit_byte(0x89); emit_byte(0xC1)   // mov ecx, eax
+    emit_byte(0xC1); emit_byte(0xE9); emit_byte(0x0D)   // shr ecx, 13
+    emit_byte(0x83); emit_byte(0xE1); emit_byte(0x01)   // and ecx, 1  (lsb kept, ties to even)
+    emit_byte(0x8D); emit_byte(0x84); emit_byte(0x08); emit_byte(0xFF); emit_byte(0x0F); emit_byte(0x00); emit_byte(0xC8)   // lea eax, [rax+rcx+0xFFF-0x38000000]
+    emit_byte(0xC1); emit_byte(0xE8); emit_byte(0x0D)   // shr eax, 13
+    emit_byte(0xEB); emit_byte(0x64)   // jmp done
+    emit_byte(0x89); emit_byte(0xC1)   // mov ecx, eax
+    emit_byte(0xC1); emit_byte(0xE8); emit_byte(0x0D)   // shr eax, 13
+    emit_byte(0x25); emit_byte(0xFF); emit_byte(0x03); emit_byte(0x00); emit_byte(0x00)   // and eax, 0x3FF
+    emit_byte(0x0D); emit_byte(0x00); emit_byte(0x7C); emit_byte(0x00); emit_byte(0x00)   // or eax, 0x7C00
+    emit_byte(0x81); emit_byte(0xF9); emit_byte(0x00); emit_byte(0x00); emit_byte(0x80); emit_byte(0x7F)   // cmp ecx, 0x7F800000
+    emit_byte(0x74); emit_byte(0x4D)   // je done  (inf)
+    emit_byte(0x0D); emit_byte(0x00); emit_byte(0x02); emit_byte(0x00); emit_byte(0x00)   // or eax, 0x200  (quiet NaN)
+    emit_byte(0xEB); emit_byte(0x46)   // jmp done
+    emit_byte(0xB8); emit_byte(0x00); emit_byte(0x7C); emit_byte(0x00); emit_byte(0x00)   // mov eax, 0x7C00  (inf)
+    emit_byte(0xEB); emit_byte(0x3F)   // jmp done
+    emit_byte(0x89); emit_byte(0xC1)   // mov ecx, eax
+    emit_byte(0xC1); emit_byte(0xE9); emit_byte(0x17)   // shr ecx, 23  (e)
+    emit_byte(0x83); emit_byte(0xF9); emit_byte(0x66)   // cmp ecx, 102
+    emit_byte(0x72); emit_byte(0x33)   // jb zero  (<= 2^-25 rounds to 0)
+    emit_byte(0x25); emit_byte(0xFF); emit_byte(0xFF); emit_byte(0x7F); emit_byte(0x00)   // and eax, 0x7FFFFF
+    emit_byte(0x0D); emit_byte(0x00); emit_byte(0x00); emit_byte(0x80); emit_byte(0x00)   // or eax, 0x800000  (m)
+    emit_byte(0xF7); emit_byte(0xD9)   // neg ecx
+    emit_byte(0x83); emit_byte(0xC1); emit_byte(0x7E)   // add ecx, 126  (s = 126 - e)
+    emit_byte(0x09); emit_byte(0xD1)   // or ecx, edx  (park the sign above cl)
+    emit_byte(0x89); emit_byte(0xC2)   // mov edx, eax
+    emit_byte(0xD3); emit_byte(0xEA)   // shr edx, cl
+    emit_byte(0x83); emit_byte(0xE2); emit_byte(0x01)   // and edx, 1
+    emit_byte(0x01); emit_byte(0xD0)   // add eax, edx
+    emit_byte(0xBA); emit_byte(0x01); emit_byte(0x00); emit_byte(0x00); emit_byte(0x00)   // mov edx, 1
+    emit_byte(0xD3); emit_byte(0xE2)   // shl edx, cl
+    emit_byte(0xD1); emit_byte(0xEA)   // shr edx, 1
+    emit_byte(0xFF); emit_byte(0xCA)   // dec edx  (half - 1)
+    emit_byte(0x01); emit_byte(0xD0)   // add eax, edx
+    emit_byte(0xD3); emit_byte(0xE8)   // shr eax, cl
+    emit_byte(0x81); emit_byte(0xE1); emit_byte(0x00); emit_byte(0x80); emit_byte(0x00); emit_byte(0x00)   // and ecx, 0x8000
+    emit_byte(0x89); emit_byte(0xCA)   // mov edx, ecx  (sign back)
+    emit_byte(0xEB); emit_byte(0x02)   // jmp done
+    emit_byte(0x31); emit_byte(0xC0)   // xor eax, eax
+    emit_byte(0x09); emit_byte(0xD0)   // or eax, edx
+}
+
+// f16 bits in the low 16 bits of eax -> IEEE f32 bits in eax (exact:
+// +-0, subnormals normalised, inf, NaN quietened). Clobbers ecx, edx, flags.
+fn emit_x86_f16_to_f32_bits() {
+    emit_byte(0x25); emit_byte(0xFF); emit_byte(0xFF); emit_byte(0x00); emit_byte(0x00)   // and eax, 0xFFFF
+    emit_byte(0x89); emit_byte(0xC2)   // mov edx, eax
+    emit_byte(0x81); emit_byte(0xE2); emit_byte(0x00); emit_byte(0x80); emit_byte(0x00); emit_byte(0x00)   // and edx, 0x8000
+    emit_byte(0xC1); emit_byte(0xE2); emit_byte(0x10)   // shl edx, 16  (sign)
+    emit_byte(0x25); emit_byte(0xFF); emit_byte(0x7F); emit_byte(0x00); emit_byte(0x00)   // and eax, 0x7FFF
+    emit_byte(0x3D); emit_byte(0x00); emit_byte(0x7C); emit_byte(0x00); emit_byte(0x00)   // cmp eax, 0x7C00
+    emit_byte(0x73); emit_byte(0x11)   // jae infnan
+    emit_byte(0x3D); emit_byte(0x00); emit_byte(0x04); emit_byte(0x00); emit_byte(0x00)   // cmp eax, 0x400
+    emit_byte(0x72); emit_byte(0x20)   // jb sub
+    emit_byte(0xC1); emit_byte(0xE0); emit_byte(0x0D)   // shl eax, 13
+    emit_byte(0x05); emit_byte(0x00); emit_byte(0x00); emit_byte(0x00); emit_byte(0x38)   // add eax, 0x38000000
+    emit_byte(0xEB); emit_byte(0x33)   // jmp done
+    emit_byte(0xC1); emit_byte(0xE0); emit_byte(0x0D)   // shl eax, 13
+    emit_byte(0x0D); emit_byte(0x00); emit_byte(0x00); emit_byte(0x80); emit_byte(0x7F)   // or eax, 0x7F800000
+    emit_byte(0xA9); emit_byte(0xFF); emit_byte(0xFF); emit_byte(0x7F); emit_byte(0x00)   // test eax, 0x7FFFFF
+    emit_byte(0x74); emit_byte(0x24)   // jz done  (inf)
+    emit_byte(0x0D); emit_byte(0x00); emit_byte(0x00); emit_byte(0x40); emit_byte(0x00)   // or eax, 0x400000  (quiet NaN)
+    emit_byte(0xEB); emit_byte(0x1D)   // jmp done
+    emit_byte(0x85); emit_byte(0xC0)   // test eax, eax
+    emit_byte(0x74); emit_byte(0x19)   // jz done  (zero)
+    emit_byte(0x0F); emit_byte(0xBD); emit_byte(0xC8)   // bsr ecx, eax  (p)
+    emit_byte(0xF7); emit_byte(0xD9)   // neg ecx
+    emit_byte(0x83); emit_byte(0xC1); emit_byte(0x17)   // add ecx, 23
+    emit_byte(0xD3); emit_byte(0xE0)   // shl eax, cl
+    emit_byte(0x25); emit_byte(0xFF); emit_byte(0xFF); emit_byte(0x7F); emit_byte(0x00)   // and eax, 0x7FFFFF
+    emit_byte(0xF7); emit_byte(0xD9)   // neg ecx
+    emit_byte(0x83); emit_byte(0xC1); emit_byte(0x7E)   // add ecx, 126  (exponent p + 103)
+    emit_byte(0xC1); emit_byte(0xE1); emit_byte(0x17)   // shl ecx, 23
+    emit_byte(0x09); emit_byte(0xC8)   // or eax, ecx
+    emit_byte(0x09); emit_byte(0xD0)   // or eax, edx
+}
+
+
+
+// f32 in xmm0 -> its IEEE f16 bits in eax (upper rax zero): the
+// f32_to_f16 builtin, a store through `as f16` (#810) and the compound
+// form all use it (#813: it used to only rebias, so 0.0 became 2.0).
 fn emit_xmm0_f32_to_f16_eax() {
     // movd eax, xmm0: 66 0F 7E C0
     emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0)
-    // mov ecx, eax — save f32 bits
-    emit_byte(0x89); emit_byte(0xC1)
-    // sign: shr eax, 16; and eax, 0x8000
-    emit_byte(0xC1); emit_byte(0xE8); emit_byte(16)
-    emit_byte(0x25); emit_u32_le(0x8000)
-    // mov edx, eax — save sign in edx
-    emit_byte(0x89); emit_byte(0xC2)
-    // exp: mov eax, ecx; shr eax, 23; and eax, 0xFF; sub eax, 112
-    emit_byte(0x89); emit_byte(0xC8)
-    emit_byte(0xC1); emit_byte(0xE8); emit_byte(23)
-    emit_byte(0x25); emit_u32_le(0xFF)
-    emit_byte(0x2D); emit_u32_le(112)
-    // clamp exp to 0..31: and eax, 0x1F
-    emit_byte(0x25); emit_u32_le(0x1F)
-    // shl eax, 10; or edx, eax
-    emit_byte(0xC1); emit_byte(0xE0); emit_byte(10)
-    emit_byte(0x09); emit_byte(0xC2)
-    // mantissa: mov eax, ecx; shr eax, 13; and eax, 0x3FF
-    emit_byte(0x89); emit_byte(0xC8)
-    emit_byte(0xC1); emit_byte(0xE8); emit_byte(13)
-    emit_byte(0x25); emit_u32_le(0x3FF)
-    // or eax, edx — final f16 bits in eax
-    emit_byte(0x09); emit_byte(0xD0)
+    emit_x86_f32_to_f16_bits()
 }
 
 // A float value stored through `as f16` (#810): narrowed to f32, then

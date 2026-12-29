@@ -71,6 +71,16 @@ All notable changes to `mlrc` are documented in this file.
   is now the f16's f32 value (as `f16_to_f32` gives it) and the store
   converts back (#810), so 1.5 += 1.0 is 2.5 on all four backends, in
   the `volatile` form too. `ptr_compound_f16_is_value_arith` covers them.
+- **`f32_to_f16` / `f16_to_f32` are IEEE conversions (#813).** On x86_64
+  (both backends) and the arm64 default backend they only rebiased the
+  exponent: `f32_to_f16(0.0f)` was `0x4000` (2.0), 100000.0 became a NaN,
+  subnormals were garbage and `f16_to_f32(0)` was 2^-15. x86_64 now runs
+  a round-to-nearest-even sequence (±0, subnormals, overflow to inf, NaN
+  quietened) that matches gcc's `_Float16` on every one of the 2^32 f32
+  inputs and the 65536 f16 ones; the arm64 default backend uses `fcvt`,
+  as `--legacy` already did. Stores and compound stores through
+  `as f16` use the same conversions. `f16_conversions_are_ieee` covers
+  0.0, -0.0, a subnormal, overflow, NaN and the builtins on all four.
 
 - **A volatile access on arm64's default backend has its own width.**
   `vload8/16/32`, `vstore8/16/32`, a narrow `device` field and the read half

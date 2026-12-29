@@ -3094,78 +3094,29 @@ fn ir_emit_arm64_insn(uint64 ii) {
         return
     }
 
-    // ----- IR_F32TOF16 (105): software f32-to-f16 bit conversion -----
+    // ----- IR_F32TOF16 (105): f32 bits -> IEEE f16 bits -----
+    // The hardware conversion, as --legacy's f32_to_f16 already does
+    // (#813: the old integer sequence only rebiased, so 0.0 became 2.0
+    // and overflow a NaN). FPCR's default rounding is nearest-even.
     if op == 105 {
         uint64 a = ir_a64_resolve_src(s1_v, 9)
         uint64 d = dst_r
         if d == 0xFFFFFFFF { d = 9 }
-        // f32 bits in GPR, extract sign/exp/mantissa using integer ops
-        // x10 = a (save f32 bits)
-        emit_a64_mov(10, a)
-        // sign: x11 = a >> 16; x11 = x11 & 0x8000
-        emit_a64_mov(11, a)
-        emit_a64_mov_imm(12, 16)
-        emit_a64_lsr(11, 11, 12)
-        emit_a64_mov_imm(12, 0x8000)
-        emit_a64_and(11, 11, 12)
-        // exp: x12 = a >> 23; x12 = x12 & 0xFF; x12 = x12 - 112; x12 = x12 & 0x1F; x12 = x12 << 10
-        emit_a64_mov(12, 10)
-        emit_a64_mov_imm(13, 23)
-        emit_a64_lsr(12, 12, 13)
-        emit_a64_mov_imm(13, 0xFF)
-        emit_a64_and(12, 12, 13)
-        emit_a64_mov_imm(13, 112)
-        emit_a64_sub(12, 12, 13)
-        emit_a64_mov_imm(13, 0x1F)
-        emit_a64_and(12, 12, 13)
-        emit_a64_mov_imm(13, 10)
-        emit_a64_lsl(12, 12, 13)
-        // sign | exp
-        emit_a64_orr(11, 11, 12)
-        // mantissa: x12 = a >> 13; x12 = x12 & 0x3FF
-        emit_a64_mov(12, 10)
-        emit_a64_mov_imm(13, 13)
-        emit_a64_lsr(12, 12, 13)
-        emit_a64_mov_imm(13, 0x3FF)
-        emit_a64_and(12, 12, 13)
-        // result = sign | exp | mantissa
-        emit_a64_orr(d, 11, 12)
+        emit_a64(0x1E270000 | (a << 5) | 0)           // fmov s0, wA
+        emit_a64(0x1E23C000)                          // fcvt h0, s0
+        emit_a64(0x1E260000 | (0 << 5) | d)           // fmov wDst, s0
         if dst_r == 0xFFFFFFFF { ir_a64_emit_store_spill(9, dest_v) }
         return
     }
 
-    // ----- IR_F16TOF32 (106): software f16-to-f32 bit conversion -----
+    // ----- IR_F16TOF32 (106): f16 bits -> IEEE f32 bits (exact) -----
     if op == 106 {
         uint64 a = ir_a64_resolve_src(s1_v, 9)
         uint64 d = dst_r
         if d == 0xFFFFFFFF { d = 9 }
-        // f16 bits in GPR (lower 16 bits), expand to f32 bit pattern
-        // x10 = a (save f16 bits)
-        emit_a64_mov(10, a)
-        // sign: x11 = a << 16; x11 = x11 & 0x80000000
-        emit_a64_mov(11, a)
-        emit_a64_mov_imm(12, 16)
-        emit_a64_lsl(11, 11, 12)
-        emit_a64_mov_imm(12, 0x80000000)
-        emit_a64_and(11, 11, 12)
-        // exp: x12 = a >> 10; x12 = x12 & 0x1F; x12 = x12 + 112; x12 = x12 << 23
-        emit_a64_mov(12, 10)
-        emit_a64_mov_imm(13, 10)
-        emit_a64_lsr(12, 12, 13)
-        emit_a64_mov_imm(13, 0x1F)
-        emit_a64_and(12, 12, 13)
-        emit_a64_add_imm(12, 12, 112)
-        emit_a64_mov_imm(13, 23)
-        emit_a64_lsl(12, 12, 13)
-        // sign | exp
-        emit_a64_orr(11, 11, 12)
-        // mantissa: x12 = a & 0x3FF; x12 = x12 << 13
-        emit_a64_mov_imm(12, 0x3FF)
-        emit_a64_and(12, 10, 12)
-        emit_a64_mov_imm(13, 13)
-        emit_a64_lsl(12, 12, 13)
-        // result = sign | exp | mantissa
-        emit_a64_orr(d, 11, 12)
+        emit_a64(0x1E270000 | (a << 5) | 0)           // fmov s0, wA
+        emit_a64(0x1EE24000)                          // fcvt s0, h0
+        emit_a64(0x1E260000 | (0 << 5) | d)           // fmov wDst, s0
         if dst_r == 0xFFFFFFFF { ir_a64_emit_store_spill(9, dest_v) }
         return
     }

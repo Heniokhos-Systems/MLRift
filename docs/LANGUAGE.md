@@ -6051,8 +6051,8 @@ NaN follows IEEE 754: `NaN == NaN` is false. Test for NaN with
 | `f32_to_int(f32) -> u64` | Single to integer |
 | `f32_to_f64(f32) -> f64` | Widen single to double |
 | `f64_to_f32(f64) -> f32` | Narrow double to single |
-| `f32_to_f16(f32) -> f16` | Single to half (storage) |
-| `f16_to_f32(f16) -> f32` | Half to single |
+| `f32_to_f16(f32) -> f16` | Single to half (storage): IEEE round to nearest even; ±0, subnormals, overflow to ±inf, NaN kept (quiet) |
+| `f16_to_f32(f16) -> f32` | Half to single: exact, subnormals included; a NaN comes back quiet |
 
 ### Math library (`std/math_float.mlr`)
 

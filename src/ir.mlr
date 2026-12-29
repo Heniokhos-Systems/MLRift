@@ -12134,37 +12134,12 @@ fn ir_emit_x86_insn(uint64 ii) {
     }
 
     if op == 105 {
-        // IR_F32TOF16: software conversion f32 bits -> f16 bits (integer result)
-        // Input: f32 bit pattern in GPR (only lower 32 bits meaningful)
+        // IR_F32TOF16: f32 bits -> IEEE f16 bits (integer result), the
+        // shared sequence in codegen.mlr (#813). rax/rcx/rdx are scratch,
+        // outside the allocator's file.
         uint64 a_reg = ir_resolve_src(s1_v, 0)
         ir_emit_mov_r64_r64(0, a_reg)
-        // movq xmm0, rax
-        emit_byte(0x66); emit_byte(0x48); emit_byte(0x0F); emit_byte(0x6E); emit_byte(0xC0)
-        // movd eax, xmm0: 66 0F 7E C0
-        emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0)
-        // mov ecx, eax (save f32 bits)
-        emit_byte(0x89); emit_byte(0xC1)
-        // sign: shr eax, 16; and eax, 0x8000
-        emit_byte(0xC1); emit_byte(0xE8); emit_byte(16)
-        emit_byte(0x25); emit_u32_le(0x8000)
-        // mov edx, eax (save sign)
-        emit_byte(0x89); emit_byte(0xC2)
-        // exp: mov eax, ecx; shr eax, 23; and eax, 0xFF; sub eax, 112
-        emit_byte(0x89); emit_byte(0xC8)
-        emit_byte(0xC1); emit_byte(0xE8); emit_byte(23)
-        emit_byte(0x25); emit_u32_le(0xFF)
-        emit_byte(0x2D); emit_u32_le(112)
-        // clamp exp: and eax, 0x1F
-        emit_byte(0x25); emit_u32_le(0x1F)
-        // shl eax, 10; or edx, eax
-        emit_byte(0xC1); emit_byte(0xE0); emit_byte(10)
-        emit_byte(0x09); emit_byte(0xC2)
-        // mantissa: mov eax, ecx; shr eax, 13; and eax, 0x3FF
-        emit_byte(0x89); emit_byte(0xC8)
-        emit_byte(0xC1); emit_byte(0xE8); emit_byte(13)
-        emit_byte(0x25); emit_u32_le(0x3FF)
-        // or eax, edx
-        emit_byte(0x09); emit_byte(0xD0)
+        emit_x86_f32_to_f16_bits()
         if dst_r != 0xFFFFFFFF {
             ir_emit_mov_r64_r64(dst_r, 0)
         } else {
@@ -12174,31 +12149,11 @@ fn ir_emit_x86_insn(uint64 ii) {
     }
 
     if op == 106 {
-        // IR_F16TOF32: software conversion f16 bits -> f32 bits (f32 result)
-        // Input: f16 bit pattern in GPR (lower 16 bits)
+        // IR_F16TOF32: f16 bits -> IEEE f32 bits, exact (#813); the
+        // shared sequence in codegen.mlr.
         uint64 a_reg = ir_resolve_src(s1_v, 0)
         ir_emit_mov_r64_r64(0, a_reg)
-        // mov ecx, eax (save f16 bits)
-        emit_byte(0x89); emit_byte(0xC1)
-        // sign: shl eax, 16; and eax, 0x80000000
-        emit_byte(0xC1); emit_byte(0xE0); emit_byte(16)
-        emit_byte(0x25); emit_u32_le(0x80000000)
-        // mov edx, eax (save sign)
-        emit_byte(0x89); emit_byte(0xC2)
-        // exp: mov eax, ecx; shr eax, 10; and eax, 0x1F; add eax, 112
-        emit_byte(0x89); emit_byte(0xC8)
-        emit_byte(0xC1); emit_byte(0xE8); emit_byte(10)
-        emit_byte(0x25); emit_u32_le(0x1F)
-        emit_byte(0x05); emit_u32_le(112)
-        // shl eax, 23; or edx, eax
-        emit_byte(0xC1); emit_byte(0xE0); emit_byte(23)
-        emit_byte(0x09); emit_byte(0xC2)
-        // mantissa: mov eax, ecx; and eax, 0x3FF; shl eax, 13
-        emit_byte(0x89); emit_byte(0xC8)
-        emit_byte(0x25); emit_u32_le(0x3FF)
-        emit_byte(0xC1); emit_byte(0xE0); emit_byte(13)
-        // or eax, edx
-        emit_byte(0x09); emit_byte(0xD0)
+        emit_x86_f16_to_f32_bits()
         // Result is f32 bit pattern in eax (as uint64 in rax)
         if dst_r != 0xFFFFFFFF {
             ir_emit_mov_r64_r64(dst_r, 0)
@@ -14567,7 +14522,7 @@ fn ir_emit_x86_function(uint64 fn_node) {
 
     // Record the function's float return kind so later callers can
     // tag their IR_CALL result vreg with the right fkind (mirrors
-    // gen_function's legacy registration at src/codegen.mlr:12128).
+    // gen_function's legacy registration at src/codegen.mlr:12176).
     // Without this, `f64_fn() * local_f64` picks IR_MUL instead of
     // IR_FMUL inside the BinOp lowering.
     uint32 ir_fn_name_tok = ast_data1(fn_node)
