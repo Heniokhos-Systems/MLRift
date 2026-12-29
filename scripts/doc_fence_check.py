@@ -214,7 +214,9 @@ without anyone noticing.
 
 Invariant: executed + exempt == total fences. Exit non-zero if that fails,
 if any executed block fails, if an exempt class exceeds its budget without
-an override, if a tool the `sh-executed` rows need (objdump, llvm-objdump, qemu-aarch64-static, and
+an override, if a tool the `sh-executed` rows need (objdump, llvm-objdump, qemu-aarch64-static -- found under
+that name, or as the plain `qemu-aarch64` that tests/helpers/qemu_bin.sh resolves, which the checker
+then links into a private PATH directory under the suffixed name -- and
 the arm64 binfmt handler, needed only by rows that run an arm64 executable directly) is missing -- named, with the number of fences that depend on it -- if a zero-count pin (`grep -c ... | grep -qx 0`) or an `! grep` without a positive control on the same file appears in an sh row -- if the fence set and the manifest disagree (a fence with no
 manifest row, or a manifest row with no matching fence), if a fence's own
 tag is not recognized, or if the import-order self-test fails, or if the absence-pin lint's own self-test fails to refuse a known bypass.
@@ -1424,6 +1426,30 @@ def check_import_order_refusal(mlrc, workdir):
 SH_REQUIRED_TOOLS = ("objdump", "llvm-objdump", "qemu-aarch64-static")
 
 
+def install_qemu_shim():
+    """The sh rows name `qemu-aarch64-static`, but Ubuntu 26.04's qemu-user ships only the plain
+    `qemu-aarch64`. Resolve the binary through the suite's one resolver (tests/helpers/qemu_bin.sh,
+    #769) and, when it is not already reachable under the suffixed name, put a private directory
+    holding a `qemu-aarch64-static` link to it at the front of PATH for every row this run executes.
+    The directory is removed at exit. Resolving nothing leaves PATH alone, so preflight_tools still
+    names the missing tool."""
+    import atexit
+    import os
+    helper = REPO_ROOT / "tests" / "helpers" / "qemu_bin.sh"
+    try:
+        p = subprocess.run(["bash", "-c", '. "$1"; qemu_bin aarch64', "_", str(helper)],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    real = p.stdout.strip()
+    if p.returncode != 0 or not real or Path(real).name == "qemu-aarch64-static":
+        return
+    shim = Path(tempfile.mkdtemp(prefix="doc_fence_qemu-"))
+    (shim / "qemu-aarch64-static").symlink_to(real)
+    atexit.register(shutil.rmtree, shim, True)
+    os.environ["PATH"] = f"{shim}{os.pathsep}{os.environ.get('PATH', '')}"
+
+
 def preflight_tools(fences, manifest_rows):
     """Returns a list of FAIL strings (empty when every tool the sh rows use is usable)."""
     users = {tool: [] for tool in SH_REQUIRED_TOOLS}
@@ -1683,6 +1709,7 @@ def main():
     args.mlrc = str(Path(args.mlrc).resolve())
     args.mlr = str(Path(args.mlr).resolve())
     args.sh_fixtures = Path(args.sh_fixtures).resolve()
+    install_qemu_shim()
 
     doc_path = Path(args.doc)
     manifest_path = Path(args.manifest)

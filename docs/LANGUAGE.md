@@ -974,7 +974,9 @@ expression runs before its value, and the same holds through a
 struct-array field write (`pts[pi()].x = fv4()`). Measured identical on
 the four host configurations tested here: `--arch=x86_64`,
 `--arch=x86_64 --legacy`, `--arch=arm64` and `--arch=arm64 --legacy`
-(the arm64 binaries run under `qemu-aarch64-static`). This repo also
+(the arm64 binaries run under `qemu-aarch64-static`; on a host whose
+qemu-user ships only the plain `qemu-aarch64`, as Ubuntu 26.04's does,
+`make doc-check` links it under the suffixed name). This repo also
 builds `--target=nvptx`, `macos`, `windows`, `android`, `--arch=riscv32`,
 `--target=amdgpu-native` (real, `src/main.mlr:7299`, but not run here —
 it needs real AMD GPU hardware dispatch, which this reference is never

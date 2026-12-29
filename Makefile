@@ -6,6 +6,7 @@
 #   make dist         - create distribution binaries for all platforms
 #   make clean        - remove build artifacts
 #   make bootstrap    - verify self-host fixed point
+#   make doc-check    - run the docs/LANGUAGE.md gates against build/mlrc
 
 INSTALL_DIR ?= $(HOME)/.local/bin
 DIST_DIR = dist
@@ -18,7 +19,7 @@ SRCS = src/lexer.mlr src/ast.mlr src/parser.mlr src/codegen.mlr \
        std/sha256.mlr src/format_espimage.mlr \
        src/runtime.mlr src/formatter.mlr src/main.mlr
 
-.PHONY: all build mlr-runner test install dist clean bootstrap
+.PHONY: all build mlr-runner test install dist clean bootstrap doc-check
 
 all: build mlr-runner
 
@@ -81,6 +82,20 @@ bootstrap: build/mlrc
 	 cp build/mlrc.mlr "$$B/src.mlr"; ./build/mlrc --arch=x86_64 "$$B/src.mlr" -o "$$B/mlrc3" 2>/dev/null; chmod +x "$$B/mlrc3" 2>/dev/null; \
 	 "$$B/mlrc3" --arch=x86_64 "$$B/src.mlr" -o "$$B/mlrc4" 2>/dev/null; \
 	 if [ -s "$$B/mlrc3" ] && cmp -s "$$B/mlrc3" "$$B/mlrc4"; then echo "PASS: fixed point at $$(wc -c < "$$B/mlrc3") bytes"; else echo "FAIL: stage3 != stage4"; exit 1; fi
+
+# docs/LANGUAGE.md gates: every labelled fence compiled and run against
+# build/mlrc (scripts/doc_fence_check.py; needs python3, objdump,
+# llvm-objdump, qemu-aarch64 or qemu-aarch64-static, and an arm64 binfmt
+# handler), then the preservation ledger. HOME is a scratch directory whose
+# .local/share/mlrift/std is this tree's std, so the fences import the std
+# under test (an installed /usr/local/share/mlrift or /usr/share/mlrift
+# would be found first). scripts/byte_identity_x4.sh --check is not part of
+# this: its baseline moves with every intended codegen change.
+doc-check: build/mlrc build/mlr build/mlr-bin
+	@. tests/helpers/test_tmp.sh && R=$$(mlr_test_root "$(CURDIR)") && H=$$(mktemp -d "$$R/mlrc_doc.XXXXXX") || exit 2; trap 'rm -rf "$$H"' EXIT; \
+	 mkdir -p "$$H/.local/share/mlrift" "$$H/t" && ln -s "$(CURDIR)/std" "$$H/.local/share/mlrift/std" || exit 2; \
+	 HOME="$$H" XDG_CONFIG_HOME="$$H" TMPDIR="$$H/t" python3 -I scripts/doc_fence_check.py && \
+	 python3 -I scripts/doc_preservation_ledger.py --check docs/LANGUAGE.md
 
 # Install as "mlrc" in INSTALL_DIR
 install: build/mlrc
