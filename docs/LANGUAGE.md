@@ -6019,9 +6019,9 @@ Bitwise operators, shifts, `%` and comparisons still see the bit
 pattern, and so does a plain read: storing `h` through `as uint64`
 writes `0x3E00`. Keep the other operand a float: an integer operand in
 float arithmetic is not converted, for `f32` and `f64` as much as for
-`f16` (`f32 y = x + 1` with `x = 1.5f` is not `2.5` on any backend, an
-open defect). Before #814 only a store through `as f16` converted, and
-arithmetic used the bits.
+`f16` (`f32 y = x + 1` with `x = 1.5f` is not `2.5` on any backend,
+open defect #821). Before #814 only a store through `as f16` converted,
+and arithmetic used the bits.
 
 ### Literals
 
