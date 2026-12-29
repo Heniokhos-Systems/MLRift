@@ -12512,6 +12512,27 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -rf "$NVV_T" "$DIR/../test_tmp_nvv_$$.mlr"
+# The same for the slice-2 types: in the golden s2_convert kernel, its f64 and
+# uint64 loads and its first uint64 and f64 stores made volatile must come out
+# as ld.volatile.global.f64 / .u64 and st.volatile.global.u64 / .f64, the four
+# lines of the golden PTX that carry them and nothing else.
+TOTAL=$((TOTAL + 1))
+NVW_T=$(mktemp -d "$SUITE_TMP/mlrc_nvw.XXXXXX")
+sed -e '35s/unsafe {/volatile {/' -e '37s/unsafe {/volatile {/' -e '40s/unsafe {/volatile {/' -e '42s/unsafe {/volatile {/' \
+    "$DIR/golden/nvptx_slice2_f64.mlr" > "$DIR/../test_tmp_nvw_$$.mlr"
+sed -e '101s/ld\.global\./ld.volatile.global./' -e '105s/ld\.global\./ld.volatile.global./' \
+    -e '120s/st\.global\./st.volatile.global./' -e '124s/st\.global\./st.volatile.global./' \
+    "$DIR/golden/nvptx_slice2_f64.ptx" > "$NVW_T/want.ptx"
+(cd "$DIR/.." && $MLRC --arch=x86_64 --target=nvptx "test_tmp_nvw_$$.mlr" -o "$NVW_T/k" > /dev/null 2>&1)
+NVW_N=$(grep -c 'volatile' "$NVW_T/want.ptx")
+NVW_M=$(grep -c 'volatile {' "$DIR/../test_tmp_nvw_$$.mlr")
+if [ "$NVW_N" = 4 ] && [ "$NVW_M" = 4 ] && cmp -s "$NVW_T/k.ptx" "$NVW_T/want.ptx"; then
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: nvptx_volatile_f64_u64 (want the golden PTX with 4 volatile lines; $NVW_N in the expectation, $NVW_M volatile blocks in the source; got: $(grep -E '^    (ld|st)\.volatile' "$NVW_T/k.ptx" 2>/dev/null | tr -s ' ' | tr '\n' '|'))"
+    FAIL=$((FAIL + 1))
+fi
+rm -rf "$NVW_T" "$DIR/../test_tmp_nvw_$$.mlr"
 
 # --target=nvptx refusals. Each of these silently produced the WRONG thing at
 # rc=0 in the first cut of Task 1, so every row asserts a non-zero exit, the
