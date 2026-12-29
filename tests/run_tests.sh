@@ -4321,26 +4321,29 @@ rm -f $SUITE_TMP/mlrc_xl_$$.mlr $SUITE_TMP/mlrc_xl_$$.s
 # Every x86_64 instruction stays on a line boundary (review round 6, finding
 # 5). The listing mis-sized cqo/cdqe, VEX/EVEX (fabricated mnemonics that
 # swallowed the next instruction), moffs A0-A3, F3 0F B8 popcnt, int imm8,
-# iretq, 0F 01, port I/O, REX2 (D5) and many prefixed forms. x86_insn_len now
-# sizes every encoding the way objdump -mi386:x86-64 does, and whatever the
-# mnemonic arms do not decode is dumped at exactly that length (VEX/EVEX with
-# a "(vex)"/"(evex)" tag). XL2_CASES is one instruction per line, each
-# checked offline against objdump as exactly one instruction of that many
-# bytes; every one is followed by a nop that must be a "nop" row at the
-# summed offset, and every case must BE a row: its legacy prefixes on the
-# same row as its instruction (`f3 aa` rep stosb, `f2 0f 5e ca` divsd -- the
-# compiler's own listing split 265 instructions that way, review round 7).
-# Also cases objdump calls (bad), each followed by the nop that must stay its
-# own row: `c6`/`c7` with a ModR/M reg field other than /0 (the nop's 90 is
-# /2), an EVEX with map 0, an 8F that is neither pop nor XOP; and the APX
+# iretq, 0F 01, port I/O, REX2 (D5) and many prefixed forms. x86_insn_len
+# now sizes every encoding the way objdump 2.42 -mi386:x86-64 does (2.46
+# sizes a rejected APX map-4 header differently; xl2_m4 pins 2.42's split),
+# and whatever the mnemonic arms do not decode is dumped at exactly that
+# length (VEX/EVEX with a "(vex)"/"(evex)" tag). XL2_CASES is one
+# instruction per line, each checked offline against objdump 2.42 as exactly
+# one instruction of that many bytes; every one is followed by a nop that
+# must be a "nop" row at the summed offset, and every case must BE a row:
+# its legacy prefixes on the same row as its instruction (`f3 aa` rep stosb,
+# `f2 0f 5e ca` divsd -- the compiler's own listing split 265 instructions
+# that way, review round 7).
+# Also cases objdump calls (bad), each followed by the nop that must stay
+# its own row: `c6`/`c7` with a ModR/M reg field other than /0 (the nop's 90
+# is /2), an EVEX with map 0, an 8F that is neither pop nor XOP; and the APX
 # map-4 EVEX with an imm8 (62 9c 95 1c 2c 2c 43 40, 8 bytes) and a VEX
 # gather with a SIB (c4 62 ed 92 14 20).
 # The two return forms, iretq (48 cf) and ret imm16 (c2 08 00), sit in a
 # @naked function: an assembly return in a non-@naked function is refused
 # once legacy-naked is merged, and the listing check is the same there.
-# Also pinned: the listing header is a whole line, an mfence row has no stray
-# byte after it, and a LOCK line ends "lock ..." (the fallback wrote 20 bytes
-# of a 21-byte string, "lock .."; xl2_lockend reached it on the parent).
+# Also pinned: the listing header is a whole line, an mfence row has no
+# stray byte after it, and a LOCK line ends "lock ..." (the fallback wrote
+# 20 bytes of a 21-byte string, "lock .."; xl2_lockend reached it on the
+# parent).
 # Parent compiler: 43 of the 109 sentinels missed, plus the header, the
 # mfence row's stray byte and the short LOCK line.
 XL2_CASES='0xC4 0xE2 0x7D 0x19 0x09
@@ -4469,6 +4472,7 @@ XL2_T=$(mktemp -d "$SUITE_TMP/mlrc_xl2.XXXXXX")
     printf '%s\n' "$XL2_CASES" | while IFS= read -r XL2_C; do printf '    asm("%s")\n    asm("0x90")\n' "$XL2_C"; done
     printf '    exit(0)\n}\n@naked fn xl2_lockend() {\n    asm("0xC3")\n    asm("0xF0")\n}\n'
     printf '@naked fn xl2_rets() {\n    asm("0x0F 0x0B")\n    asm("0x48 0xCF")\n    asm("0x90")\n    asm("0xC2 0x08 0x00")\n    asm("0x90")\n}\n'
+    printf '@naked fn xl2_m4() {\n    asm("0x0F 0x0B")\n    asm("0x62 0x6C 0x65 0x72 0x20")\n    asm("0x90")\n    asm("0x62 0x04 0x65 0x72 0x20")\n    asm("0x90")\n}\n'
 } > "$XL2_T/x.mlr"
 XL2_BAD="(listing not produced)"
 if $MLRC --arch=x86_64 --emit=asm "$XL2_T/x.mlr" -o "$XL2_T/x.s" > /dev/null 2>&1 && [ -f "$XL2_T/x.s" ]; then
@@ -4500,6 +4504,11 @@ if $MLRC --arch=x86_64 --emit=asm "$XL2_T/x.mlr" -o "$XL2_T/x.s" > /dev/null 2>&
     # the two return forms in xl2_rets: each one whole row, then a nop row
     XL2_R=$(sed -n '/^xl2_rets:/,$p' "$XL2_T/x.s" | sed -nE 's/^  [0-9a-f]{8}: //p' | sed -E 's/ +$//; s/ {2,}/|/' | tr '\n' '/')
     case "$XL2_R" in "0f 0b/48 cf/90|nop/c2 08 00/90|nop/"*) ;; *) XL2_BAD="$XL2_BAD xl2_rets:[$(printf '%s' "$XL2_R" | cut -c1-60)]" ;; esac
+    # the APX map-4 EVEX headers objdump 2.42 rejects (P0 0x6c and 0x04,
+    # aaa != 0 with ND=1 and vvvv != 1111): a 1-byte (bad) 62, then whatever
+    # the rest decodes as (6c insb / 65 72 20; 04 65 / 72 20), then the nop
+    XL2_M=$(sed -n '/^xl2_m4:/,$p' "$XL2_T/x.s" | sed -nE 's/^  [0-9a-f]{8}: //p' | sed -E 's/ +$//; s/ {2,}/|/' | cut -d'|' -f1 | tr '\n' '/')
+    case "$XL2_M" in "0f 0b/62/6c/65 72 20/90/62/04 65/72 20/90/"*) ;; *) XL2_BAD="$XL2_BAD xl2_m4:[$(printf '%s' "$XL2_M" | cut -c1-60)]" ;; esac
     grep -qx '; MLRift assembly listing' "$XL2_T/x.s" || XL2_BAD="$XL2_BAD header"
     [ "$(tr -d '\000' < "$XL2_T/x.s" | wc -c)" = "$(wc -c < "$XL2_T/x.s")" ] || XL2_BAD="$XL2_BAD NUL-byte"
     # a LOCK at the very end of a function: its line must end "lock ...", never "lock .."

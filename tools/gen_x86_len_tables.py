@@ -22,8 +22,16 @@ ND/aaa/V'/LL/z/vvvv checks, fwait, REX2 + VEX/EVEX, the 15-byte limit) are in
 the listing's x86_insn_len itself, mirrored by parse() below.
 
 Usage: gen_x86_len_tables.py OUT.EXT        (needs objdump; ~30 min)
-       gen_x86_len_tables.py --check N      (stream fuzz of the model vs objdump)
+       gen_x86_len_tables.py --check [N]    (header rules vs this objdump, ~2 min)
+--check compares parse()'s header-level rules with the objdump on PATH: all
+2^21 APX map-4 EVEX headers and N (default 100000) random VEX/EVEX/XOP ones.
 The tables are objdump-version specific; the header records the version.
+They come from binutils 2.42 (Ubuntu 24.04, the CI runners). binutils 2.46
+sizes an APX map-4 header it rejects as one (bad) of 5 bytes (header and
+opcode) where 2.42 gives the 3- or 1-byte (bad) the listing prints, and
+accepts half as many map-4 encodings (behind opcode 01); regenerating
+from 2.46 would trade one version for the other, so the listing follows
+2.42.
 """
 import sys, os, re, subprocess, tempfile, itertools, collections, random
 # parse.py -- structural parse of one x86-64 instruction, as the MLRift listing will do it.
@@ -390,15 +398,55 @@ def emit(codes,out):
     open(out,"w").write("\n".join(L)+"\n")
     print("wrote",out,len(clist),"codes",len(rows),"rows",len(pats),"patterns",file=sys.stderr)
 
-def check(codes,N,seed):
+def table_version(path):
+    """the objdump version line recorded in the generated tables' header"""
+    try: first=open(path).readline()
+    except OSError: return None
+    m=re.search(r"from (GNU objdump .*?)\.\s*$",first)
+    return m.group(1) if m else None
+
+def check(N,seed):
+    """Header-level model vs this host's objdump. Every APX map-4 EVEX header
+    (62 P0 P1 P2 with P0 & 7 == 4, all 2^21 of them, behind opcodes 01 and
+    20 with ModR/M 90 and c0) plus N random VEX/EVEX/XOP headers: where
+    parse() calls a header (bad), objdump must print (bad) of exactly that
+    many bytes; where parse() accepts it, objdump must not stop before the
+    end of the opcode (the per-opcode tables decide the rest). -> mismatches"""
     random.seed(seed)
-    bad=0
-    for cls in ("pfx","evex","vex","xop","3dnow","x87","rex2","seg","rand"):
-        pass
-    return bad
+    cases=[]
+    for p0 in range(4,256,8):
+        for p1 in range(256):
+            for p2 in range(256):
+                for tail in ((0x01,0x90),(0x20,0xC0)):
+                    cases.append([0x62,p0,p1,p2]+list(tail))
+    for _ in range(N):
+        h=random.choice((0xC4,0xC5,0x62,0x8F))
+        cases.append([h]+[random.randrange(256) for _ in range(7)])
+    bad=0; ex=[]
+    for b,(L,t) in zip(cases,probe(cases)):
+        r=parse(bytes(b)+b"\x90"*14)
+        if r is None or L is None: continue
+        ob=t.startswith("(bad)")
+        if r["space"] in ("ONE","E0"): ok = ob and L==r["T"]
+        else: ok = L>=r["T"] or (ob and L==r["T"])
+        if not ok:
+            bad+=1
+            if len(ex)<8: ex.append("%s: objdump %d%s, model %s/%d"%(bytes(b).hex(" "),L," (bad)" if ob else "",r["space"],r["T"]))
+    return bad,len(cases),ex
 
 if __name__=="__main__":
-    if sys.argv[1]=="--codes":
+    if sys.argv[1]=="--check":
+        N=int(sys.argv[2]) if len(sys.argv)>2 else 100000
+        here=subprocess.run(["objdump","--version"],capture_output=True,text=True).stdout.split("\n")[0]
+        tv=table_version(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","src","x86_len_tables.mlr"))
+        print("objdump here: %s; tables generated from: %s" % (here, tv))
+        if tv and tv!=here:
+            print("note: a different objdump; mismatches below are version differences, not model errors")
+        bad,n,ex=check(N,1)
+        for e in ex: print("  "+e)
+        print("check: %d of %d headers disagree" % (bad,n))
+        sys.exit(1 if bad else 0)
+    elif sys.argv[1]=="--codes":
         import pickle; codes=build(); pickle.dump(codes,open(sys.argv[2],"wb"))
     elif sys.argv[1]=="--emit-from":
         import pickle; emit(pickle.load(open(sys.argv[2],"rb")),sys.argv[3])

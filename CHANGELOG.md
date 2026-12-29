@@ -91,10 +91,14 @@ All notable changes to `mlrc` are documented in this file.
   guard every reachable side-effecting op, and `cse_invalidate_set_pinned`
   is a tripwire on the code they guard.
 - **The x86_64 `--emit=asm` listing keeps instruction boundaries.** Every
-  line is sized the way `objdump -mi386:x86-64` sizes it (prefixes, REX,
-  SIB, displacements, immediates, VEX/EVEX dumped whole), so an instruction
-  the listing does not decode no longer swallows the next one; `imul r64,
-  r/m64, imm`, `cdqe`/`cqo` and the SIB index are decoded.
+  line is sized the way GNU objdump 2.42 (`-mi386:x86-64`, Ubuntu 24.04)
+  sizes it (prefixes, REX, SIB, displacements, immediates, VEX/EVEX dumped
+  whole), so an instruction the listing does not decode no longer swallows
+  the next one; `imul r64, r/m64, imm`, `cdqe`/`cqo` and the SIB index are
+  decoded. objdump 2.46 differs on APX map-4 EVEX headers it rejects (one
+  5-byte (bad) where 2.42 gives 3 or 1 bytes);
+  `tools/gen_x86_len_tables.py --check` compares the header rules with the
+  objdump on PATH.
   The listing's header line reads `; MLRift assembly listing` (it said
   KernRift).
 - **The suite bounds every program it runs** (`RUN_TEST_TIMEOUT`, default
