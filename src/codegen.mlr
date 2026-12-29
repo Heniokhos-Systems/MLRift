@@ -6617,9 +6617,13 @@ fn gen_expr(uint64 node) {
         uint32 lhs_kind_cmp2 = ast_kind(wlhs)
         uint64 wlk_cmp = lhs_kind_cmp2
 
+        // An f16 operand compares on its value, as in arithmetic (#814).
+        uint64 cmp_l16 = node_is_f16_value(wlhs, 0)
+        uint64 cmp_r16 = node_is_f16_value(wrhs, 0)
+
         // Fast path: cmp pinned_param, imm → cmp rbx, imm8
         uint64 used_direct_cmp = 0
-        if wlk_cmp == 32 && wrk_cmp == 30 && pin_param0_offset != 0xFFFFFFFF {
+        if wlk_cmp == 32 && wrk_cmp == 30 && pin_param0_offset != 0xFFFFFFFF && cmp_l16 == 0 {
             uint32 lhs_tok_c = ast_data1(wlhs)
             uint64 loff_c = var_lookup(lhs_tok_c)
             if loff_c == pin_param0_offset {
@@ -6638,7 +6642,7 @@ fn gen_expr(uint64 node) {
             // Direct cmp already emitted — skip expression evaluation
         } else if wrk_cmp == 30 || wrk_cmp == 32 {
             // Simple RHS: skip stack temp (for integers)
-            gen_expr(wlhs)
+            gen_expr_arith(wlhs, cmp_l16)
             uint64 lhs_is_float_s = expr_is_float
             if lhs_is_float_s != 0 {
                 // Float LHS: store xmm0 to temp, eval RHS, ucomisd
@@ -6652,7 +6656,7 @@ fn gen_expr(uint64 node) {
                 } else {
                     emit_store_xmm0_f64(fcmp_temp_s)
                 }
-                gen_expr(wrhs)
+                gen_expr_arith(wrhs, cmp_r16)
                 uint64 lhs_is_float_s_rhsfk = expr_is_float
                 // movsd xmm1, xmm0 (RHS): F2 0F 10 C8
                 emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x10); emit_byte(0xC8)
@@ -6684,11 +6688,11 @@ fn gen_expr(uint64 node) {
             }
             emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1)
             rax_cache = 0
-            gen_expr(wrhs)
+            gen_expr_arith(wrhs, cmp_r16)
             emit_byte(0x48); emit_byte(0x87); emit_byte(0xC1)
             rax_cache = 0
         } else if r12_in_use == 0 {
-            gen_expr(wlhs)
+            gen_expr_arith(wlhs, cmp_l16)
             uint64 lhs_is_float_r = expr_is_float
             if lhs_is_float_r != 0 {
                 // Float LHS: store xmm0 to temp, eval RHS, ucomisd
@@ -6702,7 +6706,7 @@ fn gen_expr(uint64 node) {
                 } else {
                     emit_store_xmm0_f64(fcmp_temp_r)
                 }
-                gen_expr(wrhs)
+                gen_expr_arith(wrhs, cmp_r16)
                 uint64 lhs_is_float_r_rhsfk = expr_is_float
                 // movsd xmm1, xmm0 (RHS): F2 0F 10 C8
                 emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x10); emit_byte(0xC8)
@@ -6735,13 +6739,13 @@ fn gen_expr(uint64 node) {
             r12_in_use = 1
             emit_byte(0x49); emit_byte(0x89); emit_byte(0xC4)
             rax_cache = 0
-            gen_expr(wrhs)
+            gen_expr_arith(wrhs, cmp_r16)
             r12_in_use = 0
             emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1)
             emit_byte(0x4C); emit_byte(0x89); emit_byte(0xE0)
             rax_cache = 0
         } else {
-            gen_expr(wlhs)
+            gen_expr_arith(wlhs, cmp_l16)
             uint64 lhs_is_float_k = expr_is_float
             uint64 cmp_temp = var_count * 8
             var_count = var_count + 1
@@ -6755,7 +6759,7 @@ fn gen_expr(uint64 node) {
                 } else {
                     emit_store_xmm0_f64(cmp_temp)
                 }
-                gen_expr(wrhs)
+                gen_expr_arith(wrhs, cmp_r16)
                 uint64 lhs_is_float_k_rhsfk = expr_is_float
                 // movsd xmm1, xmm0 (RHS): F2 0F 10 C8
                 emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x10); emit_byte(0xC8)
@@ -6786,7 +6790,7 @@ fn gen_expr(uint64 node) {
                 return
             }
             emit_store_rax_to_stack(cmp_temp)
-            gen_expr(wrhs)
+            gen_expr_arith(wrhs, cmp_r16)
             emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1)
             emit_load_rax_from_stack(cmp_temp)
         }

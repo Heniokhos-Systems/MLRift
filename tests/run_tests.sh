@@ -12113,6 +12113,41 @@ for F16A_ARCH in x86_64 arm64; do
     done
 done
 rm -f $SUITE_TMP/mlrc_f16a_$$
+# #814: a comparison with an f16 operand compares the VALUES (IEEE:
+# negatives ordered, -0 == +0, NaN unordered), against a float or an
+# f16, on a local, field, static and array element. From a2ecce0 the
+# f16 held its bits and the compare used them: exit 1 on all four
+# backends (IR: `g > 1.0` false; --legacy: `g < 3.0` false). Before
+# a2ecce0 IR passed checks 1-9 by accident (the f16 held f64 bits) and
+# failed -0 == +0 (exit 10); --legacy exited 1.
+F16C_SRC="$DIR/f16_compare.mlr"
+for F16C_ARCH in x86_64 arm64; do
+    for F16C_MODE in ir legacy; do
+        TOTAL=$((TOTAL + 1))
+        or_runner $F16C_ARCH
+        if [ -n "$OR_NO" ]; then
+            skip_row "f16_compare_is_value $F16C_ARCH $F16C_MODE" "$OR_NO"
+            continue
+        fi
+        F16C_FLAG=""
+        [ "$F16C_MODE" = legacy ] && F16C_FLAG="--legacy"
+        rm -f $SUITE_TMP/mlrc_f16c_$$
+        F16C_GOT="no binary"
+        if $MLRC --arch=$F16C_ARCH $F16C_FLAG "$F16C_SRC" -o $SUITE_TMP/mlrc_f16c_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_f16c_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_f16c_$$
+            F16C_GOT=0
+            $OR_R $SUITE_TMP/mlrc_f16c_$$ > /dev/null 2>&1 || F16C_GOT=$?
+        fi
+        if [ "$F16C_GOT" = 42 ]; then
+            echo "  f16_compare_is_value $F16C_ARCH $F16C_MODE: PASS"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: f16_compare_is_value $F16C_ARCH $F16C_MODE (exit $F16C_GOT, want 42; 1-21 = the first wrong check, see tests/f16_compare.mlr)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f $SUITE_TMP/mlrc_f16c_$$
 # #820: a struct literal stores a float field that follows a narrower
 # field at its own offset. arm64 --legacy truncated the unscalable +4
 # of an 8-byte store to +0, so `B { 7, 1.5, 9 }` with {uint32, f16,

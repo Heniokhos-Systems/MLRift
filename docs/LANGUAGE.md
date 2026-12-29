@@ -1019,7 +1019,7 @@ it needs real AMD GPU hardware dispatch, which this reference is never
 verified against directly), and `--arch=xtensa` — but only as
 `--freestanding`: plain `--arch=xtensa` and `--arch=xtensa --emit=obj`
 both fail ("not yet implemented") — and none of these are covered by
-this claim. `&&` and `||` still short-circuit (`src/ir.mlr:3694` and
+this claim. `&&` and `||` still short-circuit (`src/ir.mlr:3698` and
 `:3649`) — verified separately: `0==1 && rhs()==1` never calls `rhs()`
 — so the right operand of those may not run at all.
 
@@ -6015,9 +6015,16 @@ In `+`, `-`, `*` and `/` (and `+=`, `-=`, `*=`, `/=`) an `f16` local,
 parameter, field, scalar static or array element is read as its value,
 the f32 `f16_to_f32` gives, so with `h = 1.5`, `h = h + 1.0` and
 `h += 1.0` both leave `2.5` (`0x4100`), and `f32 p = h * h` is `2.25`.
-Bitwise operators, shifts, `%` and comparisons still see the bit
-pattern, and so does a plain read: storing `h` through `as uint64`
-writes `0x3E00`. Keep the other operand a float: an integer operand in
+A comparison with an `f16` operand compares the values too, with IEEE
+rules: `-1.5 < 1.5`, `-0.0 == 0.0`, and a NaN is unordered (only `!=`
+is true). Bitwise operators, shifts and `%` work on the bit pattern
+(`h & 0xFFFF` is `0x3E00` for 1.5). An `f16` is not an integer
+variable, though: `uint64 x = h` is refused, and so is any
+initialiser with an `f16` in it such as `uint64 x = h & 0xFFFF`
+("a float initializer in an integer variable is not converted"). To
+get the bits, store `h` through `as uint64` (which writes `0x3E00` for
+1.5) or through `as f16` and load it back as `uint16`. Keep the other
+operand a float: an integer operand in
 float arithmetic is not converted, for `f32` and `f64` as much as for
 `f16` (`f32 y = x + 1` with `x = 1.5f` is not `2.5` on any backend,
 open defect #821). Before #814 only a store through `as f16` converted,
