@@ -5,70 +5,27 @@ All notable changes to `mlrc` are documented in this file.
 ## Unreleased
 
 ### Added
-**Fixed: `--legacy` calls `LoadLibraryA` / `GetProcAddress` on Windows arm64
-too.** The default backend lowers `win_load_library` / `win_get_proc_address`
-on every Windows PE slice (the compiler's own Windows arm64 build reaches
-kernel32 through them), but `--legacy` gave 0 on arm64 Windows. It now writes
-the same IAT calls (slots 16 and 17), with the module handle in a private slot
-while the symbol name is evaluated. Checked by disassembly
-(`legacy_win_builtins_arm64_lowering`); there is no arm64 Windows host.
 
-**New row: the compiler builds itself for every target and mode.** Its
-Windows file operations (cg_k32) call `win_load_library`, which `--legacy`
-used to refuse, so the temp-file output work left the compiler's own sources
-with no `--legacy` or `--emit=obj` build for any target. Main's #675 lowering
-fixed that; `compiler_builds_itself_every_target_and_mode` builds the
-compiler in all 32 target x mode combinations so it cannot regress.
-
-**Fixed: a comment in one source file that cites a line of another is checked
-too.** `scripts/gen-ir-reference-citations.py` fingerprinted the citations in
-docs/IR_REFERENCE.md and the `<NAME>.md:<line>` ones in the prose, but not the
-roughly 140 `<file>.mlr:<line>` citations in comments under `src/`, and about a
-dozen of those named the wrong line (a function's caller instead of the
-function, an error path's neighbour instead of the error path, a blank line).
-They are corrected and now pinned in `tests/ir_reference_citations.txt` with
-the same checks (range, blank line, "the comment at" a line of code, a
-backquoted function the line is not in). An example diagnostic in backquotes
-and a line named "at <commit>" are not citations.
-
-**Fixed: the `--legacy` Windows `file_open` opens a file for writing with
-`FILE_SHARE_READ`, as the IR backend does.** It asked for
-`FILE_SHARE_READ|FILE_SHARE_WRITE` on every open, so a second writer could
-open a file this handle held. That made the Windows runner's
-`.\mlr-run-<n>.lock` no lock in a `--legacy` build: two runners could take the
-same slot. The read path keeps `FILE_SHARE_READ|FILE_SHARE_WRITE`. Both arches
-(x86_64, arm64); a new row runs the slot check with a `--legacy` runner under
-Wine.
-
-
-**Fixed: a character literal holds exactly one character or one escape.** The
-value used to be the first byte after the quote whatever followed: `'AB'` and
-`'ABCDEFGHI'` compiled to 65, `''` to 39 (the closing quote) and a multi-byte
-UTF-8 character to its first byte, all silently. Each is now a located error,
-"a character literal holds exactly one character or one escape".
-
-**Fixed: the compiler builds itself for every target and mode again.** Its
-Windows file operations call `win_load_library`, which `--legacy` refused, so
-since the temp-file output work the compiler's own sources had no `--legacy`
-or `--emit=obj` build for ANY target (16 of 32 target × mode builds failed;
-main builds all 32). `--legacy` now lowers both Windows builtins as the default
-backend does: LoadLibraryA / GetProcAddress through the IAT on a PE slice, 0
-elsewhere. A new row builds the compiler in all 32 combinations.
-
-**Fixed: running out of stack is a clean error.** A source nested deeper
-than the stack allows, a small `ulimit -s`, or a `ulimit -v` that stops the
-stack from growing killed `mlrc` with SIGSEGV (status 139) and no message. On
-Linux and Android a SIGSEGV handler on its own stack now prints
-`mlrc: out of stack: ...` and exits 1; any other fault still ends in SIGSEGV.
-
-**Fixed: `make test` no longer leaves files behind.** The bpe writer smoke
-wrote `/tmp/mlrift_tiny.json` and `/tmp/mlrift_escape_test.json` under fixed
-names and never removed them; they now go to a private directory
-(`MLRIFT_BPE_WRITER_DIR`) the suite removes. Python ran with bytecode caching,
-leaving `__pycache__` beside `tests/nn` and `tools/ml`; the suite now sets
-`PYTHONDONTWRITEBYTECODE`. A final row checks that no `build/lcverify.*` or
-`__pycache__` is left in the checkout.
-
+- **`--hip-source-only`** (with `--target=hip-amd`) writes `<output>.hip`
+  and does not run hipcc. It is refused without `--target=hip-amd`.
+- **`--target=hip-amd` emits a kernel's local arrays.** Each used to come out
+  as a scalar; it is now real storage (`mlr_arr_<name>`) with element reads,
+  stores and compound `OP=` lowered, and a zero size is refused before the
+  `.hip` is written. The text is checked with `g++ -fsyntax-only`.
+- **IR_REFERENCE and source citations are checked.** KernRift's checker is
+  ported (`scripts/gen-ir-reference-citations.py`): `tests/ir_reference_citations.txt`
+  fingerprints every `src/*.mlr` line cited by `docs/IR_REFERENCE.md`, by a
+  `<NAME>.md:<line>` in the prose and by a `<file>.mlr:<line>` comment under
+  `src/`; `--check` also refuses a backwards range, a line past the end of
+  its file, "the comment at" a line of code, and a citation outside the
+  function named just before it. About a dozen source comments that named
+  the wrong line are corrected. Rows `ir_reference_citations` and
+  `ir_reference_citations_refuses_bad_shapes`.
+- **`compiler_builds_itself_every_target_and_mode`**: the compiler's own
+  sources build for all 32 target × mode combinations, `--legacy` and
+  `--emit=obj` included (its Windows file operations need the #675
+  builtins).
+- **Docs: `@builtin_fallback` is documented** in LANGUAGE.md §19.
 - **`scripts/compiler-identity.sh`: does a compiler change move any program?** It builds every `.mlr` under
   `tests/`, `std/` and `examples/` with two compilers on x86_64, arm64 and riscv32. Each pair whose bytes differ
   is reported with its rotate-instruction count, and both binaries are run in a bwrap sandbox: no network, no
@@ -94,30 +51,76 @@ leaving `__pycache__` beside `tests/nn` and `tools/ml`; the suite now sets
   kernels (was 32).
 - **`--target=hip-amd` prints `&&`, `||`, unary `-` `!` `~` and `for a..b`**
   inside kernels; they used to come out as a C++ syntax error.
-**Docs: `@builtin_fallback` is documented** in LANGUAGE.md §19 (it was only
-described in the compiler's comments).
-
-**Fixed: an interrupted test run no longer leaves per-run scratch files.** On
-INT/TERM/HUP the suite removed only its `/tmp/mlrc_*` scratch paths, so about
-seventy other `/tmp/<name>_<pid>` names stayed. It now removes every such name
-the suite uses, read from the suite itself.
-
-**Added: IR_REFERENCE citations are checked.** `docs/IR_REFERENCE.md` cites
-`src/*.mlr` by line number with nothing to notice when the code moves. The
-KernRift checker is ported (`scripts/gen-ir-reference-citations.py`, the same
-file in both trees): `tests/ir_reference_citations.txt` fingerprints every
-cited line and every `<NAME>.md:<line>` in the prose, and `--check` also
-refuses a backwards range, a line past the end of its file, "the comment at" a
-line of code, and a citation outside the function named just before it. Rows
-`ir_reference_citations` and `ir_reference_citations_refuses_bad_shapes`.
-
-**Fixed: an integer literal that does not fit 64 bits is an error.** The
-literal parser accumulated without a carry check, so `0x1_0000_0000_0000_0000`
-or `18446744073709551616` compiled to a wrapped, plausible, wrong value. Every
-base now stops the compile with a located "integer literal does not fit in 64
-bits". The largest value that fits, written in any base, still compiles.
 
 ### Fixed
+
+- **`--legacy` calls `LoadLibraryA` / `GetProcAddress` on Windows arm64
+  too.** The default backend lowers `win_load_library` /
+  `win_get_proc_address` through the IAT (slots 16 and 17) on every Windows
+  PE slice, arm64 included, so the compiler's own Windows arm64 build reaches
+  kernel32; `--legacy` gave 0 on arm64 Windows, so the two backends built
+  different programs. It now writes the same calls, keeping the module
+  handle in a private slot while the name is evaluated. Checked by
+  disassembly only (`legacy_win_builtins_arm64_lowering`); there is no arm64
+  Windows host. An arm64 Windows COFF object (`--emit=obj --target=windows
+  --arch=arm64`) now holds these ADRP/LDR/BLR IAT calls unrelocated, as the
+  x86-64 one does, so it does not run either (#678; before, it returned 0).
+- **A failed compile leaves `-o` untouched, and a finished one replaces it
+  atomically.** Output is written to an exclusively created temp file
+  (`.mlrc-<pid>-<n>` in `-o`'s directory) and renamed over `-o` only when
+  complete (POSIX `rename`, Windows `MoveFileExA`); pipes, terminals and
+  devices (`/dev/stdout`, `NUL`) are written directly. A failed compile
+  removes only its own temp file, so a stale binary is never replaced by a
+  truncated one. Every output write must complete: a short write (for
+  example `ulimit -f`) exits 1 and leaves `-o` intact. The `.ptx`/`.hip`
+  sidecars, every `--emit-amdgpu-*` writer and `lc`'s proposals use the same
+  path. A crash can leave a stray temp file.
+- **`alloc()` returns 0 when the memory is not there**, on every backend
+  (x86_64 and arm64, IR and `--legacy`, Linux, macOS, Windows; riscv32): it
+  used to write its size header through the failed `mmap`/`VirtualAlloc`
+  result and crash. `dealloc(0)` is a no-op on arm64 IR and riscv32 as
+  elsewhere. Windows arm64 IR keeps the size register across `VirtualAlloc`.
+- **The compiler runs out of memory or stack with a message, not
+  SIGSEGV.** Every allocation in the compiler is checked ("out of memory
+  (allocating N bytes)", exit 1), and on Linux and Android a SIGSEGV handler
+  on its own stack reports `mlrc: out of stack: ...` (exit 1) for a source
+  nested too deep or a small `ulimit -s`/`-v`; any other fault still ends in
+  SIGSEGV. An uninitialised static array's zero fill is no longer built in
+  memory on a plain ELF, so `static uint64[100000000] a` compiles under a
+  2 GB cap to the same file.
+- **`0b`/`0B` binary literals work everywhere.** `0b1010` lexed as 0 plus a
+  stray identifier; it is now 10 in expressions, array sizes, enum values,
+  device base addresses and field offsets (`device D at 0b1000000000000` is
+  `device D at 4096`). A `0b` with no digits or more than 64 is an error.
+- **An integer literal that does not fit 64 bits is an error** in every
+  base ("integer literal does not fit in 64 bits"); `18446744073709551616`
+  used to compile to a wrapped value.
+- **A character literal holds exactly one character or one escape.**
+  `'AB'` compiled to 65, `''` to 39 and a multi-byte UTF-8 character to its
+  first byte, silently; each is now a located error.
+- **Diagnostics give a column and the source line with a caret** (`file:line:col:
+  error: ...`), tab-aware, including the undeclared-identifier errors.
+- **The `--legacy` Windows `file_open` opens for writing with
+  `FILE_SHARE_READ`**, as the IR backend does; `FILE_SHARE_WRITE` let a second
+  writer open the file, so the Windows runner's slot lock was no lock in a
+  `--legacy` build.
+- **Every hand-counted `write()` length in `src/` is right.** About 80 were
+  off by one: one too long (a NUL after `--help` and refusal messages, an asm
+  listing header run into the next line) or one too short (a lost newline or
+  quote); the
+  `write_literal_lengths` row keeps them so. Eleven held sites in
+  `std/kfd.mlr` and `std/tokenizer.mlr` are listed by the row.
+- **`lc --promote`/`--deprecate`/`--reject` fail loudly when the proposal
+  cannot be saved** (exit 1, "NOT saved"; it used to print "promoted" and
+  exit 0), and create `.kernrift` on every host (macOS used the wrong
+  syscall). `lc --fix` edits the source in place (symlinks and hardlinks
+  kept), after saving `<file>.lc-backup-<pid>`; a failed rewrite restores
+  the original, and the backup is kept and named if that also fails.
+- **`scripts/rebuild_helper_cos.sh` runs hipcc only on request**
+  (`--hipcc-mks8-16`), writes to a private directory unless `--production`,
+  and fails when any emit fails.
+- **`--emit=asm` decodes `cmp rax, imm32`** instead of printing a bogus
+  `lock` line; `--help` lines fit 80 columns.
 
 - **The inliner dropped or reordered an argument's side effects (silent miscompile).** A call of a one-expression
   function was replaced by its body with each argument substituted where its parameter appears. An argument whose
@@ -228,10 +231,11 @@ bits". The largest value that fits, written in any base, still compiles.
   importer failed. The legacy backends now do what the default backend does:
   the arguments are evaluated, in order; x86-64 Windows calls `LoadLibraryA` /
   `GetProcAddress` (the handle waits in a frame slot of its own while the
-  name is evaluated, so names held in locals and nested calls work); every
-  other target, Windows arm64 included, gets 0. A Windows COFF object
-  (`--emit=obj --target=windows`) is accepted, but its import calls carry no
-  relocation yet (#678), so such an object does not run. A `-c` build of a
+  name is evaluated, so names held in locals and nested calls work), and so
+  does Windows arm64 (see the arm64 entry above); every other target gets
+  0. A Windows COFF object (`--emit=obj --target=windows`) is accepted, but
+  its import calls carry no relocation yet (#678), so such an object does
+  not run. A `-c` build of a
   `std/io.mlr` importer (for example `examples/nvptx_add_smoke.mlr`) still
   fails, now with "undefined function 'str_cat'": `std/io.mlr` calls
   `str_cat` without importing `std/string.mlr`, and an object keeps every
@@ -470,6 +474,34 @@ bits". The largest value that fits, written in any base, still compiles.
   tests/helpers/darwin_probe_check.py (rows `darwin_probe_*`).
 
 ### Breaking
+
+- **Assigning to an undeclared name is an error** ("assignment to
+  undeclared variable 'x' (declare it with a type first)") on every backend.
+  The default backend used to create a variable silently and `--legacy`
+  dropped the store.
+- **Float/integer initializer mismatches are refused**: `f64 y = 5` (the
+  integer's bits were read as a float, about 0.0) and `f64 x = 3.9; u64 n
+  = x` (the declared type was dropped). Write `5.0`, or convert with
+  `int_to_f64()` / `f64_to_int()`. A `type` alias of `f64`, `u64` and so on
+  is checked like the type it names.
+- **A function named like a builtin is an error** unless annotated
+  `@builtin_fallback`: the builtin wins at every call site whatever the
+  body, so such a definition never ran.
+- **Array sizes, enum values and device addresses must be integer
+  literals.** A named constant, `const` included, is refused in a static or
+  local array size, an explicit enum value, a device base address and a
+  field offset (`static uint64[N] a` built a garbage-sized array, `device D
+  at BASE` used a wrong base). An array size of 0 is refused (it decayed to
+  a scalar), and a size whose bytes exceed the ceiling is refused before
+  anything is allocated.
+- **`-o` may not name a source file.** Naming the input or any import, by
+  any path, symlink or hardlink, exits 2 ("refusing to overwrite input file
+  with output"); `mlrc x.mlr -o ./x.mlr` used to overwrite the source.
+- **An executable output is always mode 0755**, new or existing (an
+  existing `-o` loses setuid/setgid/sticky and world-write). Other outputs
+  are `0644 & ~umask` when new and keep their bits `& 0777` when they exist.
+- **A character literal of more than one character and an integer literal
+  over 64 bits are errors** (see Fixed).
 
 - **CLI flag values (`--arch=`, `--emit=`, `--target=`, `--target-arch=`) now
   match exactly instead of by prefix.** Previously `str_starts_with` accepted
