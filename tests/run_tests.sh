@@ -7840,9 +7840,9 @@ for LWB_A in x86_64 arm64; do
     # 7. A Windows COFF object (--emit=obj --target=windows) is accepted:
     #    x86_64 has exactly two more import calls (call *0x0(%rip), llvm-objdump)
     #    than the same program with the two builtin calls replaced by 0;
-    #    arm64 has no more indirect branches (blr) than that program. Those
-    #    import calls carry no relocation yet (#678); this row does not pin
-    #    that, so it stays green when #678 is fixed.
+    #    arm64 has exactly two more indirect branches (blr x16, the IAT call)
+    #    than that program. Those import calls carry no relocation yet (#678);
+    #    this row does not pin that, so it stays green when #678 is fixed.
     LWB_ROW=win_builtins_coff_obj_windows_$LWB_A; TOTAL=$((TOTAL + 1)); LWB_W=""
     sed -e 's/win_load_library("kernel32.dll")/0/' -e 's/win_get_proc_address(0, "Sleep")/0/' "$LWB_FX/win_builtins_off.mlr" > "$LWB_D/twin.mlr"
     grep -qE 'win_(load_library|get_proc_address)\(' "$LWB_D/twin.mlr" && LWB_W="twin still calls a builtin"
@@ -7871,7 +7871,7 @@ for LWB_A in x86_64 arm64; do
         else
             LWB_N1=$(llvm-objdump -d "$LWB_D/win_builtins_off-$LWB_A.obj" | grep -cE '[[:space:]]blr[[:space:]]')
             LWB_N0=$(llvm-objdump -d "$LWB_D/twin-$LWB_A.obj" | grep -cE '[[:space:]]blr[[:space:]]')
-            [ "$LWB_N1" = "$LWB_N0" ] && [ "$LWB_N0" -gt 0 ] || LWB_W="$LWB_W [blr: $LWB_N1 with the builtins, $LWB_N0 without, want equal]"
+            [ "$LWB_N1" = $((LWB_N0 + 2)) ] && [ "$LWB_N0" -gt 0 ] || LWB_W="$LWB_W [blr: $LWB_N1 with the builtins, $LWB_N0 without, want +2]"
         fi
         if [ -z "$LWB_W" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS ($LWB_COFF; IAT calls unrelocated, #678)"
         else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"; fi
