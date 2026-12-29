@@ -1012,7 +1012,7 @@ the four host configurations tested here: `--arch=x86_64`,
 qemu-user ships only the plain `qemu-aarch64`, as Ubuntu 26.04's does,
 `make doc-check` links it under the suffixed name). This repo also
 builds `--target=nvptx`, `macos`, `windows`, `android`, `--arch=riscv32`,
-`--target=amdgpu-native` (real, `src/main.mlr:7875`, but not run here —
+`--target=amdgpu-native` (real, `src/main.mlr:7876`, but not run here —
 it needs real AMD GPU hardware dispatch, which this reference is never
 verified against directly), and `--arch=xtensa` — but only as
 `--freestanding`: plain `--arch=xtensa` and `--arch=xtensa --emit=obj`

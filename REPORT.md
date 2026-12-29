@@ -738,7 +738,7 @@ Green, under a compiler that was ignoring the flag the row exists to exercise.
 
 The comment did read backwards and is rewritten. **But the review's own fix is
 slightly off, and the shipped text follows the source, not the note.** Read at
-`src/main.mlr:6562-6587`:
+`src/main.mlr:6563-6588`:
 
 ```
 --arch=arm64 / aarch64  -> arch = 1

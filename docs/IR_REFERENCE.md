@@ -144,8 +144,8 @@ nothing, i.e. that mode was already using the legacy backend.
 The gate is one condition, in two places:
 
 ```
-src/main.mlr:3779  if emit_ir_mode != 0 && arch == 0 && emit_mode != 3 {
-src/main.mlr:3788  } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 {
+src/main.mlr:3780  if emit_ir_mode != 0 && arch == 0 && emit_mode != 3 {
+src/main.mlr:3789  } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 {
 ```
 
 `emit_mode == 3` is `--emit=obj`. The in-source comment says why: *"skip for
@@ -184,7 +184,7 @@ any program that prints an `f64` or a `bool`. *(Identical gap in KernRift.)*
 
 ## 3. The per-OS dispatch shape, and where a new case goes
 
-`target_os` values (assigned around `src/main.mlr:7889`–`7907`; defaults at
+`target_os` values (assigned around `src/main.mlr:7890`–`7908`; defaults at
 `4554`/`4781`/`5041`/`5295`/`5423`/`5552`):
 
 | Value | OS |
@@ -789,7 +789,7 @@ The driver is `ir_optimize()` (`src/ir.mlr:13793`). **There is no
 document. It runs once per function, after lowering and before liveness.
 
 `--O0` sets `ir_opt_level = 0` (`src/ir.mlr:12670`, written only at
-`src/main.mlr:8090`) and each backend skips the whole call
+`src/main.mlr:8091`) and each backend skips the whole call
 (`src/ir.mlr:14492`, `src/ir_aarch64.mlr:3424`, `src/ir_riscv.mlr:2385`,
 `src/ir_xtensa.mlr:2889`). Note the spelling: **`--O0`**, two dashes.
 *(Earlier revisions of this file said `-O0`. There is no such flag, and no
