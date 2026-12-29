@@ -4491,7 +4491,7 @@ if $MLRC --arch=x86_64 --emit=asm "$XL2_T/x.mlr" -o "$XL2_T/x.s" > /dev/null 2>&
     # the two return forms in xl2_rets: each one whole row, then a nop row
     XL2_R=$(sed -n '/^xl2_rets:/,$p' "$XL2_T/x.s" | sed -nE 's/^  [0-9a-f]{8}: //p' | sed -E 's/ +$//; s/ {2,}/|/' | tr '\n' '/')
     case "$XL2_R" in "0f 0b/48 cf/90|nop/c2 08 00/90|nop/"*) ;; *) XL2_BAD="$XL2_BAD xl2_rets:[$(printf '%s' "$XL2_R" | cut -c1-60)]" ;; esac
-    grep -qx '; KernRift assembly listing' "$XL2_T/x.s" || XL2_BAD="$XL2_BAD header"
+    grep -qx '; MLRift assembly listing' "$XL2_T/x.s" || XL2_BAD="$XL2_BAD header"
     [ "$(tr -d '\000' < "$XL2_T/x.s" | wc -c)" = "$(wc -c < "$XL2_T/x.s")" ] || XL2_BAD="$XL2_BAD NUL-byte"
     # a LOCK at the very end of a function: its line must end "lock ...", never "lock .."
     sed -n '/^xl2_lockend:/,$p' "$XL2_T/x.s" | grep -q ' lock \.\.\.$' || XL2_BAD="$XL2_BAD lock-line"

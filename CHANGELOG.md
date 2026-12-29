@@ -95,6 +95,8 @@ All notable changes to `mlrc` are documented in this file.
   SIB, displacements, immediates, VEX/EVEX dumped whole), so an instruction
   the listing does not decode no longer swallows the next one; `imul r64,
   r/m64, imm`, `cdqe`/`cqo` and the SIB index are decoded.
+  The listing's header line reads `; MLRift assembly listing` (it said
+  KernRift).
 - **The suite bounds every program it runs** (`RUN_TEST_TIMEOUT`, default
   120 s): a miscompile that loops fails as TIMEOUT instead of hanging
   `make test`.
