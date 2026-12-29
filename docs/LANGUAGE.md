@@ -1014,7 +1014,7 @@ the four host configurations tested here: `--arch=x86_64`,
 qemu-user ships only the plain `qemu-aarch64`, as Ubuntu 26.04's does,
 `make doc-check` links it under the suffixed name). This repo also
 builds `--target=nvptx`, `macos`, `windows`, `android`, `--arch=riscv32`,
-`--target=amdgpu-native` (real, `src/main.mlr:7876`, but not run here —
+`--target=amdgpu-native` (real, `src/main.mlr:8582`, but not run here —
 it needs real AMD GPU hardware dispatch, which this reference is never
 verified against directly), and `--arch=xtensa` — but only as
 `--freestanding`: plain `--arch=xtensa` and `--arch=xtensa --emit=obj`
@@ -4877,11 +4877,11 @@ unsafe { *(addr as u8)  = some_byte } // store
 
 The cast type determines access width. Supported cast types:
 `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64` (plus the long
-forms `uint8`..`int64`). A signed cast type does not sign-extend a load:
-a byte of `0xFF` loaded through `i8` is `255`, and `0xFFFF` through
-`i16` is `65535`:
+forms `uint8`..`int64`). A signed cast type sign-extends a load, and the
+destination takes that signed type: a byte of `0xFF` loaded through `i8`
+is `-1`, and so is `0xFFFF` through `i16`, on both backends:
 
-<!-- fence: unsafe-signed-load-no-sign-extend-ir -->
+<!-- fence: unsafe-signed-load-sign-extends-ir -->
 ```mlr
 fn main() {
     u8[16] scratch
@@ -4899,7 +4899,7 @@ fn main() {
 }
 ```
 
-<!-- fence: unsafe-signed-load-no-sign-extend-legacy -->
+<!-- fence: unsafe-signed-load-sign-extends-legacy -->
 ```mlr
 fn main() {
     u8[16] scratch
@@ -5012,11 +5012,10 @@ prefer them unless you have a reason to use `unsafe` blocks.
 For memory-mapped I/O you want an access that is really performed, at the
 width you asked for, and ordered against the accesses around it. MLRift has
 two spellings for it: the `vload*` / `vstore*` builtins and the
-`volatile { ... }` block. **They are not equivalent, and what either one emits
-depends on the architecture and on the backend** — the default backend and
-`--legacy` differ on x86_64 and on arm64. This section records what each form
-actually emits, as measured on the current compiler, including the places where
-that is wrong.
+`volatile { ... }` block. Both are the same volatile access: the same width,
+the same barriers and the same guarantees, on both backends of every
+architecture. This section records what each form emits, as measured on the
+current compiler.
 
 <!-- fence: volatile-load-store -->
 ```mlr
@@ -5027,35 +5026,59 @@ vstore32(mmio_addr, 0x01)
 All widths are available:
 `vload8`, `vload16`, `vload32`, `vload64`, `vstore8`..`vstore64`. The load
 builtins zero-extend into a `u64` (`vload8` of a `0x88` byte is `136`, not a
-negative number), and the store builtins write exactly the width named —
-except on arm64's default backend, covered below.
+negative number), and the store builtins write exactly the width named, on
+every backend.
+
+`volatile { *(addr as T) = val }` and `volatile { *(addr as T) -> dest }` are
+the block spelling, at the width of `T` (`u8`..`u64`, `i8`..`i64`, `f32`,
+`f64`). The read half and the write half of `volatile { *(addr as T) OP= val }`
+are a volatile load and a volatile store of that width.
+
+A volatile access is never deleted, merged with another, hoisted out of a loop
+or moved across another volatile access or side effect, even when its result
+is unused.
+
+**A volatile access must be naturally aligned** — a u16 at an even address,
+a u32/f32 at a multiple of 4, a u64/f64 at a multiple of 8 — as hardware MMIO
+registers are. A misaligned volatile access is undefined behaviour on every
+backend (UNDEFINED_BEHAVIOR.md): arm64's `LDAR`/`STLR` fault on it, and
+nothing checks it.
 
 ### What each form emits
 
 Counted from the compiled program with `objdump`, `llvm-objdump` and the
-compiler's own `--emit=asm` listing (the fences below do the counting):
+compiler's own `--emit=asm` listing (the fences below do the counting). A
+load has a barrier after it; a store has one before it and one after it, so
+it is ordered against the accesses on both sides:
 
-| form | x86_64, default | x86_64, `--legacy` | arm64, default | arm64, `--legacy` |
-|---|---|---|---|---|
-| `vload*` | width-correct load, then `mfence` | same | `LDAR` (always 64-bit), no barrier | width-correct load, then `DSB SY` |
-| `vstore*` | `mfence`, then width-correct store | same | `STLR` (always 64-bit), no barrier | `DSB SY`, then width-correct store |
-| `volatile { *(a as T) -> v }` | load only | load, then `mfence` | plain load, no barrier | load, then `DSB SY` |
-| `volatile { *(a as T) = v }` | store only | `mfence`, then store | plain store, no barrier | `DMB ISH`, then store |
-| `volatile { *(a as T) OP= v }` | `mfence` after the load, nothing around the store | same | `LDAR` (64-bit) load, plain store | `DSB SY` after the load, nothing around the store |
-| `dsb()` / `dmb()` | `mfence` | `mfence` | `DSB SY` / `DMB ISH` | same |
+| form | x86_64 (both backends) | arm64, default | arm64, `--legacy` |
+|---|---|---|---|
+| `vload*`, `volatile { *(a as T) -> v }` | width-correct load, then `mfence` | width-correct `LDAR` | width-correct load, then `DSB SY` |
+| `vstore*`, `volatile { *(a as T) = v }` | `mfence`, width-correct store, `mfence` | width-correct `STLR`, then `DSB SY` | `DSB SY`, width-correct store, `DSB SY` |
+| `volatile { *(a as T) OP= v }` | the load, then the store, as above | the same | the same |
+| `dsb()` / `dmb()` | `mfence` | `DSB SY` / `DMB ISH` | same |
+
+riscv32 emits a plain access with no fence at all (the backend relies on the
+single in-order hart); xtensa puts a `MEMW` before every volatile access and
+none after. `--target=nvptx` lowers a volatile access in a
+`@kernel` to PTX's own `ld.volatile.global` / `st.volatile.global` of its
+type (rows nvptx_volatile_is_ld_st_volatile and nvptx_volatile_f64_u64).
 
 What to take from it:
 
 - On **x86_64** the builtins emit the same pattern on both backends: a
-  width-correct `mov` with an `mfence` after a load and before a store.
+  width-correct `mov`, an `mfence` after a load and an `mfence` on each side of
+  a store.
 - On **arm64 with `--legacy`** the builtins are a width-correct load or store
   bracketed by `DSB SY`, which waits for the access to complete.
-- On **arm64 with the default backend** the builtins emit no barrier
-  instruction at all. `LDAR` and `STLR` are the acquire and release forms of
-  load and store: they order the access against other accesses, but they do not
-  wait for it to complete the way `DSB SY` does. If the code needs a device
-  write to have *completed* before it goes on — the usual case when it pokes a
-  register and then waits for the effect — add an explicit `dsb()`. It emits
+  A load has one after it; a store has one on each side.
+- On **arm64 with the default backend** a volatile load is `LDAR` and a
+  volatile store is `STLR` followed by `DSB SY`. `LDAR` and `STLR` are the
+  acquire and release forms of load and store: they order the access against
+  other accesses, but they do not wait for it to complete. The `DSB SY` after
+  the store does, so a device write has *completed* before the code goes on.
+  A load has no `DSB`; if the code needs a read to have completed before
+  something that is not a memory access, add an explicit `dsb()`. It emits
   `DSB SY` on arm64 on both backends (and `mfence` on x86_64).
 
 The census, one program per claim:
@@ -5063,35 +5086,63 @@ The census, one program per claim:
 <!-- fence: volatile-barrier-census -->
 ```sh
 sh -c "printf 'fn main() { u64 a = 4096 u32 v = vload32(a) vstore32(a, 1) exit(v) }' > vol.mlr"
-sh -c 'mlrc vol.mlr --arch=x86_64 --emit=asm -o v1.s && grep -ac "mfence" v1.s | grep -qx 2'
-sh -c 'mlrc vol.mlr --arch=x86_64 --legacy --emit=asm -o v2.s && grep -ac "mfence" v2.s | grep -qx 2'
-sh -c 'mlrc vol.mlr --arch=x86_64 -o v1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 v1 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
-sh -c 'mlrc vol.mlr --arch=x86_64 --legacy -o v2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 v2 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
-sh -c 'mlrc vol.mlr --arch=arm64 -o v3 && llvm-objdump -D --triple=aarch64 v3 | grep -cE "ldar|stlr" | grep -qx 2'
-sh -c 'mlrc vol.mlr --arch=arm64 -o v3 && llvm-objdump -D --triple=aarch64 v3 > v3.d && grep -q "svc" v3.d && ! grep -qE "dsb|dmb" v3.d'
-sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 | grep -cE "dsb.sy" | grep -qx 2'
-sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 > v4.d && grep -q "svc" v4.d && ! grep -qE "ldar|stlr" v4.d'
-sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 | grep -oE "ldr.w[0-9]+, \[x[0-9]+\]|dsb|str.w[0-9]+" | sed "s/^ldr.*/L/;s/dsb/F/;s/^str.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
+sh -c 'mlrc vol.mlr --arch=x86_64 --emit=asm -o v1.s && grep -ac "mfence" v1.s | grep -qx 3'
+sh -c 'mlrc vol.mlr --arch=x86_64 --legacy --emit=asm -o v2.s && grep -ac "mfence" v2.s | grep -qx 3'
+sh -c 'mlrc vol.mlr --arch=x86_64 -o v1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 v1 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFSF'
+sh -c 'mlrc vol.mlr --arch=x86_64 --legacy -o v2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 v2 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFSF'
+sh -c 'mlrc vol.mlr --arch=arm64 -o v3 && llvm-objdump -D --triple=aarch64 v3 | grep -oE "ldar.w|stlr.w|dsb.sy|dmb" | sed "s/ldar.w/L/;s/stlr.w/S/;s/dsb.sy/D/;s/dmb/M/" | tr -d "[:space:]" | grep -qx LSD'
+sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 > v4.d && grep -q "svc" v4.d && ! grep -qE "ldar|stlr|dmb" v4.d'
+sh -c 'mlrc vol.mlr --arch=arm64 --legacy -o v4 && llvm-objdump -D --triple=aarch64 v4 | grep -oE "ldr.w[0-9]+, \[x[0-9]+\]|dsb|str.w[0-9]+" | sed "s/^ldr.*/L/;s/dsb/F/;s/^str.*/S/" | tr -d "[:space:]" | grep -qx LFFSF'
 sh -c "printf 'fn main() { dsb() dmb() exit(0) }' > bar.mlr"
 sh -c 'mlrc bar.mlr --arch=x86_64 --emit=asm -o b1.s && grep -ac "mfence" b1.s | grep -qx 2'
 sh -c 'mlrc bar.mlr --arch=x86_64 --legacy --emit=asm -o b2.s && grep -ac "mfence" b2.s | grep -qx 2'
-sh -c 'mlrc bar.mlr --arch=arm64 -o b3 && llvm-objdump -D --triple=aarch64 b3 | grep -cE "dsb.sy|dmb.ish" | grep -qx 2'
-sh -c 'mlrc bar.mlr --arch=arm64 --legacy -o b4 && llvm-objdump -D --triple=aarch64 b4 | grep -cE "dsb.sy|dmb.ish" | grep -qx 2'
 sh -c 'mlrc bar.mlr --arch=arm64 -o b3 && llvm-objdump -D --triple=aarch64 b3 | grep -oE "dsb|dmb" | sed "s/dsb/D/;s/dmb/M/" | tr -d "[:space:]" | grep -qx DM'
 sh -c 'mlrc bar.mlr --arch=arm64 --legacy -o b4 && llvm-objdump -D --triple=aarch64 b4 | grep -oE "dsb|dmb" | sed "s/dsb/D/;s/dmb/M/" | tr -d "[:space:]" | grep -qx DM'
-sh -c 'mlrc vol.mlr --arch=arm64 --emit=asm -o v3.s && grep -aq "svc" v3.s && ! grep -aqi ldar v3.s'
+sh -c 'mlrc vol.mlr --arch=arm64 --emit=asm -o v3.s && grep -aE "ldar|stlr|dsb" v3.s | sed -E "s/.*  (ldar|stlr|dsb).*/\1/" | tr -d "[:space:]" | grep -qx ldarstlrdsb'
+sh -c "printf 'fn main() { u32 a = 4096 u32 v = vload32(a) vstore32(a, 1) exit(v) }' > volr.mlr"
+sh -c 'mlrc volr.mlr --arch=riscv32 -o v5 && llvm-objdump -d --triple=riscv32 v5 > v5.d && grep -q "ecall" v5.d && ! grep -qE "[[:space:]]fence" v5.d'
 ```
 
-The `--emit=asm` listing prints no mnemonic for the `LDAR` and `STLR` words
-(the last line of the fence pins that: it finds none), which is why the arm64
-lines use `llvm-objdump`.
+The `--emit=asm` listing names the `LDAR`, `STLR` and `DSB SY` words (the
+second-to-last line of the fence); the arm64 lines use `llvm-objdump` so that
+a disassembler other than the compiler's own does the counting.
 
-#### arm64, default backend: the width is ignored
+The block form emits exactly what the builtins do, for a load and a store, and
+at every width:
 
-Every `vload*` and `vstore*` on arm64's default backend is a **64-bit** access,
-whatever the suffix says. `vload8` reads eight bytes and `vstore8` writes eight,
-overwriting its seven neighbours. The other three configurations are
-width-correct. The fence builds one program four ways: it fills a word with
+<!-- fence: volatile-block-barrier-census -->
+```sh
+sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 volatile { *(a as u32) -> w } volatile { *(a as u32) = 1 } exit(w) }' > blk.mlr"
+sh -c 'mlrc blk.mlr --arch=x86_64 --emit=asm -o k1.s && grep -ac "mfence" k1.s | grep -qx 3'
+sh -c 'mlrc blk.mlr --arch=x86_64 --legacy --emit=asm -o k2.s && grep -ac "mfence" k2.s | grep -qx 3'
+sh -c 'mlrc blk.mlr --arch=x86_64 -o k1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 k1 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFSF'
+sh -c 'mlrc blk.mlr --arch=x86_64 --legacy -o k2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 k2 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFSF'
+sh -c 'mlrc blk.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 | grep -oE "ldar.w|stlr.w|dsb.sy|dmb" | sed "s/ldar.w/L/;s/stlr.w/S/;s/dsb.sy/D/;s/dmb/M/" | tr -d "[:space:]" | grep -qx LSD'
+sh -c 'mlrc blk.mlr --arch=arm64 --legacy -o k4 && llvm-objdump -D --triple=aarch64 k4 | grep -oE "ldr.w[0-9]+, \[x[0-9]+\]|dsb|dmb|str.w[0-9]+" | sed "s/^ldr.*/L/;s/dsb/D/;s/dmb/M/;s/^str.*/S/" | tr -d "[:space:]" | grep -qx LDDSD'
+sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 u64 x = 0 volatile { *(a as u8) -> w } volatile { *(a as u16) -> x } volatile { *(a as u8) = 1 } volatile { *(a as u16) = 2 } exit(w + x) }' > bw.mlr"
+sh -c 'mlrc bw.mlr --arch=x86_64 -o n1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n1 | grep -v rsp | grep -c "BYTE PTR" | grep -qx 2'
+sh -c 'mlrc bw.mlr --arch=x86_64 -o n1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n1 | grep -v rsp | grep -cE "[, ]WORD PTR" | grep -qx 2'
+sh -c 'mlrc bw.mlr --arch=x86_64 --legacy -o n2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n2 | grep -v rsp | grep -c "BYTE PTR" | grep -qx 2'
+sh -c 'mlrc bw.mlr --arch=x86_64 --legacy -o n2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n2 | grep -v rsp | grep -cE "[, ]WORD PTR" | grep -qx 2'
+sh -c 'mlrc bw.mlr --arch=arm64 -o n3 && llvm-objdump -D --triple=aarch64 n3 | grep -cE "ldarb|ldarh|stlrb|stlrh" | grep -qx 4'
+sh -c 'mlrc bw.mlr --arch=arm64 --legacy -o n4 && llvm-objdump -D --triple=aarch64 n4 | grep -cE "ldrb|ldrh|strb|strh" | grep -qx 4'
+```
+
+The compound form `volatile { *(a as T) OP= v }` is that load followed by that
+store, each with its own barriers:
+
+<!-- fence: volatile-block-compound-census -->
+```sh
+sh -c "printf 'fn main() { u64 a = 4096 volatile { *(a as u32) += 5 } exit(0) }' > cmp.mlr"
+sh -c 'mlrc cmp.mlr --arch=x86_64 --emit=asm -o c1.s && grep -ac "mfence" c1.s | grep -qx 3'
+sh -c 'mlrc cmp.mlr --arch=x86_64 --legacy --emit=asm -o c2.s && grep -ac "mfence" c2.s | grep -qx 3'
+sh -c 'mlrc cmp.mlr --arch=arm64 -o c3 && llvm-objdump -D --triple=aarch64 c3 | grep -oE "ldar.w|stlr.w|dsb.sy|dmb" | sed "s/ldar.w/L/;s/stlr.w/S/;s/dsb.sy/D/;s/dmb/M/" | tr -d "[:space:]" | grep -qx LSD'
+sh -c 'mlrc cmp.mlr --arch=arm64 --legacy -o c4 && llvm-objdump -D --triple=aarch64 c4 | grep -oE "ldr.w[0-9]+, \[x[0-9]+\]|dsb|dmb|str.w[0-9]+" | sed "s/^ldr.*/L/;s/dsb/D/;s/dmb/M/;s/^str.*/S/" | tr -d "[:space:]" | grep -qx LDDSD'
+```
+
+#### Every backend honours the width
+
+The fence builds one program four ways: it fills a word with
 `0x1122334455667788`, another with all ones, does `vstore8(a + 8, 0xAA)`, and
 prints `vload8`, `vload32`, and the second word.
 
@@ -5101,117 +5152,56 @@ sh -c "printf 'fn main() { u8[16] s u64 a = s store64(a, 0x1122334455667788) sto
 sh -c 'mlrc w.mlr --arch=x86_64 -o w1 && ./w1 | paste -sd" " | grep -qx "136 1432778632 18446744073709551530"'
 sh -c 'mlrc w.mlr --arch=x86_64 --legacy -o w2 && ./w2 | paste -sd" " | grep -qx "136 1432778632 18446744073709551530"'
 sh -c 'mlrc w.mlr --arch=arm64 --legacy -o w3 && qemu-aarch64-static ./w3 | paste -sd" " | grep -qx "136 1432778632 18446744073709551530"'
-sh -c 'mlrc w.mlr --arch=arm64 -o w4 && qemu-aarch64-static ./w4 | paste -sd" " | grep -qx "1234605616436508552 1234605616436508552 170"'
+sh -c 'mlrc w.mlr --arch=arm64 -o w4 && qemu-aarch64-static ./w4 | paste -sd" " | grep -qx "136 1432778632 18446744073709551530"'
 ```
 
-x86_64 (either backend) and arm64 `--legacy` print `136`, `1432778632` and
-`18446744073709551530` — the low byte, the low four bytes, and the all-ones word
-with only its low byte replaced. Arm64's default backend prints
-`1234605616436508552` twice (the whole word, `0x1122334455667788`) and `170`
-(the whole second word, now `0xAA`). Until this is fixed, `--legacy` is the
-only backend choice for which the `vload*` / `vstore*` builtins are
-width-correct and barriered on both architectures; the default backend is
-correct on x86_64 only.
+All four print `136`, `1432778632` and `18446744073709551530` — the low byte,
+the low four bytes, and the all-ones word with only its low byte replaced.
 
-### The block form is not the same thing
+#### A non-volatile access gets no barrier
 
-`volatile { *(addr as T) = val }` and `volatile { *(addr as T) -> dest }` look
-like the builtins' block spelling. They are not. Measured:
+`unsafe { *(a as T) ... }` is an ordinary access: no backend puts a barrier
+around it, for any `T` (`f64` here, the case `--legacy` used to confuse with a
+volatile one):
 
-**The barriers differ from the builtins'** — the table above has the rows. On the
-default backend (both architectures) the plain block load and store have no
-barrier at all; on
-`--legacy` the arm64 store barrier is `DMB ISH`, not the builtin's `DSB SY`.
-The block form is width-correct on every configuration, including arm64's
-default backend, where the builtins are not.
-
-<!-- fence: volatile-block-barrier-census -->
-```sh
-sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 volatile { *(a as u32) -> w } volatile { *(a as u32) = 1 } exit(w) }' > blk.mlr"
-sh -c 'mlrc blk.mlr --arch=x86_64 --emit=asm -o k1.s && grep -aq "syscall" k1.s && ! grep -aq "mfence" k1.s'
-sh -c 'mlrc blk.mlr --arch=x86_64 --legacy --emit=asm -o k2.s && grep -ac "mfence" k2.s | grep -qx 2'
-sh -c 'mlrc blk.mlr --arch=x86_64 --legacy -o k2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 k2 | grep -oE "mfence|,DWORD PTR|DWORD PTR \[[a-z0-9]*\]," | sed "s/mfence/F/;s/,DWORD PTR/L/;s/DWORD PTR.*/S/" | tr -d "[:space:]" | grep -qx LFFS'
-sh -c 'mlrc blk.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 > k3.d && grep -q "svc" k3.d && ! grep -qE "ldar|stlr|dsb|dmb" k3.d'
-sh -c 'mlrc blk.mlr --arch=arm64 --legacy -o k4 && llvm-objdump -D --triple=aarch64 k4 | grep -cE "dsb.sy" | grep -qx 1'
-sh -c 'mlrc blk.mlr --arch=arm64 --legacy -o k4 && llvm-objdump -D --triple=aarch64 k4 | grep -cE "dmb.ish" | grep -qx 1'
-sh -c 'mlrc blk.mlr --arch=arm64 --legacy -o k4 && llvm-objdump -D --triple=aarch64 k4 | grep -oE "ldr.w[0-9]+, \[x[0-9]+\]|dsb|dmb|str.w[0-9]+" | sed "s/^ldr.*/L/;s/dsb/D/;s/dmb/M/;s/^str.*/S/" | tr -d "[:space:]" | grep -qx LDMS'
-sh -c 'mlrc blk.mlr --arch=arm64 -o k3 && llvm-objdump -D --triple=aarch64 k3 | grep -cE "ldr.w|str.w" | grep -qx 2'
-sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 u64 x = 0 volatile { *(a as u8) -> w } volatile { *(a as u16) -> x } volatile { *(a as u8) = 1 } volatile { *(a as u16) = 2 } exit(w + x) }' > bw.mlr"
-sh -c 'mlrc bw.mlr --arch=x86_64 -o n1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n1 | grep -v rsp | grep -c "BYTE PTR" | grep -qx 2'
-sh -c 'mlrc bw.mlr --arch=x86_64 -o n1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n1 | grep -v rsp | grep -cE "[, ]WORD PTR" | grep -qx 2'
-sh -c 'mlrc bw.mlr --arch=x86_64 --legacy -o n2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n2 | grep -v rsp | grep -c "BYTE PTR" | grep -qx 2'
-sh -c 'mlrc bw.mlr --arch=x86_64 --legacy -o n2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 n2 | grep -v rsp | grep -cE "[, ]WORD PTR" | grep -qx 2'
-sh -c 'mlrc bw.mlr --arch=arm64 -o n3 && llvm-objdump -D --triple=aarch64 n3 | grep -cE "ldrb|ldrh|strb|strh" | grep -qx 4'
-sh -c 'mlrc bw.mlr --arch=arm64 --legacy -o n4 && llvm-objdump -D --triple=aarch64 n4 | grep -cE "ldrb|ldrh|strb|strh" | grep -qx 4'
-```
-
-**The compound form `volatile { *(a as T) OP= v }` barriers only its read half.**
-The store half of the read-modify-write has no barrier on any configuration:
-
-<!-- fence: volatile-block-compound-census -->
-```sh
-sh -c "printf 'fn main() { u64 a = 4096 volatile { *(a as u32) += 5 } exit(0) }' > cmp.mlr"
-sh -c 'mlrc cmp.mlr --arch=x86_64 --emit=asm -o c1.s && grep -ac "mfence" c1.s | grep -qx 1'
-sh -c 'mlrc cmp.mlr --arch=x86_64 --legacy --emit=asm -o c2.s && grep -ac "mfence" c2.s | grep -qx 1'
-sh -c 'mlrc cmp.mlr --arch=arm64 -o c3 && llvm-objdump -D --triple=aarch64 c3 | grep -cE "ldar" | grep -qx 1'
-sh -c 'mlrc cmp.mlr --arch=arm64 -o c3 && llvm-objdump -D --triple=aarch64 c3 > c3.d && grep -q "svc" c3.d && ! grep -qE "stlr|dsb|dmb" c3.d'
-sh -c 'mlrc cmp.mlr --arch=arm64 --legacy -o c4 && llvm-objdump -D --triple=aarch64 c4 | grep -cE "dsb.sy" | grep -qx 1'
-sh -c 'mlrc cmp.mlr --arch=arm64 --legacy -o c4 && llvm-objdump -D --triple=aarch64 c4 > c4.d && grep -q "svc" c4.d && ! grep -qE "dmb|stlr" c4.d'
-```
-
-**A non-volatile `unsafe` load can get a volatile barrier on `--legacy`.**
-`unsafe { *(a as f64) -> x }` — nothing volatile about it — is followed by a
-barrier on `--legacy`: `mfence` on x86_64 and `DSB SY` on arm64. The default
-backend emits neither. (Only the `f64` case was measured.)
-
-<!-- fence: unsafe-float-load-legacy-barrier -->
+<!-- fence: unsafe-load-no-barrier -->
 ```sh
 sh -c "printf 'fn main() { u8[16] s u64 a = s f64 x = 0.0 unsafe { *(a as f64) -> x } exit(0) }' > uf.mlr"
 sh -c 'mlrc uf.mlr --arch=x86_64 --emit=asm -o u1.s && grep -aq "syscall" u1.s && ! grep -aq "mfence" u1.s'
-sh -c 'mlrc uf.mlr --arch=x86_64 --legacy --emit=asm -o u2.s && grep -ac "mfence" u2.s | grep -qx 1'
+sh -c 'mlrc uf.mlr --arch=x86_64 --legacy --emit=asm -o u2.s && grep -aq "syscall" u2.s && ! grep -aq "mfence" u2.s'
 sh -c 'mlrc uf.mlr --arch=arm64 -o u3 && llvm-objdump -D --triple=aarch64 u3 > u3.d && grep -q "svc" u3.d && ! grep -qE "ldar|dsb|dmb" u3.d'
-sh -c 'mlrc uf.mlr --arch=arm64 --legacy -o u4 && llvm-objdump -D --triple=aarch64 u4 | grep -cE "dsb.sy" | grep -qx 1'
-sh -c 'mlrc uf.mlr --arch=arm64 --legacy -o u4 && llvm-objdump -D --triple=aarch64 u4 | grep -cE "ldar|dsb|dmb" | grep -qx 1'
+sh -c 'mlrc uf.mlr --arch=arm64 --legacy -o u4 && llvm-objdump -D --triple=aarch64 u4 > u4.d && grep -q "svc" u4.d && ! grep -qE "ldar|dsb|dmb" u4.d'
 ```
 
-**On the default backend, a block load's destination is typed as a float.** The
-bits are intact — `exit(w + 1)` exits `6` for a `5` in memory, on every
-configuration — but `println(w)` and a plain `u64` copy of it print the value as
-an `f64`: `0.000000`. An `unsafe` load of the same word prints `5`, and so does
-the block load on `--legacy`:
+#### The destination of a block load
 
-<!-- fence: volatile-block-dest-f64 -->
+**It takes the type of the cast.** `volatile { *(a as T) -> w }` (and the same
+`unsafe` load) gives `w` the type `T`: a `u32` load prints as an integer, an
+`f64` load is an `f64`, and a signed `iN` load sign-extends from `N` bits. With
+`5` in memory the program prints `5` twice on every configuration:
+
+<!-- fence: volatile-block-dest-typed -->
 ```sh
 sh -c "printf 'fn main() { u8[16] s u64 a = s store64(a, 5) u64 w = 0 volatile { *(a as u32) -> w } println(w) u64 t = w println(t) exit(0) }' > dst.mlr"
-sh -c 'mlrc dst.mlr --arch=x86_64 -o d1 && ./d1 | paste -sd" " | grep -qx "0.000000 0.000000"'
+sh -c 'mlrc dst.mlr --arch=x86_64 -o d1 && ./d1 | paste -sd" " | grep -qx "5 5"'
 sh -c 'mlrc dst.mlr --arch=x86_64 --legacy -o d2 && ./d2 | paste -sd" " | grep -qx "5 5"'
-sh -c 'mlrc dst.mlr --arch=arm64 -o d3 && qemu-aarch64-static ./d3 | paste -sd" " | grep -qx "0.000000 0.000000"'
+sh -c 'mlrc dst.mlr --arch=arm64 -o d3 && qemu-aarch64-static ./d3 | paste -sd" " | grep -qx "5 5"'
 sh -c 'mlrc dst.mlr --arch=arm64 --legacy -o d4 && qemu-aarch64-static ./d4 | paste -sd" " | grep -qx "5 5"'
-sh -c "printf 'fn main() { u8[16] s u64 a = s store64(a, 5) u64 w = 0 volatile { *(a as u32) -> w } exit(w + 1) }' > ex.mlr"
-sh -c 'mlrc ex.mlr --arch=x86_64 -o x1 && ./x1; test $? -eq 6'
-sh -c 'mlrc ex.mlr --arch=x86_64 --legacy -o x2 && ./x2; test $? -eq 6'
-sh -c 'mlrc ex.mlr --arch=arm64 -o x3 && qemu-aarch64-static ./x3; test $? -eq 6'
-sh -c 'mlrc ex.mlr --arch=arm64 --legacy -o x4 && qemu-aarch64-static ./x4; test $? -eq 6'
-sh -c "printf 'fn main() { u8[16] s u64 a = s store64(a, 5) u64 w = 0 unsafe { *(a as u32) -> w } println(w) exit(0) }' > uns.mlr"
-sh -c 'mlrc uns.mlr --arch=x86_64 -o y1 && ./y1 | grep -qx 5'
-sh -c 'mlrc uns.mlr --arch=x86_64 --legacy -o y2 && ./y2 | grep -qx 5'
-sh -c 'mlrc uns.mlr --arch=arm64 -o y3 && qemu-aarch64-static ./y3 | grep -qx 5'
-sh -c 'mlrc uns.mlr --arch=arm64 --legacy -o y4 && qemu-aarch64-static ./y4 | grep -qx 5'
 ```
 
-**On the default backend, a block load whose destination is never read is
-deleted** — the access is not performed, so a load that exists only for its
-side effect (reading a status register to clear it, say) silently does nothing.
-`unsafe { *(a as T) -> w }` is deleted the same way. `--legacy` performs both
-loads, and so does `vload32` on every configuration. The address `4096` is
-unmapped in an ordinary process, so a performed load is a segmentation fault
-(exit status 139 from the shell) and a deleted one exits 0:
+**A block load whose destination is never read is still performed** — a load
+that exists only for its side effect (reading a status register to clear it,
+say) does what it says. An `unsafe` load with an unused destination is an
+ordinary load, and the default backend deletes it; `--legacy` performs it. The
+address `4096` is unmapped in an ordinary process, so a performed load is a
+segmentation fault (exit status 139 from the shell) and a deleted one prints
+`7`:
 
 <!-- fence: volatile-block-dead-load -->
 ```sh
 sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 volatile { *(a as u32) -> w } println(7) exit(0) }' > dead.mlr"
-sh -c 'mlrc dead.mlr --arch=x86_64 -o e1 && ./e1 | grep -qx 7'
-sh -c 'mlrc dead.mlr --arch=arm64 -o e3 && qemu-aarch64-static ./e3 | grep -qx 7'
+sh -c 'mlrc dead.mlr --arch=x86_64 -o e1 && ./e1; test $? -eq 139'
+sh -c 'mlrc dead.mlr --arch=arm64 -o e3 && qemu-aarch64-static ./e3; test $? -eq 139'
 sh -c 'mlrc dead.mlr --arch=x86_64 --legacy -o e2 && ./e2; test $? -eq 139'
 sh -c 'mlrc dead.mlr --arch=arm64 --legacy -o e4 && qemu-aarch64-static ./e4; test $? -eq 139'
 sh -c "printf 'fn main() { u64 a = 4096 u64 w = 0 unsafe { *(a as u32) -> w } println(7) exit(0) }' > deadu.mlr"
@@ -5219,30 +5209,23 @@ sh -c 'mlrc deadu.mlr --arch=x86_64 -o h1 && ./h1 | grep -qx 7'
 sh -c 'mlrc deadu.mlr --arch=arm64 -o h3 && qemu-aarch64-static ./h3 | grep -qx 7'
 sh -c 'mlrc deadu.mlr --arch=x86_64 --legacy -o h2 && ./h2; test $? -eq 139'
 sh -c 'mlrc deadu.mlr --arch=arm64 --legacy -o h4 && qemu-aarch64-static ./h4; test $? -eq 139'
-sh -c "printf 'fn main() { u64 a = 4096 u32 v = vload32(a) exit(0) }' > live.mlr"
-sh -c 'mlrc live.mlr --arch=x86_64 -o f1 && ./f1; test $? -eq 139'
-sh -c 'mlrc live.mlr --arch=arm64 -o f3 && qemu-aarch64-static ./f3; test $? -eq 139'
-sh -c 'mlrc live.mlr --arch=x86_64 --legacy -o f2 && ./f2; test $? -eq 139'
-sh -c 'mlrc live.mlr --arch=arm64 --legacy -o f4 && qemu-aarch64-static ./f4; test $? -eq 139'
 ```
 
-**The destination of a block load may be undeclared on the default backend, and
-is an error on `--legacy`.** A plain assignment to an undeclared name is an
-error on both backends (§3), but a block load's destination is not checked the
-same way: the default backend declares the name implicitly, as the float
-above; `--legacy` refuses it as soon as it is used:
+**The destination may be undeclared.** A plain assignment to an undeclared
+name is an error (§3), but a block load's destination is declared by the load,
+with the type of its cast, as `T w` would declare it — on both backends:
 
 <!-- fence: volatile-block-undeclared-dest -->
 ```sh
-sh -c "printf 'fn main() { u8[16] s u64 a = s volatile { *(a as u32) -> w } println(w) exit(0) }' > und.mlr"
-sh -c 'mlrc und.mlr --arch=x86_64 -o g1 && ./g1 | grep -qx 0.000000'
-sh -c 'mlrc und.mlr --arch=arm64 -o g3 && qemu-aarch64-static ./g3 | grep -qx 0.000000'
-sh -c 'mlrc und.mlr --arch=x86_64 --legacy -o g2 2>&1 | grep -q "undeclared identifier"'
-sh -c 'mlrc und.mlr --arch=arm64 --legacy -o g4 2>&1 | grep -q "undeclared identifier"'
+sh -c "printf 'fn main() { u8[16] s u64 a = s store64(a, 9) volatile { *(a as u32) -> w } println(w) exit(0) }' > und.mlr"
+sh -c 'mlrc und.mlr --arch=x86_64 -o g1 && ./g1 | grep -qx 9'
+sh -c 'mlrc und.mlr --arch=arm64 -o g3 && qemu-aarch64-static ./g3 | grep -qx 9'
+sh -c 'mlrc und.mlr --arch=x86_64 --legacy -o g2 && ./g2 | grep -qx 9'
+sh -c 'mlrc und.mlr --arch=arm64 --legacy -o g4 && qemu-aarch64-static ./g4 | grep -qx 9'
 ```
 
-For MMIO, prefer the builtins, and on arm64's default backend add `dsb()` where
-completion matters.
+For MMIO either form will do; prefer the builtins for a single access, and
+add `dsb()` on arm64 where a read must have completed.
 
 ### Atomic operations
 
@@ -5425,58 +5408,55 @@ of each:
 <!-- fence: device-access-census -->
 ```sh
 sh -c "printf 'device D at 0x100000000 { A at 0 : u8 B at 8 : u16 C at 16 : u32 E at 24 : u64 } fn main() { u64 a = D.A u64 b = D.B u64 c = D.C u64 e = D.E D.A = 1 D.B = 2 D.C = 3 D.E = 4 exit(a + b + c + e) }' > dev.mlr"
-sh -c 'mlrc dev.mlr --arch=x86_64 --emit=asm -o d1.s && grep -ac "mfence" d1.s | grep -qx 8'
-sh -c 'mlrc dev.mlr --arch=x86_64 --legacy --emit=asm -o d2.s && grep -ac "mfence" d2.s | grep -qx 8'
-sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -oE "mfence|[a-z0-9]+,[A-Z]+ PTR \[r[a-z0-9+x]*\]|mov +[A-Z]+ PTR \[r[a-z0-9+x]*\]" | sed "s/mfence/F/;s/^mov .*/S/;s/.*,.*PTR.*/L/" | tr -d "[:space:]" | grep -qx LFLFLFLFFSFSFSFS'
+sh -c 'mlrc dev.mlr --arch=x86_64 --emit=asm -o d1.s && grep -ac "mfence" d1.s | grep -qx 12'
+sh -c 'mlrc dev.mlr --arch=x86_64 --legacy --emit=asm -o d2.s && grep -ac "mfence" d2.s | grep -qx 12'
+sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -oE "mfence|[a-z0-9]+,[A-Z]+ PTR \[r[a-z0-9+x]*\]|mov +[A-Z]+ PTR \[r[a-z0-9+x]*\]" | sed "s/mfence/F/;s/^mov .*/S/;s/.*,.*PTR.*/L/" | tr -d "[:space:]" | grep -qx LFLFLFLFFSFFSFFSFFSF'
 sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -c "BYTE PTR" | grep -qx 2'
 sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -cE "[, ]WORD PTR" | grep -qx 2'
 sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -c "DWORD PTR" | grep -qx 2'
 sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -v rsp | grep -c "QWORD PTR" | grep -qx 2'
 sh -c 'mlrc dev.mlr --arch=x86_64 -o d1 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d1 | grep -c "movzx" | grep -qx 2'
-sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -oE "mfence|[a-z0-9]+,[A-Z]+ PTR \[r[a-z0-9+x]*\]|mov +[A-Z]+ PTR \[r[a-z0-9+x]*\]" | sed "s/mfence/F/;s/^mov .*/S/;s/.*,.*PTR.*/L/" | tr -d "[:space:]" | grep -qx LFLFLFLFFSFSFSFS'
+sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -oE "mfence|[a-z0-9]+,[A-Z]+ PTR \[r[a-z0-9+x]*\]|mov +[A-Z]+ PTR \[r[a-z0-9+x]*\]" | sed "s/mfence/F/;s/^mov .*/S/;s/.*,.*PTR.*/L/" | tr -d "[:space:]" | grep -qx LFLFLFLFFSFFSFFSFFSF'
 sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -c "BYTE PTR" | grep -qx 2'
 sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -cE "[, ]WORD PTR" | grep -qx 2'
 sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -c "DWORD PTR" | grep -qx 2'
 sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -v rsp | grep -c "QWORD PTR" | grep -qx 2'
 sh -c 'mlrc dev.mlr --arch=x86_64 --legacy -o d2 && objdump -D -b binary -mi386:x86-64 -M intel --start-address=0x78 d2 | grep -c "movzx" | grep -qx 2'
-sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -cE "ldar.x" | grep -qx 4'
-sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -cE "stlr.x" | grep -qx 4'
-sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 > d3.d && grep -q "svc" d3.d && ! grep -qE "ldarb|ldarh|stlrb|stlrh|ldar.w|stlr.w|dsb|dmb" d3.d'
-sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -oE "ldar|stlr" | sed "s/ldar/L/;s/stlr/S/" | tr -d "[:space:]" | grep -qx LLLLSSSS'
+sh -c 'mlrc dev.mlr --arch=arm64 -o d3 && llvm-objdump -D --triple=aarch64 d3 | grep -oE "ldarb|ldarh|ldar.w|ldar.x|stlrb|stlrh|stlr.w|stlr.x|dsb|dmb" | tr -d "[:space:]" | grep -qx "ldarbldarhldarwldarxstlrbdsbstlrhdsbstlrwdsbstlrxdsb"'
 sh -c "printf 'fn main() { asm(\"0x08DFFC00\") asm(\"0x48DFFC00\") asm(\"0x889FFC00\") asm(\"0x88DFFC00\") dsb() dmb() exit(0) }' > ctl.mlr"
 sh -c 'mlrc ctl.mlr --arch=arm64 -o d5 && llvm-objdump -D --triple=aarch64 d5 | grep -cE "ldarb|ldarh|stlrb|stlrh|ldar.w|stlr.w|dsb|dmb" | grep -qx 6'
-sh -c 'mlrc dev.mlr --arch=arm64 --legacy -o d4 && llvm-objdump -D --triple=aarch64 d4 | grep -cE "dsb.sy" | grep -qx 8'
+sh -c 'mlrc dev.mlr --arch=arm64 --legacy -o d4 && llvm-objdump -D --triple=aarch64 d4 | grep -cE "dsb.sy" | grep -qx 12'
 sh -c 'mlrc dev.mlr --arch=arm64 --legacy -o d4 && llvm-objdump -D --triple=aarch64 d4 | grep -cE "ldrb|ldrh|strb|strh" | grep -qx 4'
 sh -c 'mlrc dev.mlr --arch=arm64 --legacy -o d4 && llvm-objdump -D --triple=aarch64 d4 | grep -cE "ldr.w|str.w" | grep -qx 2'
-sh -c 'mlrc dev.mlr --arch=arm64 --legacy -o d4 && llvm-objdump -D --triple=aarch64 d4 | grep -oE "ldr[bh]?.[wx][0-9]+, \[x[0-9]+\]|str[bh]?.[wx][0-9]+, \[x[0-9]+\]|dsb" | sed "s/^ldr.*/L/;s/^str.*/S/;s/dsb/F/" | tr -d "[:space:]" | grep -qx LFLFLFLFFSFSFSFS'
+sh -c 'mlrc dev.mlr --arch=arm64 --legacy -o d4 && llvm-objdump -D --triple=aarch64 d4 | grep -oE "ldr[bh]?.[wx][0-9]+, \[x[0-9]+\]|str[bh]?.[wx][0-9]+, \[x[0-9]+\]|dsb" | sed "s/^ldr.*/L/;s/^str.*/S/;s/dsb/F/" | tr -d "[:space:]" | grep -qx LFLFLFLFFSFFSFFSFFSF'
 ```
 
 - **x86_64, both backends:** a width-correct access per field (`movzx` for the
-  1- and 2-byte loads, so those loads zero-extend) and an `mfence` after every
-  read and before every write — eight in all for this program.
+  1- and 2-byte loads, so those loads zero-extend), an `mfence` after every
+  read and an `mfence` on each side of every write — twelve in all for this
+  program.
 - **arm64, `--legacy`:** a width-correct `LDRB`/`LDRH`/`LDR` (w register) for
   the narrower fields, or the `STR` counterpart, with `DSB SY` after every read
-  and before every write — eight in all.
-- **arm64, default backend:** a 64-bit `LDAR` per read and a 64-bit `STLR` per
-  write, **whatever the field's declared width**, and no `DSB`. A `u8` register
-  is read and written as eight bytes, which on real hardware means touching its
-  seven neighbours. This is the same defect as the `vload*` family in §12 and
-  has the same workaround (`--legacy`).
+  and on each side of every write — twelve in all.
+- **arm64, default backend:** a width-correct `LDARB`/`LDARH`/`LDAR` per read
+  and `STLRB`/`STLRH`/`STLR` per write, each write followed by `DSB SY` — the
+  same lowering as the `vload*` / `vstore*` family in §12. (The `ctl.mlr` line
+  is the control: it shows the disassembler names those narrow forms.)
 
 A compound assignment on a field (`D.A += 1`) is one read and one write, each
-with its barrier. Declaring a field `ro` does not stop a write to it, and
+with its barriers. Declaring a field `ro` does not stop a write to it, and
 declaring it `wo` does not stop a read — both compile and both emit the access:
 
 <!-- fence: device-access-specifiers-ignored -->
 ```sh
 sh -c "printf 'device D at 4096 { R at 0 : u32 ro W at 8 : u32 wo } fn main() { D.R = 1 u64 x = D.W exit(x) }' > acc.mlr"
-sh -c 'mlrc acc.mlr --arch=x86_64 --emit=asm -o s1.s && grep -ac "mfence" s1.s | grep -qx 2'
-sh -c 'mlrc acc.mlr --arch=x86_64 --legacy --emit=asm -o s2.s && grep -ac "mfence" s2.s | grep -qx 2'
+sh -c 'mlrc acc.mlr --arch=x86_64 --emit=asm -o s1.s && grep -ac "mfence" s1.s | grep -qx 3'
+sh -c 'mlrc acc.mlr --arch=x86_64 --legacy --emit=asm -o s2.s && grep -ac "mfence" s2.s | grep -qx 3'
 sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { D.A += 1 exit(0) }' > drmw.mlr"
-sh -c 'mlrc drmw.mlr --arch=x86_64 --emit=asm -o t1.s && grep -ac "mfence" t1.s | grep -qx 2'
-sh -c 'mlrc drmw.mlr --arch=x86_64 --legacy --emit=asm -o t2.s && grep -ac "mfence" t2.s | grep -qx 2'
+sh -c 'mlrc drmw.mlr --arch=x86_64 --emit=asm -o t1.s && grep -ac "mfence" t1.s | grep -qx 3'
+sh -c 'mlrc drmw.mlr --arch=x86_64 --legacy --emit=asm -o t2.s && grep -ac "mfence" t2.s | grep -qx 3'
 sh -c 'mlrc drmw.mlr --arch=arm64 -o t3 && llvm-objdump -D --triple=aarch64 t3 | grep -cE "ldar|stlr" | grep -qx 2'
-sh -c 'mlrc drmw.mlr --arch=arm64 --legacy -o t4 && llvm-objdump -D --triple=aarch64 t4 | grep -cE "dsb.sy" | grep -qx 2'
+sh -c 'mlrc drmw.mlr --arch=arm64 --legacy -o t4 && llvm-objdump -D --triple=aarch64 t4 | grep -cE "dsb.sy" | grep -qx 3'
 ```
 
 ### Mistakes that are not errors
@@ -5491,13 +5471,13 @@ accesses with their barriers:
 ```sh
 sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.A D.A = 5 exit(x) }' > ok.mlr"
 sh -c "printf 'device D at 4096 { A at 0 : u32 } fn main() { u64 x = D.Z D.Z = 5 exit(x) }' > nofield.mlr"
-sh -c 'mlrc ok.mlr --arch=x86_64 --emit=asm -o o1.s && grep -ac "mfence" o1.s | grep -qx 2'
+sh -c 'mlrc ok.mlr --arch=x86_64 --emit=asm -o o1.s && grep -ac "mfence" o1.s | grep -qx 3'
 sh -c 'mlrc nofield.mlr --arch=x86_64 --emit=asm -o n1.s && grep -aq "syscall" n1.s && ! grep -aq "mfence" n1.s'
-sh -c 'mlrc ok.mlr --arch=x86_64 --legacy --emit=asm -o o2.s && grep -ac "mfence" o2.s | grep -qx 2'
+sh -c 'mlrc ok.mlr --arch=x86_64 --legacy --emit=asm -o o2.s && grep -ac "mfence" o2.s | grep -qx 3'
 sh -c 'mlrc nofield.mlr --arch=x86_64 --legacy --emit=asm -o n2.s && grep -aq "syscall" n2.s && ! grep -aq "mfence" n2.s'
 sh -c 'mlrc ok.mlr --arch=arm64 -o o3 && llvm-objdump -D --triple=aarch64 o3 | grep -cE "ldar|stlr" | grep -qx 2'
 sh -c 'mlrc nofield.mlr --arch=arm64 -o n3 && llvm-objdump -D --triple=aarch64 n3 > n3.d && grep -q "svc" n3.d && ! grep -qE "ldar|stlr" n3.d'
-sh -c 'mlrc ok.mlr --arch=arm64 --legacy -o o4 && llvm-objdump -D --triple=aarch64 o4 | grep -cE "dsb.sy" | grep -qx 2'
+sh -c 'mlrc ok.mlr --arch=arm64 --legacy -o o4 && llvm-objdump -D --triple=aarch64 o4 | grep -cE "dsb.sy" | grep -qx 3'
 sh -c 'mlrc nofield.mlr --arch=arm64 --legacy -o n4 && llvm-objdump -D --triple=aarch64 n4 > n4.d && grep -q "svc" n4.d && ! grep -qE "dsb.sy" n4.d'
 ```
 
