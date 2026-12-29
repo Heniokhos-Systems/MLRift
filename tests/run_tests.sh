@@ -7612,12 +7612,16 @@ for LWB_A in x86_64 arm64; do
         $MLRC --emit=obj --target=windows --arch=$LWB_A "$LWB_S" -o "$LWB_D/$LWB_P-$LWB_A.obj" > "$LWB_D/log" 2>&1 \
             || LWB_W="$LWB_W [$LWB_P build failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-100)]"
     done
-    LWB_COFF="x86-64 COFF object"; [ $LWB_A = arm64 ] && LWB_COFF="ARM64 COFF object"
+    # The COFF header's Machine field (bytes 0-1, little-endian): 0x8664 x86-64,
+    # 0xaa64 arm64. Read with od, not file(1), whose wording differs by version
+    # ("x86-64 COFF object" here, "Intel amd64 COFF object file" on CI's arm64).
+    LWB_COFF="x86-64 COFF object"; LWB_MW=8664; [ $LWB_A = arm64 ] && { LWB_COFF="ARM64 COFF object"; LWB_MW=aa64; }
     if [ -n "$LWB_W" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"
-    elif ! command -v file > /dev/null 2>&1 || ! command -v llvm-objdump > /dev/null 2>&1; then
-        SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (needs file and llvm-objdump)"
+    elif ! command -v llvm-objdump > /dev/null 2>&1; then
+        SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (needs llvm-objdump)"
     else
-        file "$LWB_D/win_builtins_off-$LWB_A.obj" | grep -q "$LWB_COFF" || LWB_W="not a $LWB_COFF: $(file -b "$LWB_D/win_builtins_off-$LWB_A.obj" | cut -c1-60)"
+        LWB_MG=$(od -An -tx1 -N2 "$LWB_D/win_builtins_off-$LWB_A.obj" | tr -d ' \n')
+        [ "$LWB_MG" = "${LWB_MW:2:2}${LWB_MW:0:2}" ] || LWB_W="not a $LWB_COFF: Machine bytes '$LWB_MG', want 0x$LWB_MW"
         if [ $LWB_A = x86_64 ]; then
             # llvm-objdump, not the host objdump: an arm64 host's GNU objdump
             # cannot disassemble an x86-64 COFF object and counts 0. The match
@@ -14529,20 +14533,24 @@ for m in M:
     for n, d in ND:
         print((m * n // d) % 2**64)
 print(((2**64 - 1) * 125 // 3 + sum(range(1, 14))) % 2**64)')
-TK_HOST=$(uname -m)
+TK_HOST=$(uname -m); TK_QX=$(qemu_bin x86_64 || true)
 for TN_A in x86_64 arm64; do for TN_B in ir legacy; do
     TOTAL=$((TOTAL + 1))
     TK_R=macos_ticks_to_ns_${TN_A}_$TN_B
-    # The runner: native on its own host, arm64 under $QEMU_A64 on x86_64.
-    TK_RUN=""; TK_NO=""
+    # The runner: native on its own host, arm64 under $QEMU_A64 on x86_64,
+    # x86_64 under qemu-x86_64 elsewhere. Under CI=true a missing runner is a
+    # FAIL only where CI installs one (qemu-user, for arm64 on an x86_64 host);
+    # CI's arm64 job has no qemu-x86_64, so x86_64 there is a named SKIP.
+    TK_RUN=""; TK_NO=""; TK_CIOK=""
     if [ $TN_A = x86_64 ] && [ "$TK_HOST" = x86_64 ]; then TK_RUN=" "
     elif [ $TN_A = arm64 ] && [ "$TK_HOST" = aarch64 ]; then TK_RUN=" "
     elif [ $TN_A = arm64 ] && [ -n "$QEMU_A64" ]; then TK_RUN="$QEMU_A64"
-    else TK_NO="no $TN_A runner on this $TK_HOST host"; fi
-    [ -n "$TK_WANT" ] || TK_NO="needs python3"
+    elif [ $TN_A = x86_64 ] && [ -n "$TK_QX" ]; then TK_RUN="$TK_QX"
+    else TK_NO="no $TN_A runner on this $TK_HOST host"; [ $TN_A = x86_64 ] && TK_CIOK=1; fi
+    [ -n "$TK_WANT" ] || { TK_NO="needs python3"; TK_CIOK=""; }
     TK_L=""; [ $TN_B = legacy ] && TK_L=--legacy
     TN_E=""; [ -z "$TK_NO" ] && tk_build $TN_D/tk_${TN_A}_$TN_B --arch=$TN_A $TK_L
-    if [ -n "$TK_NO" ] && [ "${CI:-}" = true ]; then FAIL=$((FAIL + 1)); echo "FAIL: $TK_R ($TK_NO; CI=true)"
+    if [ -n "$TK_NO" ] && [ "${CI:-}" = true ] && [ -z "$TK_CIOK" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $TK_R ($TK_NO; CI=true)"
     elif [ -n "$TK_NO" ]; then SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $TK_R: SKIP ($TK_NO)"
     elif [ -n "$TN_E" ]; then FAIL=$((FAIL + 1)); echo "FAIL: $TK_R ($TN_E)"
     else
