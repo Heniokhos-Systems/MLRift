@@ -73,7 +73,7 @@ reasoning for anything non-obvious.
 | `atomic_cas` success path               | Defined  | `atomic_cas(addr, expected, desired)` — three arguments, no out-parameter. Returns **1** when the swap happened and **0** when it did not; it does **not** return the previous value. Read the current value with a separate `atomic_load` if you need it. An earlier revision of this table described an out-param that has never existed. |
 | `atomic_add` / `sub` / `and` / `or` / `xor` | Defined | Return the previous value. Sequentially consistent — an `LDAXR`/`STLXR` retry loop on ARM64, a `lock`-prefixed instruction on x86. |
 | Data race (non-atomic concurrent access) | **Undefined** | Torn reads / writes observable. |
-| `dmb()` / `dsb()` / `isb()`              | Defined  | Emit the corresponding ARMv8 barrier; no-op on x86. |
+| `dmb()` / `dsb()` / `isb()`              | Defined  | Emit the corresponding ARMv8 barrier (`DMB ISH`, `DSB SY`, `ISB`). On x86 `dmb()` and `dsb()` are `MFENCE` (both backends); only `isb()` is a no-op. |
 | `volatile` load / store                 | Defined  | Not hoisted, not fused, not reordered across other volatiles. No implicit fence — pair with `dmb/dsb/isb` for cross-CPU visibility. |
 
 ## Control flow

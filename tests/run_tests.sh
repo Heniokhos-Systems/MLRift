@@ -2995,16 +2995,20 @@ f1_ml_row atomic_cas_far_spill_slots_arm64 arm64 "" "$F1_D/far.mlr"
 # Store-buffering litmus (KernRift's harness, one variant): two processes (fork,
 # MAP_SHARED) each `atomic_store` their own slot and then `atomic_load` the
 # other's; both reading 0 means a load passed the store. N rounds; exits with
-# the both-zero count (capped at 250). The plain-store control must see some
-# reordering, or this machine cannot tell an SC store from a plain one and the
-# row FAILS. x86_64 hardware only (a named SKIP elsewhere): qemu-user's memory
-# model is not the hardware's. A guard on ML (its store was already `lock xchg`).
-TOTAL=$((TOTAL + 1))
+# the both-zero count (capped at 100, so any status above 100 -- a timeout's
+# 124, a kill's 137, a crash's 128+N -- is a runner error, not a count). The
+# plain-store control must see some reordering, or this machine cannot tell an
+# SC store from a plain one and the row FAILS. x86_64 hardware only (a named
+# SKIP elsewhere): qemu-user's memory model is not the hardware's; needs two
+# CPUs (a named SKIP on one). A guard on ML (its store was already `lock xchg`).
+TOTAL=$((TOTAL + 1)); F1_NCPU=$(nproc 2> /dev/null || echo 1)
 if [ "$ARCH" != x86_64 ]; then
     SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  store_buffering_litmus_atomic_x86_64: SKIP (x86_64 hardware only; this host is $ARCH)"
+elif [ "$F1_NCPU" -lt 2 ]; then
+    SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  store_buffering_litmus_atomic_x86_64: SKIP (needs two CPUs; nproc is $F1_NCPU)"
 else
     f1_sb() {   # BODY -> both-zero count or "no binary"
-        printf 'fn main() {\n    u64 n = 100000\n    u64 one = 1\n    u64 sz = n * 32 + 8192\n    u64 m = syscall_raw(9, 0, sz, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 xa = m\n    u64 ya = m + n * 8\n    u64 ra = m + n * 16\n    u64 rb = m + n * 24\n    u64 ca = m + n * 32\n    u64 cb = ca + 128\n    u64 i = 0\n    u64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while i < n {\n            vstore64(cb, i + 1)\n            while vload64(ca) < i + 1 { }\n%s\n            store64(rb + i * 8, r)\n            i = i + 1\n        }\n        syscall_raw(60, 0, 0, 0, 0, 0, 0)\n    }\n    while i < n {\n        vstore64(ca, i + 1)\n        while vload64(cb) < i + 1 { }\n%s\n        store64(ra + i * 8, r)\n        i = i + 1\n    }\n    syscall_raw(61, pid, 0, 0, 0, 0, 0)\n    u64 both = 0\n    i = 0\n    while i < n {\n        if load64(ra + i * 8) == 0 && load64(rb + i * 8) == 0 { both = both + 1 }\n        i = i + 1\n    }\n    if both > 250 { both = 250 }\n    exit(both)\n}\n' \
+        printf 'fn main() {\n    u64 n = 100000\n    u64 one = 1\n    u64 sz = n * 32 + 8192\n    u64 m = syscall_raw(9, 0, sz, 3, 0x21, 0xFFFFFFFFFFFFFFFF, 0)\n    u64 xa = m\n    u64 ya = m + n * 8\n    u64 ra = m + n * 16\n    u64 rb = m + n * 24\n    u64 ca = m + n * 32\n    u64 cb = ca + 128\n    u64 i = 0\n    u64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0)\n    if pid == 0 {\n        while i < n {\n            vstore64(cb, i + 1)\n            while vload64(ca) < i + 1 { }\n%s\n            store64(rb + i * 8, r)\n            i = i + 1\n        }\n        syscall_raw(60, 0, 0, 0, 0, 0, 0)\n    }\n    while i < n {\n        vstore64(ca, i + 1)\n        while vload64(cb) < i + 1 { }\n%s\n        store64(ra + i * 8, r)\n        i = i + 1\n    }\n    syscall_raw(61, pid, 0, 0, 0, 0, 0)\n    u64 both = 0\n    i = 0\n    while i < n {\n        if load64(ra + i * 8) == 0 && load64(rb + i * 8) == 0 { both = both + 1 }\n        i = i + 1\n    }\n    if both > 100 { both = 100 }\n    exit(both)\n}\n' \
             "$(printf '%s' "$1" | sed -e 's/@S/ya + i * 8/g' -e 's/@L/xa + i * 8/g')" \
             "$(printf '%s' "$1" | sed -e 's/@S/xa + i * 8/g' -e 's/@L/ya + i * 8/g')" > "$F1_D/sb.mlr"
         rm -f "$F1_D/sb"
@@ -3016,10 +3020,19 @@ else
             unsafe { *(@L as u64) -> r }')
     F1_GOT=$(f1_sb '            atomic_store(@S, 1)
             u64 r = atomic_load(@L)')
+    F1_BAD=""
+    for F1_V in "control:$F1_CTL" "atomic:$F1_GOT"; do
+        case ${F1_V#*:} in
+            ''|*[!0-9]*) F1_BAD="$F1_BAD [${F1_V%%:*} run: ${F1_V#*:}]" ;;
+            *) [ "${F1_V#*:}" -le 100 ] || F1_BAD="$F1_BAD [${F1_V%%:*} run: status ${F1_V#*:}, not a count (timeout, kill or crash)]" ;;
+        esac
+    done
+    [ -z "$F1_BAD" ] || F1_CTL=runner
     case $F1_CTL in
-        ''|*[!0-9]*|0) FAIL=$((FAIL + 1)); echo "FAIL: store_buffering_litmus_atomic_x86_64 (the plain-store control saw no reordering ('$F1_CTL'), so this run cannot tell an SC store from a plain one)" ;;
-        *) if [ "$F1_GOT" = 0 ]; then PASS=$((PASS + 1)); echo "  store_buffering_litmus_atomic_x86_64: PASS (no both-zero round in 100000; the plain control saw $F1_CTL)"
-           else FAIL=$((FAIL + 1)); echo "FAIL: store_buffering_litmus_atomic_x86_64 (both-zero rounds: $F1_GOT of 100000, want 0; the plain control saw $F1_CTL)"; fi ;;
+        runner) FAIL=$((FAIL + 1)); echo "FAIL: store_buffering_litmus_atomic_x86_64 (runner error:$F1_BAD)" ;;
+        0) FAIL=$((FAIL + 1)); echo "FAIL: store_buffering_litmus_atomic_x86_64 (the plain-store control saw no reordering, so this run cannot tell an SC store from a plain one)" ;;
+        *) if [ "$F1_GOT" = 0 ]; then PASS=$((PASS + 1)); echo "  store_buffering_litmus_atomic_x86_64: PASS (no both-zero round in 100000; the plain control saw $F1_CTL both-zero rounds, capped at 100)"
+           else FAIL=$((FAIL + 1)); echo "FAIL: store_buffering_litmus_atomic_x86_64 (both-zero rounds: $F1_GOT of 100000 (capped at 100), want 0; the plain control saw $F1_CTL both-zero rounds, capped at 100)"; fi ;;
     esac
 fi
 rm -rf "$F1_D"
