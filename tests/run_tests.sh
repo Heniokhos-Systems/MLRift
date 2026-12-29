@@ -18583,7 +18583,7 @@ tlj_check() {
     local out rc
     out=$($MLRC --arch=$RUN_ARCH "$TLJ_SRC" -o "$TLJ_BIN" 2>&1); rc=$?
     if [ "$rc" = "0" ] || [ -e "$TLJ_BIN" ]; then
-        FAIL=$((FAIL + 1)); echo "FAIL: $1 (compiled: exit $rc$( [ -e "$TLJ_BIN" ] && echo ', artifact written'); top-level junk was skipped)"
+        FAIL=$((FAIL + 1)); echo "FAIL: $1 (compiled: exit $rc$( [ -e "$TLJ_BIN" ] && echo ', artifact written'); the probe was accepted)"
     elif ! printf '%s' "$out" | grep -qF -- "$2"; then
         FAIL=$((FAIL + 1)); echo "FAIL: $1 (refused, but without '$2': $(printf '%s' "$out" | head -1))"
     else
@@ -18591,6 +18591,19 @@ tlj_check() {
     fi
     rm -f "$TLJ_BIN"
 }
+# The statement position of a block comment (KernRift's
+# block_comments_unimplemented pins both positions; the top level is
+# toplevel_junk_block_comment_compiles_nothing below): `/* */` inside a
+# body is refused at the `/`.
+TOTAL=$((TOTAL + 1))
+printf 'fn main() {\n    /* inside a function body */\n    exit(0)\n}\n' > "$TLJ_SRC"
+rm -f "$TLJ_BIN"
+bcs_out=$($MLRC --arch=$RUN_ARCH "$TLJ_SRC" -o "$TLJ_BIN" 2>&1); bcs_rc=$?
+if [ "$bcs_rc" != "0" ] && [ ! -e "$TLJ_BIN" ] && printf '%s' "$bcs_out" | grep -qF "tlj_$$.mlr:2:5: error: unexpected '/' in expression"; then
+    PASS=$((PASS + 1)); echo "  block_comment_in_body_refused: PASS (unexpected '/' at 2:5)"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: block_comment_in_body_refused (exit $bcs_rc: $(printf '%s' "$bcs_out" | head -1))"
+fi
 # A `fn` written inside a top-level /* */ used to be COMPILED: main called it
 # and the program exited 7.
 printf '/* fn hidden() -> uint64 { return 7 } */\nfn main() { exit(hidden()) }\n' > "$TLJ_SRC"
@@ -18622,6 +18635,34 @@ if $MLRC --arch=$RUN_ARCH "$TLJ_SRC" -o "$TLJ_BIN" >/dev/null 2>&1; then
     fi
 else
     FAIL=$((FAIL + 1)); echo "FAIL: toplevel_semicolon_separator_accepted (did not compile: ';' between declarations must be accepted)"
+fi
+# An annotation that applies to nothing is an error too (register item 99,
+# part 2): before a declaration it does not apply to, misspelt, `@` before a
+# non-name, at end of file, with its arguments never closed. Each of these
+# compiled clean before, the annotation simply dropped.
+printf '@naked\nstatic uint64 g = 1\nfn s() {\n}\nfn main() { exit(0) }\n' > "$TLJ_SRC"
+tlj_check annotation_on_wrong_declaration_refused "tlj_$$.mlr:1:2: error: annotation '@naked' applies only to fn, not to 'static'"
+printf '@nakd\nfn s() {\n}\nfn main() { exit(0) }\n' > "$TLJ_SRC"
+tlj_check annotation_unknown_name_refused "tlj_$$.mlr:1:2: error: unknown annotation '@nakd'"
+printf '@ 5\nfn main() { exit(0) }\n' > "$TLJ_SRC"
+tlj_check annotation_without_name_refused "tlj_$$.mlr:1:3: error: expected an annotation name after '@', got integer '5'"
+printf 'fn main() { exit(0) }\n@naked\n' > "$TLJ_SRC"
+tlj_check annotation_at_end_of_file_refused "tlj_$$.mlr:2:2: error: annotation '@naked' at end of file applies to nothing"
+printf 'fn main() { exit(0) }\n@section(".x"\n' > "$TLJ_SRC"
+tlj_check annotation_unclosed_arguments_refused "tlj_$$.mlr:2:2: error: unclosed '(' in the arguments of annotation '@section'"
+# Control: every form the shipped sources use still compiles and runs.
+printf '@packed struct H { u8 a }\n@export static uint64 g = 1\n@export const uint64 C = 2\n@noreturn\nfn f() { exit(9) }\nfn main() { exit(g + C) }\n' > "$TLJ_SRC"
+TOTAL=$((TOTAL + 1))
+rm -f "$TLJ_BIN"
+if $MLRC --arch=$RUN_ARCH "$TLJ_SRC" -o "$TLJ_BIN" >/dev/null 2>&1; then
+    timeout -k 5 30 "$TLJ_BIN"; tlj_rc=$?
+    if [ "$tlj_rc" = "3" ]; then
+        PASS=$((PASS + 1)); echo "  annotation_valid_forms_accepted: PASS (@packed struct, @export static/const, @noreturn fn; exits 3)"
+    else
+        FAIL=$((FAIL + 1)); echo "FAIL: annotation_valid_forms_accepted (ran, exit $tlj_rc, want 3)"
+    fi
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: annotation_valid_forms_accepted (did not compile: @packed struct, @export static/const, @noreturn fn must be accepted)"
 fi
 # A run of stray words is ONE error, not one per word: recovery resumes at the
 # next token that can start a declaration.
