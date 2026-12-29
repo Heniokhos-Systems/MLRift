@@ -54,6 +54,53 @@ All notable changes to `mlrc` are documented in this file.
 
 ### Fixed
 
+- **A volatile access on arm64's default backend has its own width.**
+  `vload8/16/32`, `vstore8/16/32`, a narrow `device` field and the read half
+  of `volatile { *(a as T) OP= v }` were a 64-bit `LDAR`/`STLR` whatever the
+  width, so a narrow volatile store wrote up to seven neighbouring bytes
+  (on MMIO, the neighbouring registers). They are now `LDARB`/`LDARH`/`LDAR w`
+  and the `STLR` counterparts (port of KernRift 4790c23). The arm64 `--emit=asm`
+  listing decodes LDAR/STLR/LDAXR/STLXR at every size.
+- **`volatile { *(p as T) -> v }` is a volatile load of type `T`.** The
+  parser marked the node with `data3 = 1`, which every backend reads as the
+  f64 float kind: `v` came out an `f64`, the default backend lowered the read
+  as a plain load that DCE deleted when `v` was unused, and the legacy
+  backends put a volatile barrier on every `unsafe` f64 access. The mark is
+  now bit 4 of `data3` beside the float kind (port of KernRift
+  354ee5f/f6d9b30).
+- **The `as TYPE` clause types every `->` destination.** A float cast
+  declares or retypes the destination as that float, and a signed `as iN`
+  load sign-extends from N bits and types the destination signed, declared or
+  not, on all four backends (an `i8` load of `0xFF` is `-1`, not `255`). An
+  undeclared destination is declared by the load, on `--legacy` too.
+- **A volatile store is fenced after as well as before.** LANGUAGE.md §12
+  says a volatile store completes before anything after it; x86_64 put its
+  `mfence` before the store only, so a later load could pass it in the store
+  buffer. x86_64 (both backends) is now `mfence; store; mfence`, arm64 IR
+  `STLR` then `DSB SY`, arm64 `--legacy` `DSB SY` on each side; the arm64
+  `--legacy` block store, which had `DMB ISH` before it, gets exactly the
+  `vstore*` barriers. Store-buffering litmus rows show the order on x86_64
+  hardware.
+- **`--target=nvptx` lowers `volatile { }` in a `@kernel` to `ld.volatile` /
+  `st.volatile`** of the access's type (f32, f64, uint64), instead of a
+  plain `ld.global` / `st.global` with the volatility dropped.
+- **IR: a barrier stops CSE of a static load, and the CSE-invalidating set
+  is derived from the side-effect set** (every side effect invalidates but a
+  named exemption list), so it cannot drift from it again; the GPU host ops
+  140-147 are side effects. Run rows in three program shapes on three arches
+  guard every reachable side-effecting op, and `cse_invalidate_set_pinned`
+  is a tripwire on the code they guard.
+- **The x86_64 `--emit=asm` listing keeps instruction boundaries.** Every
+  line is sized the way `objdump -mi386:x86-64` sizes it (prefixes, REX,
+  SIB, displacements, immediates, VEX/EVEX dumped whole), so an instruction
+  the listing does not decode no longer swallows the next one; `imul r64,
+  r/m64, imm`, `cdqe`/`cqo` and the SIB index are decoded.
+- **The suite bounds every program it runs** (`RUN_TEST_TIMEOUT`, default
+  120 s): a miscompile that loops fails as TIMEOUT instead of hanging
+  `make test`.
+- `src/main.mlr` imports `x86_len_tables.mlr`, as KernRift's `main.kr`
+  does.
+
 - **`--legacy` calls `LoadLibraryA` / `GetProcAddress` on Windows arm64
   too.** The default backend lowers `win_load_library` /
   `win_get_proc_address` through the IAT (slots 16 and 17) on every Windows
