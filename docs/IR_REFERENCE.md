@@ -39,13 +39,13 @@ the upstream counterpart.
 
 The IR is a **flat, per-function, virtual-register instruction list with
 explicit basic blocks**, produced by `ir_lower_function()`
-(`src/ir.mlr:5520`) from the AST and consumed by four machine-code emitters.
+(`src/ir.mlr:5570`) from the AST and consumed by four machine-code emitters.
 
 **It is not SSA, despite the `--emit=ir` help text.** Verified two ways:
 
 1. `IR_PHI` (opcode 60) is **completely dead**. Tree-wide, the only three
    references are the constant (`src/ir.mlr:113`), its name string in
-   `ir_opcode_name` (`src/ir.mlr:5275`), and a stale comment
+   `ir_opcode_name` (`src/ir.mlr:5325`), and a stale comment
    (`src/ir_aarch64.mlr:2336`). No lowering emits it and no emitter handles
    it. There is no dominance or dominance-frontier computation anywhere:
    `grep -rniE 'dominan|frontier|idom' src/*.mlr` returns nothing.
@@ -73,7 +73,7 @@ insertion and no SSA destruction pass. Passes that would need single
 assignment carry their own single-def checks (§10).
 
 > **Divergence.** KernRift's variable map is an FNV-1a open-addressed
-> 4096-slot hash (`ir_var_hash`, `KernRift/src/ir.kr:940`). MLRift still uses
+> 4096-slot hash (`ir_var_hash`, `KernRift/src/ir.kr:993` at `c2ecc49`). MLRift still uses
 > a linear scan (`ir_var_find`, `src/ir.mlr:1138`). Same semantics, worse
 > lowering time on large functions.
 
@@ -144,8 +144,8 @@ nothing, i.e. that mode was already using the legacy backend.
 The gate is one condition, in two places:
 
 ```
-src/main.mlr:3780  if emit_ir_mode != 0 && arch == 0 && emit_mode != 3 {
-src/main.mlr:3789  } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 {
+src/main.mlr:4486  if emit_ir_mode != 0 && arch == 0 && emit_mode != 3 {
+src/main.mlr:4495  } else if emit_ir_mode != 0 && arch == 1 && emit_mode != 3 {
 ```
 
 `emit_mode == 3` is `--emit=obj`. The in-source comment says why: *"skip for
@@ -175,7 +175,7 @@ never what the optimizer did. Ops the optimizer creates (`IR_ADD_IMM`,
 `IR_STORE_BIS`) therefore never appear in a dump. To see post-optimization
 code, read `--emit=asm` or disassemble.
 
-`ir_opcode_name()` (`src/ir.mlr:5235`) is also **incomplete**: it has no
+`ir_opcode_name()` (`src/ir.mlr:5285`) is also **incomplete**: it has no
 entry for 124, 125, or 135–148, so those print `???`. 124 (`IR_FMT_BOOL`) and
 125 (`IR_FMT_F64`) are emitted by ordinary lowering, so this is observable on
 any program that prints an `f64` or a `bool`. *(Identical gap in KernRift.)*
@@ -184,8 +184,9 @@ any program that prints an `f64` or a `bool`. *(Identical gap in KernRift.)*
 
 ## 3. The per-OS dispatch shape, and where a new case goes
 
-`target_os` values (assigned around `src/main.mlr:7890`–`7908`; defaults at
-`4554`/`4781`/`5041`/`5295`/`5423`/`5552`):
+`target_os` values (assigned by `--target=` parsing at
+`src/main.mlr:8596`–`8613`; set per slice in `compile_fat` at
+`5220`/`5447`/`5707`/`5961`/`6089`/`6218`):
 
 | Value | OS |
 |---|---|
@@ -247,7 +248,7 @@ around:
 go in **both** the IR lowering (`src/ir.mlr`) **and** the legacy backend
 (`src/codegen.mlr` / `src/codegen_aarch64.mlr`), because `--legacy` and
 `--emit=obj` never call `ir_lower_expr`. Note also that `ir_lower_stmt`
-(`src/ir.mlr:4114`–`5229`) contains **no `target_os` reference at all** —
+(`src/ir.mlr:4114`–`5279`) contains **no `target_os` reference at all** —
 statement-level constructs (local array decls, struct decls) are per-OS blind
 by construction.
 
@@ -322,16 +323,16 @@ dead `dest`, §9); **pure** = not in it.
   them.
 
 > **Divergence, and it is a capability gap.** MLRift's const-folder **excludes
-> arm64 from `ADD_IMM`/`SUB_IMM` fusion** (`src/ir.mlr:13034` gates on
+> arm64 from `ADD_IMM`/`SUB_IMM` fusion** (`src/ir.mlr:13090` gates on
 > `0 || 2 || 3`), and consequently `src/ir_aarch64.mlr` has **no handler for
 > ops 135/136** at all. KernRift includes arch 1 in the gate
 > (`KernRift/src/ir.kr:13180` at `c2ecc49`) and has the handler
 > (`KernRift/src/ir_aarch64.kr:1321`, same commit). MLRift is internally consistent but
 > emits worse arm64 code. Likewise cmp-with-immediate fusion is arch 0 only
-> here (`src/ir.mlr:12941`) vs arch 0 and 1 upstream.
+> here (`src/ir.mlr:12997`) vs arch 0 and 1 upstream.
 
 > **Correction to a standing project note.** "MLRift lacks pow2 MUL→SHL
-> entirely" is **false**. It has it (`src/ir.mlr:12976`), gated to x86_64 and
+> entirely" is **false**. It has it (`src/ir.mlr:13032`), gated to x86_64 and
 > arm64. It lacks it only for riscv32/xtensa, where KernRift is ungated with
 > a shamt guard.
 
@@ -372,7 +373,7 @@ wrong.)*
   true FMA. Its value is skipping the GPR round-trip between the multiply and
   the add, not accuracy. Verified by disassembly on KernRift (identical
   emitter, no `vfmadd` in the output); the op-98 handler here is at
-  `src/ir.mlr:12010` and accumulates in xmm0 with the same `mulsd`/`addsd`
+  `src/ir.mlr:12066` and accumulates in xmm0 with the same `mulsd`/`addsd`
   pair. **UNVERIFIED by MLRift disassembly specifically.**
 - **`IR_FTOI` saturates** on overflow and yields 0 for NaN, identically on
   both arches. Verified on KernRift; MLRift's op-27 handler is the same code.
@@ -412,10 +413,12 @@ wrong.)*
   not a vreg, and `imm` holds a *vreg*, not a constant. It must be listed
   alongside `IR_STORE` in every "no def" list and alongside `IR_FFMA` in
   every "imm is a vreg" list for liveness, use-counting, DCE and interference
-  (`src/ir.mlr:5747`, `6078`, `13321`, `6863`). Get this wrong and you get a
+  (no-def: `src/ir.mlr:5724` in `ir_insn_has_def`; imm-is-a-vreg: `5676`
+  liveness, `6007` use-counting, `13128` DCE, `6792` interference; the set
+  has 10 copies in all, listed in defect 13). Get this wrong and you get a
   use-after-free of a register.
 - **149/150 are arm64-only**, produced solely by `ir_opt_fuse_lea_mem`
-  (`src/ir.mlr:14036`), which runs under `target_arch == 1`. Handlers only at
+  (`src/ir.mlr:14105`), which runs under `target_arch == 1`. Handlers only at
   `src/ir_aarch64.mlr:1493` and `1531`.
 
 ### 5.5 Control flow (40–43, 50–52, 61, 85–87)
@@ -440,7 +443,7 @@ wrong.)*
   terminator's `imm`.
 - Terminators are **not** emitted from the per-instruction dispatch on any
   backend; they are handled in each backend's function-level block loop.
-- **`IR_CALL` on x86 carries a GPU-specific hook.** `src/ir.mlr:10529` injects
+- **`IR_CALL` on x86 carries a GPU-specific hook.** `src/ir.mlr:10579` injects
   a `hipkfd_teardown()` call before a `@dynamic extern exit`, because the
   extern `exit` lowers to `IR_CALL` rather than `IR_SYSCALL` and would
   otherwise skip the syscall-site injection. Gated two ways (token text is
@@ -519,7 +522,7 @@ The file **is** in the build (`Makefile:14`, concatenated by the
 `cat $(SRCS)` step), so it compiles to eight dead constants.
 
 The only code that names the numbers is `ir_opt_is_side_effect`
-(`src/ir.mlr:12998`), which lists 140–147 so that DCE cannot drop a first
+(`src/ir.mlr:13308`), which lists 140–147 so that DCE cannot drop a first
 producer's op and CSE invalidates across it (§9). It does not read the
 constants, and it changes no output while nothing emits the ops.
 
@@ -550,7 +553,7 @@ Four emitters, one dispatch function each:
 
 | Arch | Dispatch fn | File:line | NYI helper |
 |---|---|---|---|
-| x86_64 | `ir_emit_x86_insn` | `src/ir.mlr:8777` | `x86_nyi_op`, `src/ir.mlr:8619` |
+| x86_64 | `ir_emit_x86_insn` | `src/ir.mlr:8827` | `x86_nyi_op`, `src/ir.mlr:8669` |
 | AArch64 | `ir_emit_arm64_insn` | `src/ir_aarch64.mlr:986` | `a64_nyi_op`, `src/ir_aarch64.mlr:975` |
 | RV32IMC | `ir_emit_riscv_insn` | `src/ir_riscv.mlr:1134` | `rv_nyi_op`, `src/ir_riscv.mlr:177` |
 | Xtensa LX6 | `ir_emit_xtensa_insn` | `src/ir_xtensa.mlr:1826` | `xt_nyi_op`, `src/ir_xtensa.mlr:213` |
@@ -654,11 +657,11 @@ drifted.
 > emit dynamic-linking calls, which KernRift cannot at all.
 > `dyn_sym_registry.mlr` + `format_elf_dyn.mlr` are wired into the x86 IR
 > emitter: `dyn_sym_lookup(imm) != 0xFFFFFFFF` decides whether an `IR_CALL`
-> becomes a PLT call (`src/ir.mlr:9690`), `dyn_call_record(call_patch, idx)`
-> registers the relocation (`src/ir.mlr:10546`), `dyn_sym_abi_at()` selects
+> becomes a PLT call (`src/ir.mlr:10594`–`10595`), `dyn_call_record(call_patch, idx)`
+> registers the relocation (`src/ir.mlr:10596`), `dyn_sym_abi_at()` selects
 > the libm calling convention for a call (`src/ir.mlr:3532`), and
 > `dyn_sym_count_get() > 0` switches the whole output to the dynamic-ELF
-> path (`src/ir.mlr:14575`). The registry is token-keyed and populated by the
+> path (`src/ir.mlr:14644`). The registry is token-keyed and populated by the
 > parser on `@dynamic extern fn`. `grep -rn 'dyn_sym_\|edyn_' ../KernRift/src`
 > returns nothing.
 
@@ -671,8 +674,8 @@ riscv32).
 
 The mapping from builtins to numbers is **many-to-one**. Verified by reading
 the `ir_emit(IR_SYSCALL, …)` call sites in `src/ir.mlr`: nr 1 (`write`) is
-produced at 2101, 2527, 2544, 2557, 2711 and more; nr 0 (`read`) at 2575,
-2725; nr 231 (`exit_group`) at 2086. So `write()`, `print()`, `println()`,
+produced at 2085, 2511, 2528, 2541, 2695 and more; nr 0 (`read`) at 2559,
+2709; nr 231 (`exit_group`) at 2070. So `write()`, `print()`, `println()`,
 `print_str()`, `println_str()` and `file_write()` all become an
 indistinguishable `IR_SYSCALL imm=1`.
 
@@ -718,7 +721,7 @@ requests `size + 8`, stores the size at the base, and returns `base + 8`.
 `IR_DEALLOC` reads the size back from `ptr - 8`.
 
 **Per-OS lowering** (as opposed to emission) is rare. `ir_lower_stmt`
-(`src/ir.mlr:4114`–`5229`) has **zero** `target_os` references. In
+(`src/ir.mlr:4114`–`5279`) has **zero** `target_os` references. In
 `ir_lower_expr` the notable cases are `file_open`'s flags constant (Linux/
 Android `0x241` vs macOS `0x601`, baked into an `IR_CONST`), and
 `get_target_os` / `get_arch_id` folding a crosstable into an `IR_CONST`.
@@ -740,7 +743,7 @@ Android `0x241` vs macOS `0x601`, baked into an `IR_CONST`), and
 
 There are **two different predicates** and conflating them is a trap.
 
-**`ir_opt_is_side_effect(op)`** — `src/ir.mlr:13219`. Used by DCE: an
+**`ir_opt_is_side_effect(op)`** — `src/ir.mlr:13275`. Used by DCE: an
 instruction whose `dest` is dead is **NOP'd out** (its opcode set to 0)
 *unless* this returns 1. Nothing is ever removed from the arena or the block
 lists, and no block is ever deleted. The complete set at HEAD:
@@ -770,7 +773,14 @@ never be copied between the repos: `op == 150` here, `op == 148` there.
 MLRift also lists `WIN_LOADLIB`/`WIN_PROCADDR` (151/152) and the GPU host ops
 140–147; KernRift lists `MODULE_PATH` (146), which MLRift does not have.
 
-**`ir_opt_cse_is_pure(op)`** — `src/ir.mlr:13430`. Used by CSE. This is a
+The GPU host ops are side effects although nothing emits them (§5.8). They
+were on neither list, so DCE's sweep would have NOP'd a first producer's
+free, copy, sync or barrier (an op with no live `dest` is dropped unless it
+is a side effect), and CSE would have reused a static load across a D2H copy
+that writes host memory. Listing them closes that before a producer exists;
+it changes no output today.
+
+**`ir_opt_cse_is_pure(op)`** — `src/ir.mlr:13499`. Used by CSE. This is a
 *whitelist of arithmetic*, not the complement of the side-effect set; see §10
 for the full three-way split. `IR_LOAD` (30) is in neither set: DCE-able when
 dead, but not CSE-pure, because there is no alias analysis.
@@ -793,13 +803,13 @@ or it will be pruned before codegen sees it.
 
 ## 10. Optimizer
 
-The driver is `ir_optimize()` (`src/ir.mlr:13793`). **There is no
+The driver is `ir_optimize()` (`src/ir.mlr:13862`). **There is no
 `ir_opt_run()`** — that name appears only in older revisions of this
 document. It runs once per function, after lowering and before liveness.
 
-`--O0` sets `ir_opt_level = 0` (`src/ir.mlr:12670`, written only at
-`src/main.mlr:8091`) and each backend skips the whole call
-(`src/ir.mlr:14492`, `src/ir_aarch64.mlr:3424`, `src/ir_riscv.mlr:2385`,
+`--O0` sets `ir_opt_level = 0` (`src/ir.mlr:12726`, written only at
+`src/main.mlr:8797`) and each backend skips the whole call
+(`src/ir.mlr:14561`, `src/ir_aarch64.mlr:3452`, `src/ir_riscv.mlr:2385`,
 `src/ir_xtensa.mlr:2889`). Note the spelling: **`--O0`**, two dashes.
 *(Earlier revisions of this file said `-O0`. There is no such flag, and no
 `-O1`/`-O2` either — no other write to `ir_opt_level` exists.)*
@@ -811,21 +821,23 @@ spill peepholes. `--O0` is not "straight from lowering to regalloc".
 
 Exact order at HEAD — **identical to KernRift's**:
 
-1. `ir_opt_const_fold()` — `src/ir.mlr:12702`
-2. `ir_opt_dce()` — `src/ir.mlr:13275`
-3. `ir_opt_cse()` — `src/ir.mlr:13448`
+1. `ir_opt_const_fold()` — `src/ir.mlr:12758`
+2. `ir_opt_dce()` — `src/ir.mlr:13336`
+3. `ir_opt_cse()` — `src/ir.mlr:13517`
 4. `ir_opt_dce()`
-5. `ir_opt_licm()` — `src/ir.mlr:13777`, which **loops up to 8×** over
-   `ir_opt_licm_one_pass()` (`src/ir.mlr:13682`), stopping at fixpoint
+5. `ir_opt_licm()` — `src/ir.mlr:13846`, which **loops up to 8×** over
+   `ir_opt_licm_one_pass()` (`src/ir.mlr:13751`), stopping at fixpoint
 6. `ir_opt_dce()`
-7. `ir_opt_recognize_rotate()` — `src/ir.mlr:14370`
+7. `ir_opt_recognize_rotate()` — `src/ir.mlr:14439`
 8. `ir_opt_const_fold()` + `ir_opt_dce()`
-9. `ir_opt_recognize_lea_bis()` — `src/ir.mlr:13911`
+9. `ir_opt_recognize_lea_bis()` — `src/ir.mlr:13980`
 10. `ir_opt_dce()`
 11. **arm64 only** (`target_arch == 1`): `ir_compute_use_count()` →
-    `ir_opt_fuse_lea_mem()` (`src/ir.mlr:14036`) → `ir_opt_dce()`
+    `ir_opt_fuse_lea_mem()` (`src/ir.mlr:14105`) → `ir_opt_dce()`, the
+    last only when the fusion committed a fold
+    (`if ir_lea_mem_fused != 0`, `src/ir.mlr:13906`)
 12. `ir_compute_use_count()` → `ir_opt_recognize_ffma()`
-    (`src/ir.mlr:13862`) → `ir_opt_dce()`
+    (`src/ir.mlr:13931`) → `ir_opt_dce()`
 
 There is no outer fixpoint loop over the whole pipeline, and no `-O` level
 selects a subset. The only arch gate is step 11.
@@ -835,17 +847,17 @@ selects a subset. The only arch gate is step 11.
 > `ir_opt_rewrites` counter (19 uses in `ir.kr`, **0** in `ir.mlr`). MLRift
 > runs five of the six unconditionally; the sixth, after the arm64-only
 > `ir_opt_fuse_lea_mem`, runs only when that pass committed a fold
-> (`if ir_lea_mem_fused != 0 { ir_opt_dce() }`, `src/ir.mlr:13837`), a flag
+> (`if ir_lea_mem_fused != 0 { ir_opt_dce() }`, `src/ir.mlr:13906`), a flag
 > of its own rather than `ir_opt_rewrites`. KernRift also bounds the per-function lattice
 > memset to `min(ir_vreg_next, 65536)`; MLRift memsets the full 65536 twice
-> (`src/ir.mlr:13797`). No codegen difference either way.
+> (`src/ir.mlr:13866`). No codegen difference either way.
 
-`ir_licm_enabled` (`src/ir.mlr:13775`) gates step 5 but is **never assigned
+`ir_licm_enabled` (`src/ir.mlr:13844`) gates step 5 but is **never assigned
 anywhere** — a dead knob with no CLI flag. Same upstream.
 
 ### Per-pass contracts
 
-**`ir_opt_const_fold` (`src/ir.mlr:12702`)** — linear walk, but **flow-insensitive**: the
+**`ir_opt_const_fold` (`src/ir.mlr:12758`)** — linear walk, but **flow-insensitive**: the
 constant map is wiped at every block boundary, so it is effectively
 intra-block. It does far more than fold two `IR_CONST`s: binary fold for
 2–11 and 14–19, unary `NEG`/`NOT`, identity and zero rules, `AND(x,
@@ -861,25 +873,228 @@ masks get silently elided.
 becomes an `IR_BR`. **CFG successors are deliberately left as lowered** —
 liveness over-approximates, and **nothing ever removes the untaken block.**
 
-**`ir_opt_dce` (`src/ir.mlr:13275`)** — a **backward** sweep over the flat array iterated
+**`ir_opt_dce` (`src/ir.mlr:13336`)** — a **backward** sweep over the flat array iterated
 to fixpoint, then a forward NOP-out sweep. It crosses blocks. Terminators
 survive via `ir_opt_is_side_effect`.
 *Breaking invariant:* the operand-shape exclusion list (which opcodes really
 read `src2`, and the imm-is-a-vreg set `{72, 76, 83, 93, 98, 150}`) is
-**duplicated in several other places** — `ir_graph_color` (`src/ir.mlr:6852`,
-`6172`), `ir_seed_wide_ceilings_generic` (`5728`), `ir_compute_use_count`
-(`5357`), `ir_lea_mem_reads`. Any divergence between the copies miscompiles.
+**duplicated in several other places** — `ir_graph_color` (`src/ir.mlr:6902`,
+`6792`), `ir_seed_wide_ceilings_generic` (`src/ir.mlr:6557`), `ir_compute_use_count`
+(`src/ir.mlr:6117`), `ir_lea_mem_reads` (`src/ir.mlr:14099`). Any divergence between the copies miscompiles.
 Note KernRift's copies carry an extra `&& (op < 140 || op > 145)` clause to
 exclude its riscv immediate ops; MLRift's do not, correctly, because 140–145
 are not CPU ops here.
 
-**`ir_opt_cse` (`src/ir.mlr:13448`)** — strictly **intra-block**. Hashes
+**`ir_opt_cse` (`src/ir.mlr:13517`)** — strictly **intra-block**. Hashes
 `{op, canon(src1), canon(src2), canon(imm)}` into a direct-mapped table; a
 hit rewrites the instruction to `IR_COPY <earlier>`. Any op in
-`ir_opt_cse_invalidates` (`src/ir.mlr:13416`) bumps a generation stamp,
-wiping the table in O(1).
+`ir_opt_cse_invalidates` (`src/ir.mlr:13488`) bumps a generation stamp,
+wiping the table in O(1). That set is **derived** from
+`ir_opt_is_side_effect` (§9): every side-effecting op invalidates except an
+explicit exemption list — 40–43 (terminators; a new block bumps the epoch
+anyway), 51 (`ARG`), 70/71 (`ALLOC`/`DEALLOC`: mmap/munmap, writing only the
+new block's size header), 80–83 (register extracts and multi-value
+returns), 119 (`TIME_NS`, a stack timespec) and 131 (`ARR_CHECK`). None of
+those writes memory a CSE-pure op reads; `IR_STATIC_LOAD` (77) is the only
+such op.
 
-**`ir_opt_licm` (`src/ir.mlr:13777`)** — crosses blocks. Loop metadata comes **only from
+**What guards this set is run rows, not the pin — and only as far as they
+reach.** A source-text pin can always be bypassed by an edit it does not read
+(a new pass, a pre-pass in front of a pinned loop, an accessor that hides an
+opcode), so the side-effecting ops source can reach have rows that compile a
+program and run it. Those rows catch a dropped op only when it is dropped in
+a program shaped like theirs; a mutant outside that space can still pass.
+What they cover exactly (`tests/run_tests.sh`, the block under "THE GUARD"):
+
+- **Shapes.** S: the op between two reads of a static `g`. L: the op inside a
+  two-trip `while` that reads `g` at the top of each trip, so a LICM that
+  hoists the static load out of the loop (or a pass that only acts inside
+  loops) changes the result. B: S after 150 statements of padding in the
+  same function, so a pass whose behaviour depends on function size (DCE's
+  flow-insensitive liveness, an instruction-count cutoff) is exercised.
+- **Arches.** The run rows run on x86_64, on arm64 and on riscv32 (under
+  `qemu-riscv32 -R 0x20000000`), each natively on its own host and under
+  qemu-user elsewhere; the listing rows on x86_64 and arm64; the Win64-only
+  ops under `--target=windows`. An arch with no runner on the host makes its
+  rows a counted SKIP (`or_runner`), so the row count is the same everywhere.
+  xtensa, freestanding images and the legacy backends are not covered.
+- `side_effect_runs_*` (S, L, B; exit code 50 when the op was CSE'd across,
+  hoisted past or deleted): calls (50, with `ARG` 51), `call_ptr` (87) with
+  and without arguments, `g = 9` (78), `read` (52), `syscall_raw` (85), the
+  atomics 90/92/93 and 109–112, `vstore8..64` (94, inline and in a one-line
+  helper), a `volatile { *(p as u64) = v }` store (94), an `asm` store (96,
+  x86_64 only: arm64 and riscv32 asm have no bindings here), a scaled store
+  that is `STORE_BIS` (150) on arm64, a loop back-edge plus an early
+  `return` (`BR` 40, `RET_VOID` 43), and memset/memcpy/a store/fmt_uint
+  (72/76/31/74) in L and B (their S rows are `write_builtins_stop_static_cse`
+  and `fmt_uint_stops_static_cse`). riscv32 runs all but the atomics,
+  `vstore64` and `asm` (compile errors there). `IR_VSTORE` and
+  `IR_STORE`/`IR_STORE_BIS` keep their width in `dest`, so DCE's
+  flow-insensitive liveness asks whether vreg 1/2/4/8 is live; in a large
+  function it usually is, and a store treated as pure survives by accident.
+  The one-line helpers are where a dropped store is visible to DCE.
+  `STORE_BIS` is created by `ir_opt_fuse_lea_mem`, after CSE has run, so only
+  its DCE half can be observed;
+- `side_effect_kept_*` (S, L, B): ops whose effect is not a memory write a
+  single thread can read back must still not be deleted — `vload8/16/32/64`,
+  a `volatile { *(z as u32) -> v }` read and a `device` field read (all 95)
+  and `atomic_load` (91) of address 0 fault; `asm` `ud2`/`udf`/a zero word
+  traps; a read after `dealloc` (71) faults; `alloc` (70) is observable as an
+  address gap (`p1 = alloc(1 MiB); alloc(1 MiB); p3 = alloc(1 MiB)` puts p1
+  and p3 two mappings apart, one apart when the middle call was deleted);
+  `time_ns` (119) on x86_64 runs under `prctl(PR_SET_SECCOMP, STRICT)`, which
+  kills the program at its `clock_gettime` (137; 50 when deleted); under
+  qemu (which refuses seccomp) it runs under `qemu -strace` instead and must
+  show a `clock_gettime`; `exec_process`/`exec_process_argv` (113/114)
+  exec `/bin/true`; `set_executable` (115) makes a scratch file executable;
+  `--debug`'s `ARR_CHECK` (131) traps. On riscv32: the vloads but `vload64`,
+  the volatile and device reads, the trap, dealloc and alloc;
+- `side_effect_stops_static_cse_listing` (S, L, B) and
+  `barrier_stops_static_cse`: CSE across 91, 95, 96, 113–115 and the barriers
+  126–130 is not observable by a single-threaded run, so these count the
+  loads of `g` in the `--emit=asm` listing — S two, B three (plus the one
+  load that seeds the padding), L one and inside the loop's back-edge span.
+  `win_load_library`, `win_get_proc_address` (151/152) and `call_ptr_win64`
+  (87 with the Win64 bit) exist only in an x86_64 Windows build, which
+  cannot run here, so they are counted the same way under `--target=windows`.
+- the volatile rows under "volatile oracles by width" (review round 6):
+  `volatile_polling_loop_*` reads a location in a three-trip loop that then
+  writes it, with every `vload` builtin and every `volatile { }` width, IR
+  and `--legacy`, x86_64/arm64/riscv32 (riscv32 without the 64-bit forms):
+  12, or 3 when LICM hoisted the read out of the loop.
+  `volatile_unused_read_kept` faults on an unused `volatile { }` read of
+  address 0 at u8/u16/u64/f32/f64 (u32 is `side_effect_kept_vptr_load`): 50
+  when the read was lowered as a plain load and deleted.
+  `volatile_barriers_by_width` counts the barriers in `main`'s listing for a
+  `volatile { }` load, store and compound at u8..u64/f32/f64, against the
+  same text with `unsafe`: one per load, two per store (before and after),
+  three per compound, none for `unsafe` -- x86_64 `mfence` (IR and legacy),
+  arm64 IR `LDAR` for a load and `STLR` + `dsb sy` for a store, arm64 legacy
+  `dsb sy` after a load and before and after a store.
+  `volatile_block_store_barrier_is_vstores` wants the barrier mnemonics of a
+  block store and of the `vstore*` builtin, in order, identical at every
+  width on every backend (arm64 legacy used to give the block `dmb ish`).
+  `store_buffering_litmus` (x86_64 hardware, IR and legacy) runs the
+  two-process store-buffering test -- fork, a `MAP_SHARED` page, each side
+  stores 1 to its own slot and reads the other's, 100000 lock-stepped rounds
+  -- with a volatile access as the only fence between the store and the
+  load: `vstore64`/`vload64` themselves, the block store/load, and a plain
+  store and load around a block load/store or a `vload`/`vstore` builtin of
+  each width or a block compound. Any round where both sides read 0 is red;
+  an unfenced control must see such rounds, or the rows are a SKIP (they
+  could not tell a fence from none). It is a one-sided oracle: red proves a
+  missing or misplaced fence, green only that this run saw no reordering.
+  `volatile_read_vs_concurrent_writer` (x86_64 and arm64, natively or under
+  qemu, IR and legacy, builtin and block) reads a word another process is writing: two
+  reads per trip must sometimes differ (CSE of `IR_VLOAD` merges them: 1,
+  want 3), and a poll for a value the writer stores late must end (LICM
+  hoisting the read: a timeout, want 3).
+  `ptr_load_undeclared_*_dest` and `volatile_naturally_aligned_roundtrip`
+  pin the legacy float typing of an undeclared `->` destination and the
+  defined (naturally aligned) half of §12 of LANGUAGE.md;
+  `nvptx_volatile_is_ld_st_volatile` and `nvptx_volatile_f64_u64` pin PTX's
+  `ld.volatile`/`st.volatile` for f32, f64 and uint64.
+
+**Volatile: measured, and what is still not observed.** "A barrier has no
+effect a run can see" was wrong: a barrier is invisible to ONE thread, but a
+second process sharing the memory sees the order. The mutants of the volatile
+lowering, each a one-line change built from this tree, and the RUN rows they
+turn red (the listing rows above are red on them as well):
+- a u16 block read lowered as a plain load (N4): `store_buffering_litmus
+  ld16 x86_64` (250 both-zero rounds, want 0) and `volatile_unused_read_kept
+  u16` (50, want 139);
+- a u8 block store without its barriers (N5): `store_buffering_litmus st8
+  x86_64`;
+- the legacy x86_64 u16 load barrier dropped (N8): `store_buffering_litmus
+  ld16 x86_64 --legacy`;
+- the IR x86_64 u8 `vload`'s mfence dropped (N18): `store_buffering_litmus
+  ld8` and `bld8 x86_64`;
+- the mfence AFTER a volatile store dropped (IR; legacy `vstore64`; legacy
+  block): `store_buffering_litmus vv`/`blk x86_64`, `vv x86_64 --legacy`,
+  `blk x86_64 --legacy` respectively;
+- `IR_VLOAD` treated as CSE-pure (N1): `volatile_read_vs_concurrent_writer
+  cse` on x86_64 and arm64 (1, want 3);
+- LICM hoisting `IR_VLOAD` (N2, and N2b on one line): the same `cse` rows and
+  `volatile_read_vs_concurrent_writer poll` (a timeout, want 3), and 16 of
+  the 18 IR `volatile_polling_loop_*` rows (3, want 12; the u16 forms are not
+  hoisted by that change).
+Not observed by any run:
+- arm64 barriers (N9: the legacy arm64 u8 store barrier dropped; the
+  `dmb ish` the block store used to get): the arm64 runs here are qemu user
+  mode, whose memory model is the host's TCG one, not an arm64 core's, so a
+  litmus there proves nothing either way. These need a real arm64 machine;
+  until then the listing counts and `volatile_block_store_barrier_is_vstores`
+  are the only oracle for them;
+- riscv32 has no volatile barrier at all and no listing, so a riscv32
+  volatile store or compound lowered as a plain store is invisible (it
+  emits the same bytes);
+- f16 and `device` fields wider than u16 are not in the width rows; xtensa
+  and freestanding images are not covered at all;
+- the PTX rows cover the volatile forms the emitter lowers (an f32, f64 or
+  uint64 global load or store); they check the text, nothing executes it.
+
+**What the rows catch, measured.** For each of the 54 ops in the pin's
+`WANT_SE`, three compilers were built from this tree: the op dropped from
+`ir_opt_is_side_effect`, the op skipped at the CSE call site (so it never
+invalidates), and the op deleted by DCE's sweep when its dest is dead. Each
+of the 162 ran the full suite. 114 are red. The other 48 are equivalent to
+this compiler, so no row can tell them apart:
+- the CSE skip of 40–43, 51, 70, 71, 80–83, 119 and 131 (13 mutants):
+  `ir_opt_cse_invalidates` already returns 0 for them, so the skip changes
+  nothing;
+- the CSE skip of 150: `STORE_BIS` is created by `ir_opt_fuse_lea_mem`,
+  after CSE has run;
+- all three mutants of 124 and 125 (6): `FMT_BOOL`/`FMT_F64` come only from
+  `print`, which reads their result, so it is never dead, and writes it with
+  a `SYSCALL` that invalidates CSE anyway;
+- the DCE and side-effect mutants of 80 and 81 (4): `EXTRACT_RDX`/
+  `EXTRACT_R8` are register moves after a call, and deleting one whose result
+  is unused changes nothing;
+- all three mutants of 140–147 (24): no code in `src/` emits these ops.
+
+`ALLOC` (70) and `TIME_NS` (119), which an earlier version of this section
+called unobservable, are red in their DCE and side-effect forms
+(`side_effect_kept_alloc`, `side_effect_kept_time_ns`). These numbers cover
+single-op mutants of the three predicates only. A pass that drops an op
+some other way is caught only if it does so in one of the shapes above.
+
+The row `cse_invalidate_set_pinned` is a tripwire on top: it fails loudly
+when the code it reads moves. It reads every file in the Makefile's `SRCS`
+(`std/sha256.mlr` included) with comments stripped and `u8`..`u64` read as
+`uint8`..`uint64`. It pins the derivation, the exact side-effect set
+(`WANT_SE`), the exact exemption set (`WANT_EX`) and four windows token for
+token: the whole DCE mark loop, the whole DCE sweep loop, the CSE loop from
+its `while` through the invalidation block, and the whole `ir_optimize` body
+(the pass list). A predicate may be mentioned (as an identifier, or as a
+string token such as `fn_addr("ir_opt_is_side_effect")`) only from
+`ir_opt_dce` and the first line of `ir_opt_cse_invalidates`, or only from
+`ir_opt_cse`. In the predicates it accepts `if <cond> { return R }` and a
+final `return R`, where `R` is a decimal or hex literal in any number of
+parentheses and `<cond>` is `op == N` (either side), an `||` of those, or
+`op >= N && op <= M` (either term first, either side of each comparison),
+grouped by parentheses if wanted. It refuses, by name: a named constant or a
+call, `!=`, `<`, `>`, an `else` (so `else if` too), `&&` that is not such a
+range, `&&` mixed with `||` without parentheses, and a statement after the
+final `return`. Inside a window any token change at all (a debug counter, a
+reordered statement) is refused, and the row has to be re-pinned with it.
+
+The hand-kept positive list it replaced had drifted twice. The barriers
+126–130 (`isb`, `dcache_flush`, `icache_invalidate`, `dsb`, `dmb`) were
+missing, so `a = g; dmb(); b = g` folded the second read into the first and
+the barrier ordered nothing. `FMT_UINT` (74) was missing too, and it writes
+through a caller-supplied pointer: `a = g; fmt_uint(p, 9); b = g` with `p`
+aliasing `g` returned the stale `g` (row `fmt_uint_stops_static_cse`).
+`FMT_BOOL`/`FMT_F64` (124/125), `STORE_BIS` (150) and
+`WIN_LOADLIB`/`WIN_PROCADDR` (151/152, calls into kernel32) were missing as
+well. None of those five can change what a later read of a static sees
+today: 124/125 write only the buffer a `print`/`println` or f-string
+lowering has just `IR_ALLOC`'d, 150 is created after CSE runs (below), and
+151/152 call code that cannot name an MLRift static. (Whether 151/152
+invalidate is still visible in the Windows listing, and the listing rows
+above check it.) They invalidate now because they are side effects, which
+keeps the set correct if any of that changes.
+
+**`ir_opt_licm` (`src/ir.mlr:13846`)** — crosses blocks. Loop metadata comes **only from
 the `while` lowering**. A hoist requires the dest to be **single-def**. The
 hoistability predicate is *stricter* than CSE purity: it excludes `IR_CONST`
 (rematerialising is cheaper) and `IR_STATIC_LOAD`.
@@ -887,20 +1102,20 @@ hoistability predicate is *stricter* than CSE purity: it excludes `IR_CONST`
 block positions**, so anything assuming index order matches execution order
 breaks.
 
-**`ir_opt_recognize_ffma` (`src/ir.mlr:13862`)** — matches `FADD` whose `src1` or `src2`
+**`ir_opt_recognize_ffma` (`src/ir.mlr:13931`)** — matches `FADD` whose `src1` or `src2`
 is defined by an `FMUL` with **exactly one use**. *Breaking invariant:* gated
 to f64 on both. `IR_FFMA`'s emitter is f64-only and has no float-kind slot;
 firing on f32 would run `mulsd`/`addsd` over f32 bit patterns and silently
 produce garbage.
 
-**`ir_opt_recognize_lea_bis` (`src/ir.mlr:13911`)** — `ADD(base, MUL_IMM(idx, K))` or
+**`ir_opt_recognize_lea_bis` (`src/ir.mlr:13980`)** — `ADD(base, MUL_IMM(idx, K))` or
 `ADD(base, SHL_IMM(idx, k))` → `IR_LEA_BIS`. **Does not check use counts.**
 
-**`ir_opt_fuse_lea_mem` (`src/ir.mlr:14036`)** — arm64 only, **intra-block**. Commits only
+**`ir_opt_fuse_lea_mem` (`src/ir.mlr:14105`)** — arm64 only, **intra-block**. Commits only
 if every use of the LEA's dest was matched, with a non-saturated use count,
 which is why step 11 recomputes counts first.
 
-**`ir_opt_recognize_rotate` (`src/ir.mlr:14370`)** — matches the canonical 32-bit rotation
+**`ir_opt_recognize_rotate` (`src/ir.mlr:14439`)** — matches the canonical 32-bit rotation
 idiom (seeing past CSE's copy chains) and rewrites the `OR` in place to
 `IR_ROR`. The dead chain is left for the DCE at step 8.
 
@@ -908,7 +1123,7 @@ idiom (seeing past CSE's copy chains) and rewrites the `OR` in place to
 
 They are **not complements**, and there is a large gap between them.
 
-- **CSE-pure** (`src/ir.mlr:13430`): 1–19, 20–27, 77, 79, 84, 86, 97–108,
+- **CSE-pure** (`src/ir.mlr:13499`): 1–19, 20–27, 77, 79, 84, 86, 97–108,
   120–123, **and 148 only** of the immediate family.
 - **Side-effecting**: the list in §9.
 - **Neither** — DCE-able when dead, but *never* CSE'd or hoisted:
@@ -938,7 +1153,7 @@ closed its copy (148) the same way.
 
 ## 11. Register allocator
 
-`ir_graph_color()` (`src/ir.mlr:6713`) is shared by all four backends through
+`ir_graph_color()` (`src/ir.mlr:6763`) is shared by all four backends through
 a single colour→physical-register table.
 
 **It is not Chaitin-style.** There is no simplify/select stack and no
@@ -956,9 +1171,9 @@ count, the set, **and** on which file is the default.
 
 | Arch | Narrow | Registers | Wide (**the default**) | Extra registers |
 |---|---|---|---|---|
-| x86_64 | 6 (`src/ir.mlr:5556`, init 5542) | rbx, r12, r13, r14, r15, **rbp** | **12** (`src/ir.mlr:5683`, init 5582) | + rsi, rdi, r8–r11 (all caller-saved) |
-| arm64 | 10 (`src/ir_aarch64.mlr:150`) | x19–x28 | **23** (`src/ir_aarch64.mlr:194`, init 202) | colours 10–18 → x0–x8; 19–22 → x12–x15 |
-| riscv32 | 12 (`src/ir_riscv.mlr:148`) | — | (none) | |
+| x86_64 | 6 (`src/ir.mlr:6194`, init `6162`) | rbx, r12, r13, r14, r15, **rbp** | **12** (`src/ir.mlr:6321`, init `6202`) | + rsi, rdi, r8–r11 (all caller-saved) |
+| arm64 | 10 (`src/ir_aarch64.mlr:150`) | x19–x28 | **23** (`src/ir_aarch64.mlr:194`, init `202`) | colours 10–18 → x0–x8; 19–22 → x12–x15 |
+| riscv32 | 12 (`src/ir_riscv.mlr:152`, init `151`) | — | (none) | |
 | xtensa | `ir_regalloc_init_xtensa` (`src/ir_xtensa.mlr:525`) | — | `ir_regalloc_init_xtensa_wide` (`src/ir_xtensa.mlr:582`) | |
 
 **Wide is what runs.** Narrow is the fallback. The narrow file is
@@ -977,10 +1192,10 @@ syscall-number register) and **x18** (platform-reserved).
 
 **Wide-mode gate — exactly two disqualifiers.** The function contains an
 `IR_ASM_BLOCK` (op 96) anywhere in its body, or it is `@naked`.
-`ir_x86_fn_wide_ok` (`src/ir.mlr:6362`) / `ir_a64_fn_wide_ok`
+`ir_x86_fn_wide_ok` (`src/ir.mlr:6412`) / `ir_a64_fn_wide_ok`
 (`src/ir_aarch64.mlr:247`) test only the former; the call sites add
 `&& is_naked == 0`. The asm check must stay a **whole-body scan, not a
-constraint-list scan** — the comment at `src/ir.mlr:6342` records the real
+constraint-list scan** — the comment at `src/ir.mlr:6392` records the real
 case: `std/vec_f64_dispatch`'s CPUID block writes r13 with no constraint
 naming it. `@naked` is excluded because it gets `frame_size = 0`, so a
 ceiling-forced spill would store outside any frame.
@@ -998,7 +1213,7 @@ per-vreg cap: *you may only take colours below N*. Setting N to the
 callee-saved prefix length (6 on x86, 10 on arm64) confines the value to
 registers the ABI preserves.
 
-`ir_seed_wide_ceilings_generic` (`src/ir.mlr:6419`) seeds these at
+`ir_seed_wide_ceilings_generic` (`src/ir.mlr:6469`) seeds these at
 **instruction** granularity, not block granularity: sha256's whole 64-round
 compression body is one block containing two small calls, so block-level
 capping surrendered every register in exactly the code the feature exists
@@ -1007,7 +1222,7 @@ instruction, caps everything live after it, its own dest, and everything live
 before it. Temporaries living entirely between two dirty points keep the full
 file.
 
-Whitelists: `ir_x86_op_widesafe` (`src/ir.mlr:6313`) and `ir_a64_op_widesafe`
+Whitelists: `ir_x86_op_widesafe` (`src/ir.mlr:6363`) and `ir_a64_op_widesafe`
 (`src/ir_aarch64.mlr:227`) — "safe" means the handler touches no physical
 register outside the scratch set beyond its allocator-assigned operands. The
 arm64 list additionally excludes 77/78/79/84/86, because arm64's
@@ -1019,7 +1234,7 @@ opcode numbers — `148` here vs `143` there, and `148/149/150` vs
 
 **Parameter ceilings** solve a different, sharper problem.
 `ir_a64_seed_param_ceilings` (`src/ir_aarch64.mlr:276`) and
-`ir_x86_seed_param_ceilings` (`src/ir.mlr:6547`) cap every register-passed
+`ir_x86_seed_param_ceilings` (`src/ir.mlr:6597`) cap every register-passed
 parameter to the callee-saved prefix. The leading param copies read x0–x7 /
 rdi,rsi,rdx,rcx,r8,r9 **one at a time in ascending param order**; if param
 0's home were x3, the copy for param 3 would read a register param 0 already
@@ -1032,22 +1247,22 @@ quietly landing in a caller-saved register.
 
 ### Copy coalescing
 
-Lives **inside** `ir_graph_color` (`src/ir.mlr:6881` onward), after the
+Lives **inside** `ir_graph_color` (`src/ir.mlr:6931` onward), after the
 interference graph is built and before the greedy loop. On by default;
-`ir_coalesce_enabled` (`src/ir.mlr:5584`, setter `ir_set_coalesce` at 5483)
+`ir_coalesce_enabled` (`src/ir.mlr:6222`, setter `ir_set_coalesce` at `6103`)
 is cleared by `--no-coalesce`. **`--O0` does not disable it.**
 
 The **lower vreg is always kept** as the representative — a correctness
 requirement, not a preference: otherwise an intermediate vreg colours against
 a rep that is still uncoloured and can collide.
 
-- **Briggs** (`src/ir.mlr:6954`): count neighbours of the merged class whose
+- **Briggs** (`src/ir.mlr:7004`): count neighbours of the merged class whose
   rep's cached degree is `>= IR_NUM_REGS`; accept if that count is below the
   effective K.
 - **K is per-merge**: the tightest of the two vregs' colour ceilings. Note the
   asymmetry — the *significant-degree* test uses the global `IR_NUM_REGS`, the
   *accept threshold* uses the ceiling.
-- **George** (`src/ir.mlr:7001`) is tried only when Briggs fails, and is
+- **George** (`src/ir.mlr:7051`) is tried only when Briggs fails, and is
   skipped when K is small. KernRift's comment carries the measurement that
   set the threshold: arm64 (K=10) gains ~800 B, x86 (K=6) loses ~900 B.
 
@@ -1057,7 +1272,7 @@ it as well.
 ### Spilling
 
 **Slots are vreg-indexed, one per vreg**, not a compacted set of spilled
-values (`ir_spill_offset`, `src/ir.mlr:7955`; `ir_a64_spill_offset`,
+values (`ir_spill_offset`, `src/ir.mlr:8005`; `ir_a64_spill_offset`,
 `src/ir_aarch64.mlr:313`). The older `vreg - IR_NUM_REGS - 1` mapping was
 removed because it assumed a low-numbered vreg could never spill, but a
 colour ceiling can spill **any** vreg, and the subtraction underflowed.
@@ -1086,14 +1301,14 @@ is 1 (f64). Order is **highest vreg first**, so loop-carried values born deep
 in the function beat early constants to the homes. Because `d8..d15` are
 AAPCS **callee-saved**, no call-liveness restriction is needed at all.
 
-**x86** — `ir_x86_xmm_alloc` (`src/ir.mlr:7820`), homes `xmm2..xmm15`
+**x86** — `ir_x86_xmm_alloc` (`src/ir.mlr:7870`), homes `xmm2..xmm15`
 (`xmm0`/`xmm1` are the float scratch pair and xmm0 is the SysV float return
 register). It is called **unconditionally** with an `enable` argument, so a
 stale map from the previous function can never leak.
 
 The decisive difference: **SysV x86-64 has no callee-saved XMM registers at
 all** — a call may destroy the entire XMM file. So x86 needs a bar arm64 does
-not: `ir_x86_xmm_mark_unsafe()` (`src/ir.mlr:7691`) disqualifies, at
+not: `ir_x86_xmm_mark_unsafe()` (`src/ir.mlr:7741`) disqualifies, at
 instruction granularity, every vreg live across a non-widesafe op. A second
 bar is coalition purity: a rep whose coalition contains any non-f64 member is
 barred, because a mixed coalition shares one storage location.
@@ -1109,20 +1324,21 @@ add the same check.
 
 ### Divergence
 
-`ir_graph_color` is 545 lines here against 568 upstream; the algorithm,
-colour files, ceilings and coalescing are the same. Three implementation
-differences:
+`ir_graph_color` is 540 lines here against 580 upstream (definition to
+closing brace); the algorithm, colour files, ceilings and coalescing are the
+same. Three implementation differences:
 
 - **Instruction walk.** MLRift copies each block's linked list into a
   65536-entry `ir_walk_stack` then unwinds it. KernRift indexes flat per-block
   lists built by `ir_build_bb_lists` (`ir_bb_list_buf`: 8 uses in `ir.kr`, 0
   in `ir.mlr`). KernRift is ahead here.
-- **Count-trailing-zeros.** MLRift has `ir_ctz64` (`src/ir.mlr:6186`, used at
-  6097/6275/6313); KernRift open-codes `ir_popcount64(iso - 1)` at each site.
-  MLRift is ahead here.
+- **Count-trailing-zeros.** MLRift has `ir_ctz64` (`src/ir.mlr:6236`, used at
+  `6738`/`6916`/`6954`/`6999`/`7131` in `ir_graph_color` and at `6337`/`7663`/`7792`);
+  KernRift open-codes `ir_popcount64(iso - 1)` at each site. MLRift is ahead
+  here.
 - **Builtin-name dispatch in the lowering.** MLRift has a
   (first char × name length) 128×32 prefilter (`ir_bi_filter_init`,
-  `src/ir.mlr:918`, 81 uses); KernRift is linear. MLRift is ahead here.
+  `src/ir.mlr:1005`, 83 names registered through `ir_bi_add`); KernRift is linear. MLRift is ahead here.
 
 ---
 
@@ -1183,10 +1399,10 @@ re-measuring.
    `n - 1` and `i + 4` stay as `mov const; add` pairs on arm64 instead of a
    single fused instruction, and `src/ir_aarch64.mlr` has no handler for
    135/136. KernRift fuses both. This is a straightforward port: add arch 1 to
-   the gate at `src/ir.mlr:13034` **and** the handler
-   (`KernRift/src/ir_aarch64.kr:1257` is the reference), never one without the
+   the gate at `src/ir.mlr:13090` **and** the handler
+   (`KernRift/src/ir_aarch64.kr:1321` at `c2ecc49` is the reference), never one without the
    other.
-9. **cmp-with-immediate fusion is x86-only** (`src/ir.mlr:12941`). KernRift
+9. **cmp-with-immediate fusion is x86-only** (`src/ir.mlr:12997`). KernRift
    covers arm64 too, with an imm12 (4095) cap.
 10. **No arch × OS validation.** §3. `--arch=riscv32 --target=windows` is
     accepted.
@@ -1197,10 +1413,15 @@ re-measuring.
     `ir_opt_cse_invalidates`.** `ir_opt_cse_invalidates` is now derived from
     the side-effect set minus a pinned exemption list. §10.
 13. **Duplicated operand-shape tables.** The "which opcodes really read
-    `src2`" exclusion list and the imm-is-a-vreg set are written out in five
-    separate places (§10). Any divergence between them miscompiles. Adding an
-    opcode with an unusual operand shape means editing all five.
-14. **`ir_compute_liveness_OLD` (`src/ir.mlr:5887`) is dead** — its only
+    `src2`" exclusion list is written out 8 times and the imm-is-a-vreg set
+    10 times (§10): both in `ir_liveness_build_usedef`,
+    `ir_compute_liveness_OLD` (dead), `ir_compute_use_count`,
+    `ir_seed_wide_ceilings_generic`, `ir_graph_color`,
+    `ir_x86_xmm_mark_unsafe`, `ir_opt_dce` and `ir_lea_mem_reads`, and the
+    imm set also in `ir_opt_cse` and `ir_opt_licm_one_pass`. Any divergence
+    between them miscompiles. Adding an opcode with an unusual operand shape
+    means editing every copy.
+14. **`ir_compute_liveness_OLD` (`src/ir.mlr:5937`) is dead** — its only
     reference is its own definition.
 
 **Stale artifacts found while writing this document**
@@ -1210,7 +1431,7 @@ re-measuring.
 16. `src/ir_hip.mlr:3` — calls `format_hip` "forthcoming". It shipped, and
     shipped without the IR.
 17. `src/format_hip.mlr:12`–`14` — claims the kernel body is a placeholder
-    ("TODO") pending a follow-up. `hip_emit_kernel` (`:826`) emits full
+    ("TODO") pending a follow-up. `hip_emit_kernel` (`:614`) emits full
     bodies: it walks the body Block's statements through `hip_emit_stmt` and
     injects an 8 KiB `__shared__` LDS pool. The same header (`:16`) points at
     `ir_hip.kr` — wrong extension, and the wrong mechanism (§5.8).
@@ -1332,7 +1553,7 @@ store DCE-eligible in the other.
 | CTZ | `ir_ctz64` | open-coded popcount |
 | builtin-name dispatch | 128×32 prefilter | linear |
 | per-block instruction lists for colouring | 65536-entry walk stack | flat lists (`ir_build_bb_lists`) |
-| conditional cleanup DCE | five of six run unconditionally; the arm64 one after `ir_opt_fuse_lea_mem` is gated on `ir_lea_mem_fused` (`src/ir.mlr:13837`) | all six gated on an `ir_opt_rewrites` delta |
+| conditional cleanup DCE | five of six run unconditionally; the arm64 one after `ir_opt_fuse_lea_mem` is gated on `ir_lea_mem_fused` (`src/ir.mlr:13906`) | all six gated on an `ir_opt_rewrites` delta |
 
 The optimizer **pass list and order are identical**. The register allocator is
 identical, including the wide colour files, the colour ceilings, and Briggs +
@@ -1359,7 +1580,7 @@ negation.
    that the two dialects will disagree about what it means. Adding a CPU
    opcode below 140 is safe; anything at or above 140 is not. Add
    `static uint64 IR_FOO = N` to `src/ir.mlr`.
-2. Add the name to `ir_opcode_name()` (`src/ir.mlr:5235`). It is currently
+2. Add the name to `ir_opcode_name()` (`src/ir.mlr:5285`). It is currently
    incomplete; do not add to the gap.
 3. Add the lowering in `ir_lower_expr()` or `ir_lower_stmt()`, **or** the
    optimizer pass that synthesises it. If the op is created by the optimizer
@@ -1368,13 +1589,22 @@ negation.
    the others fail *loudly*. **A producer without a handler is the shape of
    the arm64 `ADD_IMM` gap** — add both or neither, in the same change.
 5. If it has a side effect, add it to `ir_opt_is_side_effect()`
-   (`src/ir.mlr:13219`). If it is safe to CSE, add it to
-   `ir_opt_cse_is_pure()` (`src/ir.mlr:13430`). If it invalidates memory
-   state, add it to `ir_opt_cse_invalidates()` (`src/ir.mlr:13416`). Those are
+   (`src/ir.mlr:13275`), with a condition the `cse_invalidate_set_pinned` row accepts (`op == N`,
+   an `||` of those, or `op >= N && op <= M`), and add it to that row's
+   `WANT_SE`; it then invalidates CSE automatically. If source can reach
+   it, also add a run row next to `side_effect_runs_*` whose exit code
+   changes when the op is CSE'd across or deleted, and show it red against a
+   compiler with the op dropped: the pin only says the code moved. Only if it writes no
+   memory a CSE-pure op reads may it be exempted in
+   `ir_opt_cse_invalidates()` (`src/ir.mlr:13488`), and the exemption must
+   be added to the row's `WANT_EX` too. If it is safe to
+   CSE, add it to `ir_opt_cse_is_pure()` (`src/ir.mlr:13499`). Those are
    three separate decisions.
 6. If any operand slot is used unconventionally — `imm` holding a vreg,
-   `dest` holding a width — audit **all five** liveness / use-count / DCE /
-   interference / ceiling lists for it (§10, defect 13). `IR_STORE_BIS` and
+   `dest` holding a width — audit **every copy** of the src2-exclusion list (8)
+   and the imm-is-a-vreg set (10) for it: liveness, use-count, DCE, CSE,
+   LICM, interference, ceilings, xmm safety and the LEA-mem reader (§10,
+   defect 13). `IR_STORE_BIS` and
    `IR_FFMA` are the existing examples to copy.
 7. If the op needs per-OS behaviour, remember that the legacy backend has its
    own dispatch and never sees your lowering (§2, §3).

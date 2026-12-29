@@ -818,7 +818,7 @@ differential harness could have found them.
 | # | defect | backends | where |
 | --- | --- | --- | --- |
 | 16 | An Index expression is typed uint64, so a float argument or return read from an array element is neither checked nor coerced: `take(a[0])` passes the f32 bits as an f64 denormal | **DEFAULT** + legacy, all four | `analysis.mlr:2517`, checks at `:2605-2609` / `:2992-2996`; or coerce at `IR_ARG` in `ir.mlr` |
-| 17 | An integer initialiser or assignment for a float local stores a stale float register under legacy: `f64 l = 3` → IR `3`, legacy `0` | legacy x86 + arm64 | `codegen.mlr:10846-10862` (assignment: `:11131-11139`), `codegen_aarch64.mlr:5393-5407` |
+| 17 | An integer initialiser or assignment for a float local stores a stale float register under legacy: `f64 l = 3` → IR `3`, legacy `0` | legacy x86 + arm64 | `codegen.mlr:10854-10870` (assignment: `:11131-11139`), `codegen_aarch64.mlr:5399-5413` |
 | 18 | Float-vs-integer comparison copies the LHS into `xmm1`, so `f64 x = 1.5; x == 1` is TRUE under legacy | legacy x86 + arm64 | `codegen.mlr:6372/6422/6475`, arm64 `2233-2245` |
 
 All three are pre-existing (each reproduces on `9a005a2`) and all three are
@@ -928,8 +928,8 @@ they are here because their code is queued rather than landed.
    fa[0] = 3  /  fs = 3    IR: 3    legacy: 3   (these two do agree)
    ```
 
-   `codegen.mlr:10846-10862` (an assignment: `:11131-11139`) and the arm64 twin
-   at `codegen_aarch64.mlr:5393-5407` store `xmm0`/`d0` for a float-declared
+   `codegen.mlr:10854-10870` (an assignment: `:11143-11151`) and the arm64 twin
+   at `codegen_aarch64.mlr:5399-5413` store `xmm0`/`d0` for a float-declared
    slot, while an integer initialiser only ever wrote `rax`/`x0` — so the slot
    gets a stale float register. **This is the same class as defect #1**, a value
    read from the register the other class lives in. Both behaviours are
