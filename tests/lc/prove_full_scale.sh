@@ -212,7 +212,7 @@ for A in x86_64 arm64; do
 done
 
 # Linked executables too -- and this is NOT a bonus leg, it is half the
-# criterion. `--emit=obj` is gated OUT of the IR path (src/main.mlr:3390,:3399
+# criterion. `--emit=obj` is gated OUT of the IR path (src/main.mlr:3419,:3428
 # skip IR codegen when emit_mode == 3, because the object path needs legacy for
 # extern relocations), so every object compared above was produced by the
 # LEGACY code generator. The executables below are the ones the IR backend

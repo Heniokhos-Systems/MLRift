@@ -8,7 +8,7 @@ the high-level primitive it represents.  The result is the **target
 vocabulary the MLRift `@kernel` compiler must support** to produce
 the same kernel from a high-level source.
 
-We use `_emit_gemv_coop_f32_body` (`src/format_amdgpu.mlr` line 6170)
+We use `_emit_gemv_coop_f32_body` (`src/format_amdgpu.mlr` line 6190)
 because:
 
 - Smallest hot kernel (~80 ASM bytes worth of distinct logic, plus

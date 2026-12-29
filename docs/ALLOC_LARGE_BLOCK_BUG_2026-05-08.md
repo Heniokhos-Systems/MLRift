@@ -227,7 +227,7 @@ session):
    getting a bad entry between probes — a `dev_alloc_kind(va)` linear walk
    over corrupt state will fault deterministically. The 2026-05-04
    `AMDGPU_NATIVE_FINDINGS.md` explicitly notes that `dev_free` does NOT
-   remove entries (it did not then; it does now, std/kfd.mlr:1382) — the table grows monotonically, but is
+   remove entries (it did not then; it does now, std/kfd.mlr:1402) — the table grows monotonically, but is
    capped at 65,536 long before this matters for one episode.
 
 3. **Driver-side amdkfd VA collision.** `_kfd_reserve_va` uses

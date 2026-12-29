@@ -850,7 +850,7 @@ are byte-for-byte unchanged.
 ### An arm64-legacy caveat on #10, #7 and every struct-literal row
 
 **arm64 legacy packs struct literals**, and it is not float-specific.
-`codegen_aarch64.mlr:1155-1161` hands a **byte** offset to
+`codegen_aarch64.mlr:1226-1232` hands a **byte** offset to
 `emit_a64_str` / `emit_a64_str32` / `emit_a64_strh`, which encode
 `offset/8`, `offset/4`, `offset/2` into a scaled imm12 (`:217-223`, `:280`,
 `:266`) — integer division that **silently truncates** a misaligned offset:

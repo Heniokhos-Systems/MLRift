@@ -558,7 +558,7 @@ Prose reworded at all four sites plus the runtime message itself:
 
 **My REPORT's justification was wrong and is corrected.** `qemu-aarch64-static`
 *is* installed here and *is* already wired in as `QEMU_A64`
-(`tests/run_tests.sh:2706`). What cannot be executed is an image that was never
+(`tests/run_tests.sh:3088`). What cannot be executed is an image that was never
 arm64.
 
 ## F2 — the gate script now checks the checkout against the manifest, first
