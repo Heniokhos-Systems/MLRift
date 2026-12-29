@@ -5,12 +5,21 @@ All notable changes to `mlrc` are documented in this file.
 ## Unreleased
 
 ### Added
+**Fixed: `--legacy` calls `LoadLibraryA` / `GetProcAddress` on Windows arm64
+too.** The default backend lowers `win_load_library` / `win_get_proc_address`
+on every Windows PE slice (the compiler's own Windows arm64 build reaches
+kernel32 through them), but `--legacy` gave 0 on arm64 Windows. It now writes
+the same IAT calls (slots 16 and 17), with the module handle in a private slot
+while the symbol name is evaluated. Checked by disassembly
+(`legacy_win_builtins_arm64_lowering`); there is no arm64 Windows host.
+
 **New row: the compiler builds itself for every target and mode.** Its
 Windows file operations (cg_k32) call `win_load_library`, which `--legacy`
 used to refuse, so the temp-file output work left the compiler's own sources
 with no `--legacy` or `--emit=obj` build for any target. Main's #675 lowering
 fixed that; `compiler_builds_itself_every_target_and_mode` builds the
 compiler in all 32 target x mode combinations so it cannot regress.
+
 **Fixed: a comment in one source file that cites a line of another is checked
 too.** `scripts/gen-ir-reference-citations.py` fingerprinted the citations in
 docs/IR_REFERENCE.md and the `<NAME>.md:<line>` ones in the prose, but not the

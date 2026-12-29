@@ -6331,13 +6331,15 @@ signed_le(a, b)    signed_ge(a, b)
 not supported by either builtin — the value read back is garbage.
 
 `win_load_library` / `win_get_proc_address` call `LoadLibraryA` /
-`GetProcAddress` on **x86-64 Windows (`--emit=pe`)**, on both backends (the
-default one and `--legacy`). Everywhere else — ELF, Mach-O, ARM64 Windows —
-they evaluate their arguments and return `0`, so a fat binary containing them
-still builds and the null check a caller must write anyway is the portable
-guard. A Windows COFF object (`--emit=obj --target=windows`) accepts them, but
-the import calls in such an object are not relocated yet (#678), so it does
-not run. Off `--emit=pe` on x86-64, `call_ptr_win64` is exactly `call_ptr`.
+`GetProcAddress` on **Windows (`--emit=pe`), x86-64 and ARM64**, on both
+backends (the default one and `--legacy`); the ARM64 calls are checked by
+disassembly only, as there is no ARM64 Windows host to run them. Everywhere
+else — ELF, Mach-O — they evaluate their arguments and return `0`, so a fat
+binary containing them still builds and the null check a caller must write
+anyway is the portable guard. A Windows COFF object
+(`--emit=obj --target=windows`) accepts them, but the import calls in such
+an object are not relocated yet (#678), so it does not run. Off `--emit=pe`
+on x86-64, `call_ptr_win64` is exactly `call_ptr`.
 
 Example — passing a comparator to a generic sort-ish loop:
 

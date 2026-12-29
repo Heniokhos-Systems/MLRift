@@ -3337,10 +3337,13 @@ fn gen_expr_a64(uint64 node) {
             return
         }
 
-        // win_load_library / win_get_proc_address: as in the IR lowering,
-        // the arguments are evaluated in order and the result is 0 on every
-        // arm64 slice, Windows arm64 included (no a64 IAT call is written).
-        // Before #675 this backend refused both.
+        // win_load_library / win_get_proc_address: as in the IR lowering
+        // (ir_win_loader_active), the arguments are evaluated in order; on a
+        // Windows PE slice the result is LoadLibraryA / GetProcAddress through
+        // their IAT slots (16, 17; the Microsoft ARM64 convention matches
+        // AAPCS64 for these pointer arguments), and 0 on every other arm64
+        // slice. The compiler's own Windows arm64 build reaches kernel32 this
+        // way (cg_k32). Before #675 this backend refused both.
         if is_extern_call == 0 && tok_matches(wct, "win_load_library", 16) != 0 {
             uint32 wll_a0 = ast_child(node)
             if wll_a0 == 0 {
@@ -3349,7 +3352,11 @@ fn gen_expr_a64(uint64 node) {
             }
             uint64 wll_e0 = wll_a0
             gen_expr_a64(wll_e0)
-            emit_a64_movz(0, 0)
+            if target_os == 2 {
+                emit_a64_win_call_iat(IAT_LoadLibraryA)
+            } else {
+                emit_a64_movz(0, 0)
+            }
             expr_is_float_a64 = 0
             expr_is_struct_a64 = 0xFFFFFFFF
             return
@@ -3362,11 +3369,22 @@ fn gen_expr_a64(uint64 node) {
                 write(2, "error: win_get_proc_address takes 2 arguments (module handle, symbol name pointer)\n", 83)
                 cg_exit(1)
             }
+            // The handle waits in a private slot while the name is evaluated:
+            // the name may park its own operand in temp_slot_0 (write does),
+            // and a win_get_proc_address nested in it gets a slot of its own.
+            uint64 wgp_slot = alloc_scratch_slot()
             uint64 wgp_e0 = wgp_a0
             gen_expr_a64(wgp_e0)
+            emit_a64_store_x0(wgp_slot)
             uint64 wgp_e1 = wgp_a1
             gen_expr_a64(wgp_e1)
-            emit_a64_movz(0, 0)
+            if target_os == 2 {
+                emit_a64_mov(1, 0)
+                emit_a64_load_x0(wgp_slot)
+                emit_a64_win_call_iat(IAT_GetProcAddress)
+            } else {
+                emit_a64_movz(0, 0)
+            }
             expr_is_float_a64 = 0
             expr_is_struct_a64 = 0xFFFFFFFF
             return

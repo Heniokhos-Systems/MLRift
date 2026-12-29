@@ -96,7 +96,11 @@ right answer from running it.
   under QEMU instead of grepped for. (The comments in `std/cuda.mlr` and
   `std/exe_path.mlr` still say "mis-emit": both files are pinned by the
   hardware-run manifest, so their text changes with the next GPU re-seed.)
-- **4, arm64 Windows** — `win_load_library` lowers to constant 0 there.
+- **4, arm64 Windows** — not supported by this module (the refusal's text
+  still gives the old reason, that `win_load_library` lowers to constant 0
+  there; it now calls `LoadLibraryA` on every Windows PE slice, but
+  `std/cuda.mlr` is pinned by the hardware-run manifest, so its text changes
+  with the next GPU re-seed).
 - **5, 6, macOS** — NVIDIA ships no CUDA driver for it.
 - **7, 8, Android** — no `libcuda.so.1` on the platform.
 

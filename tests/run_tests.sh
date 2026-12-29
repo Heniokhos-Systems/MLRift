@@ -7698,8 +7698,9 @@ rm -rf "$TSM_D"
 # std/time.mlr on Windows (KernRift #643a, MLRift side): x86_64 sleeps with
 # kernel32's Sleep(ms), found through win_load_library / win_get_proc_address
 # and called with call_ptr_win64, the request rounded UP to ms and clamped to
-# 0xFFFFFFFE (0xFFFFFFFF is INFINITE); arm64, where win_load_library is a
-# constant 0, spins on time_ns. Red before: the Windows sleep returned at once
+# 0xFFFFFFFE (0xFFFFFFFF is INFINITE); arm64 spins on time_ns (the Sleep
+# lookup sits in std/time.mlr's get_arch_id() == 3 arm, which arm64 never
+# takes). Red before: the Windows sleep returned at once
 # (time_basic.mlr exit 4; before the #619 mirror time_now read a zeroed buffer
 # too, exit 2), and _mlr_time_ms_of_ns did not exist.
 TSW_D=$(mktemp -d "$SUITE_TMP/mlrc_tsw.XXXXXX")
@@ -7750,14 +7751,15 @@ for TSW_V in "time_monotonic_and_sleep_windows_wine:macos_errno/time_basic:OK" \
     if [ "$TSW_RC" = 0 ] && { [ -n "$TSW_FL" ] || [ "$TSW_GOT" = "$TSW_WANT" ]; }; then PASS=$((PASS + 1)); echo "  $TSW_ROW: PASS (rc 0)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $TSW_ROW (got '$(printf '%s' "$TSW_GOT" | head -c 80)' rc=$TSW_RC, want '$TSW_WANT' rc=0)"; fi
 done
-# Windows arm64 (no host to run it): time_basic.mlr builds as an arm64 PE,
-# and in the arm64 Windows IR _mlr_time_os_sleep has no win_loadlib /
-# win_procaddr (win_load_library is a constant 0 there) and both time_ns
-# reads of the spin; its one indirect call is the Sleep call of the
-# get_arch_id() == 3 arm, which compares the constants 4 and 3 and never
-# runs. The x86_64 Windows IR has the lookup and that indirect call, the Sleep
-# (the Wine rows cannot see a missing Sleep: the loop then spins and still
-# lasts long enough). Unwitnessed on a real Windows arm64 machine.
+# Windows arm64 (no host to run it): time_basic.mlr builds as an arm64 PE.
+# win_load_library / win_get_proc_address lower on every Windows PE slice
+# (the compiler's own Windows arm64 build needs them, cg_k32), so the arm64
+# Windows IR of _mlr_time_os_sleep has the same ops as x86_64's: the lookup,
+# its one indirect call (the Sleep) and both time_ns reads of the spin. On
+# arm64 the lookup and the Sleep sit in the get_arch_id() == 3 arm, which
+# compares the constants 4 and 3 and never runs, so arm64 spins (the Wine
+# rows cannot see a missing Sleep on x86_64 either: the loop then spins and
+# still lasts long enough). Unwitnessed on a real Windows arm64 machine.
 TOTAL=$((TOTAL + 1)); TSW_W=""
 (cd "$DIR/macos_errno" && $MLRC --arch=arm64 --emit=pe time_basic.mlr -o "$TSW_D/tb-a64.exe" > "$TSW_D/log" 2>&1) && [ -s "$TSW_D/tb-a64.exe" ] \
     || TSW_W="arm64 PE build failed: $(grep -m1 error "$TSW_D/log" | cut -c1-120)"
@@ -7766,18 +7768,18 @@ for TSW_A in arm64 x86_64; do
     (cd "$DIR/macos_errno" && $MLRC --target=windows --arch=$TSW_A --emit=ir time_basic.mlr > "$TSW_D/w$TSW_A.ir" 2> /dev/null) \
         || TSW_W="$TSW_W [$TSW_A Windows IR dump failed]"
 done
-TSW_G=$(tsw_ops "$TSW_D/warm64.ir"); [ "$TSW_G" = "call_ind:1 time_ns:2 " ] || TSW_W="$TSW_W [arm64: '$TSW_G', want 'call_ind:1 time_ns:2 ']"
+TSW_G=$(tsw_ops "$TSW_D/warm64.ir"); [ "$TSW_G" = "call_ind:1 time_ns:2 win_loadlib:1 win_procaddr:1 " ] || TSW_W="$TSW_W [arm64: '$TSW_G', want 'call_ind:1 time_ns:2 win_loadlib:1 win_procaddr:1 ']"
 TSW_G=$(tsw_ops "$TSW_D/wx86_64.ir"); [ "$TSW_G" = "call_ind:1 time_ns:2 win_loadlib:1 win_procaddr:1 " ] || TSW_W="$TSW_W [x86_64: '$TSW_G', want 'call_ind:1 time_ns:2 win_loadlib:1 win_procaddr:1 ']"
-if [ -z "$TSW_W" ]; then PASS=$((PASS + 1)); echo "  time_sleep_windows_arm64_spins: PASS (arm64 PE builds; its os_sleep has no Sleep lookup, x86_64's looks Sleep up and calls it; unwitnessed on Windows arm64)"
+if [ -z "$TSW_W" ]; then PASS=$((PASS + 1)); echo "  time_sleep_windows_arm64_spins: PASS (arm64 PE builds; both os_sleep IRs have the Sleep lookup and call, on arm64 in the get_arch_id() == 3 arm it never takes; unwitnessed on Windows arm64)"
 else FAIL=$((FAIL + 1)); echo "FAIL: time_sleep_windows_arm64_spins ($TSW_W)"; fi
 mlr_wine_prefix_stop "$TSW_WINE" "$TSW_D/wpfx"
 rm -rf "$TSW_D"
 
 # MLRift #675: --legacy (and --emit=obj, which always goes through the legacy
 # backends) lowers win_load_library / win_get_proc_address as the IR backend
-# does: the arguments are evaluated, in order; x86-64 Windows calls
-# LoadLibraryA / GetProcAddress through IAT slots 16 / 17; every other target,
-# Windows arm64 included, gets 0. Red before: both legacy backends refused the
+# does: the arguments are evaluated, in order; Windows (x86-64 and arm64 PE)
+# calls LoadLibraryA / GetProcAddress through IAT slots 16 / 17; every other
+# target gets 0. Red before: both legacy backends refused the
 # builtins anywhere in a program, even in an arm a constant OS test never takes
 # (std/time.mlr's Windows sleep), so every --legacy or -c build of a time.mlr
 # importer failed. Fixtures: tests/fixtures/win_builtins_*.mlr.
@@ -7910,9 +7912,10 @@ done
 if [ -z "$LWB_W" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS (arm64 PE, Mach-O x86_64 + arm64)"
 else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"; fi
 # 8. arm64, ELF and Windows PE: between the marker stores (#0x6751 .. #0x6752)
-#    the code is the argument's call, then `mov x0, #0x0` right after it, and
-#    no indirect branch or x16 load (no a64 IAT call).
-LWB_ROW=legacy_win_builtins_arm64_lower_to_zero; TOTAL=$((TOTAL + 1)); LWB_W=""
+#    the code is the argument's call, then on ELF `mov x0, #0x0` right after
+#    it and no indirect branch or x16 load (no a64 IAT call); on PE the IAT
+#    call right after it (adrp x16, ldr x16, blr x16) and no `mov x0, #0x0`.
+LWB_ROW=legacy_win_builtins_arm64_lowering; TOTAL=$((TOTAL + 1)); LWB_W=""
 if ! command -v llvm-objdump > /dev/null 2>&1; then
     SKIP=$((SKIP + 1)); PASS=$((PASS + 1)); echo "  $LWB_ROW: SKIP (no llvm-objdump)"
 else
@@ -7925,10 +7928,17 @@ else
         LWB_BL=$(grep -cE '[[:space:]]bl[[:space:]]' "$LWB_D/z.$LWB_K.s")
         LWB_AFTER=$(awk '/[[:space:]]bl[[:space:]]/{getline; print $2; exit}' "$LWB_D/z.$LWB_K.s")
         LWB_IND=$(grep -cE '[[:space:]](blr|br)[[:space:]]|ldr[[:space:]]+x16' "$LWB_D/z.$LWB_K.s")
-        [ "$LWB_BL" = 1 ] && [ "$LWB_AFTER" = d2800000 ] && [ "$LWB_IND" = 0 ] \
-            || LWB_W="$LWB_W [$LWB_K: bl=$LWB_BL (want 1), after it '$LWB_AFTER' (want d2800000), indirect=$LWB_IND (want 0)]"
+        if [ $LWB_K = elf ]; then
+            [ "$LWB_BL" = 1 ] && [ "$LWB_AFTER" = d2800000 ] && [ "$LWB_IND" = 0 ] \
+                || LWB_W="$LWB_W [$LWB_K: bl=$LWB_BL (want 1), after it '$LWB_AFTER' (want d2800000), indirect=$LWB_IND (want 0)]"
+        else
+            LWB_SEQ=$(awk '/[[:space:]]bl[[:space:]]/{for (i = 0; i < 3; i++) { getline; printf "%s %s ", $3, $4 } exit}' "$LWB_D/z.$LWB_K.s")
+            LWB_Z=$(grep -c 'd2800000' "$LWB_D/z.$LWB_K.s")
+            [ "$LWB_BL" = 1 ] && [ "$LWB_SEQ" = "adrp x16, ldr x16, blr x16 " ] && [ "$LWB_Z" = 0 ] \
+                || LWB_W="$LWB_W [$LWB_K: bl=$LWB_BL (want 1), after it '$LWB_SEQ' (want 'adrp x16, ldr x16, blr x16 '), mov x0 #0x0 count=$LWB_Z (want 0)]"
+        fi
     done
-    if [ -z "$LWB_W" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS (ELF and PE: call, then mov x0, #0)"
+    if [ -z "$LWB_W" ]; then PASS=$((PASS + 1)); echo "  $LWB_ROW: PASS (ELF: call, then mov x0, #0x0; PE: call, then the IAT call)"
     else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"; fi
 fi
 # 9. A fat --legacy --target=windows build of the row-3 program: every slice.
