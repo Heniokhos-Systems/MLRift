@@ -97,8 +97,8 @@ All notable changes to `mlrc` are documented in this file.
   used to compile to a wrapped value.
 - **The lexer and import scanner match KernRift's.** Number literals take
   `0X` as well as `0x`, and `_` as a digit separator in every base and in
-  floats (`1_000_000`, `0xFF_FF`, `1_0.5`); a prefix with no digits (`0x`,
-  `0x_`) is malformed. A number glued to a letter, a stray digit or a quote
+  floats (`1_000_000`, `0xFF_FF`, `1_0.5`) but not in a float's exponent
+  (#785); a prefix with no digits (`0x`, `0x_`) is malformed. A number glued to a letter, a stray digit or a quote
   (`5x`, `0b1012`, `10.5fx`) is one malformed literal instead of a number
   plus an identifier. f-string segments take the escapes a plain string
   takes on every backend (`\n` printed as backslash-n, `{{` as two braces).
@@ -108,6 +108,15 @@ All notable changes to `mlrc` are documented in this file.
   the lexer reads a string; a backslash, a line end, a NUL or an empty path
   in it is an error (`import ""` crashed the compiler), and importing a
   directory is an error instead of a crash.
+- **Enum values, static array sizes and device addresses read every
+  literal form.** Each had its own digit loop: an enum value took `_` for a
+  digit (`A = 1_000` was 50000), and an array size, a device base address
+  or a register offset also misread `0X` (`static uint64[0X4] a` reserved
+  404 elements). All four use the one integer-literal reader now, which
+  also refuses a value over 64 bits there.
+- **`--target=hip-amd` writes literals C++ accepts**: an integer literal's
+  value instead of its text (`1_000`, `0b1_1`), and a float without its
+  separators.
 - **Diagnostics name the right place.** Parse errors, semantic warnings
   and errors, "undefined function" and "use of undeclared identifier"
   print `file:line:col`, the source line and a caret; after an import the
@@ -542,7 +551,9 @@ All notable changes to `mlrc` are documented in this file.
 - **An escape outside the grammar's set is an error** (`invalid escape`),
   and `\x` needs exactly two hex digits, in strings, characters and
   f-strings.
-- **Glued and malformed number literals are errors** (see Fixed).
+- **Glued and malformed number literals are errors** (see Fixed), and so
+  is a `_` in a float's exponent (`1e1_0` was 1e10 on the default backend
+  and 110 under `--legacy`).
 
 - **CLI flag values (`--arch=`, `--emit=`, `--target=`, `--target-arch=`) now
   match exactly instead of by prefix.** Previously `str_starts_with` accepted

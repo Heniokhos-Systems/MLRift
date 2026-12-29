@@ -182,12 +182,26 @@ fn hip_emit_ptr_elem_type(uint64 size, uint32 float_kind) {
 fn hip_emit_expr(uint64 node) {
     uint32 k = ast_kind(node)
     if k == 30 {
-        // IntLit: data1 = token index — just copy source text verbatim
-        // so hex/bin/decimal literals all survive.
+        // IntLit: data1 = token index. The value is written, not the source
+        // text: `1_000` and `0b1_1` are not C++ (hipcc refuses the
+        // separator). Decimal up to INT64_MAX; above it hex, which C++
+        // types as unsigned long long, as it did the hex text before.
         uint32 tok = ast_data1(node)
-        uint64 ts = tok_text_start(tok)
-        uint64 tl = tok_text_len(tok)
-        hip_emit_str(hip_src + ts, tl)
+        uint64 iv = parse_int_token(tok)
+        if iv > 0x7FFFFFFFFFFFFFFF {
+            hip_emit_cstr("0x")
+            uint64 sh = 64
+            while sh > 0 {
+                sh = sh - 4
+                uint64 nib = (iv >> sh) & 15
+                uint64 hc = 48 + nib
+                if nib >= 10 { hc = 87 + nib }
+                uint8 hc8 = hc
+                hip_emit_byte(hc8)
+            }
+        } else {
+            hip_emit_u64(iv)
+        }
         return
     }
     if k == 32 {
@@ -200,11 +214,20 @@ fn hip_emit_expr(uint64 node) {
     }
     if k == 46 {
         // FloatLitNode: data1 = token — float literals like 0.0 / 1.5e-3
-        // come through as source text; C++ parses them the same way.
+        // come through as source text, which C++ parses the same way once
+        // the `_` separators are left out (`1_0.5` is 10.5).
         uint32 tok = ast_data1(node)
         uint64 ts = tok_text_start(tok)
         uint64 tl = tok_text_len(tok)
-        hip_emit_str(hip_src + ts, tl)
+        uint64 fi = 0
+        while fi < tl {
+            uint64 fp = hip_src + ts + fi
+            uint64 fc = 0
+            unsafe { *(fp as uint8) -> fc }
+            uint8 fc8 = fc
+            if fc != 95 { hip_emit_byte(fc8) }
+            fi = fi + 1
+        }
         return
     }
     if k == 33 {

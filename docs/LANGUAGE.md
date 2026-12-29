@@ -90,7 +90,8 @@ into one scalar -- write `static uint32[8] table`.
 declarations listed; some of those uses have no effect on the output at all:
 
 - **fn**: `@noreturn`, `@naked`, `@kernel` and `@section(...)` change the
-  generated code.
+  generated code; `@builtin_fallback` lets a fn share a builtin's name
+  (§19).
 - **fn, static or const**: `@export`. On a fn it marks the symbol exported;
   on a static or a const it is accepted and changes nothing (statics in the
   compiler's own sources, and in other shipped code, carry it).
@@ -394,7 +395,8 @@ K k = tmp` both compile clean, `println` following the same IR-vs-
 - Binary: `0b1010` (10), `0B1111_0000` (240)
 - **`_` is a digit separator** and may appear anywhere among the digits of a
   decimal, hex, binary or float literal: `1_000_000`, `0xFF_FF`,
-  `0b1010_1010`, `1_0.5` (which is 10.5, not 10.05).
+  `0b1010_1010`, `1_0.5` (which is 10.5, not 10.05) -- but not in a float's
+  exponent: `1e1_0` is a malformed literal.
 - A **prefix with no digits** — `0x`, `0X`, `0b`, `0B`, `0x_` — is malformed
   (`error: malformed number literal '0x': a base prefix needs at least one
   digit`), not a number. There are **no octal (`0o`) literals** and no

@@ -18719,6 +18719,139 @@ else
     FAIL=$((FAIL + 1)); echo "FAIL: toplevel_junk_one_error_per_run (exit $tlj_rc: $(printf '%s' "$tlj_out" | tr '\n' '|' | head -c 300))"
 fi
 rm -f "$TLJ_SRC" "$TLJ_BIN"
+# --- literal forms in declaration positions ----------------------------------
+# The lexer takes 0X and `_` separators (#785, the KernRift lexer port), but
+# four readers in src/parser.mlr decoded the literal's bytes themselves: enum
+# values took `_` for a digit (`A = 1_000` was 50000), and static array
+# sizes, device base addresses and register offsets also missed 0X (`[0X4]`
+# reserved 404 elements). All four now go through parse_int_token. Each row
+# is red on the compiler before that change, on both backends.
+lfd_run() {   # lfd_run NAME SOURCE WANT-STDOUT: IR and --legacy, run natively
+    TOTAL=$((TOTAL + 1))
+    local why="" mode got
+    printf '%s\n' "$2" > "$SUITE_TMP/lfd_$1.mlr"
+    for mode in "" "--legacy"; do
+        rm -f "$SUITE_TMP/lfd_$1"
+        if ! ( ulimit -v 2000000; timeout -k 5 30 $MLRC $MLRC_FLAGS $mode "$SUITE_TMP/lfd_$1.mlr" -o "$SUITE_TMP/lfd_$1" ) > /dev/null 2>&1; then
+            why="$why [${mode:-IR}: did not compile]"; continue
+        fi
+        got=$(timeout -k 5 30 "$SUITE_TMP/lfd_$1" 2>/dev/null | tr '\n' ' ')
+        [ "$got" = "$3" ] || why="$why [${mode:-IR}: want '$3', got '$got']"
+    done
+    rm -f "$SUITE_TMP/lfd_$1" "$SUITE_TMP/lfd_$1.mlr"
+    if [ -z "$why" ]; then PASS=$((PASS + 1)); echo "  $1: PASS"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1$why"; fi
+}
+lfd_run enum_value_separator_decimal 'enum E { A = 1_000, B, C = 2_5 }
+fn main() {
+    println(E.A) println(E.B) println(E.C)
+    exit(0)
+}' '1000 1001 25 '
+lfd_run enum_value_separator_hex 'enum E { A = 0x1_0, B = 0X1F, C = 0XF_F }
+fn main() {
+    println(E.A) println(E.B) println(E.C)
+    exit(0)
+}' '16 31 255 '
+lfd_run enum_value_separator_binary 'enum E { A = 0b1_0, B = 0B1_1, C = 0b1000_0000 }
+fn main() {
+    println(E.A) println(E.B) println(E.C)
+    exit(0)
+}' '2 3 128 '
+# A static array's size and a device block's addresses are not visible to the
+# program, so each is pinned against the same program spelled with a plain
+# literal: the two outputs must be byte-identical, IR and --legacy.
+lfd_same() {  # lfd_same NAME SOURCE-WITH-FORMS SOURCE-PLAIN [extra flags]
+    TOTAL=$((TOTAL + 1))
+    local why="" mode
+    printf '%s\n' "$2" > "$SUITE_TMP/lfd_$1_a.mlr"; printf '%s\n' "$3" > "$SUITE_TMP/lfd_$1_b.mlr"
+    for mode in "" "--legacy"; do
+        rm -f "$SUITE_TMP/lfd_$1_a" "$SUITE_TMP/lfd_$1_b"
+        if ! ( ulimit -v 2000000; timeout -k 5 30 $MLRC $MLRC_FLAGS $mode $4 "$SUITE_TMP/lfd_$1_a.mlr" -o "$SUITE_TMP/lfd_$1_a" ) > /dev/null 2>&1 ||
+           ! ( ulimit -v 2000000; timeout -k 5 30 $MLRC $MLRC_FLAGS $mode $4 "$SUITE_TMP/lfd_$1_b.mlr" -o "$SUITE_TMP/lfd_$1_b" ) > /dev/null 2>&1; then
+            why="$why [${mode:-IR}: did not compile]"; continue
+        fi
+        cmp -s "$SUITE_TMP/lfd_$1_a" "$SUITE_TMP/lfd_$1_b" || why="$why [${mode:-IR}: differs from the plain-literal program]"
+    done
+    rm -f "$SUITE_TMP/lfd_$1_a" "$SUITE_TMP/lfd_$1_b" "$SUITE_TMP/lfd_$1_a.mlr" "$SUITE_TMP/lfd_$1_b.mlr"
+    if [ -z "$why" ]; then PASS=$((PASS + 1)); echo "  $1: PASS"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1$why"; fi
+}
+lfd_same static_array_size_literal_forms 'static uint64[0X4] a
+static uint64[1_0] b
+static uint64[0b1_00] c
+fn main() {
+    a[3] = 1  b[9] = 2  c[3] = 3
+    exit(a[3] + b[9] + c[3])
+}' 'static uint64[4] a
+static uint64[10] b
+static uint64[4] c
+fn main() {
+    a[3] = 1  b[9] = 2  c[3] = 3
+    exit(a[3] + b[9] + c[3])
+}'
+lfd_same device_address_literal_forms 'device D at 0X3F20_0000 {
+    ctrl at 0x1_0 : uint32 rw
+    stat at 0X2_0 : uint32 rw
+}
+fn main() {
+    D.ctrl = 1
+    exit(D.stat)
+}' 'device D at 0x3F200000 {
+    ctrl at 0x10 : uint32 rw
+    stat at 0x20 : uint32 rw
+}
+fn main() {
+    D.ctrl = 1
+    exit(D.stat)
+}' --emit=obj
+# `_` in a float's exponent: the grammar's exponent is digits only, and the
+# backends disagreed on it (`1e1_0` was 1e10 on the IR and 110 under
+# --legacy; `2.5e1_0` 2.5e10 and 2). It is a malformed literal, refused by the
+# lexer on both.
+lfd_refuse() {  # lfd_refuse NAME SOURCE WANT-STDERR-SUBSTRING
+    TOTAL=$((TOTAL + 1))
+    local why="" mode err
+    printf '%s\n' "$2" > "$SUITE_TMP/lfd_$1.mlr"
+    for mode in "" "--legacy"; do
+        rm -f "$SUITE_TMP/lfd_$1"
+        if err=$( ( ulimit -v 2000000; timeout -k 5 30 $MLRC $MLRC_FLAGS $mode "$SUITE_TMP/lfd_$1.mlr" -o "$SUITE_TMP/lfd_$1" ) 2>&1 ); then
+            why="$why [${mode:-IR}: compiled]"
+        elif ! printf '%s\n' "$err" | grep -qF -- "$3"; then
+            why="$why [${mode:-IR}: no '$3' in: $(printf '%s\n' "$err" | head -1)]"
+        fi
+    done
+    rm -f "$SUITE_TMP/lfd_$1" "$SUITE_TMP/lfd_$1.mlr"
+    if [ -z "$why" ]; then PASS=$((PASS + 1)); echo "  $1: PASS"
+    else FAIL=$((FAIL + 1)); echo "FAIL: $1$why"; fi
+}
+lfd_refuse float_exponent_separator_refused 'fn main() {
+    f64 x = 1e1_0
+    if x > 1.0 { exit(0) }
+    exit(1)
+}' "malformed number literal '1e1_0': an exponent takes digits only, no \`_\` separator"
+lfd_refuse float_exponent_separator_after_fraction_refused 'fn main() {
+    f64 x = 2.5e+1_0
+    if x > 1.0 { exit(0) }
+    exit(1)
+}' "malformed number literal '2.5e+1_0': an exponent takes digits only"
+# --target=hip-amd writes an integer literal's value and a float literal
+# without its separators: the source text (`1_000`, `0b1_1`) is not C++, and
+# hipcc refuses it. Source-only, so hipcc is never forked.
+TOTAL=$((TOTAL + 1))
+HLF_DIR="$SUITE_TMP/hlf"; mkdir -p "$HLF_DIR"
+printf '%s\n' '@kernel' 'fn lit_k(uint64 out_ptr) {' '    uint64 v = 1_000 + 0X1F + 0b1_1 + 0xFFFF_FFFF_FFFF_FFFF' '    f64 f = 1_0.5' '    store64(out_ptr, v)' '}' 'fn main() {' '    exit(0)' '}' > "$HLF_DIR/k.mlr"
+HLF_WHY=""
+if ! ( cd "$DIR/.." && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 --target=hip-amd --hip-source-only "$HLF_DIR/k.mlr" -o "$HLF_DIR/k.out" ) > "$HLF_DIR/cc.log" 2>&1 || [ ! -f "$HLF_DIR/k.out.hip" ]; then
+    HLF_WHY=" [did not compile or no .hip: $(head -1 "$HLF_DIR/cc.log")]"
+else
+    grep -qF 'uint64 v = (((1000 + 31) + 3) + 0xffffffffffffffff);' "$HLF_DIR/k.out.hip" || HLF_WHY="$HLF_WHY [integer literals: $(grep -m1 'uint64 v =' "$HLF_DIR/k.out.hip")]"
+    grep -qF 'f64 f = 10.5;' "$HLF_DIR/k.out.hip" || HLF_WHY="$HLF_WHY [float literal: $(grep -m1 'f64 f =' "$HLF_DIR/k.out.hip")]"
+    [ -e "$HLF_DIR/k.out.co" ] && HLF_WHY="$HLF_WHY [a .co exists: hipcc ran]"
+fi
+rm -rf "$HLF_DIR"
+if [ -z "$HLF_WHY" ]; then PASS=$((PASS + 1)); echo "  hip_amd_literals_are_cxx: PASS"
+else FAIL=$((FAIL + 1)); echo "FAIL: hip_amd_literals_are_cxx$HLF_WHY"; fi
+
 # --- lexer / import-scanner parity (ANCHOR LEXIMP) ----------------------------
 #
 # GENERATED by tests/gen_leximp_block.py -- the same file in KernRift and MLRift.

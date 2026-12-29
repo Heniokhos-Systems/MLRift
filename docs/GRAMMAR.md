@@ -103,8 +103,19 @@ annotation  = "@" IDENT ( "(" anno_args ")" )?
 anno_args   = (IDENT | STR_LIT | INT_LIT) ("," (IDENT | STR_LIT | INT_LIT))*
 ```
 
-Recognised names (the parser sets flags for these, others are ignored but
-consumed): `noreturn`, `naked`, `packed`, `export`, `section`.
+Each name may stand only before the declarations listed:
+
+| Name | Before |
+|------|--------|
+| `noreturn`, `naked`, `kernel`, `section`, `builtin_fallback` | `fn` |
+| `export` | `fn`, `static` or `const` |
+| `packed` | `struct` |
+| `dynamic` | `extern fn` |
+
+An unknown name, a name before a declaration it does not apply to, `@`
+with no name after it, an annotation at the end of a file and arguments
+whose `(` is never closed are compile errors (LANGUAGE.md §1 says which
+of the accepted uses change nothing in the output).
 
 ## Declarations
 
