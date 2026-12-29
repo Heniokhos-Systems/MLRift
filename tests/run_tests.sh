@@ -4533,7 +4533,14 @@ rm -rf "$XL2_T"
 TOTAL=$((TOTAL + 1))
 if ! command -v objdump > /dev/null 2>&1 || ! command -v python3 > /dev/null 2>&1; then
     skip_row x86_asm_listing_self_vs_objdump "needs objdump and python3"
+elif ! { printf '\303' > "$SUITE_TMP/mlrc_xlsp_$$.bin" && objdump -D -b binary -mi386:x86-64 "$SUITE_TMP/mlrc_xlsp_$$.bin" 2> /dev/null | grep -q 'ret'; }; then
+    # an objdump built without the x86 target (a native arm64 binutils)
+    # disassembles nothing, so every row would read off-boundary: probe
+    # it with a lone `ret` (0xC3) first
+    rm -f "$SUITE_TMP/mlrc_xlsp_$$.bin"
+    skip_row x86_asm_listing_self_vs_objdump "this objdump cannot disassemble x86-64"
 else
+    rm -f "$SUITE_TMP/mlrc_xlsp_$$.bin"
     XLS_T=$(mktemp -d "$SUITE_TMP/mlrc_xls.XXXXXX")
     XLS_OUT="no listing"
     if [ -f "$DIR/../build/mlrc.mlr" ] && $MLRC --arch=x86_64 --emit=asm "$DIR/../build/mlrc.mlr" -o "$XLS_T/self.s" > /dev/null 2>&1; then
@@ -4602,6 +4609,23 @@ for BAR in "isb()" "dsb()" "dmb()" "dcache_flush(0)" "icache_invalidate(0)"; do
 done
 rm -f $SUITE_TMP/mlrc_bcse_$$.mlr $SUITE_TMP/mlrc_bcse_$$.s
 
+# or_runner ARCH -> OR_R, the runner prefix for a program built for ARCH on
+# this host (empty: it runs natively), and OR_NO, why it cannot run here
+# (empty when it can). It resolves nothing: the row skips with OR_NO.
+# Defined here, before the first row that runs a program for a fixed
+# arch, so an x86_64 program on an arm64 host goes through qemu-x86_64
+# or skips instead of failing with exit 126.
+OR_QX=$(qemu_bin x86_64 || true)
+or_runner() {
+    OR_R=""; OR_NO=""
+    case "$1:$RUN_ARCH" in
+        x86_64:x86_64|arm64:arm64) ;;
+        x86_64:*) if [ -n "$OR_QX" ]; then OR_R="$OR_QX"; else OR_NO="no qemu-x86_64 on this $RUN_ARCH host"; fi ;;
+        arm64:*)  if [ -n "$QEMU_A64" ]; then OR_R="$QEMU_A64"; else OR_NO="no qemu-aarch64"; fi ;;
+        riscv32:*) if [ -n "$QEMU_RV32" ]; then OR_R="$QEMU_RV32 -R 0x20000000"; else OR_NO="no qemu-riscv32"; fi ;;
+        *) OR_NO="no runner for $1" ;;
+    esac
+}
 # fmt_uint writes through a caller-supplied pointer, but ir_opt_cse_invalidates
 # did not list it (IR op 74), so `a = g; fmt_uint(p, 9); b = g` with p aliasing
 # the static g CSE'd the second read into the first and returned the stale 7.
@@ -4627,14 +4651,12 @@ fn main() {
 }'
 for FCSE_ARCH in x86_64 arm64; do
     TOTAL=$((TOTAL + 1))
-    FCSE_RUN=""
-    if [ "$FCSE_ARCH" = "arm64" ]; then
-        if [ -z "$QEMU_A64" ]; then
-            skip_row "fmt_uint_stops_static_cse arm64" "no qemu-aarch64"
-            continue
-        fi
-        FCSE_RUN="$QEMU_A64"
+    or_runner $FCSE_ARCH
+    if [ -n "$OR_NO" ]; then
+        skip_row "fmt_uint_stops_static_cse $FCSE_ARCH" "$OR_NO"
+        continue
     fi
+    FCSE_RUN="$OR_R"
     printf '%s\n' "$FCSE_SRC" > $SUITE_TMP/mlrc_fcse_$$.mlr
     rm -f $SUITE_TMP/mlrc_fcse_$$
     FCSE_GOT="no binary"
@@ -4674,14 +4696,12 @@ for WB_KIND in memset memcpy store; do
     esac
     for WB_ARCH in x86_64 arm64; do
         TOTAL=$((TOTAL + 1))
-        WB_RUN=""
-        if [ "$WB_ARCH" = "arm64" ]; then
-            if [ -z "$QEMU_A64" ]; then
-                skip_row "write_builtins_stop_static_cse $WB_KIND arm64" "no qemu-aarch64"
-                continue
-            fi
-            WB_RUN="$QEMU_A64"
+        or_runner $WB_ARCH
+        if [ -n "$OR_NO" ]; then
+            skip_row "write_builtins_stop_static_cse $WB_KIND $WB_ARCH" "$OR_NO"
+            continue
         fi
+        WB_RUN="$OR_R"
         printf 'static u8[8] sbuf\nstatic u8[8] gbuf\nstatic u64 g = 7\nfn probe_layout() -> u64 {\n    u64 p = gbuf + 8\n    unsafe { *(p as u64) = 1234 }\n    return g\n}\nfn main() {\n    if probe_layout() != 1234 { exit(99) }\n    g = 7\n    memset(sbuf, 9, 1)\n    u64 a = g\n%s\n    u64 b = g\n    exit(b - a + 50)\n}\n' "$WB_STMT" > $SUITE_TMP/mlrc_wbcse_$$.mlr
         rm -f $SUITE_TMP/mlrc_wbcse_$$
         WB_GOT="no binary"
@@ -4797,20 +4817,6 @@ or_main() {
 # or_shape_name SHAPE -> "" for S, " loop" for L, " big" for B (row-name suffix)
 or_shape_name() {
     case $1 in S) printf '' ;; L) printf ' loop' ;; B) printf ' big' ;; esac
-}
-# or_runner ARCH -> OR_R, the runner prefix for a program built for ARCH on
-# this host (empty: it runs natively), and OR_NO, why it cannot run here
-# (empty when it can). It resolves nothing: the row skips with OR_NO.
-OR_QX=$(qemu_bin x86_64 || true)
-or_runner() {
-    OR_R=""; OR_NO=""
-    case "$1:$RUN_ARCH" in
-        x86_64:x86_64|arm64:arm64) ;;
-        x86_64:*) if [ -n "$OR_QX" ]; then OR_R="$OR_QX"; else OR_NO="no qemu-x86_64 on this $RUN_ARCH host"; fi ;;
-        arm64:*)  if [ -n "$QEMU_A64" ]; then OR_R="$QEMU_A64"; else OR_NO="no qemu-aarch64"; fi ;;
-        riscv32:*) if [ -n "$QEMU_RV32" ]; then OR_R="$QEMU_RV32 -R 0x20000000"; else OR_NO="no qemu-riscv32"; fi ;;
-        *) OR_NO="no runner for $1" ;;
-    esac
 }
 OR_HDR='static u8[8] sbuf
 static u8[8] gbuf
@@ -5454,17 +5460,17 @@ done
 # 4. `*(p as F) -> x` with x not declared yet binds x with F's type, as
 # `F x = ...` would. The legacy backends declared x but left it untyped, so
 # `x + x` added the f64/f32 bits as integers: 1, not 3 (port of KernRift
-# 3b95554's var_type_register). f16 has no float register class on any
-# backend -- a declared `f16 x` is an integer bit pattern too -- so its row
-# pins that the undeclared form matches the declared one: x + x adds the
-# bits as integers, 0x3E00 + 0x3E00 = 0x7C00, high byte 124 (an f16 typed
-# as f32 adds two denormals instead: 62 on both legacy backends). unsafe
+# 3b95554's var_type_register). An f16 dest is an f16 variable, as a
+# declared `f16 x` is: it holds the bit pattern, and since #814 `x + x`
+# is on its VALUE (1.5 + 1.5 = 3.0), stored back through `as f16` as
+# 0x4200, high byte 66. (Bits added as integers gave 0x7C00, 124; an f16
+# typed as f32 added two denormals, 62 on both legacy backends.) unsafe
 # and volatile, every backend that runs here.
 for VX_F in f64 f32 f16; do
     for VX_KW in unsafe volatile; do
         if [ "$VX_F" = f16 ]; then
-            VX_P=$(printf 'fn main() {\n    u64 p = alloc(64)\n    store64(p, 0)\n    store16(p, 0x3E00)\n    %s { *(p as f16) -> x }\n    u64 r = x + x\n    exit(r >> 8)\n}\n' "$VX_KW")
-            VX_WANT=124
+            VX_P=$(printf 'fn main() {\n    u64 p = alloc(64)\n    store64(p, 0)\n    store16(p, 0x3E00)\n    %s { *(p as f16) -> x }\n    unsafe { *(p + 8 as f16) = x + x }\n    u16 h = 0\n    unsafe { *(p + 8 as u16) -> h }\n    exit(h >> 8)\n}\n' "$VX_KW")
+            VX_WANT=66
         else
             VX_P=$(printf 'fn main() {\n    u64 p = alloc(64)\n    %s v = 1.5\n    unsafe { *(p as %s) = v }\n    %s { *(p as %s) -> x }\n    %s y = x + x\n    %s w = 3.0\n    if y == w { exit(3) }\n    exit(1)\n}\n' "$VX_F" "$VX_F" "$VX_KW" "$VX_F" "$VX_F" "$VX_F")
             VX_WANT=3
