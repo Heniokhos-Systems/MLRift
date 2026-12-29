@@ -3830,7 +3830,7 @@ rm -f $SUITE_TMP/mlrc_migtypes_$$.mlr $SUITE_TMP/mlrc_migtypes_$$.mlr.lcverify.m
 # made --legacy and --emit=obj fail for every target while IR was fine) shows
 # up here, not when someone needs that build.
 TOTAL=$((TOTAL + 1))
-SB_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_selfbuild.XXXXXX")
+SB_D=$(mktemp -d "$SUITE_TMP/mlrc_selfbuild.XXXXXX")
 SB_SRCS=$(awk '/^SRCS[ \t]*=/ { f = 1; sub(/^SRCS[ \t]*=/, "") } f { c = ($0 ~ /\\$/); sub(/\\$/, ""); print; if (!c) exit }' "$DIR/../Makefile")
 ( cd "$DIR/.." && cat $SB_SRCS ) | grep -v '^import "' > "$SB_D/c.mlr"
 SB_BAD=""; SB_OK=0
@@ -7581,7 +7581,6 @@ fn main() {
 # returns non-zero for it while still returning 0 for a path that does not
 # exist at all. Pre-fix, the empty-file case incorrectly returns 0 too
 # (exit 1 below); post-fix both checks pass (exit 0).
-IORF_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_iorf.XXXXXX")
 run_test "io_read_file_empty_vs_missing" 'import "std/io.mlr"
 fn main() {
     uint64 empty_path = "'"$SUITE_TMP"'/mlrc_test_read_file_bug5_empty.txt"
@@ -7598,7 +7597,6 @@ fn main() {
     }
     exit(0)
 }' 0
-rm -rf "$IORF_D"
 
 # std/time.mlr (KernRift #619 / #642, mirrored): time_now is the time_ns
 # builtin; the sleep makes one OS call per pass and asks the clock what is
@@ -8646,7 +8644,7 @@ rm -rf "$FGN"
 
 # The set of targets and the set of BACKENDS a run actually compared must be
 # stated, not inferred. `--emit=obj` is gated OUT of the IR path
-# (src/main.mlr:3390,:3399), so an object comparison alone checks the LEGACY
+# (src/main.mlr:3419,:3428), so an object comparison alone checks the LEGACY
 # backend -- not the one that ships. A unit with an entry point is therefore
 # also linked and compared on the IR backend; a unit without one cannot be,
 # and has to say so. riscv32/xtensa were named only in source comments.
@@ -10073,19 +10071,19 @@ nvptx_refuse_row() {
 # above and below, none of which match the new C11 check's narrower
 # literal/Ident-in-Assign-or-VarDecl trigger shape).
 nvptx_refuse_row2() {
-    local NAME="$1"; local WANT="$2"; local WANT2="$3"; shift 3
     TOTAL=$((TOTAL + 1))
-    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+    local NAME="$1"; local WANT="$2"; local WANT2="$3"; shift 3
+    rm -f $SUITE_TMP/nvptx_r_$$ $SUITE_TMP/nvptx_r_$$.ptx
     local ERR
-    ERR=$( (cd "$DIR/.." && $MLRC "$@" "$NVR_SRC" -o /tmp/nvptx_r_$$ 2>&1 >/dev/null) )
+    ERR=$( (cd "$DIR/.." && $MLRC "$@" "$NVR_SRC" -o $SUITE_TMP/nvptx_r_$$ 2>&1 >/dev/null) )
     local RC=$?
-    if [ $RC -ne 0 ] && [ ! -e /tmp/nvptx_r_$$.ptx ] && { printf '%s' "$ERR" | grep -qF "$WANT" || printf '%s' "$ERR" | grep -qF "$WANT2"; }; then
+    if [ $RC -ne 0 ] && [ ! -e $SUITE_TMP/nvptx_r_$$.ptx ] && { printf '%s' "$ERR" | grep -qF "$WANT" || printf '%s' "$ERR" | grep -qF "$WANT2"; }; then
         PASS=$((PASS + 1)); echo "  $NAME: PASS"
     else
         FAIL=$((FAIL + 1))
         echo "FAIL: $NAME (want rc!=0, no .ptx, stderr containing '$WANT' or '$WANT2'; got rc=$RC stderr='$ERR')"
     fi
-    rm -f /tmp/nvptx_r_$$ /tmp/nvptx_r_$$.ptx
+    rm -f $SUITE_TMP/nvptx_r_$$ $SUITE_TMP/nvptx_r_$$.ptx
 }
 
 # Same contract as nvptx_refuse_row, but the first stderr line must be EXACTLY
@@ -12082,7 +12080,7 @@ TOTAL=$((TOTAL + 1))
 if ! command -v python3 > /dev/null 2>&1; then
     skip_row no_hipcc_in_production_builds "no python3"
 else
-    NHG_PY=$(mktemp "${TMPDIR:-/tmp}/mlrc_nhg.XXXXXX")
+    NHG_PY=$(mktemp "$SUITE_TMP/mlrc_nhg.XXXXXX")
     cat > "$NHG_PY" <<'PYEOF'
 import re, sys, os
 root = sys.argv[1]
@@ -16859,7 +16857,7 @@ echo "--- compiler fixes ported from KernRift ---"
 # had two DIFFERENT bugs at this site (see src/codegen.mlr's Assign(11) else
 # branch).
 TOTAL=$((TOTAL + 1))
-UA_DIR=$(mktemp -d)
+UA_DIR=$(mktemp -d "$SUITE_TMP/mlrc_ua_dir.XXXXXX")
 UA_OK=1
 UA_WHY=""
 printf 'fn main() -> uint64 {\n    some_typo = 42\n    return 0\n}\n' > "$UA_DIR/bad.mlr"
@@ -16915,7 +16913,7 @@ rm -rf "$UA_DIR"
 # decimal-digit-after-binary-digits guard), and a same-named local in scope
 # must not perturb the literal's value.
 TOTAL=$((TOTAL + 1))
-BL_DIR=$(mktemp -d)
+BL_DIR=$(mktemp -d "$SUITE_TMP/mlrc_bl_dir.XXXXXX")
 BL_OK=1
 BL_WHY=""
 # $? is captured into a named variable immediately after each run, before
@@ -16967,7 +16965,7 @@ rm -rf "$BL_DIR"
 # byte-identical object is the only proof the 0b value was decoded
 # correctly rather than merely accepted.
 TOTAL=$((TOTAL + 1))
-LIT0B_DIR=$(mktemp -d)
+LIT0B_DIR=$(mktemp -d "$SUITE_TMP/mlrc_lit0b_dir.XXXXXX")
 LIT0B_OK=1
 LIT0B_WHY=""
 printf 'static uint64[0b100] a\nfn main() -> uint64 { return 0 }\n' > "$LIT0B_DIR/bin.mlr"
@@ -16988,7 +16986,7 @@ fi
 rm -rf "$LIT0B_DIR"
 
 TOTAL=$((TOTAL + 1))
-LIT0B_DIR=$(mktemp -d)
+LIT0B_DIR=$(mktemp -d "$SUITE_TMP/mlrc_lit0b_dir.XXXXXX")
 LIT0B_OK=1
 LIT0B_WHY=""
 # The fixture READS Dev0.reg0: the baked-in MMIO address
@@ -17016,7 +17014,7 @@ rm -rf "$LIT0B_DIR"
 
 # --- 0b literals as enum values (another ad hoc literal reader) ------------
 TOTAL=$((TOTAL + 1))
-LIT0B_DIR=$(mktemp -d)
+LIT0B_DIR=$(mktemp -d "$SUITE_TMP/mlrc_lit0b_dir.XXXXXX")
 LIT0B_OK=1
 LIT0B_WHY=""
 printf 'enum E { A = 0b100 }\nfn main() -> uint64 { return E.A }\n' > "$LIT0B_DIR/bin.mlr"
@@ -17052,7 +17050,7 @@ rm -rf "$LIT0B_DIR"
 # Every compile is capped with `ulimit -v`: an uncapped probe of one of these
 # shapes once exhausted the host's memory.
 TOTAL=$((TOTAL + 1))
-ASC_DIR=$(mktemp -d)
+ASC_DIR=$(mktemp -d "$SUITE_TMP/mlrc_asc_dir.XXXXXX")
 ASC_OK=1
 ASC_WHY=""
 printf 'static uint64[0xFFFFFFFF] a\nfn main() -> uint64 { return 0 }\n' > "$ASC_DIR/a.mlr"
@@ -17103,7 +17101,7 @@ rm -rf "$ASC_DIR"
 # previous form of this row needed 3 GB, so under that cap it could only
 # fail (review round 9, finding 6).
 TOTAL=$((TOTAL + 1))
-ASB_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_asb.XXXXXX")
+ASB_DIR=$(mktemp -d "$SUITE_TMP/mlrc_asb.XXXXXX")
 ASB_WHY=""
 asb_case() { # <label> <want ok|refused> <extra flags> <source text>
     printf "$4" > "$ASB_DIR/s.mlr"
@@ -17143,7 +17141,7 @@ rm -rf "$ASB_DIR"
 # wrote through a refused allocation, rc 139, until cg_alloc_or_die) and not
 # a truncated binary left at -o.
 TOTAL=$((TOTAL + 1))
-OOM_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_oom.XXXXXX")
+OOM_D=$(mktemp -d "$SUITE_TMP/mlrc_oom.XXXXXX")
 printf 'static uint64[100000000] a\nstatic uint64 b = 5\nfn main() -> uint64 { return b - 5 }\n' > "$OOM_D/m.mlr"
 OOM_OUT=$( (ulimit -v 600000; $MLRC "$OOM_D/m.mlr" -o "$OOM_D/m.bin" 2>&1) ); OOM_RC=$?
 if [ "$OOM_RC" = "1" ] && printf '%s' "$OOM_OUT" | grep -q "^mlrc: out of memory" && [ ! -e "$OOM_D/m.bin" ]; then
@@ -17161,7 +17159,7 @@ rm -rf "$OOM_D"
 # same here. Checked for all three literal forms, static and local, scalar
 # and struct element types.
 TOTAL=$((TOTAL + 1))
-ZL_DIR=$(mktemp -d)
+ZL_DIR=$(mktemp -d "$SUITE_TMP/mlrc_zl_dir.XXXXXX")
 ZL_OK=1
 ZL_WHY=""
 for lit in "0" "0b0" "0x0"; do
@@ -17247,7 +17245,7 @@ rm -rf "$ZL_DIR"
 # sizes were already refused this way; local arrays now match, for scalar and
 # struct element types.
 TOTAL=$((TOTAL + 1))
-LAL_DIR=$(mktemp -d)
+LAL_DIR=$(mktemp -d "$SUITE_TMP/mlrc_lal_dir.XXXXXX")
 LAL_OK=1
 LAL_WHY=""
 printf 'static uint64 N = 4\nfn main() -> uint64 {\n    uint64[N] a\n    return 0\n}\n' > "$LAL_DIR/a.mlr"
@@ -17276,7 +17274,7 @@ rm -rf "$LAL_DIR"
 # the suite does not depend on ROCm. (--hip-source-only is passed anyway, so
 # even a regression that stopped refusing could not reach hipcc.)
 TOTAL=$((TOTAL + 1))
-HLA_DIR=$(mktemp -d)
+HLA_DIR=$(mktemp -d "$SUITE_TMP/mlrc_hla_dir.XXXXXX")
 HLA_OK=1
 HLA_WHY=""
 sed 's/        f32 r = a + b/        uint32[0] tmp\n        f32 r = a + b/' "$DIR/golden/nvptx_add_f32.mlr" > "$HLA_DIR/p.mlr"
@@ -17312,7 +17310,7 @@ rm -rf "$HLA_DIR"
 # raw bytes, the u8/u32 spellings typedef'd in the prelude, and no
 # MLRIFT_UNSUPPORTED marker anywhere.
 TOTAL=$((TOTAL + 1))
-HLT_DIR=$(mktemp -d)
+HLT_DIR=$(mktemp -d "$SUITE_TMP/mlrc_hlt_dir.XXXXXX")
 HLT_OK=1
 HLT_WHY=""
 HLT_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 --target=hip-amd --hip-source-only tests/golden/hip_local_arrays.mlr -o "$HLT_DIR/k.out" 2>&1) )
@@ -17395,7 +17393,7 @@ ALF_SRC='fn main() {
     exit(7)
 }'
 TOTAL=$((TOTAL + 1))
-ALF_DIR=$(mktemp -d)
+ALF_DIR=$(mktemp -d "$SUITE_TMP/mlrc_alf_dir.XXXXXX")
 ALF_OK=1
 ALF_WHY=""
 printf '%s\n' "$ALF_SRC" > "$ALF_DIR/a.mlr"
@@ -17534,7 +17532,7 @@ rm -rf "$ALF_DIR"
 # x86_64-hosted compiler produces for the same target.
 TOTAL=$((TOTAL + 1))
 if [ -n "$QEMU_A64" ] && [ "$RUN_ARCH" = "x86_64" ] && [ -f "$RR/build/mlrc.mlr" ]; then
-    AHC_DIR=$(mktemp -d)
+    AHC_DIR=$(mktemp -d "$SUITE_TMP/mlrc_ahc_dir.XXXXXX")
     printf 'static uint64[1000000] big\nfn main() {\n    big[5] = 7\n    println("big ok")\n    exit(0)\n}\n' > "$AHC_DIR/big.mlr"
     AHC_WHY=""
     if (cd "$RR" && ulimit -v 2000000; timeout -k 5 60 $MLRC --arch=arm64 build/mlrc.mlr -o "$AHC_DIR/mlrc.arm64" >/dev/null 2>&1); then
@@ -17567,7 +17565,7 @@ fi
 # read the integer's bits as a float (prints ~0.0) and `f64 x = 3.9; u64 n =
 # x` discarded the declared u64 and kept x's float kind (prints 3.899999).
 TOTAL=$((TOTAL + 1))
-FI_DIR=$(mktemp -d)
+FI_DIR=$(mktemp -d "$SUITE_TMP/mlrc_fi_dir.XXXXXX")
 FI_OK=1
 FI_WHY=""
 printf 'fn main() -> uint64 {\n    f64 y = 5\n    return 0\n}\n' > "$FI_DIR/a.mlr"
@@ -17602,7 +17600,7 @@ rm -rf "$FI_DIR"
 # that the annotation is matched EXACTLY (a typo must not silently re-open
 # the refusal).
 TOTAL=$((TOTAL + 1))
-BSH_DIR=$(mktemp -d)
+BSH_DIR=$(mktemp -d "$SUITE_TMP/mlrc_bsh_dir.XXXXXX")
 BSH_OK=1
 BSH_WHY=""
 printf 'fn str_len(uint64 s) -> uint64 {\n    return 3\n}\nfn main() -> uint64 {\n    return 0\n}\n' > "$BSH_DIR/a.mlr"
@@ -17670,7 +17668,7 @@ rm -rf "$BSH_DIR"
 # by spaces then "^" -- diag_print_source_line's actual caret-line shape,
 # not just a caret character appearing somewhere in the message.
 TOTAL=$((TOTAL + 1))
-DF_DIR=$(mktemp -d)
+DF_DIR=$(mktemp -d "$SUITE_TMP/mlrc_df_dir.XXXXXX")
 printf 'fn main() -> uint64 {\n    unbound_name = 1\n    return 0\n}\n' > "$DF_DIR/a.mlr"
 DF_OUT=$( (cd "$RR" && $MLRC $MLRC_FLAGS "$DF_DIR/a.mlr" -o "$DF_DIR/a.bin" 2>&1 >/dev/null) )
 DF_RC=$?
@@ -17711,7 +17709,7 @@ rm -rf "$DF_DIR"
 #  - a cap too small for the compiler's large fixed tables (the IR
 #    interference-graph buffer alone is 512 MiB), on a trivial program.
 TOTAL=$((TOTAL + 1))
-CAO_DIR=$(mktemp -d)
+CAO_DIR=$(mktemp -d "$SUITE_TMP/mlrc_cao_dir.XXXXXX")
 CAO_OK=1
 CAO_WHY=""
 CAO_BIN="$MLRC_RAW"
@@ -17747,8 +17745,7 @@ rm -rf "$CAO_DIR"
 #  - sha256_no_alloc: with every alloc() the 200 MB-capped process allows
 #    already used up, sha256_hash("abc") still returns the FIPS 180-4
 #    digest (exit 7). The allocating version wrote through 0 here (139).
-TOTAL=$((TOTAL + 2))
-SHV_DIR=$(mktemp -d)
+SHV_DIR=$(mktemp -d "$SUITE_TMP/mlrc_shv.XXXXXX")
 SHV_WANT='e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 6ab0dba1f4f1dfbb37b4f9eeb092c09fca4900ad32bdcd147d8dde35d6c87c35
 e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b
@@ -17772,11 +17769,13 @@ for sb in "" "--legacy"; do
         SHN_OK=0; SHN_WHY="$SHN_WHY [${sb:-ir}: compile failed]"
     fi
 done
+TOTAL=$((TOTAL + 1))
 if [ "$SHV_OK" = "1" ]; then
     PASS=$((PASS + 1)); echo "  sha256_vectors: PASS (6 digests match hashlib, IR+legacy)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: sha256_vectors$SHV_WHY"
 fi
+TOTAL=$((TOTAL + 1))
 if [ "$SHN_OK" = "1" ]; then
     PASS=$((PASS + 1)); echo "  sha256_no_alloc: PASS (correct digest with memory exhausted, IR+legacy)"
 else
@@ -17792,7 +17791,7 @@ rm -rf "$SHV_DIR"
 # import, by path, ./path, symlink or hardlink -- can be the output (exit 2).
 # build/mlrc is called directly so the default fat mode is covered too.
 TOTAL=$((TOTAL + 1))
-SO_DIR=$(mktemp -d)
+SO_DIR=$(mktemp -d "$SUITE_TMP/mlrc_so_dir.XXXXXX")
 SO_OK=1
 SO_WHY=""
 SO_BIN="$MLRC_RAW"
@@ -17869,7 +17868,7 @@ rm -rf "$SO_DIR"
 # direct write's chmod 0755 gave. Any other output: new 0644 & ~umask;
 # existing keeps its permission bits & 0777.
 TOTAL=$((TOTAL + 1))
-OM_DIR=$(mktemp -d)
+OM_DIR=$(mktemp -d "$SUITE_TMP/mlrc_om_dir.XXXXXX")
 OM_OK=1
 OM_WHY=""
 printf 'fn main() { exit(3) }\n' > "$OM_DIR/ok.mlr"
@@ -17904,7 +17903,7 @@ rm -rf "$OM_DIR"
 # NOT executable. Before b721405 the second run returned 0 and chmod'ed a
 # truncated executable.
 TOTAL=$((TOTAL + 1))
-FE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_fmtelf.XXXXXX")
+FE_DIR=$(mktemp -d "$SUITE_TMP/mlrc_fmtelf.XXXXXX")
 FE_WHY=""
 if (cd "$DIR/../examples" && ulimit -v 2000000 && timeout -k 5 60 $MLRC fmtelf_test.mlr -o "$FE_DIR/fe" >/dev/null 2>&1) && [ -x "$FE_DIR/fe" ]; then
     timeout -k 5 20 "$FE_DIR/fe" "$FE_DIR/hello" >/dev/null 2>&1; FE_RC=$?
@@ -17931,7 +17930,7 @@ rm -rf "$FE_DIR"
 # returns short instead of killing the process) must fail the compile and
 # leave -o as it was -- never rename a truncated file into place with rc 0.
 TOTAL=$((TOTAL + 1))
-SW_DIR=$(mktemp -d)
+SW_DIR=$(mktemp -d "$SUITE_TMP/mlrc_sw_dir.XXXXXX")
 printf 'static uint64[1000000] big\nfn main() {\n    big[5] = 7\n    exit(0)\n}\n' > "$SW_DIR/big.mlr"
 printf 'previous build\n' > "$SW_DIR/out"
 (cd "$SW_DIR" && trap '' XFSZ && ulimit -f 100 && ulimit -v 2000000 && timeout -k 5 20 "$MLRC_RAW" big.mlr -o out >/dev/null 2>"$SW_DIR/err")
@@ -17949,7 +17948,7 @@ rm -rf "$SW_DIR"
 # migrated; a hardlinked source keeps its inode, so every link sees the
 # migration. (lc's own scratch files go through the safe temp+rename path.)
 TOTAL=$((TOTAL + 1))
-LS_DIR=$(mktemp -d)
+LS_DIR=$(mktemp -d "$SUITE_TMP/mlrc_ls_dir.XXXXXX")
 LS_OK=1
 LS_WHY=""
 printf 'fn main() {\n    uint64 a = 1\n    exit(a)\n}\n' > "$LS_DIR/real.mlr"
@@ -17984,7 +17983,7 @@ rm -rf "$LS_DIR"
 #   C. the backup itself comes up short -> the source is never touched;
 #      no backup left; exit 1.
 TOTAL=$((TOTAL + 1))
-LB_DIR=$(mktemp -d)
+LB_DIR=$(mktemp -d "$SUITE_TMP/mlrc_lb_dir.XXXXXX")
 LB_OK=1
 LB_WHY=""
 LB_SRC="$DIR/../build/mlrc.mlr"
@@ -18030,7 +18029,7 @@ rm -rf "$LB_DIR"
 # path: a promote writes it, and a symlink planted at it is replaced, not
 # followed.
 TOTAL=$((TOTAL + 1))
-KP_DIR=$(mktemp -d)
+KP_DIR=$(mktemp -d "$SUITE_TMP/mlrc_kp_dir.XXXXXX")
 mkdir -p "$KP_DIR/.kernrift"
 printf 'victim\n' > "$KP_DIR/victim.txt"
 ln -s ../victim.txt "$KP_DIR/.kernrift/proposals"
@@ -18049,7 +18048,7 @@ rm -rf "$KP_DIR"
 # "promoted". (bea4e92 printed "promoted", then an error, and exited 0.)
 # With no .kernrift at all, the directory is created and the state saved.
 TOTAL=$((TOTAL + 1))
-KF_DIR=$(mktemp -d)
+KF_DIR=$(mktemp -d "$SUITE_TMP/mlrc_kf_dir.XXXXXX")
 printf 'not a directory\n' > "$KF_DIR/.kernrift"
 KF_OUT=$( (cd "$KF_DIR" && ulimit -v 2000000; timeout -k 5 20 "$MLRC_RAW" lc --promote tail_call_intrinsic 2>&1) )
 KF_RC=$?
@@ -18071,7 +18070,7 @@ rm -rf "$KF_DIR"
 # `<out>.mlrc-tmp-<pid>` shape), then execs the compiler under the same pid.
 # The victim must be untouched and the output must still be written.
 TOTAL=$((TOTAL + 1))
-PS_DIR=$(mktemp -d)
+PS_DIR=$(mktemp -d "$SUITE_TMP/mlrc_ps_dir.XXXXXX")
 printf 'fn main() { exit(3) }\n' > "$PS_DIR/ok.mlr"
 printf 'victim data\n' > "$PS_DIR/victim.txt"
 (cd "$PS_DIR" && ulimit -v 2000000; timeout -k 5 20 sh -c 'for n in 0 1 2; do ln -s victim.txt .mlrc-$$-$n; done; ln -s victim.txt out.mlrc-tmp-$$; exec "$0" --arch=x86_64 ok.mlr -o out' "$MLRC_RAW" >/dev/null 2>&1)
@@ -18096,7 +18095,7 @@ fi
 # --hip-source-only only means something with --target=hip-amd; alone it is
 # refused rather than silently ignored.
 TOTAL=$((TOTAL + 1))
-HSO_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 --hip-source-only tests/golden/nvptx_add_f32.mlr -o /tmp/mlrc_hso_$$ 2>&1 >/dev/null) )
+HSO_OUT=$( (cd "$RR" && ulimit -v 2000000; timeout -k 5 20 $MLRC --arch=x86_64 --hip-source-only tests/golden/nvptx_add_f32.mlr -o $SUITE_TMP/mlrc_hso_$$ 2>&1 >/dev/null) )
 HSO_RC=$?
 HSO_HELP=$("$MLRC_RAW" --help 2>&1)
 if [ "$HSO_RC" != "0" ] && echo "$HSO_OUT" | grep -q "requires --target=hip-amd" \
@@ -18105,8 +18104,104 @@ if [ "$HSO_RC" != "0" ] && echo "$HSO_OUT" | grep -q "requires --target=hip-amd"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: hip_source_only_requires_hip_target (rc=$HSO_RC '$(echo "$HSO_OUT" | head -1)')"
 fi
-rm -f /tmp/mlrc_hso_$$ /tmp/mlrc_hso_$$.*
+rm -f $SUITE_TMP/mlrc_hso_$$ $SUITE_TMP/mlrc_hso_$$.*
 
+# --- output_writes_are_checked ----------------------------------------------
+# Every write to an output file goes through cg_out_write, which fails the
+# compile on a short or failed write instead of leaving a truncated file. A
+# raw write(fd, ...) added later (git merges one in without a conflict, as
+# main's own listing code did) would silently bypass the check. So every raw
+# write to a file descriptor that is not the literal 1 or 2 (stdout/stderr)
+# in the Makefile's SRCS is refused, with comments and strings stripped, in
+# all three spellings the compiler's source uses:
+#   write(fd, buf, n)                  the builtin
+#   file_write(fd, buf, n)             the builtin with a checked-able result
+#   syscall_raw(1 or 64, fd, buf, ...) the write syscall by number (1 on
+#                                      x86_64, 64 on arm64 and riscv)
+# write( is refused outright. file_write and syscall_raw are refused unless
+# their result is checked: bound (`x = file_write(...)` / `uint64 x = ...`)
+# and that name compared later in the same function (`x != n`, `n == x`,
+# ...), as the .ptx sidecar and lc write-back do. cg_out_write itself is the
+# one function exempt: it is the check. A tree without cg_out_write fails.
+TOTAL=$((TOTAL + 1))
+if ! command -v python3 > /dev/null 2>&1; then
+    skip_row output_writes_are_checked "no python3"
+else
+RAWW=$(python3 - "$DIR/.." <<'PYEOF'
+import re, sys, os
+root = sys.argv[1]
+TOK = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|0[xX][0-9A-Fa-f]+|\d+|[A-Za-z_]\w*|==|!=|>=|<=|&&|\|\||->|<<|>>|\S')
+def strip_comments(t):
+    out, i, n = [], 0, len(t)
+    while i < n:
+        c = t[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and t[j] != c and t[j] != "\n":
+                j += 2 if t[j] == "\\" else 1
+            out.append(t[i:j + 1]); i = j + 1
+        elif t.startswith("//", i):
+            j = t.find("\n", i); i = n if j < 0 else j
+        elif t.startswith("/*", i):
+            j = t.find("*/", i + 2); k = n if j < 0 else j + 2
+            out.append("\n" * t.count("\n", i, k)); i = k
+        else:
+            out.append(c); i += 1
+    return "".join(out)
+mk = open(os.path.join(root, "Makefile")).read().replace("\\\n", " ")
+m = re.search(r"^SRCS\s*=([^\n]*)", mk, re.M)
+if not m:
+    print("FAIL cannot read SRCS from the Makefile"); sys.exit()
+files = {f: TOK.findall(strip_comments(open(os.path.join(root, f)).read())) for f in m.group(1).split()}
+if not any(tk[i] == "fn" and tk[i + 1] == "cg_out_write" for tk in files.values() for i in range(len(tk) - 1)):
+    print("FAIL no fn cg_out_write in SRCS"); sys.exit()
+STDIO = ("1", "2")
+def fd_arg(tk, i):
+    # tk[i] is the callee, tk[i + 1] == "(": the tokens of the fd argument
+    # (first argument, or second for syscall_raw), up to its comma
+    j = i + 2
+    if tk[i] == "syscall_raw":
+        if tk[j] not in ("1", "64") or tk[j + 1] != ",": return None   # not the write syscall
+        j += 2
+    k, depth = j, 0
+    while k < len(tk) and not (depth == 0 and tk[k] in (",", ")")):
+        depth += tk[k] == "("
+        depth -= tk[k] == ")"
+        k += 1
+    return tk[j:k]
+bad = []
+for f, tk in files.items():
+    cur, start = None, 0
+    fn_at = [i for i in range(len(tk) - 1) if tk[i] == "fn"] + [len(tk)]
+    for n_fn in range(len(fn_at) - 1):
+        a, b = fn_at[n_fn], fn_at[n_fn + 1]
+        cur = tk[a + 1]
+        for i in range(a, b - 1):
+            if tk[i] not in ("write", "file_write", "syscall_raw") or tk[i + 1] != "(": continue
+            if tk[i - 1] in ("fn", "."): continue
+            fd = fd_arg(tk, i)
+            if fd is None or (len(fd) == 1 and fd[0] in STDIO): continue
+            if cur == "cg_out_write": continue
+            # checked: `x = CALL(` (x bound, possibly declared) and x compared later in this function
+            bound = tk[i - 2] if tk[i - 1] == "=" and tk[i] != "write" else None
+            if bound and any(tk[q] == bound and (tk[q + 1] in ("!=", "==", "<", ">", "<=", ">=") or tk[q - 1] in ("!=", "==", "<", ">", "<=", ">="))
+                             for q in range(i + 2, b - 1)):
+                continue
+            bad.append("%s:%s:%s" % (f, cur, tk[i]))
+if bad:
+    print("FAIL %d unchecked raw writes to a non-stdio fd bypass cg_out_write: %s" % (len(bad), " ".join(sorted(set(bad))[:8])))
+else:
+    print("ok")
+PYEOF
+)
+if [ "$RAWW" = "ok" ]; then
+    PASS=$((PASS + 1))
+    echo "  output_writes_are_checked: PASS (every raw write to a non-stdio fd goes through cg_out_write or is checked)"
+else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: output_writes_are_checked (${RAWW#FAIL })"
+fi
+fi
 # --- write_literal_lengths (port of KernRift's row) ---------------------------
 # A hand-counted length next to a string literal -- write(fd, "...", N),
 # cg_out_write(...), file_write(...), write_str_n(...) -- that is one too long
@@ -18230,7 +18325,7 @@ fi
 # compile with a located error; one character and every escape form still
 # compile to their value -- on the IR backend and under --legacy.
 TOTAL=$((TOTAL + 1))
-CLT_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_clt.XXXXXX")
+CLT_D=$(mktemp -d "$SUITE_TMP/mlrc_clt.XXXXXX")
 CLT_WHY=""
 for CLT_C in "'AB':no" "'ABCDEFGHI':no" "'':no" "'\303\251':no" "'\\\\x41B':no" "'\\\\nn':no" \
              "'A':65" "'\\\\n':10" "'\\\\x41':65" "'\\\\'':39" "'\\\\\\\\':92" "'\\\\0':0"; do
@@ -18266,7 +18361,7 @@ rm -rf "$CLT_D"
 # ones, 0xFFFFFFFFFFFFFFFF, 18446744073709551615) and leading zeros, which add
 # no value, must still compile -- on the IR backend and under --legacy.
 TOTAL=$((TOTAL + 1))
-ILT_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_ilt.XXXXXX")
+ILT_D=$(mktemp -d "$SUITE_TMP/mlrc_ilt.XXXXXX")
 ILT_WHY=""
 ILT_ONES64=1111111111111111111111111111111111111111111111111111111111111111
 for ILT_C in "0b1$ILT_ONES64:no" "0b$ILT_ONES64:yes" "0b0$ILT_ONES64:yes" \
@@ -18306,12 +18401,10 @@ rm -rf "$ILT_D"
 # each citation against the code:
 #   python3 scripts/gen-ir-reference-citations.py
 CITE_MANIFEST="$DIR/ir_reference_citations.txt"
-if ! command -v python3 > /dev/null 2>&1; then
-    TOTAL=$((TOTAL + 1)); skip_row ir_reference_citations "no python3"
-    TOTAL=$((TOTAL + 1)); skip_row ir_reference_citations_refuses_bad_shapes "no python3"
-else
 TOTAL=$((TOTAL + 1))
-if [ ! -f "$CITE_MANIFEST" ]; then
+if ! command -v python3 > /dev/null 2>&1; then
+    skip_row ir_reference_citations "no python3"
+elif [ ! -f "$CITE_MANIFEST" ]; then
     FAIL=$((FAIL + 1)); echo "FAIL: ir_reference_citations (manifest missing)"
 else
     cite_bad=$(python3 "$DIR/../scripts/gen-ir-reference-citations.py" --check 2>&1)
@@ -18348,7 +18441,10 @@ fi
 #     named "at <commit>") are left alone.
 # No .md citation is written literally here: this file's prose is scanned too.
 TOTAL=$((TOTAL + 1))
-CSH_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_csh.XXXXXX")
+if ! command -v python3 > /dev/null 2>&1; then
+    skip_row ir_reference_citations_refuses_bad_shapes "no python3"
+else
+CSH_D=$(mktemp -d "$SUITE_TMP/mlrc_csh.XXXXXX")
 mkdir -p "$CSH_D/scripts" "$CSH_D/tests"
 cp "$DIR/../scripts/gen-ir-reference-citations.py" "$CSH_D/scripts/"
 cp -R "$DIR/../src" "$CSH_D/src"
@@ -18422,7 +18518,7 @@ fi
 #     blocked opening a FIFO) still ends the process with SIGSEGV (139), so a
 #     real crash is not turned into a tidy exit 1.
 TOTAL=$((TOTAL + 1))
-STK_D=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_stk.XXXXXX")
+STK_D=$(mktemp -d "$SUITE_TMP/mlrc_stk.XXXXXX")
 STK_WHY=""
 STK_CC="$MLRC_RAW"
 { printf 'fn main() {\n    uint64 x = '
@@ -18461,5 +18557,4 @@ if [ $((PASS + FAIL)) -ne "$TOTAL" ]; then
 fi
 echo "=== Results: $PASS/$TOTAL passed ($SKIP skipped), $FAIL failed ==="
 # Any failure is exit 1: `exit $FAIL` would wrap to 0 at exactly 256.
-if [ "$FAIL" -ne 0 ]; then exit 1; fi
-exit 0
+exit $((FAIL > 0))
