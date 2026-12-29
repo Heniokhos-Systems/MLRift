@@ -19,11 +19,13 @@ Notation:
 
 ```
 IDENT       = [A-Za-z_] [A-Za-z0-9_]*
-INT_LIT     = DEC_LIT | HEX_LIT | BIN_LIT | OCT_LIT
-DEC_LIT     = [0-9] ([0-9_]* [0-9])?
-HEX_LIT     = "0x" [0-9A-Fa-f] ([0-9A-Fa-f_]* [0-9A-Fa-f])?
-BIN_LIT     = "0b" [01] ([01_]* [01])?
-OCT_LIT     = "0o" [0-7] ([0-7_]* [0-7])?
+INT_LIT     = DEC_LIT | HEX_LIT | BIN_LIT
+DEC_LIT     = [0-9]+
+HEX_LIT     = "0x" [0-9A-Fa-f]+
+BIN_LIT     = ("0b" | "0B") [01]+            (* at most 64 digits *)
+(* No `_` digit separators, no `0o` octal and no `0X` prefix: the compiler
+   refuses `1_000`, `0b1_0`, `0o17` and `0X1F` (#785). A literal must fit in
+   64 bits. *)
 FLOAT_LIT   = [0-9]+ "." [0-9]+ ([eE] [+-]? [0-9]+)?
 STR_LIT     = '"' (char_escape | [^"\\])* '"'
 CHAR_LIT    = "'" (char_escape | [^'\\]) "'"
@@ -102,11 +104,10 @@ dev_field   = IDENT "at" INT_LIT ":" type access? ";"?  ","?
 access      = "rw" | "ro" | "wo"
             (* parsed and ignored *)
 
-(* INT_LIT is a decimal or 0x hex literal; binary and `_`-separated spellings
-   are not recognised (inside a device declaration they are parse errors). An
-   identifier in the device base-address position still parses, but it is not
-   the address, and a field type that is not an integer type parses and becomes
-   a 64-bit access. See LANGUAGE.md section 13. *)
+(* The base address and every field offset are INT_LIT (decimal, 0x or 0b);
+   a named constant, `const` included, is refused there. A field type that is
+   not an integer type parses and becomes a 64-bit access. See LANGUAGE.md
+   section 13. *)
 ```
 
 ## Types
