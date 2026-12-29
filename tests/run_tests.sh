@@ -2835,7 +2835,7 @@ if [ -z "$R697_PY" ]; then
 else
 python3 -I "$DIR/helpers/obj_gen.py" sections 20 > $SUITE_TMP/fs.mlr
 rm -f $SUITE_TMP/fs.out
-if "$DIR/../build/mlrc" --debug $SUITE_TMP/fs.mlr -o $SUITE_TMP/fs.out > $SUITE_TMP/fs.err 2>&1 && [ -s $SUITE_TMP/fs.out ] \
+if "$MLRC_RAW" --debug $SUITE_TMP/fs.mlr -o $SUITE_TMP/fs.out > $SUITE_TMP/fs.err 2>&1 && [ -s $SUITE_TMP/fs.out ] \
    && ! grep -q "internal error" $SUITE_TMP/fs.err && grep -qx "debug: @section table: 20 entries" $SUITE_TMP/fs.err; then
     PASS=$((PASS + 1)); echo "  fat_build_section_table_reset: PASS (20 @section functions, table holds 20 after the last slice)"
 else
@@ -4059,7 +4059,7 @@ rm -f $SUITE_TMP/mlrc_noext_$$.mlr $SUITE_TMP/mlrc_noext_$$.o
 # program, checks that at least the first slice is actually compressed
 # (bit 31 clear), and that its ratio is below 90% of the original.
 #
-# Must call build/mlrc2 directly — the test $MLRC wrapper forces
+# Must call $MLRC_RAW directly — the test $MLRC wrapper forces
 # --arch=x86_64 which would make mlrc emit a single-arch ELF, not a
 # fat binary, and there'd be nothing to inspect.
 echo ""
@@ -4187,7 +4187,7 @@ rm -f $SUITE_TMP/mlrc_rt_$$.mlr $SUITE_TMP/mlrc_rt_kr_$$.mlr $SUITE_TMP/mlrc_rt_
 TOTAL=$((TOTAL + 1))
 RXP_D=$(mktemp -d "$SUITE_TMP/mlrc_rxp.XXXXXX")
 RXP_WHY=""
-RXP_C="$DIR/../build/mlrc"
+RXP_C="$MLRC_RAW"
 mkdir -p "$RXP_D/tmp"
 cat "$DIR/../src/runner.mlr" "$DIR/../src/bcj.mlr" > "$RXP_D/runner.mlr"
 printf 'fn main() {\n    uint64 t0 = time_ns()\n    while time_ns() - t0 < 2000000000 { }\n    exit(42)\n}\n' > "$RXP_D/p.mlr"
@@ -4283,7 +4283,7 @@ rws_row() {   # <row> <extra compiler flags, unquoted: "" or --legacy>
     else
         RWS_D=$(mktemp -d "$SUITE_TMP/mlrc_rws.XXXXXX")
         RWS_WHY=""
-        RWS_C="$DIR/../build/mlrc"
+        RWS_C="$MLRC_RAW"
         cat "$DIR/../src/runner.mlr" "$DIR/../src/bcj.mlr" > "$RWS_D/runner.mlr"
         printf 'fn main() {\n    uint64 t0 = time_ns()\n    while time_ns() - t0 < 2000000000 { }\n    exit(42)\n}\n' > "$RWS_D/slow.mlr"
         printf 'fn main() {\n    uint64 h = file_open(".\\\\mlr-run-0.lock", 1)\n    if h >= 0xFFFFFFFFFFFFF000 { exit(9) }\n    uint64 s = file_open(".\\\\mlr-held", 1)\n    if s >= 0xFFFFFFFFFFFFF000 { exit(8) }\n    file_close(s)\n    uint64 t0 = time_ns()\n    uint64 tn = 0\n    while time_ns() - t0 < 300000000000 {\n        if time_ns() - tn >= 50000000 {\n            tn = time_ns()\n            uint64 r = file_open(".\\\\mlr-release", 0)\n            if r < 0xFFFFFFFFFFFFF000 {\n                file_close(r)\n                exit(0)\n            }\n        }\n    }\n    exit(7)\n}\n' > "$RWS_D/hold.mlr"
@@ -7932,10 +7932,11 @@ else
     else FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW ($LWB_W)"; fi
 fi
 # 9. A fat --legacy --target=windows build of the row-3 program: every slice.
-#    build/mlrc itself, as the fat rows above: $MLRC (make test's
-#    build/mlrc-test) adds --arch=x86_64, which makes a single slice.
+#    The bare compiler under test ($MLRC_RAW), as the fat rows above: $MLRC
+#    (make test's build/mlrc-test) adds --arch=x86_64, which makes a single
+#    slice.
 LWB_ROW=legacy_win_builtins_fat_windows; TOTAL=$((TOTAL + 1))
-if ! "$DIR/../build/mlrc" --legacy --target=windows "$LWB_FX/win_builtins_pe.mlr" -o "$LWB_D/fat" > "$LWB_D/log" 2>&1; then
+if ! "$MLRC_RAW" --legacy --target=windows "$LWB_FX/win_builtins_pe.mlr" -o "$LWB_D/fat" > "$LWB_D/log" 2>&1; then
     FAIL=$((FAIL + 1)); echo "FAIL: $LWB_ROW (build failed: $(grep -m1 'error' "$LWB_D/log" | cut -c1-140))"
 else
     LWB_SL=$(grep -m1 '^fat binary:' "$LWB_D/log" | sed 's/ -> .*//' | grep -oE '[a-z0-9-]+\([0-9]+\)' | wc -l)
@@ -10122,7 +10123,7 @@ nvptx_refuse_row_exact() {
 # entered, so the refusal never fires and the row reported rc=0 -- it passed
 # only when the suite was run with the default MLRC. The fat path is reachable
 # only from a compiler invoked with NO arch and NO emit, so this row invokes
-# build/mlrc directly and fails loudly when it is absent (never skips: a row
+# $MLRC_RAW directly and fails loudly when it is absent (never skips: a row
 # that vanishes with its binary is a green light for an untested refusal).
 NVFAT_MLRC="$MLRC_RAW"
 TOTAL=$((TOTAL + 1))
@@ -10156,7 +10157,7 @@ rm -f $SUITE_TMP/nvptx_fat_$$ $SUITE_TMP/nvptx_fat_$$.ptx
 # Blast radius was small -- a slice extracted from an MLRB does not sit beside
 # x.ptx, so a launcher fails to FIND the module rather than loading a stale one
 # -- but "the rule holds except on the invocation the rule's own comment calls
-# plain" is not a rule. Like MAJOR 1 this row must invoke build/mlrc directly,
+# plain" is not a rule. Like MAJOR 1 this row must invoke $MLRC_RAW directly,
 # and fails loudly rather than skipping when it is absent.
 TOTAL=$((TOTAL + 1))
 NVFC_MLRC="$MLRC_RAW"
@@ -14112,7 +14113,7 @@ PEA_LG=$SUITE_TMP/pe_freeze_a64lg_$$.exe
 PEA_IR_WANT=aff387d4efefa99d893880dda6349cd0
 PEA_LG_WANT=b682e8c045bf1eb02f3896108ae71d1c
 rm -f "$PEA_IR" "$PEA_LG"
-# build/mlrc DIRECTLY, and this is the one place that is deliberate: $MLRC is a
+# $MLRC_RAW (the bare compiler) DIRECTLY, and this is the one place that is deliberate: $MLRC is a
 # wrapper that injects --arch=x86_64, which would fight the --arch=arm64 these
 # rows exist to exercise. Every other new row goes through $MLRC.
 (cd "$RR" && "$MLRC_RAW" --arch=arm64 --emit=pe "$PEA_SRC" -o "$PEA_IR" >/dev/null 2>&1)
@@ -14208,8 +14209,8 @@ rm -f "$NVP_OUT" "$NVP_OUT.ptx"
 # For every .mlr under examples/ and tests/golden/: extract the float literals
 # from CODE (comments and strings stripped), compile ONE host program that
 # stores each into a variable of the literal's own kind and prints its bits,
-# run it, and compare with `build/mlrc --arch=x86_64 --nvptx-dump-literals` on
-# the same file, as sets keyed by token text. The same build/mlrc builds the
+# run it, and compare with `$MLRC_RAW --arch=x86_64 --nvptx-dump-literals` on
+# the same file, as sets keyed by token text. The same compiler builds the
 # host program and prints the dump, so no second compiler is involved. A text
 # in one set and not the other fails, as does any bit mismatch. A file with no
 # literals is skipped and counted; zero files compared fails, and so does not
@@ -14513,8 +14514,8 @@ if [ -z "$AGC_PY" ] || ! command -v llvm-objdump > /dev/null 2>&1 \
    || ! { command -v clang++ > /dev/null 2>&1 || command -v g++ > /dev/null 2>&1; }; then
     PASS=$((PASS + 1)); SKIP=$((SKIP + 1)); echo "  amdgpu_general_matches_cpu: SKIP (needs llvm-objdump with amdgcn, a C++ compiler and Python 3.13+)"
 else
-    AGC_OUT=$( (cd "$RR" && $AGC_PY tests/amdgpu_general/check.py "$DIR/../build/mlrc" tests/amdgpu_general/features.mlr --trials 12 \
-                && $AGC_PY tests/amdgpu_general/check.py "$DIR/../build/mlrc" examples/gpu_ring.mlr --trials 6) 2>&1)
+    AGC_OUT=$( (cd "$RR" && $AGC_PY tests/amdgpu_general/check.py "$MLRC_RAW" tests/amdgpu_general/features.mlr --trials 12 \
+                && $AGC_PY tests/amdgpu_general/check.py "$MLRC_RAW" examples/gpu_ring.mlr --trials 6) 2>&1)
     if [ $? -eq 0 ]; then
         PASS=$((PASS + 1)); echo "  amdgpu_general_matches_cpu: PASS"
     else
@@ -14599,7 +14600,7 @@ fi
 # answer -ENOSYS instead, and none may contain the trap instruction.
 #
 # The freeze fixture contains no syscall_raw, so its md5 does not pin this.
-# Direct build/mlrc for the arm64 legs only, because $MLRC injects
+# Direct $MLRC_RAW for the arm64 legs only, because $MLRC injects
 # --arch=x86_64; the x86 legs go through $MLRC.
 TOTAL=$((TOTAL + 1))
 SRP_SRC="$DIR/pe/syscall_raw_probe.mlr"
@@ -15062,12 +15063,12 @@ SUITE_EXIT_TRAP=$GUARD_SAVED_EXIT_TRAP
 # field and mutant. tests/macos_errno/gtod.mlr has exactly 5 time_ns() calls (3
 # in every build, 2 more in its macOS-only arm) and one write right before the
 # first, in the same basic block. Real macOS: run_macos.sh (mac_time_ns_*).
-# build/mlrc is called directly: the $MLRC wrapper forces --arch=x86_64, which
+# $MLRC_RAW, the bare compiler, is called directly: the $MLRC wrapper forces --arch=x86_64, which
 # rules out the arm64 images and the fat build.
 # Missing python3 / llvm-objdump / llvm-mc: FAIL when CI=true (ci.yml installs
 # llvm in both Linux jobs); locally a named SKIP (counted, as every row is: #652).
 TN_D=$SUITE_TMP/time_ns; rm -rf $TN_D; mkdir -p $TN_D
-TN_C="$DIR/../build/mlrc"
+TN_C="$MLRC_RAW"
 TN_H="$DIR/helpers/macho_time_ns.py"
 TN_P="$DIR/macos_errno/gtod.mlr"
 TN_GOOD="time_ns=5 gtod_raw=0 args=5 arg3_slot=5 slot_zeroed=5 mask_gtod=5 tb_arg=5 nofix89=5 mask_trap=5 tb_loads=5 mask_denom=5 unsigned=5 remainder=5 sentinel_arg3=1"
@@ -17704,7 +17705,7 @@ rm -rf "$DF_DIR"
 # than writing through a 0 pointer (exit 139). Two shapes:
 #  - the DEFAULT build mode (no --arch: an 8-slice fat binary), whose
 #    per-slice and compression copies are sized by the output. This calls
-#    the real build/mlrc directly: `make test`'s wrapper always adds
+#    the bare compiler ($MLRC_RAW) directly: `make test`'s wrapper always adds
 #    --arch=x86_64, which would never reach fat mode.
 #  - a cap too small for the compiler's large fixed tables (the IR
 #    interference-graph buffer alone is 512 MiB), on a trivial program.
@@ -17789,7 +17790,7 @@ rm -rf "$SHV_DIR"
 # leaves -o exactly as it was and exits nonzero. Pipes and character devices
 # are written directly and never read. No source file -- the input or any
 # import, by path, ./path, symlink or hardlink -- can be the output (exit 2).
-# build/mlrc is called directly so the default fat mode is covered too.
+# $MLRC_RAW, the bare compiler, is called directly so the default fat mode is covered too.
 TOTAL=$((TOTAL + 1))
 SO_DIR=$(mktemp -d "$SUITE_TMP/mlrc_so_dir.XXXXXX")
 SO_OK=1
