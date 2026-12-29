@@ -2139,6 +2139,7 @@ for VB_MODE in "" "--legacy"; do
         fi
     done
     if [ "$VB_N" = " 3 0" ]; then
+        echo "  volatile_block_barriers x86_64${VB_MODE:+ $VB_MODE}: PASS"
         PASS=$((PASS + 1))
     else
         echo "FAIL: volatile_block_barriers x86_64${VB_MODE:+ $VB_MODE} (mfence count volatile/unsafe:$VB_N, want 3 0)"
@@ -4044,6 +4045,7 @@ for VENC_KIND in builtins device; do
             | sed 's/^: //' | tr 'A-F' 'a-f' | tr '\n' ' ')
     fi
     if [ "$VENC_SEQ" = "$VENC_WANT" ]; then
+        echo "  arm64_volatile_width_encodings_$VENC_KIND: PASS"
         PASS=$((PASS + 1))
     else
         echo "FAIL: arm64_volatile_width_encodings_$VENC_KIND"
@@ -4086,6 +4088,7 @@ if $MLRC --arch=arm64 --emit=asm $SUITE_TMP/mlrc_axf_$$.mlr -o $SUITE_TMP/mlrc_a
     done
 fi
 if [ "$AXF_GOT" = "$AXF_WANT" ]; then
+    echo "  arm64_asm_listing_exclusive_forms: PASS"
     PASS=$((PASS + 1))
 else
     echo "FAIL: arm64_asm_listing_exclusive_forms"
@@ -4116,6 +4119,7 @@ if $MLRC --arch=arm64 --emit=asm $SUITE_TMP/mlrc_axf_$$.mlr -o $SUITE_TMP/mlrc_a
         | sed -E 's/^  //; s/[0-9]+//g; s/, \[$//; s/,//g' | tr '\n' ' ')
 fi
 if [ "$AXF_GOT2" = "$AXF_WANT2" ]; then
+    echo "  arm64_asm_listing_volatile_atomic_mnemonics: PASS"
     PASS=$((PASS + 1))
 else
     echo "FAIL: arm64_asm_listing_volatile_atomic_mnemonics"
@@ -4155,6 +4159,7 @@ if $MLRC --arch=x86_64 --emit=asm $SUITE_TMP/mlrc_xim_$$.mlr -o $SUITE_TMP/mlrc_
     done
 fi
 if [ "$XIM_GOT" = "$XIM_WANT" ]; then
+    echo "  x86_asm_listing_imul_imm_forms: PASS"
     PASS=$((PASS + 1))
 else
     echo "FAIL: x86_asm_listing_imul_imm_forms"
@@ -4170,6 +4175,7 @@ if $MLRC --arch=x86_64 --emit=asm $SUITE_TMP/mlrc_xim_$$.mlr -o $SUITE_TMP/mlrc_
     XIM_GOT2=$(sed -n '/^scale:/,/^main:/p' $SUITE_TMP/mlrc_xim_$$.s | grep -aoE '  (imul [a-z0-9]+, [a-z0-9]+, 0x[0-9a-f]{8}|call .*)$' | sed 's/^  //' | sed -E 's/imul [a-z0-9]+, [a-z0-9]+,/imul/' | tr '\n' '|')
 fi
 if [ "$XIM_GOT2" = "imul 0x000003e8|imul 0x00000003|" ]; then
+    echo "  x86_asm_listing_imul_backend: PASS"
     PASS=$((PASS + 1))
 else
     echo "FAIL: x86_asm_listing_imul_backend (got '$XIM_GOT2', want two imul lines and no call)"
@@ -4215,6 +4221,7 @@ if $MLRC --arch=x86_64 --emit=asm $SUITE_TMP/mlrc_sib_$$.mlr -o $SUITE_TMP/mlrc_
     done
 fi
 if [ "$SIB_GOT" = "$SIB_WANT" ]; then
+    echo "  x86_asm_listing_sib_operands: PASS"
     PASS=$((PASS + 1))
 else
     echo "FAIL: x86_asm_listing_sib_operands"
@@ -4251,6 +4258,7 @@ if $MLRC --arch=x86_64 --emit=asm $SUITE_TMP/mlrc_rawl_$$.mlr -o $SUITE_TMP/mlrc
     done
 fi
 if [ -z "$RAWL_BAD" ]; then
+    echo "  x86_asm_listing_raw_lengths: PASS"
     PASS=$((PASS + 1))
 else
     echo "FAIL: x86_asm_listing_raw_lengths (not one whole raw line followed by the nop:$RAWL_BAD)"
@@ -4301,6 +4309,7 @@ for XL_ROW in x86_asm_listing_prefix_lengths x86_asm_listing_opcode_lengths; do
         done
     fi
     if [ -z "$XL_BAD" ]; then
+        echo "  $XL_ROW: PASS"
         PASS=$((PASS + 1))
     else
         echo "FAIL: $XL_ROW (not the expected lines followed by the nop:$XL_BAD)"
@@ -4499,6 +4508,7 @@ if $MLRC --arch=x86_64 --emit=asm "$XL2_T/x.mlr" -o "$XL2_T/x.s" > /dev/null 2>&
     grep -q ': 0f ae f0 *mfence$' "$XL2_T/x.s" || XL2_BAD="$XL2_BAD mfence-row"
 fi
 if [ -z "$XL2_BAD" ]; then
+    echo "  x86_asm_listing_sync_vs_objdump_lengths: PASS"
     PASS=$((PASS + 1))
 else
     echo "FAIL: x86_asm_listing_sync_vs_objdump_lengths ($(echo "$XL2_BAD" | cut -c1-300))"
@@ -4573,6 +4583,7 @@ for BAR in "isb()" "dsb()" "dmb()" "dcache_flush(0)" "icache_invalidate(0)"; do
             fi
         fi
         if [ "$BCSE_N" = "2" ]; then
+            echo "  barrier_stops_static_cse $BARCH $BAR: PASS"
             PASS=$((PASS + 1))
         else
             echo "FAIL: barrier_stops_static_cse $BARCH $BAR (static loads: $BCSE_N, want 2)"
@@ -4624,6 +4635,7 @@ for FCSE_ARCH in x86_64 arm64; do
         $FCSE_RUN $SUITE_TMP/mlrc_fcse_$$ > /dev/null 2>&1 || FCSE_GOT=$?
     fi
     if [ "$FCSE_GOT" = "100" ]; then
+        echo "  fmt_uint_stops_static_cse $FCSE_ARCH: PASS"
         PASS=$((PASS + 1))
     else
         echo "FAIL: fmt_uint_stops_static_cse $FCSE_ARCH (exit $FCSE_GOT, want 100; 50 = stale g reused, 99 = layout probe failed)"
@@ -4670,6 +4682,7 @@ for WB_KIND in memset memcpy store; do
             $WB_RUN $SUITE_TMP/mlrc_wbcse_$$ > /dev/null 2>&1 || WB_GOT=$?
         fi
         if [ "$WB_GOT" = "52" ]; then
+            echo "  write_builtins_stop_static_cse $WB_KIND $WB_ARCH: PASS"
             PASS=$((PASS + 1))
         else
             echo "FAIL: write_builtins_stop_static_cse $WB_KIND $WB_ARCH (exit $WB_GOT, want 52; 50 = stale g reused, 99 = layout probe failed)"
@@ -5194,6 +5207,7 @@ for OR3_K in atomic_load vload8 vload16 vload32 vload64 vptr_load dev_load asm e
             fi
             case $OR3_SH in S) OR3_WANT="2 0" ;; B) OR3_WANT="3 0" ;; L) OR3_WANT="1 1" ;; esac
             if [ "$OR3_N" = "$OR3_WANT" ]; then
+                echo "  side_effect_stops_static_cse_listing $OR3_K $OR3_ARCH$(or_shape_name $OR3_SH): PASS"
                 PASS=$((PASS + 1))
             else
                 echo "FAIL: side_effect_stops_static_cse_listing $OR3_K $OR3_ARCH$(or_shape_name $OR3_SH) (static loads, in loops: $OR3_N, want $OR3_WANT)"
@@ -5224,6 +5238,7 @@ for OR4_K in win_load_library win_get_proc_address call_ptr_win64; do
         fi
         case $OR4_SH in S) OR4_WANT="2 0" ;; B) OR4_WANT="3 0" ;; L) OR4_WANT="1 1" ;; esac
         if [ "$OR4_N" = "$OR4_WANT" ]; then
+            echo "  side_effect_stops_static_cse_listing $OR4_K windows-x86_64$(or_shape_name $OR4_SH): PASS"
             PASS=$((PASS + 1))
         else
             echo "FAIL: side_effect_stops_static_cse_listing $OR4_K windows-x86_64$(or_shape_name $OR4_SH) (static loads, in loops: $OR4_N, want $OR4_WANT)"
@@ -5387,6 +5402,7 @@ for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
             [ "$VX_N" = " $VX_WANT 0" ] || VX_BAD="$VX_BAD $VX_W:$VX_N"
         done
         if [ -z "$VX_BAD" ]; then
+            echo "  volatile_barriers_by_width $VX_O $VX_A${VX_M:+ $VX_M}: PASS"
             PASS=$((PASS + 1))
         else
             echo "FAIL: volatile_barriers_by_width $VX_O $VX_A${VX_M:+ $VX_M} (volatile/unsafe barrier counts, want $VX_WANT 0:$VX_BAD)"
@@ -5419,6 +5435,7 @@ for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
         if [ "$VX_B1" != "$VX_B2" ] || [ -z "$VX_B1" ] || [ "$VX_B1" = no-listing ]; then VX_BAD="$VX_BAD u$VX_W: block [$VX_B1] builtin [$VX_B2];"; fi
     done
     if [ -z "$VX_BAD" ]; then
+        echo "  volatile_block_store_barrier_is_vstores $VX_A${VX_M:+ $VX_M}: PASS"
         PASS=$((PASS + 1))
     else
         echo "FAIL: volatile_block_store_barrier_is_vstores $VX_A${VX_M:+ $VX_M} ($VX_BAD)"
@@ -6099,6 +6116,7 @@ except (IndexError, OSError) as e:
 PYEOF
 )
 if [ "$CSEPIN" = "ok" ]; then
+    echo "  cse_invalidate_set_pinned: PASS"
     PASS=$((PASS + 1))
 else
     echo "FAIL: cse_invalidate_set_pinned ($CSEPIN)"
@@ -12506,6 +12524,7 @@ sed -e 's/^    ld\.global\.f32 %f1, /    ld.volatile.global.f32 %f1, /' \
 (cd "$DIR/.." && $MLRC --arch=x86_64 --target=nvptx "test_tmp_nvv_$$.mlr" -o "$NVV_T/k" > /dev/null 2>&1)
 NVV_N=$(grep -c 'volatile' "$NVV_T/want.ptx")
 if [ "$NVV_N" = 2 ] && grep -q 'volatile { \*(ap' "$DIR/../test_tmp_nvv_$$.mlr" && cmp -s "$NVV_T/k.ptx" "$NVV_T/want.ptx"; then
+    echo "  nvptx_volatile_is_ld_st_volatile: PASS"
     PASS=$((PASS + 1))
 else
     echo "FAIL: nvptx_volatile_is_ld_st_volatile (want the golden PTX with ld.volatile on %f1 and st.volatile; $NVV_N qualified lines in the expectation; got: $(grep -E '^    (ld|st)\.[a-z.]*global' "$NVV_T/k.ptx" 2>/dev/null | tr -s ' ' | tr '\n' '|'))"
@@ -12527,6 +12546,7 @@ sed -e '101s/ld\.global\./ld.volatile.global./' -e '105s/ld\.global\./ld.volatil
 NVW_N=$(grep -c 'volatile' "$NVW_T/want.ptx")
 NVW_M=$(grep -c 'volatile {' "$DIR/../test_tmp_nvw_$$.mlr")
 if [ "$NVW_N" = 4 ] && [ "$NVW_M" = 4 ] && cmp -s "$NVW_T/k.ptx" "$NVW_T/want.ptx"; then
+    echo "  nvptx_volatile_f64_u64: PASS"
     PASS=$((PASS + 1))
 else
     echo "FAIL: nvptx_volatile_f64_u64 (want the golden PTX with 4 volatile lines; $NVW_N in the expectation, $NVW_M volatile blocks in the source; got: $(grep -E '^    (ld|st)\.volatile' "$NVW_T/k.ptx" 2>/dev/null | tr -s ' ' | tr '\n' '|'))"
