@@ -98,16 +98,17 @@ All notable changes to `mlrc` are documented in this file.
 - **The lexer and import scanner match KernRift's.** Number literals take
   `0X` as well as `0x`, and `_` as a digit separator in every base and in
   floats (`1_000_000`, `0xFF_FF`, `1_0.5`) but not in a float's exponent
-  (#785); a prefix with no digits (`0x`, `0x_`) is malformed. A number glued to a letter, a stray digit or a quote
-  (`5x`, `0b1012`, `10.5fx`) is one malformed literal instead of a number
-  plus an identifier. f-string segments take the escapes a plain string
-  takes on every backend (`\n` printed as backslash-n, `{{` as two braces).
-  Each imported file is lexed on its own, so an unterminated literal is
-  reported in its own file instead of swallowing the importer. `#lang` is
-  accepted on the first line of every file. An import path is read the way
-  the lexer reads a string; a backslash, a line end, a NUL or an empty path
-  in it is an error (`import ""` crashed the compiler), and importing a
-  directory is an error instead of a crash.
+  (#785); a prefix with no digits (`0x`, `0x_`) is malformed. A number glued
+  to a letter, a stray digit or a quote (`5x`, `0b1012`, `10.5fx`) is one
+  malformed literal instead of a number plus an identifier. f-string
+  segments take the escapes a plain string takes on every backend (`\n`
+  printed as backslash-n, `{{` as two braces). Each imported file is lexed
+  on its own, so an unterminated literal is reported in its own file instead
+  of swallowing the importer. `#lang` is accepted on the first line of every
+  file. An import path is read the way the lexer reads a string; a
+  backslash, a line end, a NUL or an empty path in it is an error (`import
+  ""` crashed the compiler), and importing a directory is an error instead
+  of a crash.
 - **Enum values, static array sizes and device addresses read every
   literal form.** Each had its own digit loop: an enum value took `_` for a
   digit (`A = 1_000` was 50000), and an array size, a device base address
