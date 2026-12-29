@@ -10,6 +10,11 @@ if [ -n "${MLR_SUITE_ACTIVE:-}" ]; then echo "FATAL: tests/run_tests.sh started 
 export MLR_SUITE_ACTIVE=$$
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+# Whitespace in the checkout path is refused up front (6e00603, review round
+# 10): rows pass paths unquoted in hundreds of places ($MLRC, $DIR), so such
+# a run would fail rows at random rather than say why. The scratch root is
+# checked by mlr_test_root below, which allows a narrower set still.
+case "$DIR" in *[[:space:]]*) echo "FATAL: the checkout path '$DIR' contains whitespace, which this suite does not support; move the checkout" >&2; exit 2 ;; esac
 MLRC="${MLRC:-$DIR/../build/mlrc3}"
 # MLRC_RAW: the SAME compiler under test, with no flags injected and as an
 # absolute path, for the rows that must invoke it flag-free (the fat path,
@@ -16426,6 +16431,26 @@ if [ -z "$SRI_WHY" ]; then
     PASS=$((PASS + 1)); echo "  suite_refuses_inner_suite: PASS (MLR_SUITE_ACTIVE refusal + export are the first statements; an inner suite exits 2 at once, before any row)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: suite_refuses_inner_suite ($SRI_WHY )"
+fi
+# suite_refuses_whitespace_checkout: a checkout path with whitespace in it is
+# refused before anything runs (the rows splice $DIR unquoted). The child is
+# this file reached through a symlinked directory whose name has a space, so
+# its $DIR has one; it runs with MLR_T0_CHILD=1, so a child that got past the
+# refusal stops at the headroom check (exit 3) instead of running rows.
+TOTAL=$((TOTAL + 1))
+SRW_WHY=""
+SRW_D=$(mktemp -d "$SUITE_TMP/srw.XXXXXX")
+mkdir -p "$SRW_D/ws dir" "$SRW_D/t" && ln -s "$DIR" "$SRW_D/ws dir/tests"
+env -u MLR_SUITE_ACTIVE MLR_T0_CHILD=1 TMPDIR="$SRW_D/t" MLR_TEST_TMP="$SRW_D/t" MLRC=/bin/false \
+    timeout -k 5 15 bash "$SRW_D/ws dir/tests/run_tests.sh" > "$SRW_D/out" 2> "$SRW_D/err" < /dev/null; SRW_RC=$?
+if [ "$SRW_RC" != 2 ] || ! grep -qF "FATAL: the checkout path '$SRW_D/ws dir/tests' contains whitespace" "$SRW_D/err" || [ -n "$(ls -A "$SRW_D/t")" ]; then
+    SRW_WHY=" [rc $SRW_RC, stderr '$(head -c 160 "$SRW_D/err")', scratch has '$(ls -A "$SRW_D/t" | tr '\n' ' ')']"
+fi
+rm -rf "$SRW_D"
+if [ -z "$SRW_WHY" ]; then
+    PASS=$((PASS + 1)); echo "  suite_refuses_whitespace_checkout: PASS"
+else
+    FAIL=$((FAIL + 1)); echo "FAIL: suite_refuses_whitespace_checkout$SRW_WHY"
 fi
 
 # suite_tmp_nothing_outside_root (guard; the last scratch check of the run):

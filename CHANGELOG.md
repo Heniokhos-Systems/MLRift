@@ -551,6 +551,9 @@ All notable changes to `mlrc` are documented in this file.
 - **An escape outside the grammar's set is an error** (`invalid escape`),
   and `\x` needs exactly two hex digits, in strings, characters and
   f-strings.
+- **`make test` refuses a checkout path with whitespace in it** (exit 2,
+  naming the path): the suite splices paths unquoted, so such a run failed
+  rows at random. The scratch root was already restricted.
 - **Glued and malformed number literals are errors** (see Fixed), and so
   is a `_` in a float's exponent (`1e1_0` was 1e10 on the default backend
   and 110 under `--legacy`).

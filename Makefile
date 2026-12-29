@@ -87,6 +87,9 @@ build/mlrc: build/mlrc.mlr
 	chmod +x build/mlrc
 
 # Run test suite
+# - Refused up front if the checkout path contains whitespace: the suite
+#   passes paths unquoted in hundreds of places and does not support it
+#   (tests/run_tests.sh refuses it too; its scratch root is checked there).
 # - MLRC_RAW is build/mlrc itself, by absolute path: the compiler under test
 #   with no flags injected, for the rows that pass their own flags (the
 #   lexer / import-scanner parity block). Those rows use MLRC_RAW, else $MLRC
@@ -94,7 +97,8 @@ build/mlrc: build/mlrc.mlr
 #   fall back to a build/ compiler on their own.
 test: build/mlrc
 	@echo "=== Running MLRift test suite ==="
-	@t="build/mlrc-test.$$$$"; \
+	@case "$(CURDIR)" in *[[:space:]]*) echo "error: make test: the checkout path '$(CURDIR)' contains whitespace, which the suite does not support; move the checkout" >&2; exit 2 ;; esac; \
+	 t="build/mlrc-test.$$$$"; \
 	 printf '%s\n' '#!/bin/bash' 'exec "$${0%/*}/mlrc" --arch=x86_64 "$$@"' > "$$t" && chmod +x "$$t" && mv -f "$$t" build/mlrc-test || exit 1; \
 	 MLRC="$(CURDIR)/build/mlrc-test" MLRC_RAW="$(CURDIR)/build/mlrc" bash tests/run_tests.sh
 
