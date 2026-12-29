@@ -119,6 +119,11 @@ All notable changes to `mlrc` are documented in this file.
 - **`scripts/rebuild_helper_cos.sh` runs hipcc only on request**
   (`--hipcc-mks8-16`), writes to a private directory unless `--production`,
   and fails when any emit fails.
+- **Tests: `esp32_krc_identity` compares against a pinned KernRift only
+  (#786).** It used to find a `../KernRift` beside the checkout, so its
+  answer depended on whatever revision was checked out there. It now runs
+  only when `KERNRIFT_DIR` names a checkout with a built `build/krc2` (a
+  broken one is a FAIL) and is otherwise a counted SKIP citing #786.
 - **`--emit=asm` decodes `cmp rax, imm32`** instead of printing a bogus
   `lock` line; `--help` lines fit 80 columns.
 

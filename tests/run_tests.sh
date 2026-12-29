@@ -6977,7 +6977,7 @@ fi
 rm -rf "$TWAI_DIR"
 
 # --- esp32 dual-core / atomic-CAS build gate ---
-# Important finding 2 (final review): esp32_krc_identity above only builds
+# Important finding 2 (final review): esp32_krc_identity below only builds
 # the fixed hello/minimal/twai_loopback set, so none of this branch's
 # xtensa-specific work — op-93 (atomic CAS) emission, the core1_entry
 # preamble/predicate, the 6c dispatch, or the "../../std/" import convention
@@ -7008,29 +7008,25 @@ done
 # --- esp32 image byte-identity vs the KernRift reference compiler ---
 # MLRift's xtensa/esp32 backend is a near-verbatim graft of KernRift's, and the
 # bar the plain-xtensa port met was 17/17 byte-identical images. Hold the same
-# bar for the esp-image path: when a KernRift checkout with a built krc2 is
-# available next door, compile the SAME sources with both compilers and require
-# identical bytes. SKIP cleanly when it is not (KernRift is not a dependency of
-# this repo).
+# bar for the esp-image path: compile the SAME sources with both compilers and
+# require identical bytes.
+#
+# The reference must be pinned (#786): it runs only when KERNRIFT_DIR names a
+# KernRift checkout with a built build/krc2 that the caller chose. It no longer
+# looks for a ../KernRift beside this repository: that is whatever revision
+# a developer has checked out there, and its images moved away from these
+# (#786), so the row's answer depended on someone else's work tree. Without
+# KERNRIFT_DIR this is a counted SKIP naming #786. The reference checkout is
+# only read: krc2 compiles its examples/esp32 sources into this suite's own
+# scratch directory.
 echo ""
 echo "--- esp32 vs KernRift krc byte-identity ---"
-# Where KernRift is: KERNRIFT_DIR names it explicitly; otherwise the checkout
-# beside this repository's MAIN working tree, found through git's common dir --
-# so a worktree under .worktrees/<branch> finds the same ../KernRift the main
-# checkout does (DIR/../../KernRift from a worktree is .worktrees/KernRift,
-# which never exists) -- and, outside git, the directory beside this tree.
 KR_NEXT="${KERNRIFT_DIR:-}"
-if [ -z "$KR_NEXT" ]; then
-    KR_GCD=$(mlr_git -C "$DIR/.." rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
-    if [ -n "$KR_GCD" ] && [ -d "$(dirname "$KR_GCD")/../KernRift" ]; then
-        KR_NEXT="$(dirname "$KR_GCD")/../KernRift"
-    else
-        KR_NEXT="$DIR/../../KernRift"
-    fi
-fi
 KRC_REF="$KR_NEXT/build/krc2"
 TOTAL=$((TOTAL + 1))
-if [ -x "$KRC_REF" ] && [ -d "$KR_NEXT/examples/esp32" ]; then
+if [ -z "$KR_NEXT" ]; then
+    skip_row esp32_krc_identity "no pinned KernRift reference: set KERNRIFT_DIR to a checkout with build/krc2 (#786)"
+elif [ -x "$KRC_REF" ] && [ -d "$KR_NEXT/examples/esp32" ]; then
     ESP_X_OK=1
     ESP_X_DIR=$(mktemp -d "$SUITE_TMP/mlrc_espx_XXXXXX")
     ESP_X_NAMES=""
@@ -7062,7 +7058,8 @@ if [ -x "$KRC_REF" ] && [ -d "$KR_NEXT/examples/esp32" ]; then
     fi
     rm -rf "$ESP_X_DIR"
 else
-    echo "  esp32_krc_identity: SKIP (no KernRift checkout with a built build/krc2 at $KR_NEXT (set KERNRIFT_DIR))"; PASS=$((PASS + 1)); SKIP=$((SKIP + 1))
+    FAIL=$((FAIL + 1))
+    echo "FAIL: esp32_krc_identity (KERNRIFT_DIR=$KR_NEXT has no executable build/krc2 or no examples/esp32)"
 fi
 
 # --- esp32 import failure must abort with exit 1, not exit 0 + a written image ---
