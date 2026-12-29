@@ -8652,7 +8652,7 @@ rm -rf "$FGN"
 
 # The set of targets and the set of BACKENDS a run actually compared must be
 # stated, not inferred. `--emit=obj` is gated OUT of the IR path
-# (src/main.mlr:3779,:3788), so an object comparison alone checks the LEGACY
+# (src/main.mlr:3780,:3789), so an object comparison alone checks the LEGACY
 # backend -- not the one that ships. A unit with an entry point is therefore
 # also linked and compared on the IR backend; a unit without one cannot be,
 # and has to say so. riscv32/xtensa were named only in source comments.
@@ -18680,7 +18680,7 @@ fi
 # --emit=obj object. LANGUAGE.md §1 says they change nothing in the output;
 # if one starts to, this row goes red and the doc has to change with it.
 TOTAL=$((TOTAL + 1))
-ANP_D=$(mktemp -d "${TMPDIR:-/tmp}/anp.XXXXXX")
+ANP_D="$SUITE_TMP/anp"; mkdir -p "$ANP_D"
 printf 'struct H { u8 a  u32 b }\nstatic uint64 g = 1\nconst uint64 C = 2\nfn f(uint64 x) -> uint64 { return x + 1 }\nfn main() { H h  h.b = 3  exit(f(g) + C + h.b) }\n' > "$ANP_D/base.mlr"
 ANP_WHY=""
 anp_case() { # <label> <sed expression>
