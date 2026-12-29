@@ -18501,99 +18501,6 @@ else
 fi
 rm -rf "$STK_D"
 
-# --- readme_test_count_matches_suite (#652) ---
-# README.md's one "make test     # P/T" line states the suite's row count T.
-# Every other current count claim must say the same P/T:
-# - each "make test  # P/T" line (indented or not) in the TRACKED
-#   CONTRIBUTING.md and docs/*.md (git ls-files, so an ignored or untracked
-#   note -- docs/superpowers/ -- is never read); "tests pass" prose there is
-#   history, not a claim;
-# - each "<P>/<T> tests pass" in README.md that is not marked as history.
-#   Forms seen: commas (1,024/1,024), blanks around the slash (832 / 832),
-#   bold, code or HTML marks after the numbers (**832/832**, <b>832/832</b>),
-#   and any run of blanks or a no-break space (raw, &nbsp;, &#160; or
-#   &#xA0;) between the words.
-# The history marker is explicit, never guessed from headings: a README line
-# is history when it sits between a line that is only "<!-- history -->" and
-# the next line that is only "<!-- /history -->" (the v1.1.0 highlights
-# list), or ends with "<!-- historical -->". Both are invisible when
-# rendered. A marker line may be indented by at most 3 spaces; one indented
-# further (or by a tab) is a code block and is not a marker. Code fences are
-# not parsed: a claim or a marker inside one counts like any other line, so
-# an old count in a fenced example takes either marker.
-# A marker pair hides only what lies between its two lines. These are FAILs:
-# a marker left open, a second open inside an open block, a close with no
-# open, and a line starting with ``` or ~~~ (after up to 3 spaces) inside an
-# open block -- a history block must not span a code fence, which is how a
-# fenced marker example would otherwise hide the prose after it (reported
-# once per block, so an unclosed marker's own line still shows).
-# A trailing CR (a CRLF checkout) is dropped from every line first.
-# Not supported: a claim wrapped across two lines ("832/832" then "tests
-# pass" on the next) is not seen; headings play no part (setext or ATX).
-# CONTRIBUTING.md says the same.
-# Outside a git checkout only README.md is checked, and the PASS line says so.
-# T is a constant of the source text on every host: every row counts whether or
-# not its tool or arch is present (a missing one gives a counted SKIP), and the
-# static leg tests/helpers/count_sites.py proves it -- it parses this file and
-# reports every count that could run a host-dependent number of times, every
-# count that does not resolve exactly once, and every row that can SKIP but
-# prints nothing on its open path. Its fixture pins each rule, both ways. P is
-# PASS on the run the README line was taken from; only T is pinned.
-TOTAL=$((TOTAL + 1))
-RC_WHY=""; RC_GITWHY=""
-RC_LINES=$(tr -d '\r' < "$DIR/../README.md" | grep -E '^[[:space:]]*make test[[:space:]]+#')
-RC_N=$(printf '%s\n' "$RC_LINES" | grep -c .)
-RC_P=$(printf '%s\n' "$RC_LINES" | sed -n 's/^make test[[:space:]][[:space:]]*# \([0-9][0-9]*\)\/\([0-9][0-9]*\)$/\1/p')
-RC_T=$(printf '%s\n' "$RC_LINES" | sed -n 's/^make test[[:space:]][[:space:]]*# \([0-9][0-9]*\)\/\([0-9][0-9]*\)$/\2/p')
-if [ "$RC_N" != "1" ]; then
-    RC_WHY="README.md has $RC_N 'make test  # ...' lines (indented ones included), want exactly one"
-elif [ -z "$RC_P" ] || [ -z "$RC_T" ]; then
-    RC_WHY="README.md's line '$RC_LINES' is not 'make test  # <P>/<T>' at the start of the line"
-elif [ "$RC_T" != "$TOTAL" ]; then
-    RC_WHY="README says $RC_T, the suite has $TOTAL"
-elif [ "$RC_P" -gt "$RC_T" ]; then
-    RC_WHY="README's passed count $RC_P is above its total $RC_T"
-elif RC_GITWHY=$(mlr_git_tree_why "$DIR/.."); RC_DOCS=$( {
-        awk -v nb="$(printf '\302\240')" '{ sub(/\r$/, ""); gsub(nb, " "); gsub(/&nbsp;/, " "); gsub(/&#(160|[xX][aA]0);/, " ") }
-             /^(   |  | )?<!-- history -->[[:space:]]*$/ { if (h) print "README.md:" NR ": a second <!-- history --> inside the one opened at line " h; else { h = NR; hf = 0 }; next }
-             /^(   |  | )?<!-- \/history -->[[:space:]]*$/ { if (!h) print "README.md:" NR ": <!-- /history --> with no <!-- history --> open"; h = 0; next }
-             h && !hf && /^(   |  | )?(```|~~~)/ { print "README.md:" NR ": a history block (opened at line " h ") spans a code fence"; hf = 1 }
-             h || /<!-- historical -->[[:space:]]*$/ { next }
-             { s = $0
-               while (match(s, /[0-9][0-9,]*[[:space:]]*\/[[:space:]]*[0-9][0-9,]*([*_`]|<\/?[A-Za-z][A-Za-z0-9]*>)*[[:space:]]+tests[[:space:]]+pass/)) {
-                 m = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH); gsub(/,/, "", m)
-                 match(m, /[0-9]+/); p = substr(m, RSTART, RLENGTH); m = substr(m, RSTART + RLENGTH)
-                 match(m, /[0-9]+/); print "README.md:" NR ":" p "/" substr(m, RSTART, RLENGTH) " tests pass" } }
-             END { if (h) print "README.md:" h ": <!-- history --> is never closed by <!-- /history -->" }' "$DIR/../README.md"
-        if [ -z "$RC_GITWHY" ]; then
-            mlr_git -C "$DIR/.." ls-files -z -- CONTRIBUTING.md 'docs/*.md' | while IFS= read -r -d '' RC_F; do
-                tr -d '\r' < "$DIR/../$RC_F" | grep -nE '^[[:space:]]*make test[[:space:]]+# [0-9]+/[0-9]+[[:space:]]*$' | sed "s|^|$RC_F:|"
-            done
-        fi
-      } | grep -vE "(:$RC_P/$RC_T tests pass|# $RC_P/$RC_T[[:space:]]*)\$"); [ -n "$RC_DOCS" ]; then
-    RC_WHY="a current count claim disagrees with README's make test line ($RC_P/$RC_T); every 'make test  # P/T' line in the tracked CONTRIBUTING.md and docs/*.md, and every '<P>/<T> tests pass' in README.md not marked <!-- history --> / <!-- historical -->, must say the same (a stray or unclosed marker is named too): $(printf '%s\n' "$RC_DOCS" | head -3 | tr '\n' ' ')"
-elif [ "$SKIP" -gt "$PASS" ]; then
-    RC_WHY="SKIP $SKIP is above PASS $PASS, but a SKIP is counted inside PASS"
-elif ! command -v python3 > /dev/null 2>&1; then
-    RC_WHY="no python3 for tests/helpers/count_sites.py, so the count is unproven on this host"
-else
-    RC_CS=$(python3 "$DIR/helpers/count_sites.py" "$DIR/run_tests.sh" 2>&1); RC_CS_ST=$?
-    RC_FX=$(python3 "$DIR/helpers/count_sites.py" --fixture "$DIR/fixtures/count_sites.txt" 2>&1); RC_FX_ST=$?
-    if [ "$RC_CS_ST" != "0" ]; then
-        RC_WHY="count_sites.py: $(printf '%s\n' "$RC_CS" | tail -1); first: $(printf '%s\n' "$RC_CS" | head -3 | tr '\n' ' ')"
-    elif [ "$RC_FX_ST" != "0" ]; then
-        RC_WHY="count_sites.py fixture: $(printf '%s\n' "$RC_FX" | tail -1); first: $(printf '%s\n' "$RC_FX" | head -3 | tr '\n' ' ')"
-    fi
-fi
-if [ -z "$RC_WHY" ]; then
-    PASS=$((PASS + 1))
-    echo "  readme_test_count_matches_suite: PASS (README and suite both say $TOTAL rows${RC_GITWHY:+; only README.md checked, CONTRIBUTING.md and docs/ need git ls-files: $RC_GITWHY}; count_sites.py: 0 reports, fixture exact)"
-else
-    echo "FAIL: readme_test_count_matches_suite ($RC_WHY)"
-    FAIL=$((FAIL + 1))
-fi
-
- 
 # --- top-level junk is a parse error (register item 99; KernRift's rows) --------
 # It used to be skipped one token at a time without a word, which hid three
 # distinct mistakes. Each refusal row below compiles clean on a compiler
@@ -19335,6 +19242,99 @@ fi
 rm -rf "$LIP_D"
 # --- end of lexer / import-scanner parity (ANCHOR LEXIMP END) ---
 
+# --- readme_test_count_matches_suite (#652) ---
+# README.md's one "make test     # P/T" line states the suite's row count T.
+# Every other current count claim must say the same P/T:
+# - each "make test  # P/T" line (indented or not) in the TRACKED
+#   CONTRIBUTING.md and docs/*.md (git ls-files, so an ignored or untracked
+#   note -- docs/superpowers/ -- is never read); "tests pass" prose there is
+#   history, not a claim;
+# - each "<P>/<T> tests pass" in README.md that is not marked as history.
+#   Forms seen: commas (1,024/1,024), blanks around the slash (832 / 832),
+#   bold, code or HTML marks after the numbers (**832/832**, <b>832/832</b>),
+#   and any run of blanks or a no-break space (raw, &nbsp;, &#160; or
+#   &#xA0;) between the words.
+# The history marker is explicit, never guessed from headings: a README line
+# is history when it sits between a line that is only "<!-- history -->" and
+# the next line that is only "<!-- /history -->" (the v1.1.0 highlights
+# list), or ends with "<!-- historical -->". Both are invisible when
+# rendered. A marker line may be indented by at most 3 spaces; one indented
+# further (or by a tab) is a code block and is not a marker. Code fences are
+# not parsed: a claim or a marker inside one counts like any other line, so
+# an old count in a fenced example takes either marker.
+# A marker pair hides only what lies between its two lines. These are FAILs:
+# a marker left open, a second open inside an open block, a close with no
+# open, and a line starting with ``` or ~~~ (after up to 3 spaces) inside an
+# open block -- a history block must not span a code fence, which is how a
+# fenced marker example would otherwise hide the prose after it (reported
+# once per block, so an unclosed marker's own line still shows).
+# A trailing CR (a CRLF checkout) is dropped from every line first.
+# Not supported: a claim wrapped across two lines ("832/832" then "tests
+# pass" on the next) is not seen; headings play no part (setext or ATX).
+# CONTRIBUTING.md says the same.
+# Outside a git checkout only README.md is checked, and the PASS line says so.
+# T is a constant of the source text on every host: every row counts whether or
+# not its tool or arch is present (a missing one gives a counted SKIP), and the
+# static leg tests/helpers/count_sites.py proves it -- it parses this file and
+# reports every count that could run a host-dependent number of times, every
+# count that does not resolve exactly once, and every row that can SKIP but
+# prints nothing on its open path. Its fixture pins each rule, both ways. P is
+# PASS on the run the README line was taken from; only T is pinned.
+TOTAL=$((TOTAL + 1))
+RC_WHY=""; RC_GITWHY=""
+RC_LINES=$(tr -d '\r' < "$DIR/../README.md" | grep -E '^[[:space:]]*make test[[:space:]]+#')
+RC_N=$(printf '%s\n' "$RC_LINES" | grep -c .)
+RC_P=$(printf '%s\n' "$RC_LINES" | sed -n 's/^make test[[:space:]][[:space:]]*# \([0-9][0-9]*\)\/\([0-9][0-9]*\)$/\1/p')
+RC_T=$(printf '%s\n' "$RC_LINES" | sed -n 's/^make test[[:space:]][[:space:]]*# \([0-9][0-9]*\)\/\([0-9][0-9]*\)$/\2/p')
+if [ "$RC_N" != "1" ]; then
+    RC_WHY="README.md has $RC_N 'make test  # ...' lines (indented ones included), want exactly one"
+elif [ -z "$RC_P" ] || [ -z "$RC_T" ]; then
+    RC_WHY="README.md's line '$RC_LINES' is not 'make test  # <P>/<T>' at the start of the line"
+elif [ "$RC_T" != "$TOTAL" ]; then
+    RC_WHY="README says $RC_T, the suite has $TOTAL"
+elif [ "$RC_P" -gt "$RC_T" ]; then
+    RC_WHY="README's passed count $RC_P is above its total $RC_T"
+elif RC_GITWHY=$(mlr_git_tree_why "$DIR/.."); RC_DOCS=$( {
+        awk -v nb="$(printf '\302\240')" '{ sub(/\r$/, ""); gsub(nb, " "); gsub(/&nbsp;/, " "); gsub(/&#(160|[xX][aA]0);/, " ") }
+             /^(   |  | )?<!-- history -->[[:space:]]*$/ { if (h) print "README.md:" NR ": a second <!-- history --> inside the one opened at line " h; else { h = NR; hf = 0 }; next }
+             /^(   |  | )?<!-- \/history -->[[:space:]]*$/ { if (!h) print "README.md:" NR ": <!-- /history --> with no <!-- history --> open"; h = 0; next }
+             h && !hf && /^(   |  | )?(```|~~~)/ { print "README.md:" NR ": a history block (opened at line " h ") spans a code fence"; hf = 1 }
+             h || /<!-- historical -->[[:space:]]*$/ { next }
+             { s = $0
+               while (match(s, /[0-9][0-9,]*[[:space:]]*\/[[:space:]]*[0-9][0-9,]*([*_`]|<\/?[A-Za-z][A-Za-z0-9]*>)*[[:space:]]+tests[[:space:]]+pass/)) {
+                 m = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH); gsub(/,/, "", m)
+                 match(m, /[0-9]+/); p = substr(m, RSTART, RLENGTH); m = substr(m, RSTART + RLENGTH)
+                 match(m, /[0-9]+/); print "README.md:" NR ":" p "/" substr(m, RSTART, RLENGTH) " tests pass" } }
+             END { if (h) print "README.md:" h ": <!-- history --> is never closed by <!-- /history -->" }' "$DIR/../README.md"
+        if [ -z "$RC_GITWHY" ]; then
+            mlr_git -C "$DIR/.." ls-files -z -- CONTRIBUTING.md 'docs/*.md' | while IFS= read -r -d '' RC_F; do
+                tr -d '\r' < "$DIR/../$RC_F" | grep -nE '^[[:space:]]*make test[[:space:]]+# [0-9]+/[0-9]+[[:space:]]*$' | sed "s|^|$RC_F:|"
+            done
+        fi
+      } | grep -vE "(:$RC_P/$RC_T tests pass|# $RC_P/$RC_T[[:space:]]*)\$"); [ -n "$RC_DOCS" ]; then
+    RC_WHY="a current count claim disagrees with README's make test line ($RC_P/$RC_T); every 'make test  # P/T' line in the tracked CONTRIBUTING.md and docs/*.md, and every '<P>/<T> tests pass' in README.md not marked <!-- history --> / <!-- historical -->, must say the same (a stray or unclosed marker is named too): $(printf '%s\n' "$RC_DOCS" | head -3 | tr '\n' ' ')"
+elif [ "$SKIP" -gt "$PASS" ]; then
+    RC_WHY="SKIP $SKIP is above PASS $PASS, but a SKIP is counted inside PASS"
+elif ! command -v python3 > /dev/null 2>&1; then
+    RC_WHY="no python3 for tests/helpers/count_sites.py, so the count is unproven on this host"
+else
+    RC_CS=$(python3 "$DIR/helpers/count_sites.py" "$DIR/run_tests.sh" 2>&1); RC_CS_ST=$?
+    RC_FX=$(python3 "$DIR/helpers/count_sites.py" --fixture "$DIR/fixtures/count_sites.txt" 2>&1); RC_FX_ST=$?
+    if [ "$RC_CS_ST" != "0" ]; then
+        RC_WHY="count_sites.py: $(printf '%s\n' "$RC_CS" | tail -1); first: $(printf '%s\n' "$RC_CS" | head -3 | tr '\n' ' ')"
+    elif [ "$RC_FX_ST" != "0" ]; then
+        RC_WHY="count_sites.py fixture: $(printf '%s\n' "$RC_FX" | tail -1); first: $(printf '%s\n' "$RC_FX" | head -3 | tr '\n' ' ')"
+    fi
+fi
+if [ -z "$RC_WHY" ]; then
+    PASS=$((PASS + 1))
+    echo "  readme_test_count_matches_suite: PASS (README and suite both say $TOTAL rows${RC_GITWHY:+; only README.md checked, CONTRIBUTING.md and docs/ need git ls-files: $RC_GITWHY}; count_sites.py: 0 reports, fixture exact)"
+else
+    echo "FAIL: readme_test_count_matches_suite ($RC_WHY)"
+    FAIL=$((FAIL + 1))
+fi
+
+ 
 # --- Summary ---
 echo ""
 if [ $((PASS + FAIL)) -ne "$TOTAL" ]; then
