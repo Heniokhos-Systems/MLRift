@@ -17703,7 +17703,10 @@ for TN_A in x86_64 arm64; do
     MLRC_TEST__DARWIN_TICKS=1 timeout -k 5 120 "$TN_C" --test-darwin-ticks-to-ns --arch=$TN_A --emit=asm "$TK_F" -o $TN_D/tk.s > /dev/null 2>&1
     if [ ! -s $TN_D/tk.s ]; then TK_W="--emit=asm wrote nothing"
     else
-        if [ $TN_A = x86_64 ]; then TK_P=': 44 89 *$'; TK_1='mov rax, \[rsp+'; TK_2='mov r8, \[rsp+'
+        # x86_64: the split starts with `44 89 c1` (mov ecx, r8d), one listing
+        # line since the listing sizes every instruction (it used to print
+        # `44 89` and `c1` as two lines).
+        if [ $TN_A = x86_64 ]; then TK_P=': 44 89 c1 *$'; TK_1='mov rax, \[rsp+'; TK_2='mov r8, \[rsp+'
         else TK_P=': 2a0b03ea'; TK_1='ldr x9, \[sp, #'; TK_2='ldr x11, \[sp, #'; fi
         TK_X=$(awk '/^spilled:/{p=1} /^main:/{p=0} p' $TN_D/tk.s | grep -B2 -m1 "$TK_P" | head -2)
         { grep -q "$TK_1" <<< "$(head -1 <<< "$TK_X")" && grep -q "$TK_2" <<< "$(sed -n 2p <<< "$TK_X")"; } \
