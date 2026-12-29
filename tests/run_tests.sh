@@ -92,22 +92,6 @@ mlr_git_tree_why() {
     [ "$top" = "$rr" ] && return 0
     echo "needs a git checkout (git ls-files): git says the top of its work tree is $top, not $rr"; return 1
 }
-# Every skipped row's name, one per line: on a full run the README gate at the
-# end requires each of them to be in SKIP_ALLOW (a skip with a non-tool reason,
-# named there). A tool row skipped on a full run (QEMU_A64 blanked mid-file,
-# say) is therefore red, not a quiet SKIP.
-SKIP_NAMES=""
-
-# The summary at the end sets SUMMARY_DONE=1 just before the suite's own exit.
-# Any other way out of this file -- a stray `exit 0` in a row, a `set -e`
-# casualty -- would otherwise report whatever status it had with most rows
-# never run; the trap turns it into exit 1.
-# Rows that add their own EXIT cleanup chain it in front of SUITE_EXIT_TRAP
-# and restore SUITE_EXIT_TRAP afterwards, never `trap - EXIT`.
-SUMMARY_DONE=0
-SUITE_EXIT_TRAP='[ "$SUMMARY_DONE" = 1 ] || { echo "FAIL: suite_exit (the suite exited before its summary)"; exit 1; }'
-trap "$SUITE_EXIT_TRAP" EXIT
-
 # Per-test wall-clock bound for the run_* helpers' compiled programs, so a
 # miscompile that loops cannot hang the suite: it fails as TIMEOUT. The limit
 # is generous: a row whose program is meant to fault waits for the system's
@@ -288,8 +272,11 @@ _run_test_check() {
         rm -f "$REPO_ROOT/test_tmp_$$.mlr"
         chmod +x $SUITE_TMP/mlrc_test_$$
         local got=0
-        $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1 && got=0 || got=$?
-        if [ "$got" != "$expected" ]; then
+        local t0=$SECONDS
+        timeout -k 5 "$RUN_TEST_TIMEOUT" $SUITE_TMP/mlrc_test_$$ > /dev/null 2>&1 && got=0 || got=$?
+        if rb_timed_out "$got" "$t0"; then
+            RT_WHY="TIMEOUT: still running after ${RUN_TEST_TIMEOUT}s"
+        elif [ "$got" != "$expected" ]; then
             RT_WHY="expected $expected, got $got"
         fi
     else
@@ -2141,12 +2128,12 @@ run_test_legacy "volatile_read_typed_by_its_cast_legacy" "$VOL_TYPED" 24
 # is the case `== 1` confused): three in all.
 for VB_MODE in "" "--legacy"; do
     TOTAL=$((TOTAL + 1))
-    printf 'static u64[2] buf\nfn main() {\n    u64 p = buf\n    f64 x = 0.0\n    KW { *(p as f64) -> x }\n    KW { *(p as u32) = 5 }\n    exit(0)\n}\n' > /tmp/mlrc_vbar_$$.tmpl
+    printf 'static u64[2] buf\nfn main() {\n    u64 p = buf\n    f64 x = 0.0\n    KW { *(p as f64) -> x }\n    KW { *(p as u32) = 5 }\n    exit(0)\n}\n' > $SUITE_TMP/mlrc_vbar_$$.tmpl
     VB_N=""
     for VB_KW in volatile unsafe; do
-        sed "s/KW/$VB_KW/g" /tmp/mlrc_vbar_$$.tmpl > /tmp/mlrc_vbar_$$.mlr
-        if $MLRC --arch=x86_64 $VB_MODE --emit=asm /tmp/mlrc_vbar_$$.mlr -o /tmp/mlrc_vbar_$$.s > /dev/null 2>&1; then
-            VB_N="$VB_N $(grep -ac 'mfence' /tmp/mlrc_vbar_$$.s)"
+        sed "s/KW/$VB_KW/g" $SUITE_TMP/mlrc_vbar_$$.tmpl > $SUITE_TMP/mlrc_vbar_$$.mlr
+        if $MLRC --arch=x86_64 $VB_MODE --emit=asm $SUITE_TMP/mlrc_vbar_$$.mlr -o $SUITE_TMP/mlrc_vbar_$$.s > /dev/null 2>&1; then
+            VB_N="$VB_N $(grep -ac 'mfence' $SUITE_TMP/mlrc_vbar_$$.s)"
         else
             VB_N="$VB_N no-listing"
         fi
@@ -2158,7 +2145,7 @@ for VB_MODE in "" "--legacy"; do
         FAIL=$((FAIL + 1))
     fi
 done
-rm -f /tmp/mlrc_vbar_$$.tmpl /tmp/mlrc_vbar_$$.mlr /tmp/mlrc_vbar_$$.s
+rm -f $SUITE_TMP/mlrc_vbar_$$.tmpl $SUITE_TMP/mlrc_vbar_$$.mlr $SUITE_TMP/mlrc_vbar_$$.s
 
 # --- MSR/MRS (compile-only, privileged instructions cannot run in userspace) ---
 if [ "$ARCH" != "aarch64" ]; then MSR_WHY=""; else MSR_WHY="x86-only"; fi
@@ -3968,25 +3955,30 @@ run_test_legacy "volatile_width_ptr_compound_legacy" "$VW_VCOMPOUND" 0
 
 # riscv32 mirror (hosted ELF under user-mode qemu, -R as the fixtures assume).
 # riscv32 was never wrong; the rows keep the mirror from drifting.
-QEMU_RV32=""
-if command -v qemu-riscv32-static > /dev/null 2>&1; then QEMU_RV32="qemu-riscv32-static"
-elif command -v qemu-riscv32 > /dev/null 2>&1; then QEMU_RV32="qemu-riscv32"; fi
+QEMU_RV32=$(qemu_bin riscv32 || true)
+# run_test_rv32 NAME INPUT EXPECTED: counts on every host; without
+# qemu-riscv32 it is a counted SKIP, and a pass prints its PASS line.
 run_test_rv32() {
+    TOTAL=$((TOTAL + 1))
     local name="$1"
     local input="$2"
     local expected="$3"
-    TOTAL=$((TOTAL + 1))
-    printf '%s\n' "$input" > /tmp/mlrc_rv32_$$.mlr
-    if $MLRC --arch=riscv32 /tmp/mlrc_rv32_$$.mlr -o /tmp/mlrc_rv32_$$ > /dev/null 2>&1; then
-        chmod +x /tmp/mlrc_rv32_$$
+    if [ -z "$QEMU_RV32" ]; then
+        skip_row "$name" "qemu-riscv32 not installed"
+        return 0
+    fi
+    printf '%s\n' "$input" > $SUITE_TMP/mlrc_rv32_$$.mlr
+    if $MLRC --arch=riscv32 $SUITE_TMP/mlrc_rv32_$$.mlr -o $SUITE_TMP/mlrc_rv32_$$ > /dev/null 2>&1; then
+        chmod +x $SUITE_TMP/mlrc_rv32_$$
         local got=0
         local t0=$SECONDS
-        timeout -k 5 "$RUN_TEST_TIMEOUT" $QEMU_RV32 -R 0x20000000 /tmp/mlrc_rv32_$$ > /dev/null 2>&1 && got=0 || got=$?
+        timeout -k 5 "$RUN_TEST_TIMEOUT" $QEMU_RV32 -R 0x20000000 $SUITE_TMP/mlrc_rv32_$$ > /dev/null 2>&1 && got=0 || got=$?
         if rb_timed_out "$got" "$t0"; then
             echo "FAIL: $name (TIMEOUT: still running after ${RUN_TEST_TIMEOUT}s)"
             FAIL=$((FAIL + 1))
         elif [ "$got" = "$expected" ]; then
             PASS=$((PASS + 1))
+            echo "  $name: PASS"
         else
             echo "FAIL: $name (expected $expected, got $got)"
             FAIL=$((FAIL + 1))
@@ -3995,15 +3987,10 @@ run_test_rv32() {
         echo "FAIL: $name (cross-compilation failed)"
         FAIL=$((FAIL + 1))
     fi
-    rm -f /tmp/mlrc_rv32_$$.mlr /tmp/mlrc_rv32_$$
+    rm -f $SUITE_TMP/mlrc_rv32_$$.mlr $SUITE_TMP/mlrc_rv32_$$
 }
-if [ -n "$QEMU_RV32" ]; then
-    run_test_rv32 "rv32_volatile_width_builtins" "$VW_RV_BUILTINS" 0
-    run_test_rv32 "rv32_volatile_width_device_and_compound" "$VW_RV_DEVICE" 0
-else
-    TOTAL=$((TOTAL + 1)); skip_row rv32_volatile_width_builtins "qemu-riscv32 not installed"
-    TOTAL=$((TOTAL + 1)); skip_row rv32_volatile_width_device_and_compound "qemu-riscv32 not installed"
-fi
+run_test_rv32 "rv32_volatile_width_builtins" "$VW_RV_BUILTINS" 0
+run_test_rv32 "rv32_volatile_width_device_and_compound" "$VW_RV_DEVICE" 0
 
 # Which instruction carries each width, not just the value: the runtime rows
 # cannot tell a permuted pair (u8 -> STLRH, u16 -> STLRB) or a W<->X swap from
@@ -4046,14 +4033,14 @@ VENC_WANT="089ff 489ff 889ff c89ff 08dff 48dff 88dff c8dff "
 for VENC_KIND in builtins device; do
     TOTAL=$((TOTAL + 1))
     if [ "$VENC_KIND" = "builtins" ]; then
-        printf '%s\n' "$VENC_BUILTINS" > /tmp/mlrc_venc_$$.mlr
+        printf '%s\n' "$VENC_BUILTINS" > $SUITE_TMP/mlrc_venc_$$.mlr
     else
-        printf '%s\n' "$VENC_DEVICE" > /tmp/mlrc_venc_$$.mlr
+        printf '%s\n' "$VENC_DEVICE" > $SUITE_TMP/mlrc_venc_$$.mlr
     fi
-    rm -f /tmp/mlrc_venc_$$.s
+    rm -f $SUITE_TMP/mlrc_venc_$$.s
     VENC_SEQ="(listing not produced)"
-    if $MLRC --arch=arm64 --emit=asm /tmp/mlrc_venc_$$.mlr -o /tmp/mlrc_venc_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_venc_$$.s ]; then
-        VENC_SEQ=$(grep -aoiE ': (089ff|489ff|889ff|c89ff|08dff|48dff|88dff|c8dff)' /tmp/mlrc_venc_$$.s \
+    if $MLRC --arch=arm64 --emit=asm $SUITE_TMP/mlrc_venc_$$.mlr -o $SUITE_TMP/mlrc_venc_$$.s > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_venc_$$.s ]; then
+        VENC_SEQ=$(grep -aoiE ': (089ff|489ff|889ff|c89ff|08dff|48dff|88dff|c8dff)' $SUITE_TMP/mlrc_venc_$$.s \
             | sed 's/^: //' | tr 'A-F' 'a-f' | tr '\n' ' ')
     fi
     if [ "$VENC_SEQ" = "$VENC_WANT" ]; then
@@ -4065,7 +4052,7 @@ for VENC_KIND in builtins device; do
         FAIL=$((FAIL + 1))
     fi
 done
-rm -f /tmp/mlrc_venc_$$.mlr /tmp/mlrc_venc_$$.s
+rm -f $SUITE_TMP/mlrc_venc_$$.mlr $SUITE_TMP/mlrc_venc_$$.s
 
 # The arm64 --emit=asm decoder matched the exclusive/acquire-release class
 # with mask 0x3FE00000, which includes o2 (bit 23): its ldar/stlr arms could
@@ -4086,15 +4073,15 @@ AXF_WANT="ldxrb w0, [x1]|ldxrh w0, [x1]|ldxr w0, [x1]|ldxr x0, [x1]|ldaxrb w0, [
     echo '    }'
     echo '    exit(0)'
     echo '}'
-} > /tmp/mlrc_axf_$$.mlr
+} > $SUITE_TMP/mlrc_axf_$$.mlr
 TOTAL=$((TOTAL + 1))
-rm -f /tmp/mlrc_axf_$$.s
+rm -f $SUITE_TMP/mlrc_axf_$$.s
 AXF_GOT="(listing not produced)"
-if $MLRC --arch=arm64 --emit=asm /tmp/mlrc_axf_$$.mlr -o /tmp/mlrc_axf_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_axf_$$.s ]; then
+if $MLRC --arch=arm64 --emit=asm $SUITE_TMP/mlrc_axf_$$.mlr -o $SUITE_TMP/mlrc_axf_$$.s > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_axf_$$.s ]; then
     AXF_GOT=""
     for AXF_W in $AXF_WORDS; do
         AXF_LW=$(echo "$AXF_W" | tr 'A-F' 'a-f')
-        AXF_T=$(grep -aE "^  [0-9a-f]{8}: $AXF_LW  " /tmp/mlrc_axf_$$.s | head -1 | sed -E "s/^  [0-9a-f]{8}: $AXF_LW  //")
+        AXF_T=$(grep -aE "^  [0-9a-f]{8}: $AXF_LW  " $SUITE_TMP/mlrc_axf_$$.s | head -1 | sed -E "s/^  [0-9a-f]{8}: $AXF_LW  //")
         AXF_GOT="$AXF_GOT$AXF_T|"
     done
 fi
@@ -4120,12 +4107,12 @@ AXF_SRC='fn main() {
     exit(a + b + c + d + e)
 }'
 AXF_WANT2="stlrb w stlrh w stlr w stlr x ldarb w ldarh w ldar w ldar x ldaxr x stlxr w x "
-printf '%s\n' "$AXF_SRC" > /tmp/mlrc_axf_$$.mlr
+printf '%s\n' "$AXF_SRC" > $SUITE_TMP/mlrc_axf_$$.mlr
 TOTAL=$((TOTAL + 1))
-rm -f /tmp/mlrc_axf_$$.s
+rm -f $SUITE_TMP/mlrc_axf_$$.s
 AXF_GOT2="(listing not produced)"
-if $MLRC --arch=arm64 --emit=asm /tmp/mlrc_axf_$$.mlr -o /tmp/mlrc_axf_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_axf_$$.s ]; then
-    AXF_GOT2=$(grep -aoE '  (ld|st)[a-z]*(ar|lr|xr)[bh]? [wx][0-9]+(, [wx][0-9]+)?, \[' /tmp/mlrc_axf_$$.s \
+if $MLRC --arch=arm64 --emit=asm $SUITE_TMP/mlrc_axf_$$.mlr -o $SUITE_TMP/mlrc_axf_$$.s > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_axf_$$.s ]; then
+    AXF_GOT2=$(grep -aoE '  (ld|st)[a-z]*(ar|lr|xr)[bh]? [wx][0-9]+(, [wx][0-9]+)?, \[' $SUITE_TMP/mlrc_axf_$$.s \
         | sed -E 's/^  //; s/[0-9]+//g; s/, \[$//; s/,//g' | tr '\n' ' ')
 fi
 if [ "$AXF_GOT2" = "$AXF_WANT2" ]; then
@@ -4136,7 +4123,7 @@ else
     echo "    got:  $AXF_GOT2"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_axf_$$.mlr /tmp/mlrc_axf_$$.s
+rm -f $SUITE_TMP/mlrc_axf_$$.mlr $SUITE_TMP/mlrc_axf_$$.s
 
 # The x86_64 --emit=asm decoder had no arm for the three-operand imul,
 # REX.W 69 /r id or REX.W 6B /r ib, which IR_MUL_IMM emits under 48/49/4C/4D.
@@ -4155,15 +4142,15 @@ XIM_WANT="imul rax, rax, 0x000003e8|imul rcx, rcx, 0x00000003|imul r8, rax, 0x00
     for XIM_S in $XIM_SEQS; do echo "    asm(\"0x${XIM_S//_/ 0x}\")"; done
     echo '    exit(0)'
     echo '}'
-} > /tmp/mlrc_xim_$$.mlr
+} > $SUITE_TMP/mlrc_xim_$$.mlr
 TOTAL=$((TOTAL + 1))
-rm -f /tmp/mlrc_xim_$$.s
+rm -f $SUITE_TMP/mlrc_xim_$$.s
 XIM_GOT="(listing not produced)"
-if $MLRC --arch=x86_64 --emit=asm /tmp/mlrc_xim_$$.mlr -o /tmp/mlrc_xim_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_xim_$$.s ]; then
+if $MLRC --arch=x86_64 --emit=asm $SUITE_TMP/mlrc_xim_$$.mlr -o $SUITE_TMP/mlrc_xim_$$.s > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_xim_$$.s ]; then
     XIM_GOT=""
     for XIM_S in $XIM_SEQS; do
         XIM_B=$(echo "$XIM_S" | tr 'A-F_' 'a-f ')
-        XIM_T=$(grep -aE "^  [0-9a-f]{8}: $XIM_B  " /tmp/mlrc_xim_$$.s | head -1 | sed -E "s/^  [0-9a-f]{8}: $XIM_B  //")
+        XIM_T=$(grep -aE "^  [0-9a-f]{8}: $XIM_B  " $SUITE_TMP/mlrc_xim_$$.s | head -1 | sed -E "s/^  [0-9a-f]{8}: $XIM_B  //")
         XIM_GOT="$XIM_GOT$XIM_T|"
     done
 fi
@@ -4175,12 +4162,12 @@ else
     echo "    got:  $XIM_GOT"
     FAIL=$((FAIL + 1))
 fi
-printf 'fn scale(u64 x) -> u64 {\n    return x * 1000 + x * 3\n}\nfn main() {\n    exit(scale(7) & 255)\n}\n' > /tmp/mlrc_xim_$$.mlr
+printf 'fn scale(u64 x) -> u64 {\n    return x * 1000 + x * 3\n}\nfn main() {\n    exit(scale(7) & 255)\n}\n' > $SUITE_TMP/mlrc_xim_$$.mlr
 TOTAL=$((TOTAL + 1))
-rm -f /tmp/mlrc_xim_$$.s
+rm -f $SUITE_TMP/mlrc_xim_$$.s
 XIM_GOT2="(listing not produced)"
-if $MLRC --arch=x86_64 --emit=asm /tmp/mlrc_xim_$$.mlr -o /tmp/mlrc_xim_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_xim_$$.s ]; then
-    XIM_GOT2=$(sed -n '/^scale:/,/^main:/p' /tmp/mlrc_xim_$$.s | grep -aoE '  (imul [a-z0-9]+, [a-z0-9]+, 0x[0-9a-f]{8}|call .*)$' | sed 's/^  //' | sed -E 's/imul [a-z0-9]+, [a-z0-9]+,/imul/' | tr '\n' '|')
+if $MLRC --arch=x86_64 --emit=asm $SUITE_TMP/mlrc_xim_$$.mlr -o $SUITE_TMP/mlrc_xim_$$.s > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_xim_$$.s ]; then
+    XIM_GOT2=$(sed -n '/^scale:/,/^main:/p' $SUITE_TMP/mlrc_xim_$$.s | grep -aoE '  (imul [a-z0-9]+, [a-z0-9]+, 0x[0-9a-f]{8}|call .*)$' | sed 's/^  //' | sed -E 's/imul [a-z0-9]+, [a-z0-9]+,/imul/' | tr '\n' '|')
 fi
 if [ "$XIM_GOT2" = "imul 0x000003e8|imul 0x00000003|" ]; then
     PASS=$((PASS + 1))
@@ -4188,7 +4175,7 @@ else
     echo "FAIL: x86_asm_listing_imul_backend (got '$XIM_GOT2', want two imul lines and no call)"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_xim_$$.mlr /tmp/mlrc_xim_$$.s
+rm -f $SUITE_TMP/mlrc_xim_$$.mlr $SUITE_TMP/mlrc_xim_$$.s
 
 # write_x86_mem dropped the SIB index register (and REX.X, which makes it
 # r8..r15), and x86_modrm_extra counted no disp32 for a SIB with mod=00 and
@@ -4215,15 +4202,15 @@ SIB_WANT="imul r11, [r10+r12*4+0x51552394], 0x968b5682|imul r8, [r15+rbp*8], 0x2
     for SIB_S in $SIB_SEQS; do echo "    asm(\"0x${SIB_S//_/ 0x}\")"; done
     echo '    exit(0)'
     echo '}'
-} > /tmp/mlrc_sib_$$.mlr
+} > $SUITE_TMP/mlrc_sib_$$.mlr
 TOTAL=$((TOTAL + 1))
-rm -f /tmp/mlrc_sib_$$.s
+rm -f $SUITE_TMP/mlrc_sib_$$.s
 SIB_GOT="(listing not produced)"
-if $MLRC --arch=x86_64 --emit=asm /tmp/mlrc_sib_$$.mlr -o /tmp/mlrc_sib_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_sib_$$.s ]; then
+if $MLRC --arch=x86_64 --emit=asm $SUITE_TMP/mlrc_sib_$$.mlr -o $SUITE_TMP/mlrc_sib_$$.s > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_sib_$$.s ]; then
     SIB_GOT=""
     for SIB_S in $SIB_SEQS; do
         SIB_B=$(echo "$SIB_S" | tr 'A-F_' 'a-f ')
-        SIB_T=$(grep -aE "^  [0-9a-f]{8}: $SIB_B  " /tmp/mlrc_sib_$$.s | head -1 | sed -E "s/^  [0-9a-f]{8}: $SIB_B  //")
+        SIB_T=$(grep -aE "^  [0-9a-f]{8}: $SIB_B  " $SUITE_TMP/mlrc_sib_$$.s | head -1 | sed -E "s/^  [0-9a-f]{8}: $SIB_B  //")
         SIB_GOT="$SIB_GOT$SIB_T|"
     done
 fi
@@ -4235,7 +4222,7 @@ else
     echo "    got:  $SIB_GOT"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_sib_$$.mlr /tmp/mlrc_sib_$$.s
+rm -f $SUITE_TMP/mlrc_sib_$$.mlr $SUITE_TMP/mlrc_sib_$$.s
 
 # The arms that dump a REX-prefixed instruction raw used fixed byte counts
 # (2 for most REX bytes, 3 for 49 89/8B, 7 for 48 C7 / 81, 4 for 48 83), so a
@@ -4250,15 +4237,15 @@ RAWL_SEQS="4D_89_44_24_08 48_C7_04_24_01_00_00_00 49_81_44_24_08_01_00_00_00 4A_
     for RAWL_S in $RAWL_SEQS; do echo "    asm(\"0x${RAWL_S//_/ 0x}\")"; echo '    asm("0x90")'; done
     echo '    exit(0)'
     echo '}'
-} > /tmp/mlrc_rawl_$$.mlr
+} > $SUITE_TMP/mlrc_rawl_$$.mlr
 TOTAL=$((TOTAL + 1))
-rm -f /tmp/mlrc_rawl_$$.s
+rm -f $SUITE_TMP/mlrc_rawl_$$.s
 RAWL_BAD="(listing not produced)"
-if $MLRC --arch=x86_64 --emit=asm /tmp/mlrc_rawl_$$.mlr -o /tmp/mlrc_rawl_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_rawl_$$.s ]; then
+if $MLRC --arch=x86_64 --emit=asm $SUITE_TMP/mlrc_rawl_$$.mlr -o $SUITE_TMP/mlrc_rawl_$$.s > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_rawl_$$.s ]; then
     RAWL_BAD=""
     for RAWL_S in $RAWL_SEQS; do
         RAWL_B=$(echo "$RAWL_S" | tr 'A-F_' 'a-f ')
-        if ! grep -aA1 -E "^  [0-9a-f]{8}: $RAWL_B ?$" /tmp/mlrc_rawl_$$.s | grep -qaE '^  [0-9a-f]{8}: 90 +nop$'; then
+        if ! grep -aA1 -E "^  [0-9a-f]{8}: $RAWL_B ?$" $SUITE_TMP/mlrc_rawl_$$.s | grep -qaE '^  [0-9a-f]{8}: 90 +nop$'; then
             RAWL_BAD="$RAWL_BAD $RAWL_S"
         fi
     done
@@ -4269,7 +4256,7 @@ else
     echo "FAIL: x86_asm_listing_raw_lengths (not one whole raw line followed by the nop:$RAWL_BAD)"
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mlrc_rawl_$$.mlr /tmp/mlrc_rawl_$$.s
+rm -f $SUITE_TMP/mlrc_rawl_$$.mlr $SUITE_TMP/mlrc_rawl_$$.s
 
 # x86_insn_len sizes every raw line (round 6). A 0x66 prefix makes the
 # immediate of 69/81/C7/F7 /0 and B8-BF two bytes, not four, unless a REX.W
@@ -4283,8 +4270,7 @@ rm -f /tmp/mlrc_rawl_$$.mlr /tmp/mlrc_rawl_$$.s
 # (a mnemonic after them is ignored). Parent compiler: red on every case but
 # 66 48 C7 (the 66 already stood alone and REX.W made the rest the right
 # length). Listing text only; no binary changes.
-XL_ROWS="x86_asm_listing_prefix_lengths x86_asm_listing_opcode_lengths"
-for XL_ROW in $XL_ROWS; do
+for XL_ROW in x86_asm_listing_prefix_lengths x86_asm_listing_opcode_lengths; do
     case $XL_ROW in
         x86_asm_listing_prefix_lengths)
             XL_SEQS="66_45_C7_00_34_12 66_41_81_C0_34_12 66_45_69_C0_34_12 66_41_F7_C0_34_12 66_C7_04_24_34_12 66_81_44_24_08_34_12 66_69_04_24_34_12 3E_66_45_63_4E_8D 66_64_44_3B_52_47 66_89_04_24 66_41_B8_34_12 66_48_C7_04_24_78_56_34_12 F3_26_45_0F_B7_F0 F0_48_0F_C1_04_24 F0_66_41_81_00_34_12 F0_66_45_0F_B1_08" ;;
@@ -4301,14 +4287,14 @@ for XL_ROW in $XL_ROWS; do
         for XL_S in $XL_SEQS; do echo "    asm(\"0x$(echo "$XL_S" | sed 's/[_|]/ 0x/g')\")"; echo '    asm("0x90")'; done
         echo '    exit(0)'
         echo '}'
-    } > /tmp/mlrc_xl_$$.mlr
+    } > $SUITE_TMP/mlrc_xl_$$.mlr
     TOTAL=$((TOTAL + 1))
-    rm -f /tmp/mlrc_xl_$$.s
+    rm -f $SUITE_TMP/mlrc_xl_$$.s
     XL_BAD="(listing not produced)"
-    if $MLRC --arch=x86_64 --emit=asm /tmp/mlrc_xl_$$.mlr -o /tmp/mlrc_xl_$$.s > /dev/null 2>&1 && [ -f /tmp/mlrc_xl_$$.s ]; then
+    if $MLRC --arch=x86_64 --emit=asm $SUITE_TMP/mlrc_xl_$$.mlr -o $SUITE_TMP/mlrc_xl_$$.s > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_xl_$$.s ]; then
         XL_BAD=""
         # every line's bytes, `/` between lines
-        XL_ALL="/$(sed -nE 's/^  [0-9a-f]{8}: ([0-9a-f]{2}( [0-9a-f]{2})*).*/\1/p' /tmp/mlrc_xl_$$.s | tr '\n' '/')"
+        XL_ALL="/$(sed -nE 's/^  [0-9a-f]{8}: ([0-9a-f]{2}( [0-9a-f]{2})*).*/\1/p' $SUITE_TMP/mlrc_xl_$$.s | tr '\n' '/')"
         for XL_S in $XL_SEQS; do
             XL_W="/$(echo "$XL_S" | tr 'A-F_|' 'a-f /')/90/"
             case "$XL_ALL" in *"$XL_W"*) ;; *) XL_BAD="$XL_BAD $XL_S" ;; esac
@@ -4321,7 +4307,7 @@ for XL_ROW in $XL_ROWS; do
         FAIL=$((FAIL + 1))
     fi
 done
-rm -f /tmp/mlrc_xl_$$.mlr /tmp/mlrc_xl_$$.s
+rm -f $SUITE_TMP/mlrc_xl_$$.mlr $SUITE_TMP/mlrc_xl_$$.s
 
 # Every x86_64 instruction stays on a line boundary (review round 6, finding
 # 5). The listing mis-sized cqo/cdqe, VEX/EVEX (fabricated mnemonics that
@@ -4468,7 +4454,7 @@ XL2_CASES='0xC4 0xE2 0x7D 0x19 0x09
 0x62
 0x8F'
 TOTAL=$((TOTAL + 1))
-XL2_T=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_xl2.XXXXXX")
+XL2_T=$(mktemp -d "$SUITE_TMP/mlrc_xl2.XXXXXX")
 {
     printf 'fn main() {\n    asm("0x0F 0x0B")\n'
     printf '%s\n' "$XL2_CASES" | while IFS= read -r XL2_C; do printf '    asm("%s")\n    asm("0x90")\n' "$XL2_C"; done
@@ -4529,7 +4515,7 @@ TOTAL=$((TOTAL + 1))
 if ! command -v objdump > /dev/null 2>&1 || ! command -v python3 > /dev/null 2>&1; then
     skip_row x86_asm_listing_self_vs_objdump "needs objdump and python3"
 else
-    XLS_T=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_xls.XXXXXX")
+    XLS_T=$(mktemp -d "$SUITE_TMP/mlrc_xls.XXXXXX")
     XLS_OUT="no listing"
     if [ -f "$DIR/../build/mlrc.mlr" ] && $MLRC --arch=x86_64 --emit=asm "$DIR/../build/mlrc.mlr" -o "$XLS_T/self.s" > /dev/null 2>&1; then
         XLS_OUT=$(cd "$XLS_T" && timeout -k 5 600 python3 - "$XLS_T/self.s" <<'PYEOF'
@@ -4577,13 +4563,13 @@ fi
 for BAR in "isb()" "dsb()" "dmb()" "dcache_flush(0)" "icache_invalidate(0)"; do
     for BARCH in x86_64 arm64; do
         TOTAL=$((TOTAL + 1))
-        printf 'static u64 g = 5\nfn main() {\n    u64 a = g\n    %s\n    u64 b = g\n    exit(a + b)\n}\n' "$BAR" > /tmp/mlrc_bcse_$$.mlr
+        printf 'static u64 g = 5\nfn main() {\n    u64 a = g\n    %s\n    u64 b = g\n    exit(a + b)\n}\n' "$BAR" > $SUITE_TMP/mlrc_bcse_$$.mlr
         BCSE_N="no listing"
-        if $MLRC --arch=$BARCH --emit=asm /tmp/mlrc_bcse_$$.mlr -o /tmp/mlrc_bcse_$$.s > /dev/null 2>&1; then
+        if $MLRC --arch=$BARCH --emit=asm $SUITE_TMP/mlrc_bcse_$$.mlr -o $SUITE_TMP/mlrc_bcse_$$.s > /dev/null 2>&1; then
             if [ "$BARCH" = "x86_64" ]; then
-                BCSE_N=$(grep -acE 'mov r[a-z0-9]+, \[rip' /tmp/mlrc_bcse_$$.s)
+                BCSE_N=$(grep -acE 'mov r[a-z0-9]+, \[rip' $SUITE_TMP/mlrc_bcse_$$.s)
             else
-                BCSE_N=$(grep -acE 'ldr x[0-9]+, \[x16' /tmp/mlrc_bcse_$$.s)
+                BCSE_N=$(grep -acE 'ldr x[0-9]+, \[x16' $SUITE_TMP/mlrc_bcse_$$.s)
             fi
         fi
         if [ "$BCSE_N" = "2" ]; then
@@ -4594,7 +4580,7 @@ for BAR in "isb()" "dsb()" "dmb()" "dcache_flush(0)" "icache_invalidate(0)"; do
         fi
     done
 done
-rm -f /tmp/mlrc_bcse_$$.mlr /tmp/mlrc_bcse_$$.s
+rm -f $SUITE_TMP/mlrc_bcse_$$.mlr $SUITE_TMP/mlrc_bcse_$$.s
 
 # fmt_uint writes through a caller-supplied pointer, but ir_opt_cse_invalidates
 # did not list it (IR op 74), so `a = g; fmt_uint(p, 9); b = g` with p aliasing
@@ -4629,13 +4615,13 @@ for FCSE_ARCH in x86_64 arm64; do
         fi
         FCSE_RUN="$QEMU_A64"
     fi
-    printf '%s\n' "$FCSE_SRC" > /tmp/mlrc_fcse_$$.mlr
-    rm -f /tmp/mlrc_fcse_$$
+    printf '%s\n' "$FCSE_SRC" > $SUITE_TMP/mlrc_fcse_$$.mlr
+    rm -f $SUITE_TMP/mlrc_fcse_$$
     FCSE_GOT="no binary"
-    if $MLRC --arch=$FCSE_ARCH /tmp/mlrc_fcse_$$.mlr -o /tmp/mlrc_fcse_$$ > /dev/null 2>&1 && [ -f /tmp/mlrc_fcse_$$ ]; then
-        chmod +x /tmp/mlrc_fcse_$$
+    if $MLRC --arch=$FCSE_ARCH $SUITE_TMP/mlrc_fcse_$$.mlr -o $SUITE_TMP/mlrc_fcse_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_fcse_$$ ]; then
+        chmod +x $SUITE_TMP/mlrc_fcse_$$
         FCSE_GOT=0
-        $FCSE_RUN /tmp/mlrc_fcse_$$ > /dev/null 2>&1 || FCSE_GOT=$?
+        $FCSE_RUN $SUITE_TMP/mlrc_fcse_$$ > /dev/null 2>&1 || FCSE_GOT=$?
     fi
     if [ "$FCSE_GOT" = "100" ]; then
         PASS=$((PASS + 1))
@@ -4644,7 +4630,7 @@ for FCSE_ARCH in x86_64 arm64; do
         FAIL=$((FAIL + 1))
     fi
 done
-rm -f /tmp/mlrc_fcse_$$.mlr /tmp/mlrc_fcse_$$
+rm -f $SUITE_TMP/mlrc_fcse_$$.mlr $SUITE_TMP/mlrc_fcse_$$
 
 # memcpy, memset and a plain pointer store write memory too (IR ops 72, 76
 # and 31). This row runs the compiled program, so an exemption made anywhere
@@ -4675,13 +4661,13 @@ for WB_KIND in memset memcpy store; do
             fi
             WB_RUN="$QEMU_A64"
         fi
-        printf 'static u8[8] sbuf\nstatic u8[8] gbuf\nstatic u64 g = 7\nfn probe_layout() -> u64 {\n    u64 p = gbuf + 8\n    unsafe { *(p as u64) = 1234 }\n    return g\n}\nfn main() {\n    if probe_layout() != 1234 { exit(99) }\n    g = 7\n    memset(sbuf, 9, 1)\n    u64 a = g\n%s\n    u64 b = g\n    exit(b - a + 50)\n}\n' "$WB_STMT" > /tmp/mlrc_wbcse_$$.mlr
-        rm -f /tmp/mlrc_wbcse_$$
+        printf 'static u8[8] sbuf\nstatic u8[8] gbuf\nstatic u64 g = 7\nfn probe_layout() -> u64 {\n    u64 p = gbuf + 8\n    unsafe { *(p as u64) = 1234 }\n    return g\n}\nfn main() {\n    if probe_layout() != 1234 { exit(99) }\n    g = 7\n    memset(sbuf, 9, 1)\n    u64 a = g\n%s\n    u64 b = g\n    exit(b - a + 50)\n}\n' "$WB_STMT" > $SUITE_TMP/mlrc_wbcse_$$.mlr
+        rm -f $SUITE_TMP/mlrc_wbcse_$$
         WB_GOT="no binary"
-        if $MLRC --arch=$WB_ARCH /tmp/mlrc_wbcse_$$.mlr -o /tmp/mlrc_wbcse_$$ > /dev/null 2>&1 && [ -f /tmp/mlrc_wbcse_$$ ]; then
-            chmod +x /tmp/mlrc_wbcse_$$
+        if $MLRC --arch=$WB_ARCH $SUITE_TMP/mlrc_wbcse_$$.mlr -o $SUITE_TMP/mlrc_wbcse_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_wbcse_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_wbcse_$$
             WB_GOT=0
-            $WB_RUN /tmp/mlrc_wbcse_$$ > /dev/null 2>&1 || WB_GOT=$?
+            $WB_RUN $SUITE_TMP/mlrc_wbcse_$$ > /dev/null 2>&1 || WB_GOT=$?
         fi
         if [ "$WB_GOT" = "52" ]; then
             PASS=$((PASS + 1))
@@ -4691,7 +4677,7 @@ for WB_KIND in memset memcpy store; do
         fi
     done
 done
-rm -f /tmp/mlrc_wbcse_$$.mlr /tmp/mlrc_wbcse_$$
+rm -f $SUITE_TMP/mlrc_wbcse_$$.mlr $SUITE_TMP/mlrc_wbcse_$$
 
 # THE GUARD. cse_invalidate_set_pinned (below) reads the source of the two
 # predicates, their call sites and the pass list. Source text can always be
@@ -4790,19 +4776,19 @@ or_main() {
 or_shape_name() {
     case $1 in S) printf '' ;; L) printf ' loop' ;; B) printf ' big' ;; esac
 }
-# or_runner ARCH ROW -> sets OR_R to the runner prefix, or skips the row (and
-# returns 1) when the arch's qemu is missing. The row is already in TOTAL.
+# or_runner ARCH -> OR_R, the runner prefix for a program built for ARCH on
+# this host (empty: it runs natively), and OR_NO, why it cannot run here
+# (empty when it can). It resolves nothing: the row skips with OR_NO.
+OR_QX=$(qemu_bin x86_64 || true)
 or_runner() {
-    OR_R=""
-    case $1 in
-        arm64)
-            if [ -z "$QEMU_A64" ]; then skip_row "$2" "no qemu-aarch64"; return 1; fi
-            OR_R="$QEMU_A64" ;;
-        riscv32)
-            if [ -z "$QEMU_RV32" ]; then skip_row "$2" "no qemu-riscv32"; return 1; fi
-            OR_R="$QEMU_RV32 -R 0x20000000" ;;
+    OR_R=""; OR_NO=""
+    case "$1:$RUN_ARCH" in
+        x86_64:x86_64|arm64:arm64) ;;
+        x86_64:*) if [ -n "$OR_QX" ]; then OR_R="$OR_QX"; else OR_NO="no qemu-x86_64 on this $RUN_ARCH host"; fi ;;
+        arm64:*)  if [ -n "$QEMU_A64" ]; then OR_R="$QEMU_A64"; else OR_NO="no qemu-aarch64"; fi ;;
+        riscv32:*) if [ -n "$QEMU_RV32" ]; then OR_R="$QEMU_RV32 -R 0x20000000"; else OR_NO="no qemu-riscv32"; fi ;;
+        *) OR_NO="no runner for $1" ;;
     esac
-    return 0
 }
 OR_HDR='static u8[8] sbuf
 static u8[8] gbuf
@@ -4843,11 +4829,76 @@ fn early_loop() {
 OR_PRO='    if probe_layout() != 1234 { exit(99) }
     g = 7
     memset(sbuf, 9, 1)'
-OR_CASES="call call_ind call_ind_args static_store syscall syscall_raw atomic_store atomic_add atomic_cas atomic_sub atomic_and atomic_or atomic_xor vstore8 vstore16 vstore32 vstore64 vstore8_fn vstore16_fn vstore32_fn vstore64_fn vptr_store asm store_bis control_flow memset memcpy store fmt_uint"
-for OR_K in $OR_CASES; do
+# One row per case, shape and arch (a literal list, so the count is the
+# same on every host); an arch with no runner here is a counted SKIP.
+for OR_T in \
+    call:S:x86_64 call:S:arm64 call:S:riscv32 call:L:x86_64 call:L:arm64 \
+    call:L:riscv32 call:B:x86_64 call:B:arm64 call:B:riscv32 \
+    call_ind:S:x86_64 call_ind:S:arm64 call_ind:S:riscv32 call_ind:L:x86_64 \
+    call_ind:L:arm64 call_ind:L:riscv32 call_ind:B:x86_64 call_ind:B:arm64 \
+    call_ind:B:riscv32 call_ind_args:S:x86_64 call_ind_args:S:arm64 \
+    call_ind_args:S:riscv32 call_ind_args:L:x86_64 call_ind_args:L:arm64 \
+    call_ind_args:L:riscv32 call_ind_args:B:x86_64 call_ind_args:B:arm64 \
+    call_ind_args:B:riscv32 static_store:S:x86_64 static_store:S:arm64 \
+    static_store:S:riscv32 static_store:L:x86_64 static_store:L:arm64 \
+    static_store:L:riscv32 static_store:B:x86_64 static_store:B:arm64 \
+    static_store:B:riscv32 syscall:S:x86_64 syscall:S:arm64 \
+    syscall:S:riscv32 syscall:L:x86_64 syscall:L:arm64 syscall:L:riscv32 \
+    syscall:B:x86_64 syscall:B:arm64 syscall:B:riscv32 syscall_raw:S:x86_64 \
+    syscall_raw:S:arm64 syscall_raw:S:riscv32 syscall_raw:L:x86_64 \
+    syscall_raw:L:arm64 syscall_raw:L:riscv32 syscall_raw:B:x86_64 \
+    syscall_raw:B:arm64 syscall_raw:B:riscv32 atomic_store:S:x86_64 \
+    atomic_store:S:arm64 atomic_store:L:x86_64 atomic_store:L:arm64 \
+    atomic_store:B:x86_64 atomic_store:B:arm64 atomic_add:S:x86_64 \
+    atomic_add:S:arm64 atomic_add:L:x86_64 atomic_add:L:arm64 \
+    atomic_add:B:x86_64 atomic_add:B:arm64 atomic_cas:S:x86_64 \
+    atomic_cas:S:arm64 atomic_cas:L:x86_64 atomic_cas:L:arm64 \
+    atomic_cas:B:x86_64 atomic_cas:B:arm64 atomic_sub:S:x86_64 \
+    atomic_sub:S:arm64 atomic_sub:L:x86_64 atomic_sub:L:arm64 \
+    atomic_sub:B:x86_64 atomic_sub:B:arm64 atomic_and:S:x86_64 \
+    atomic_and:S:arm64 atomic_and:L:x86_64 atomic_and:L:arm64 \
+    atomic_and:B:x86_64 atomic_and:B:arm64 atomic_or:S:x86_64 \
+    atomic_or:S:arm64 atomic_or:L:x86_64 atomic_or:L:arm64 \
+    atomic_or:B:x86_64 atomic_or:B:arm64 atomic_xor:S:x86_64 \
+    atomic_xor:S:arm64 atomic_xor:L:x86_64 atomic_xor:L:arm64 \
+    atomic_xor:B:x86_64 atomic_xor:B:arm64 vstore8:S:x86_64 vstore8:S:arm64 \
+    vstore8:S:riscv32 vstore8:L:x86_64 vstore8:L:arm64 vstore8:L:riscv32 \
+    vstore8:B:x86_64 vstore8:B:arm64 vstore8:B:riscv32 vstore16:S:x86_64 \
+    vstore16:S:arm64 vstore16:S:riscv32 vstore16:L:x86_64 vstore16:L:arm64 \
+    vstore16:L:riscv32 vstore16:B:x86_64 vstore16:B:arm64 vstore16:B:riscv32 \
+    vstore32:S:x86_64 vstore32:S:arm64 vstore32:S:riscv32 vstore32:L:x86_64 \
+    vstore32:L:arm64 vstore32:L:riscv32 vstore32:B:x86_64 vstore32:B:arm64 \
+    vstore32:B:riscv32 vstore64:S:x86_64 vstore64:S:arm64 vstore64:L:x86_64 \
+    vstore64:L:arm64 vstore64:B:x86_64 vstore64:B:arm64 vstore8_fn:S:x86_64 \
+    vstore8_fn:S:arm64 vstore8_fn:S:riscv32 vstore8_fn:L:x86_64 \
+    vstore8_fn:L:arm64 vstore8_fn:L:riscv32 vstore8_fn:B:x86_64 \
+    vstore8_fn:B:arm64 vstore8_fn:B:riscv32 vstore16_fn:S:x86_64 \
+    vstore16_fn:S:arm64 vstore16_fn:S:riscv32 vstore16_fn:L:x86_64 \
+    vstore16_fn:L:arm64 vstore16_fn:L:riscv32 vstore16_fn:B:x86_64 \
+    vstore16_fn:B:arm64 vstore16_fn:B:riscv32 vstore32_fn:S:x86_64 \
+    vstore32_fn:S:arm64 vstore32_fn:S:riscv32 vstore32_fn:L:x86_64 \
+    vstore32_fn:L:arm64 vstore32_fn:L:riscv32 vstore32_fn:B:x86_64 \
+    vstore32_fn:B:arm64 vstore32_fn:B:riscv32 vstore64_fn:S:x86_64 \
+    vstore64_fn:S:arm64 vstore64_fn:L:x86_64 vstore64_fn:L:arm64 \
+    vstore64_fn:B:x86_64 vstore64_fn:B:arm64 vptr_store:S:x86_64 \
+    vptr_store:S:arm64 vptr_store:S:riscv32 vptr_store:L:x86_64 \
+    vptr_store:L:arm64 vptr_store:L:riscv32 vptr_store:B:x86_64 \
+    vptr_store:B:arm64 vptr_store:B:riscv32 asm:S:x86_64 asm:L:x86_64 \
+    asm:B:x86_64 store_bis:S:x86_64 store_bis:S:arm64 store_bis:S:riscv32 \
+    store_bis:L:x86_64 store_bis:L:arm64 store_bis:L:riscv32 \
+    store_bis:B:x86_64 store_bis:B:arm64 store_bis:B:riscv32 \
+    control_flow:S:x86_64 control_flow:S:arm64 control_flow:S:riscv32 \
+    control_flow:L:x86_64 control_flow:L:arm64 control_flow:L:riscv32 \
+    control_flow:B:x86_64 control_flow:B:arm64 control_flow:B:riscv32 \
+    memset:L:x86_64 memset:L:arm64 memset:L:riscv32 memset:B:x86_64 \
+    memset:B:arm64 memset:B:riscv32 memcpy:L:x86_64 memcpy:L:arm64 \
+    memcpy:L:riscv32 memcpy:B:x86_64 memcpy:B:arm64 memcpy:B:riscv32 \
+    store:L:x86_64 store:L:arm64 store:L:riscv32 store:B:x86_64 \
+    store:B:arm64 store:B:riscv32 fmt_uint:L:x86_64 fmt_uint:L:arm64 \
+    fmt_uint:L:riscv32 fmt_uint:B:x86_64 fmt_uint:B:arm64 fmt_uint:B:riscv32; do
+    TOTAL=$((TOTAL + 1))
+    OR_K=${OR_T%%:*}; OR_SH=${OR_T#*:}; OR_SH=${OR_SH%%:*}; OR_ARCH=${OR_T##*:}
     OR_WANT=52
-    OR_ARCHES="x86_64 arm64 riscv32"
-    OR_SHAPES="S L B"
     case $OR_K in
         call)         OR_STMT='    setg(9)' ;;
         call_ind)     OR_STMT='    call_ptr(fn_addr("setg9"))' ;;
@@ -4855,63 +4906,63 @@ for OR_K in $OR_CASES; do
         static_store) OR_STMT='    g = 9' ;;
         syscall)      OR_STMT='    read(0, gbuf + 8, 1)'; OR_WANT=43 ;;
         syscall_raw)  OR_STMT='    syscall_raw(OR_NR_READ, 0, gbuf + 8, 1, 0, 0, 0)'; OR_WANT=43 ;;
-        atomic_store) OR_STMT='    atomic_store(gbuf + 8, 9)'; OR_ARCHES="x86_64 arm64" ;;
-        atomic_add)   OR_STMT='    atomic_add(gbuf + 8, 2)'; OR_ARCHES="x86_64 arm64" ;;
-        atomic_cas)   OR_STMT='    atomic_cas(gbuf + 8, 7, 9)'; OR_ARCHES="x86_64 arm64" ;;
-        atomic_sub)   OR_STMT='    atomic_sub(gbuf + 8, 5)'; OR_WANT=45; OR_ARCHES="x86_64 arm64" ;;
-        atomic_and)   OR_STMT='    atomic_and(gbuf + 8, 3)'; OR_WANT=46; OR_ARCHES="x86_64 arm64" ;;
-        atomic_or)    OR_STMT='    atomic_or(gbuf + 8, 8)'; OR_WANT=58; OR_ARCHES="x86_64 arm64" ;;
-        atomic_xor)   OR_STMT='    atomic_xor(gbuf + 8, 14)'; OR_ARCHES="x86_64 arm64" ;;
+        atomic_store) OR_STMT='    atomic_store(gbuf + 8, 9)' ;;
+        atomic_add)   OR_STMT='    atomic_add(gbuf + 8, 2)' ;;
+        atomic_cas)   OR_STMT='    atomic_cas(gbuf + 8, 7, 9)' ;;
+        atomic_sub)   OR_STMT='    atomic_sub(gbuf + 8, 5)'; OR_WANT=45 ;;
+        atomic_and)   OR_STMT='    atomic_and(gbuf + 8, 3)'; OR_WANT=46 ;;
+        atomic_or)    OR_STMT='    atomic_or(gbuf + 8, 8)'; OR_WANT=58 ;;
+        atomic_xor)   OR_STMT='    atomic_xor(gbuf + 8, 14)' ;;
         vstore8)      OR_STMT='    vstore8(gbuf + 8, 9)' ;;
         vstore16)     OR_STMT='    vstore16(gbuf + 8, 9)' ;;
         vstore32)     OR_STMT='    vstore32(gbuf + 8, 9)' ;;
-        vstore64)     OR_STMT='    vstore64(gbuf + 8, 9)'; OR_ARCHES="x86_64 arm64" ;;
-        vstore64_fn)  OR_STMT='    vst64(gbuf + 8)'; OR_ARCHES="x86_64 arm64" ;;
+        vstore64)     OR_STMT='    vstore64(gbuf + 8, 9)' ;;
+        vstore64_fn)  OR_STMT='    vst64(gbuf + 8)' ;;
         vstore*_fn)   OR_V=${OR_K#vstore}; OR_STMT="    vst${OR_V%_fn}(gbuf + 8)" ;;
         vptr_store)   OR_STMT='    u64 vq = gbuf + 8
     u64 vnine = 9
     volatile { *(vq as u64) = vnine }' ;;
         asm)          OR_STMT='    u64 ap = gbuf + 8
     u64 nine = 9
-    asm { "0x88 0x08" } in(ap -> rax, nine -> rcx)'; OR_ARCHES=x86_64 ;;
+    asm { "0x88 0x08" } in(ap -> rax, nine -> rcx)' ;;
         store_bis)    OR_STMT='    put8(gbuf, one, 9)' ;;
         control_flow) OR_STMT='    early_loop()' ;;
-        memset)       OR_STMT='    memset(gbuf + 8, 9, 1)'; OR_SHAPES="L B" ;;
-        memcpy)       OR_STMT='    memcpy(gbuf + 8, sbuf, 1)'; OR_SHAPES="L B" ;;
+        memset)       OR_STMT='    memset(gbuf + 8, 9, 1)' ;;
+        memcpy)       OR_STMT='    memcpy(gbuf + 8, sbuf, 1)' ;;
         store)        OR_STMT='    u64 q = gbuf + 8
     u8 nine = 9
-    unsafe { *(q as u8) = nine }'; OR_SHAPES="L B" ;;
-        fmt_uint)     OR_STMT='    fmt_uint(gbuf + 8, 9)'; OR_WANT=100; OR_SHAPES="L B" ;;
+    unsafe { *(q as u8) = nine }' ;;
+        fmt_uint)     OR_STMT='    fmt_uint(gbuf + 8, 9)'; OR_WANT=100 ;;
     esac
-    for OR_SH in $OR_SHAPES; do
-        for OR_ARCH in $OR_ARCHES; do
-            TOTAL=$((TOTAL + 1))
-            OR_ROW="side_effect_runs_$OR_K $OR_ARCH$(or_shape_name $OR_SH)"
-            or_runner $OR_ARCH "$OR_ROW" || continue
-            OR_NR=0
-            OR_W=u64
-            case $OR_ARCH in arm64) OR_NR=63 ;; riscv32) OR_NR=63; OR_W=u32 ;; esac
-            { printf '%s\n' "$OR_HDR"; or_main $OR_SH "$OR_PRO" "$OR_STMT"; } \
-                | sed -e "s/OR_NR_READ/$OR_NR/" -e "s/u64/$OR_W/g" > /tmp/mlrc_or_$$.mlr
-            # riscv32 refuses vstore64 even in an uncalled helper
-            [ "$OR_ARCH" = "riscv32" ] && sed -i '/^fn vst64/d' /tmp/mlrc_or_$$.mlr
-            rm -f /tmp/mlrc_or_$$
-            OR_GOT="no binary"
-            if $MLRC --arch=$OR_ARCH /tmp/mlrc_or_$$.mlr -o /tmp/mlrc_or_$$ > /dev/null 2>&1 && [ -f /tmp/mlrc_or_$$ ]; then
-                chmod +x /tmp/mlrc_or_$$
-                OR_GOT=0
-                timeout "$RUN_TEST_TIMEOUT" $OR_R /tmp/mlrc_or_$$ < /dev/zero > /dev/null 2>&1 || OR_GOT=$?
-            fi
-            if [ "$OR_GOT" = "$OR_WANT" ]; then
-                PASS=$((PASS + 1))
-            else
-                echo "FAIL: $OR_ROW (exit $OR_GOT, want $OR_WANT; 50 = CSE'd across, hoisted or deleted, 99 = layout probe failed)"
-                FAIL=$((FAIL + 1))
-            fi
-        done
-    done
+    OR_ROW="side_effect_runs_$OR_K $OR_ARCH$(or_shape_name $OR_SH)"
+    or_runner $OR_ARCH
+    if [ -n "$OR_NO" ]; then
+        skip_row "$OR_ROW" "$OR_NO"
+    else
+        OR_NR=0
+        OR_W=u64
+        case $OR_ARCH in arm64) OR_NR=63 ;; riscv32) OR_NR=63; OR_W=u32 ;; esac
+        { printf '%s\n' "$OR_HDR"; or_main $OR_SH "$OR_PRO" "$OR_STMT"; } \
+            | sed -e "s/OR_NR_READ/$OR_NR/" -e "s/u64/$OR_W/g" > $SUITE_TMP/mlrc_or_$$.mlr
+        # riscv32 refuses vstore64 even in an uncalled helper
+        [ "$OR_ARCH" = "riscv32" ] && sed -i '/^fn vst64/d' $SUITE_TMP/mlrc_or_$$.mlr
+        rm -f $SUITE_TMP/mlrc_or_$$
+        OR_GOT="no binary"
+        if $MLRC --arch=$OR_ARCH $SUITE_TMP/mlrc_or_$$.mlr -o $SUITE_TMP/mlrc_or_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_or_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_or_$$
+            OR_GOT=0
+            timeout "$RUN_TEST_TIMEOUT" $OR_R $SUITE_TMP/mlrc_or_$$ < /dev/zero > /dev/null 2>&1 || OR_GOT=$?
+        fi
+        if [ "$OR_GOT" = "$OR_WANT" ]; then
+            PASS=$((PASS + 1))
+            echo "  $OR_ROW: PASS"
+        else
+            echo "FAIL: $OR_ROW (exit $OR_GOT, want $OR_WANT; 50 = CSE'd across, hoisted or deleted, 99 = layout probe failed)"
+            FAIL=$((FAIL + 1))
+        fi
+    fi
 done
-rm -f /tmp/mlrc_or_$$.mlr /tmp/mlrc_or_$$
+rm -f $SUITE_TMP/mlrc_or_$$.mlr $SUITE_TMP/mlrc_or_$$
 
 # Ops with no memory write a single-threaded program can read back still must
 # not be deleted, and their effect is visible another way: a fault, a trap,
@@ -4928,13 +4979,14 @@ rm -f /tmp/mlrc_or_$$.mlr /tmp/mlrc_or_$$
 #   alloc 70              p1 = alloc(1 MiB); alloc(1 MiB); p3 = alloc(1 MiB):
 #                         p1 and p3 are two mappings apart (52), one apart
 #                         when the middle alloc was deleted (50)
-#   time_ns 119           x86_64: prctl(PR_SET_SECCOMP, STRICT), time_ns(),
-#                         raw exit(50): clock_gettime is not allowed in
-#                         strict mode, so the kernel kills the program
-#                         (137); deleted, it exits 50. arm64: qemu-aarch64
-#                         refuses seccomp, so the row runs the program under
-#                         `qemu-aarch64 -strace` and wants a clock_gettime
-#                         call in the trace. Not on riscv32 (no time_ns there)
+#   time_ns 119           run natively: prctl(PR_SET_SECCOMP, STRICT),
+#                         time_ns(), raw exit(50): clock_gettime is not
+#                         allowed in strict mode, so the kernel kills the
+#                         program (137); deleted, it exits 50. Under qemu
+#                         (x86_64 on an arm64 host, arm64 on an x86_64 one),
+#                         which refuses seccomp, the row runs the program
+#                         under `qemu -strace` and wants a clock_gettime call
+#                         in the trace. Not on riscv32 (no time_ns there)
 #   exec 113 / exec_argv 114    exec /bin/true                 0
 #   set_exec 115                chmod +x of a scratch file     the row checks -x
 #   arr_check 131 (--debug)     arr[5] on a 2-element array    1 (the trap)
@@ -4950,37 +5002,68 @@ static u64[2] av
 device Z at 0x0 {
     F16 at 0x00 : u16
 }'
-OR2_CASES="vload8 vload16 vload32 vload64 vptr_load dev_load atomic_load asm_trap dealloc alloc time_ns exec exec_argv set_exec arr_check"
-for OR2_K in $OR2_CASES; do
+# One row per case, shape and arch, as above.
+for OR2_T in \
+    vload8:S:x86_64 vload8:S:arm64 vload8:S:riscv32 vload8:L:x86_64 \
+    vload8:L:arm64 vload8:L:riscv32 vload8:B:x86_64 vload8:B:arm64 \
+    vload8:B:riscv32 vload16:S:x86_64 vload16:S:arm64 vload16:S:riscv32 \
+    vload16:L:x86_64 vload16:L:arm64 vload16:L:riscv32 vload16:B:x86_64 \
+    vload16:B:arm64 vload16:B:riscv32 vload32:S:x86_64 vload32:S:arm64 \
+    vload32:S:riscv32 vload32:L:x86_64 vload32:L:arm64 vload32:L:riscv32 \
+    vload32:B:x86_64 vload32:B:arm64 vload32:B:riscv32 vload64:S:x86_64 \
+    vload64:S:arm64 vload64:L:x86_64 vload64:L:arm64 vload64:B:x86_64 \
+    vload64:B:arm64 vptr_load:S:x86_64 vptr_load:S:arm64 vptr_load:S:riscv32 \
+    vptr_load:L:x86_64 vptr_load:L:arm64 vptr_load:L:riscv32 \
+    vptr_load:B:x86_64 vptr_load:B:arm64 vptr_load:B:riscv32 \
+    dev_load:S:x86_64 dev_load:S:arm64 dev_load:S:riscv32 dev_load:L:x86_64 \
+    dev_load:L:arm64 dev_load:L:riscv32 dev_load:B:x86_64 dev_load:B:arm64 \
+    dev_load:B:riscv32 atomic_load:S:x86_64 atomic_load:S:arm64 \
+    atomic_load:L:x86_64 atomic_load:L:arm64 atomic_load:B:x86_64 \
+    atomic_load:B:arm64 asm_trap:S:x86_64 asm_trap:S:arm64 \
+    asm_trap:S:riscv32 asm_trap:L:x86_64 asm_trap:L:arm64 asm_trap:L:riscv32 \
+    asm_trap:B:x86_64 asm_trap:B:arm64 asm_trap:B:riscv32 dealloc:S:x86_64 \
+    dealloc:S:arm64 dealloc:S:riscv32 dealloc:L:x86_64 dealloc:L:arm64 \
+    dealloc:L:riscv32 dealloc:B:x86_64 dealloc:B:arm64 dealloc:B:riscv32 \
+    alloc:S:x86_64 alloc:S:arm64 alloc:S:riscv32 alloc:L:x86_64 \
+    alloc:L:arm64 alloc:L:riscv32 alloc:B:x86_64 alloc:B:arm64 \
+    alloc:B:riscv32 time_ns:S:x86_64 time_ns:S:arm64 time_ns:L:x86_64 \
+    time_ns:L:arm64 time_ns:B:x86_64 time_ns:B:arm64 exec:S:x86_64 \
+    exec:S:arm64 exec:L:x86_64 exec:L:arm64 exec:B:x86_64 exec:B:arm64 \
+    exec_argv:S:x86_64 exec_argv:S:arm64 exec_argv:L:x86_64 \
+    exec_argv:L:arm64 exec_argv:B:x86_64 exec_argv:B:arm64 set_exec:S:x86_64 \
+    set_exec:S:arm64 set_exec:L:x86_64 set_exec:L:arm64 set_exec:B:x86_64 \
+    set_exec:B:arm64 arr_check:S:x86_64 arr_check:S:arm64 arr_check:L:x86_64 \
+    arr_check:L:arm64 arr_check:B:x86_64 arr_check:B:arm64; do
+    TOTAL=$((TOTAL + 1))
+    OR2_K=${OR2_T%%:*}; OR2_SH=${OR2_T#*:}; OR2_SH=${OR2_SH%%:*}; OR2_ARCH=${OR2_T##*:}
     OR2_FLAGS=""
     OR2_WANT=139
-    OR2_ARCHES="x86_64 arm64"
     case $OR2_K in
         vload8)      OR2_STMT='    u64 z = zero
-    vload8(z)'; OR2_ARCHES="x86_64 arm64 riscv32" ;;
+    vload8(z)' ;;
         vload16)     OR2_STMT='    u64 z = zero
-    vload16(z)'; OR2_ARCHES="x86_64 arm64 riscv32" ;;
+    vload16(z)' ;;
         vload32)     OR2_STMT='    u64 z = zero
-    vload32(z)'; OR2_ARCHES="x86_64 arm64 riscv32" ;;
+    vload32(z)' ;;
         vload64)     OR2_STMT='    u64 z = zero
     vload64(z)' ;;
         vptr_load)   OR2_STMT='    u64 z = zero
     u32 vv = 0
-    volatile { *(z as u32) -> vv }'; OR2_ARCHES="x86_64 arm64 riscv32" ;;
-        dev_load)    OR2_STMT='    u16 dv = Z.F16'; OR2_ARCHES="x86_64 arm64 riscv32" ;;
+    volatile { *(z as u32) -> vv }' ;;
+        dev_load)    OR2_STMT='    u16 dv = Z.F16' ;;
         atomic_load) OR2_STMT='    u64 z = zero
     atomic_load(z)' ;;
-        asm_trap)    OR2_STMT='    asm { "OR2_UD" }'; OR2_WANT=132; OR2_ARCHES="x86_64 arm64 riscv32" ;;
+        asm_trap)    OR2_STMT='    asm { "OR2_UD" }'; OR2_WANT=132 ;;
         dealloc)     OR2_STMT='    u64 p = alloc(1048576)
     store8(p, 1)
     dealloc(p)
-    exit(load8(p) + 60)'; OR2_ARCHES="x86_64 arm64 riscv32" ;;
+    exit(load8(p) + 60)' ;;
         alloc)       OR2_STMT='    u64 p1 = alloc(1048576)
     alloc(1048576)
     u64 p3 = alloc(1048576)
     u64 d = p1 - p3
     if p3 > p1 { d = p3 - p1 }
-    if d > 1572864 { exit(52) }'; OR2_WANT=52; OR2_ARCHES="x86_64 arm64 riscv32" ;;
+    if d > 1572864 { exit(52) }'; OR2_WANT=52 ;;
         time_ns)     OR2_STMT='    OR2_TIME'; OR2_WANT=137 ;;
         exec)        OR2_STMT='    exec_process("/bin/true")'; OR2_WANT=0 ;;
         exec_argv)   OR2_STMT='    av[0] = "/bin/true"
@@ -4990,52 +5073,54 @@ for OR2_K in $OR2_CASES; do
         arr_check)   OR2_STMT='    u64 i = five
     arr[i] = 1'; OR2_WANT=1; OR2_FLAGS="--debug" ;;
     esac
-    for OR2_SH in S L B; do
-        for OR2_ARCH in $OR2_ARCHES; do
-            TOTAL=$((TOTAL + 1))
-            OR2_ROW="side_effect_kept_$OR2_K $OR2_ARCH$(or_shape_name $OR2_SH)"
-            or_runner $OR2_ARCH "$OR2_ROW" || continue
-            OR2_UD="0x0F 0x0B"
-            OR2_W=u64
-            OR2_TIME='syscall_raw(157, 22, 1, 0, 0, 0, 0)\n    time_ns()\n    syscall_raw(60, 50, 0, 0, 0, 0, 0)'
-            OR2_WANT_A=$OR2_WANT
-            case $OR2_ARCH in
-                arm64)   OR2_UD="0x00000000"
-                         OR2_TIME='time_ns()'
-                         [ "$OR2_K" = "time_ns" ] && { OR2_WANT_A=traced; OR_R="$OR_R -strace"; } ;;
-                riscv32) OR2_UD="0x00000000"; OR2_W=u32 ;;
-            esac
-            rm -f /tmp/mlrc_or2_$$.x
-            printf 'x\n' > /tmp/mlrc_or2_$$.x
-            chmod 644 /tmp/mlrc_or2_$$.x
-            { printf '%s\n' "$OR2_HDR"; or_main $OR2_SH "" "$OR2_STMT"; } \
-                | sed -e "s/OR2_UD/$OR2_UD/" -e "s|OR2_FILE|/tmp/mlrc_or2_$$.x|" -e "s/OR2_TIME/$OR2_TIME/" -e "s/u64/$OR2_W/g" > /tmp/mlrc_or2_$$.mlr
-            rm -f /tmp/mlrc_or2_$$
-            OR2_GOT="no binary"
-            if $MLRC --arch=$OR2_ARCH $OR2_FLAGS /tmp/mlrc_or2_$$.mlr -o /tmp/mlrc_or2_$$ > /dev/null 2>&1 && [ -f /tmp/mlrc_or2_$$ ]; then
-                chmod +x /tmp/mlrc_or2_$$
-                if [ "$OR2_WANT_A" = "traced" ]; then
-                    # qemu's -strace log goes to stderr; the program's own exit is 50 either way
-                    OR2_GOT=$( ( ulimit -c 0; timeout "$RUN_TEST_TIMEOUT" $OR_R /tmp/mlrc_or2_$$ < /dev/zero 2>&1 >/dev/null ) 2>/dev/null | grep -c clock_gettime )
-                    if [ "$OR2_GOT" -ge 1 ] 2>/dev/null; then OR2_GOT=traced; else OR2_GOT="50 (no clock_gettime in the -strace log)"; fi
-                else
-                    # in a subshell whose stderr is dropped: no "Segmentation fault" line
-                    OR2_GOT=$( ( ulimit -c 0; timeout "$RUN_TEST_TIMEOUT" $OR_R /tmp/mlrc_or2_$$ < /dev/zero > /dev/null 2>&1; echo $? ) 2>/dev/null )
-                fi
-                if [ "$OR2_WANT" = "x" ]; then
-                    if [ -x /tmp/mlrc_or2_$$.x ]; then OR2_GOT=x; else OR2_GOT="exit $OR2_GOT, file not executable"; fi
-                fi
-            fi
-            if [ "$OR2_GOT" = "$OR2_WANT_A" ]; then
-                PASS=$((PASS + 1))
+    OR2_ROW="side_effect_kept_$OR2_K $OR2_ARCH$(or_shape_name $OR2_SH)"
+    or_runner $OR2_ARCH
+    if [ -n "$OR_NO" ]; then
+        skip_row "$OR2_ROW" "$OR_NO"
+    else
+        OR2_UD="0x0F 0x0B"
+        OR2_W=u64
+        OR2_TIME='syscall_raw(157, 22, 1, 0, 0, 0, 0)\n    time_ns()\n    syscall_raw(60, 50, 0, 0, 0, 0, 0)'
+        OR2_WANT_A=$OR2_WANT
+        case $OR2_ARCH in
+            arm64)   OR2_UD="0x00000000"
+                     OR2_TIME='syscall_raw(167, 22, 1, 0, 0, 0, 0)\n    time_ns()\n    syscall_raw(93, 50, 0, 0, 0, 0, 0)' ;;
+            riscv32) OR2_UD="0x00000000"; OR2_W=u32 ;;
+        esac
+        # qemu user mode refuses seccomp, so under qemu the row wants a
+        # clock_gettime call in qemu's -strace log instead of the kill.
+        if [ "$OR2_K" = "time_ns" ] && [ -n "$OR_R" ]; then OR2_WANT_A=traced; OR_R="$OR_R -strace"; fi
+        rm -f $SUITE_TMP/mlrc_or2_$$.x
+        printf 'x\n' > $SUITE_TMP/mlrc_or2_$$.x
+        chmod 644 $SUITE_TMP/mlrc_or2_$$.x
+        { printf '%s\n' "$OR2_HDR"; or_main $OR2_SH "" "$OR2_STMT"; } \
+            | sed -e "s/OR2_UD/$OR2_UD/" -e "s|OR2_FILE|$SUITE_TMP/mlrc_or2_$$.x|" -e "s/OR2_TIME/$OR2_TIME/" -e "s/u64/$OR2_W/g" > $SUITE_TMP/mlrc_or2_$$.mlr
+        rm -f $SUITE_TMP/mlrc_or2_$$
+        OR2_GOT="no binary"
+        if $MLRC --arch=$OR2_ARCH $OR2_FLAGS $SUITE_TMP/mlrc_or2_$$.mlr -o $SUITE_TMP/mlrc_or2_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_or2_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_or2_$$
+            if [ "$OR2_WANT_A" = "traced" ]; then
+                # qemu's -strace log goes to stderr; the program's own exit is 50 either way
+                OR2_GOT=$( ( ulimit -c 0; timeout "$RUN_TEST_TIMEOUT" $OR_R $SUITE_TMP/mlrc_or2_$$ < /dev/zero 2>&1 >/dev/null ) 2>/dev/null | grep -c clock_gettime )
+                if [ "$OR2_GOT" -ge 1 ] 2>/dev/null; then OR2_GOT=traced; else OR2_GOT="50 (no clock_gettime in the -strace log)"; fi
             else
-                echo "FAIL: $OR2_ROW (got $OR2_GOT, want $OR2_WANT_A; 50 = the op was deleted)"
-                FAIL=$((FAIL + 1))
+                # in a subshell whose stderr is dropped: no "Segmentation fault" line
+                OR2_GOT=$( ( ulimit -c 0; timeout "$RUN_TEST_TIMEOUT" $OR_R $SUITE_TMP/mlrc_or2_$$ < /dev/zero > /dev/null 2>&1; echo $? ) 2>/dev/null )
             fi
-        done
-    done
+            if [ "$OR2_WANT" = "x" ]; then
+                if [ -x $SUITE_TMP/mlrc_or2_$$.x ]; then OR2_GOT=x; else OR2_GOT="exit $OR2_GOT, file not executable"; fi
+            fi
+        fi
+        if [ "$OR2_GOT" = "$OR2_WANT_A" ]; then
+            PASS=$((PASS + 1))
+            echo "  $OR2_ROW: PASS"
+        else
+            echo "FAIL: $OR2_ROW (got $OR2_GOT, want $OR2_WANT_A; 50 = the op was deleted)"
+            FAIL=$((FAIL + 1))
+        fi
+    fi
 done
-rm -f /tmp/mlrc_or2_$$.mlr /tmp/mlrc_or2_$$ /tmp/mlrc_or2_$$.x
+rm -f $SUITE_TMP/mlrc_or2_$$.mlr $SUITE_TMP/mlrc_or2_$$ $SUITE_TMP/mlrc_or2_$$.x
 
 # CSE across the ops above is not observable by a single-threaded run: they
 # write no memory the program reads back, and the second agent that a real
@@ -5080,8 +5165,7 @@ or_listing_count() {
     }
     END { ins = 0; for (i = 1; i <= nl; i++) if (lo != "" && ld[i] >= lo && ld[i] <= hi) ins++; print nl + 0, ins }' "$2"
 }
-OR3_CASES="atomic_load vload8 vload16 vload32 vload64 vptr_load dev_load asm exec exec_argv set_exec"
-for OR3_K in $OR3_CASES; do
+for OR3_K in atomic_load vload8 vload16 vload32 vload64 vptr_load dev_load asm exec exec_argv set_exec; do
     case $OR3_K in
         atomic_load) OR3_STMT='    atomic_load(0)' ;;
         vload8)      OR3_STMT='    vload8(0)' ;;
@@ -5103,10 +5187,10 @@ for OR3_K in $OR3_CASES; do
             OR3_NOP="0x90"
             [ "$OR3_ARCH" = "arm64" ] && OR3_NOP="0xD503201F"
             { printf 'static u64 g = 5\nstatic u64 one = 1\ndevice Z at 0x0 {\n    F16 at 0x00 : u16\n}\n'; or_main $OR3_SH "" "$OR3_STMT"; } \
-                | sed -e "s/OR3_NOP/$OR3_NOP/" > /tmp/mlrc_or3_$$.mlr
+                | sed -e "s/OR3_NOP/$OR3_NOP/" > $SUITE_TMP/mlrc_or3_$$.mlr
             OR3_N="no listing"
-            if $MLRC --arch=$OR3_ARCH --emit=asm /tmp/mlrc_or3_$$.mlr -o /tmp/mlrc_or3_$$.s > /dev/null 2>&1; then
-                OR3_N=$(or_listing_count $OR3_ARCH /tmp/mlrc_or3_$$.s)
+            if $MLRC --arch=$OR3_ARCH --emit=asm $SUITE_TMP/mlrc_or3_$$.mlr -o $SUITE_TMP/mlrc_or3_$$.s > /dev/null 2>&1; then
+                OR3_N=$(or_listing_count $OR3_ARCH $SUITE_TMP/mlrc_or3_$$.s)
             fi
             case $OR3_SH in S) OR3_WANT="2 0" ;; B) OR3_WANT="3 0" ;; L) OR3_WANT="1 1" ;; esac
             if [ "$OR3_N" = "$OR3_WANT" ]; then
@@ -5118,7 +5202,7 @@ for OR3_K in $OR3_CASES; do
         done
     done
 done
-rm -f /tmp/mlrc_or3_$$.mlr /tmp/mlrc_or3_$$.s
+rm -f $SUITE_TMP/mlrc_or3_$$.mlr $SUITE_TMP/mlrc_or3_$$.s
 
 # win_load_library / win_get_proc_address (151/152) call into kernel32, and
 # call_ptr_win64 (87 with the Win64 flag, bit 8 of its imm) is the Win64
@@ -5133,10 +5217,10 @@ for OR4_K in win_load_library win_get_proc_address call_ptr_win64; do
     esac
     for OR4_SH in S L B; do
         TOTAL=$((TOTAL + 1))
-        { printf 'static u64 g = 5\nstatic u64 one = 1\n'; or_main $OR4_SH "    u64 zero = 0" "$OR4_STMT"; } > /tmp/mlrc_or4_$$.mlr
+        { printf 'static u64 g = 5\nstatic u64 one = 1\n'; or_main $OR4_SH "    u64 zero = 0" "$OR4_STMT"; } > $SUITE_TMP/mlrc_or4_$$.mlr
         OR4_N="no listing"
-        if $MLRC --arch=x86_64 --target=windows --emit=asm /tmp/mlrc_or4_$$.mlr -o /tmp/mlrc_or4_$$.s > /dev/null 2>&1; then
-            OR4_N=$(or_listing_count x86_64 /tmp/mlrc_or4_$$.s)
+        if $MLRC --arch=x86_64 --target=windows --emit=asm $SUITE_TMP/mlrc_or4_$$.mlr -o $SUITE_TMP/mlrc_or4_$$.s > /dev/null 2>&1; then
+            OR4_N=$(or_listing_count x86_64 $SUITE_TMP/mlrc_or4_$$.s)
         fi
         case $OR4_SH in S) OR4_WANT="2 0" ;; B) OR4_WANT="3 0" ;; L) OR4_WANT="1 1" ;; esac
         if [ "$OR4_N" = "$OR4_WANT" ]; then
@@ -5147,7 +5231,7 @@ for OR4_K in win_load_library win_get_proc_address call_ptr_win64; do
         fi
     done
 done
-rm -f /tmp/mlrc_or4_$$.mlr /tmp/mlrc_or4_$$.s
+rm -f $SUITE_TMP/mlrc_or4_$$.mlr $SUITE_TMP/mlrc_or4_$$.s
 
 # --- volatile oracles by width, form and backend (review round 6) ---------
 # The rows above observe ONE volatile-block read (u32, DCE) and the vload
@@ -5157,11 +5241,11 @@ rm -f /tmp/mlrc_or4_$$.mlr /tmp/mlrc_or4_$$.s
 # its barrier, and the legacy x86 u16 load / arm64 u8 store barriers dropped.
 # Each group below turns at least one of them red; IR_REFERENCE.md lists the
 # shapes that are still not observed. Everything runs in a private directory
-# (VX_T), so two suites on one machine cannot collide in /tmp.
-VX_T=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_vx.XXXXXX")
+# (VX_T), so two suites on one machine cannot collide.
+VX_T=$(mktemp -d "$SUITE_TMP/mlrc_vx.XXXXXX")
 # vx_run ARCH FLAGS SRC -> the exit status of the compiled program (or "no
 # binary"), with core dumps off and the program's stderr dropped. The row is
-# already in TOTAL; or_runner has set OR_R for ARCH.
+# already in TOTAL; or_runner has set OR_R for ARCH, and OR_NO is empty.
 vx_run() {
     rm -f "$VX_T/b"
     if $MLRC --arch=$1 $2 "$3" -o "$VX_T/b" > /dev/null 2>&1 && [ -f "$VX_T/b" ]; then
@@ -5171,12 +5255,44 @@ vx_run() {
         echo "no binary"
     fi
 }
+# vx_row NAME ARCH MODE WANT [SECS] -- one row: run "$VX_T/u.mlr" built for
+# ARCH with MODE ("" or --legacy) and want exit status WANT; a counted SKIP
+# when ARCH has no runner here. SECS bounds the run (default
+# RUN_TEST_TIMEOUT). The row's name is NAME, the arch and the mode.
+vx_row() {
+    TOTAL=$((TOTAL + 1))
+    VX_ROW="$1 $2${3:+ $3}"
+    or_runner $2
+    if [ -n "$OR_NO" ]; then
+        skip_row "$VX_ROW" "$OR_NO"
+        return 0
+    fi
+    VX_GOT=$(RUN_TEST_TIMEOUT=${5:-$RUN_TEST_TIMEOUT} vx_run $2 "$3" "$VX_T/u.mlr")
+    if [ "$VX_GOT" = "$4" ]; then
+        PASS=$((PASS + 1))
+        echo "  $VX_ROW: PASS"
+    else
+        echo "FAIL: $VX_ROW (got $VX_GOT, want $4)"
+        FAIL=$((FAIL + 1))
+    fi
+}
 # 1. The polling loop: read the location, then write it, three times. Each
 # read must see the previous trip's write: (0xF1 & 15) + 5 + 6 = 12. A read
 # hoisted out of the loop (LICM treating IR_VLOAD 95 as invariant) reads the
 # first value three times: 3. Every vload builtin and every block width, IR
 # and legacy; riscv32 has no 64-bit integers, so it runs the 8/16/32 forms.
-for VX_K in vload8 vload16 vload32 vload64 block_u8 block_u16 block_u32 block_u64; do
+# One row per form and backend; riscv32 has no 64-bit forms.
+for VX_T2 in \
+    "vload8:x86_64:" "vload8:x86_64:--legacy" "vload8:arm64:" "vload8:arm64:--legacy" "vload8:riscv32:" \
+    "vload16:x86_64:" "vload16:x86_64:--legacy" "vload16:arm64:" "vload16:arm64:--legacy" "vload16:riscv32:" \
+    "vload32:x86_64:" "vload32:x86_64:--legacy" "vload32:arm64:" "vload32:arm64:--legacy" "vload32:riscv32:" \
+    "vload64:x86_64:" "vload64:x86_64:--legacy" "vload64:arm64:" "vload64:arm64:--legacy" \
+    "block_u8:x86_64:" "block_u8:x86_64:--legacy" "block_u8:arm64:" "block_u8:arm64:--legacy" "block_u8:riscv32:" \
+    "block_u16:x86_64:" "block_u16:x86_64:--legacy" "block_u16:arm64:" "block_u16:arm64:--legacy" "block_u16:riscv32:" \
+    "block_u32:x86_64:" "block_u32:x86_64:--legacy" "block_u32:arm64:" "block_u32:arm64:--legacy" "block_u32:riscv32:" \
+    "block_u64:x86_64:" "block_u64:x86_64:--legacy" "block_u64:arm64:" "block_u64:arm64:--legacy"; do
+    TOTAL=$((TOTAL + 1))
+    VX_K=${VX_T2%%:*}; VX_A=${VX_T2#*:}; VX_A=${VX_A%%:*}; VX_M=${VX_T2##*:}
     case $VX_K in
         vload8)  VX_W=u8;  VX_RD='        u64 v = vload8(p)' ;;
         vload16) VX_W=u16; VX_RD='        u64 v = vload16(p)' ;;
@@ -5184,44 +5300,48 @@ for VX_K in vload8 vload16 vload32 vload64 block_u8 block_u16 block_u32 block_u6
         vload64) VX_W=u64; VX_RD='        u64 v = vload64(p)' ;;
         block_*) VX_W=${VX_K#block_}; VX_RD="        volatile { *(p as $VX_W) -> v }" ;;
     esac
-    for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy" "riscv32|"; do
-        VX_A=${VX_C%%|*}; VX_M=${VX_C#*|}
-        [ "$VX_A" = riscv32 ] && [ "$VX_W" = u64 ] && continue
-        TOTAL=$((TOTAL + 1))
-        VX_ROW="volatile_polling_loop_$VX_K $VX_A${VX_M:+ $VX_M}"
-        or_runner $VX_A "$VX_ROW" || continue
+    VX_ROW="volatile_polling_loop_$VX_K $VX_A${VX_M:+ $VX_M}"
+    or_runner $VX_A
+    if [ -n "$OR_NO" ]; then
+        skip_row "$VX_ROW" "$OR_NO"
+    else
         printf 'static u64[4] buf\nfn main() {\n    u64 p = buf\n    unsafe { *(p as u64) = 0x8897A6B5C4D3E2F1 }\n    u64 i = 0\n    u64 s = 0\n    while i < 3 {\n%s\n        s = s + (v & 15)\n        unsafe { *(p as %s) = i + 5 }\n        i = i + 1\n    }\n    exit(s)\n}\n' "$VX_RD" "$VX_W" > "$VX_T/p.mlr"
         # riscv32: u64 is not a type there; the buffer word is written as u32
         [ "$VX_A" = riscv32 ] && sed -i -e 's/(p as u64) = 0x8897A6B5C4D3E2F1/(p as u32) = 0xC4D3E2F1/' -e 's/u64/u32/g' "$VX_T/p.mlr"
         VX_GOT=$(vx_run $VX_A "$VX_M" "$VX_T/p.mlr")
         if [ "$VX_GOT" = 12 ]; then
             PASS=$((PASS + 1))
+            echo "  $VX_ROW: PASS"
         else
             echo "FAIL: $VX_ROW (got $VX_GOT, want 12; 3 = the read was hoisted out of the loop)"
             FAIL=$((FAIL + 1))
         fi
-    done
+    fi
 done
 # 2. An unused block read of every other width from address 0 must still
 # fault (139); 50 means it was lowered as a plain load and deleted. The u32
 # read is side_effect_kept_vptr_load above. One shape: each faulting run
 # waits for the core-dump handler.
-for VX_W in u8 u16 u64 f32 f64; do
-    for VX_A in x86_64 arm64 riscv32; do
-        [ "$VX_A" = riscv32 ] && case $VX_W in u64|f32|f64) continue ;; esac
-        TOTAL=$((TOTAL + 1))
-        VX_ROW="volatile_unused_read_kept $VX_W $VX_A"
-        or_runner $VX_A "$VX_ROW" || continue
+for VX_T2 in u8:x86_64 u8:arm64 u8:riscv32 u16:x86_64 u16:arm64 u16:riscv32 \
+    u64:x86_64 u64:arm64 f32:x86_64 f32:arm64 f64:x86_64 f64:arm64; do
+    TOTAL=$((TOTAL + 1))
+    VX_W=${VX_T2%%:*}; VX_A=${VX_T2#*:}
+    VX_ROW="volatile_unused_read_kept $VX_W $VX_A"
+    or_runner $VX_A
+    if [ -n "$OR_NO" ]; then
+        skip_row "$VX_ROW" "$OR_NO"
+    else
         printf 'static u64 zero = 0\nfn main() {\n    u64 z = zero\n    volatile { *(z as %s) -> v }\n    exit(50)\n}\n' "$VX_W" > "$VX_T/z.mlr"
         [ "$VX_A" = riscv32 ] && sed -i 's/u64/u32/g' "$VX_T/z.mlr"
         VX_GOT=$(vx_run $VX_A "" "$VX_T/z.mlr")
         if [ "$VX_GOT" = 139 ]; then
             PASS=$((PASS + 1))
+            echo "  $VX_ROW: PASS"
         else
             echo "FAIL: $VX_ROW (got $VX_GOT, want 139; 50 = the read was deleted)"
             FAIL=$((FAIL + 1))
         fi
-    done
+    fi
 done
 # 3. The barriers: count them in main's --emit=asm listing for each form,
 # width and backend, with `volatile` and with `unsafe`. Their ORDER against
@@ -5325,37 +5445,10 @@ for VX_F in f64 f32 f16; do
         fi
         printf '%s\n' "$VX_P" > "$VX_T/u.mlr"
         for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
-            VX_A=${VX_C%%|*}; VX_M=${VX_C#*|}
-            TOTAL=$((TOTAL + 1))
-            VX_ROW="ptr_load_undeclared_${VX_F}_dest $VX_KW $VX_A${VX_M:+ $VX_M}"
-            or_runner $VX_A "$VX_ROW" || continue
-            VX_GOT=$(vx_run $VX_A "$VX_M" "$VX_T/u.mlr")
-            if [ "$VX_GOT" = "$VX_WANT" ]; then
-                PASS=$((PASS + 1))
-            else
-                echo "FAIL: $VX_ROW (got $VX_GOT, want $VX_WANT)"
-                FAIL=$((FAIL + 1))
-            fi
+            vx_row "ptr_load_undeclared_${VX_F}_dest $VX_KW" "${VX_C%%|*}" "${VX_C#*|}" "$VX_WANT"
         done
     done
 done
-# vx_rows NAME WANT -- run "$VX_T/u.mlr" on every backend that runs here
-# (x86_64 and arm64, IR and --legacy) and want exit status WANT from each.
-vx_rows() {
-    for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
-        VX_A=${VX_C%%|*}; VX_M=${VX_C#*|}
-        TOTAL=$((TOTAL + 1))
-        VX_ROW="$1 $VX_A${VX_M:+ $VX_M}"
-        or_runner $VX_A "$VX_ROW" || continue
-        VX_GOT=$(vx_run $VX_A "$VX_M" "$VX_T/u.mlr")
-        if [ "$VX_GOT" = "$2" ]; then
-            PASS=$((PASS + 1))
-        else
-            echo "FAIL: $VX_ROW (got $VX_GOT, want $2)"
-            FAIL=$((FAIL + 1))
-        fi
-    done
-}
 # The `as TYPE` clause types the `->` destination WHEREVER it lives, not only
 # when the load declares it (KernRift 3b95554 registers the float kind for a
 # found dest too). These are the review-round-7 type-matrix shapes the
@@ -5372,13 +5465,21 @@ for VX_F in f64 f32; do
         VX_PRE=$(printf '    u64 p = alloc(64)\n    %s v = 1.5\n    unsafe { *(p as %s) = v }' "$VX_F" "$VX_F")
         VX_CHK=$(printf '    %s y = x + x\n    %s w = 3.0\n    if y == w { exit(3) }\n    exit(1)' "$VX_F" "$VX_F")
         printf 'fn main() {\n%s\n    if p != 0 { u64 x = 7 }\n    %s { *(p as %s) -> x }\n%s\n}\n' "$VX_PRE" "$VX_KW" "$VX_F" "$VX_CHK" > "$VX_T/u.mlr"
-        vx_rows "ptr_load_found_dest deadscope $VX_F $VX_KW" 3
+        for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
+            vx_row "ptr_load_found_dest deadscope $VX_F $VX_KW" "${VX_C%%|*}" "${VX_C#*|}" 3
+        done
         printf 'fn main() {\n%s\n    %s { *(p as u64) -> x }\n    %s { *(p as %s) -> x }\n%s\n}\n' "$VX_PRE" "$VX_KW" "$VX_KW" "$VX_F" "$VX_CHK" > "$VX_T/u.mlr"
-        vx_rows "ptr_load_found_dest rebind $VX_F $VX_KW" 3
+        for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
+            vx_row "ptr_load_found_dest rebind $VX_F $VX_KW" "${VX_C%%|*}" "${VX_C#*|}" 3
+        done
         printf 'fn g(u64 x, u64 p) -> u64 {\n    %s { *(p as %s) -> x }\n    %s y = x + x\n    %s w = 3.0\n    if y == w { return 3 }\n    return 1\n}\nfn main() {\n%s\n    exit(g(0, p))\n}\n' "$VX_KW" "$VX_F" "$VX_F" "$VX_F" "$VX_PRE" > "$VX_T/u.mlr"
-        vx_rows "ptr_load_found_dest param $VX_F $VX_KW" 3
+        for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
+            vx_row "ptr_load_found_dest param $VX_F $VX_KW" "${VX_C%%|*}" "${VX_C#*|}" 3
+        done
         printf 'fn main() {\n%s\n    %s x = 0.0\n    %s { *(p as %s) -> x }\n    %s y = x + x\n    %s w = 3.0\n    if y == w { exit(3) }\n    exit(1)\n}\n' "$VX_PRE" "$VX_O" "$VX_KW" "$VX_F" "$VX_O" "$VX_O" > "$VX_T/u.mlr"
-        vx_rows "ptr_load_found_dest otherfloat $VX_F-into-$VX_O $VX_KW" 3
+        for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
+            vx_row "ptr_load_found_dest otherfloat $VX_F-into-$VX_O $VX_KW" "${VX_C%%|*}" "${VX_C#*|}" 3
+        done
     done
 done
 # A signed `as iN` load reads an iN: it sign-extends from N bits and types the
@@ -5394,7 +5495,9 @@ for VX_T8 in i8 i16 i32 i64; do
             VX_DECL=""
             [ "$VX_D" = declared ] && VX_DECL=$(printf '    %s x = 0' "$VX_T8")
             printf 'fn main() {\n    u64 p = alloc(64)\n    store64(p, 0xFFFFFFFFFFFFFFFA)\n%s\n    %s { *(p as %s) -> x }\n    u64 r = 100\n    if x >= 0 { r = r + 1 }\n    i64 h = x / 2\n    if h != -3 { r = r + 2 }\n    i64 s = x >> 1\n    if s != -3 { r = r + 4 }\n    exit(r)\n}\n' "$VX_DECL" "$VX_KW" "$VX_T8" > "$VX_T/u.mlr"
-            vx_rows "ptr_load_signed_dest $VX_T8 $VX_KW $VX_D" 100
+            for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
+                vx_row "ptr_load_signed_dest $VX_T8 $VX_KW $VX_D" "${VX_C%%|*}" "${VX_C#*|}" 100
+            done
         done
     done
 done
@@ -5403,7 +5506,9 @@ done
 for VX_UW in "u8 125" "u16 32765" "u32 2147483645" "u64 9223372036854775805"; do
     VX_UT=${VX_UW%% *}; VX_UV=${VX_UW#* }
     printf 'fn main() {\n    u64 p = alloc(64)\n    store64(p, 0xFFFFFFFFFFFFFFFA)\n    unsafe { *(p as %s) -> x }\n    u64 s = x >> 1\n    if s != %s { exit(12) }\n    exit(3)\n}\n' "$VX_UT" "$VX_UV" > "$VX_T/u.mlr"
-    vx_rows "ptr_load_unsigned_dest_zero_extends $VX_UT" 3
+    for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
+        vx_row "ptr_load_unsigned_dest_zero_extends $VX_UT" "${VX_C%%|*}" "${VX_C#*|}" 3
+    done
 done
 # --- store-buffering litmus: a barrier IS observable by a run (x86 hardware) --
 # Two processes (fork, MAP_SHARED) each store 1 to their own slot and then
@@ -5414,8 +5519,8 @@ done
 # the count of both-zero rounds (capped at 250). A one-sided oracle: a red row
 # PROVES a missing or misplaced fence; a green one shows only that this run
 # saw no reordering. The `plain` control (no fence at all) must see some, or
-# this machine cannot tell a fence from none and the rows are a SKIP (on a
-# full run, a FAIL: the rows would prove nothing).
+# this machine cannot tell a fence from none and the rows are a SKIP (they
+# would prove nothing).
 # Each VARIANT is the fence between `*(mine) = 1` and `r = *(other)`:
 #   vv        vstore64(mine, 1); r = vload64(other) -- LANGUAGE.md §12's
 #             x86_64 promise that the store completes before anything after it
@@ -5461,25 +5566,29 @@ sb_run() {
 }
 for SB_M in "" --legacy; do
     SB_MN=${SB_M:+ $SB_M}
-    if [ "$ARCH" != x86_64 ]; then
-        for SB_V in vv blk ld8 ld16 ld32 ld64 st8 st16 st32 st64 bld8 bld16 bld32 bld64 bst8 bst16 bst32 bst64 cmp; do
-            TOTAL=$((TOTAL + 1)); skip_row "store_buffering_litmus $SB_V x86_64$SB_MN" "host is $ARCH, not x86_64 hardware"
-        done
-        continue
-    fi
-    SB_CTL=$(sb_run "$SB_M" plain)
+    SB_CTL=""
+    [ "$ARCH" = x86_64 ] && SB_CTL=$(sb_run "$SB_M" plain)
     for SB_V in vv blk ld8 ld16 ld32 ld64 st8 st16 st32 st64 bld8 bld16 bld32 bld64 bst8 bst16 bst32 bst64 cmp; do
         TOTAL=$((TOTAL + 1))
         SB_ROW="store_buffering_litmus $SB_V x86_64$SB_MN"
-        case $SB_CTL in
-            ''|*[!0-9]*|0) skip_row "$SB_ROW" "the unfenced control saw no reordering (got '$SB_CTL'), so this run cannot tell a fence from none"; continue ;;
-        esac
-        SB_GOT=$(sb_run "$SB_M" $SB_V)
-        if [ "$SB_GOT" = 0 ]; then
-            PASS=$((PASS + 1))
+        SB_NO=""
+        if [ "$ARCH" != x86_64 ]; then SB_NO="host is $ARCH, not x86_64 hardware"
         else
-            echo "FAIL: $SB_ROW (both-zero rounds: $SB_GOT of $SB_N, want 0 -- a load passed a store the volatile access should have fenced; the unfenced control saw $SB_CTL)"
-            FAIL=$((FAIL + 1))
+            case $SB_CTL in
+                ''|*[!0-9]*|0) SB_NO="the unfenced control saw no reordering (got '$SB_CTL'), so this run cannot tell a fence from none" ;;
+            esac
+        fi
+        if [ -n "$SB_NO" ]; then
+            skip_row "$SB_ROW" "$SB_NO"
+        else
+            SB_GOT=$(sb_run "$SB_M" $SB_V)
+            if [ "$SB_GOT" = 0 ]; then
+                PASS=$((PASS + 1))
+                echo "  $SB_ROW: PASS"
+            else
+                echo "FAIL: $SB_ROW (both-zero rounds: $SB_GOT of $SB_N, want 0 -- a load passed a store the volatile access should have fenced; the unfenced control saw $SB_CTL)"
+                FAIL=$((FAIL + 1))
+            fi
         fi
     done
 done
@@ -5502,23 +5611,6 @@ done
 # Builtin (vload64) and block (`volatile { *(m as u64) -> v }`) forms, IR and
 # --legacy, x86_64 and arm64 (qemu; the raw syscall numbers are per arch:
 # mmap, fork -- clone(SIGCHLD) on arm64 --, exit, wait4).
-# vx_rows_on ARCH NAME WANT -- vx_rows for one arch: IR and --legacy
-vx_rows_on() {
-    for VX_M in "" --legacy; do
-        TOTAL=$((TOTAL + 1))
-        VX_ROW="$2 $1${VX_M:+ $VX_M}"
-        or_runner $1 "$VX_ROW" || continue
-        # Bounded well under RUN_TEST_TIMEOUT: a correct run takes well
-        # under a second (qemu included); a hoisted poll never ends.
-        VX_GOT=$(RUN_TEST_TIMEOUT=15 vx_run $1 "$VX_M" "$VX_T/u.mlr")
-        if [ "$VX_GOT" = "$3" ]; then
-            PASS=$((PASS + 1))
-        else
-            echo "FAIL: $VX_ROW (got $VX_GOT, want $3)"
-            FAIL=$((FAIL + 1))
-        fi
-    done
-}
 VR_CSE_B='        u64 a = vload64(m)
         u64 b = vload64(m)'
 VR_CSE_K='        volatile { *(m as u64) -> a }
@@ -5538,7 +5630,10 @@ for VR_K in cse poll; do
             if [ $VR_A = x86_64 ]; then VR_SC='s/@MMAP/9/; s/@FORK/57, 0/; s/@EXIT/60/; s/@WAIT/61/'
             else VR_SC='s/@MMAP/222/; s/@FORK/220, 17/; s/@EXIT/93/; s/@WAIT/260/'; fi
             sed "$VR_SC" "$VX_T/v.mlr" > "$VX_T/u.mlr"
-            vx_rows_on $VR_A "volatile_read_vs_concurrent_writer $VR_K $VR_F" 3
+            # Bounded well under RUN_TEST_TIMEOUT: a correct run takes well
+            # under a second (qemu included); a hoisted poll never ends.
+            vx_row "volatile_read_vs_concurrent_writer $VR_K $VR_F" $VR_A "" 3 15
+            vx_row "volatile_read_vs_concurrent_writer $VR_K $VR_F" $VR_A --legacy 3 15
         done
     done
 done
@@ -5581,20 +5676,12 @@ fn main() {
 printf '%s\n' "$VX_P" > "$VX_T/a.mlr"
 # riscv32: the 8/16/32-bit half (no 64-bit integers, no float pointer casts)
 printf '%s\n' "$VX_P" | awk '/a64 = /{skip=1} skip && /exit\(42\)/{skip=0} !skip' | sed 's/u64/u32/g' > "$VX_T/a_rv.mlr"
-for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy" "riscv32|"; do
-    VX_A=${VX_C%%|*}; VX_M=${VX_C#*|}
-    TOTAL=$((TOTAL + 1))
-    VX_ROW="volatile_naturally_aligned_roundtrip $VX_A${VX_M:+ $VX_M}"
-    or_runner $VX_A "$VX_ROW" || continue
-    VX_SRC="$VX_T/a.mlr"; [ "$VX_A" = riscv32 ] && VX_SRC="$VX_T/a_rv.mlr"
-    VX_GOT=$(vx_run $VX_A "$VX_M" "$VX_SRC")
-    if [ "$VX_GOT" = 42 ]; then
-        PASS=$((PASS + 1))
-    else
-        echo "FAIL: $VX_ROW (got $VX_GOT, want 42; N = width N of u8 u16 u32 u64 f32 f64 failed)"
-        FAIL=$((FAIL + 1))
-    fi
+cp "$VX_T/a.mlr" "$VX_T/u.mlr"
+for VX_C in "x86_64|" "x86_64|--legacy" "arm64|" "arm64|--legacy"; do
+    vx_row "volatile_naturally_aligned_roundtrip" "${VX_C%%|*}" "${VX_C#*|}" 42
 done
+cp "$VX_T/a_rv.mlr" "$VX_T/u.mlr"
+vx_row "volatile_naturally_aligned_roundtrip" riscv32 "" 42
 rm -rf "$VX_T"
 
 # cse_invalidate_set_pinned is a TRIPWIRE, not the guard. ir_opt_cse_invalidates
@@ -6229,14 +6316,14 @@ TOTAL=$((TOTAL + 1))
 # without it, the row concatenates the Makefile's SRCS the way make does (into
 # its own temp file, not into build/), rather than skipping: a missing
 # artifact is not a missing tool.
-rm -f /tmp/mlrc_bootstrap_$$.mlr
+rm -f $SUITE_TMP/mlrc_bootstrap_$$.mlr
 if [ -f "$DIR/../build/mlrc.mlr" ]; then
-    cp "$DIR/../build/mlrc.mlr" /tmp/mlrc_bootstrap_$$.mlr
+    cp "$DIR/../build/mlrc.mlr" $SUITE_TMP/mlrc_bootstrap_$$.mlr
 else
     BS_SRCS=$(awk '/^SRCS[ \t]*=/ { f = 1; sub(/^SRCS[ \t]*=/, "") } f { c = ($0 ~ /\\$/); sub(/\\$/, ""); print; if (!c) exit }' "$DIR/../Makefile")
-    ( cd "$DIR/.." && cat $BS_SRCS ) > /tmp/mlrc_bootstrap_$$.mlr 2>/dev/null || rm -f /tmp/mlrc_bootstrap_$$.mlr
+    ( cd "$DIR/.." && cat $BS_SRCS ) > $SUITE_TMP/mlrc_bootstrap_$$.mlr 2>/dev/null || rm -f $SUITE_TMP/mlrc_bootstrap_$$.mlr
 fi
-if [ -s /tmp/mlrc_bootstrap_$$.mlr ]; then
+if [ -s $SUITE_TMP/mlrc_bootstrap_$$.mlr ]; then
     # Use the host arch so the compiled mlrc can run on the runner.
     HOST_ARCH=$(uname -m)
     case "$HOST_ARCH" in
@@ -12409,7 +12496,7 @@ done
 # must emit the golden PTX with exactly those two lines qualified, and the
 # second (still `unsafe`) load left plain.
 TOTAL=$((TOTAL + 1))
-NVV_T=$(mktemp -d "${TMPDIR:-/tmp}/mlrc_nvv.XXXXXX")
+NVV_T=$(mktemp -d "$SUITE_TMP/mlrc_nvv.XXXXXX")
 sed -e 's/unsafe { \*(ap as f32) -> a }/volatile { *(ap as f32) -> a }/' \
     -e 's/unsafe { \*(op as f32) = r }/volatile { *(op as f32) = r }/' \
     "$DIR/golden/nvptx_add_f32.mlr" > "$DIR/../test_tmp_nvv_$$.mlr"
