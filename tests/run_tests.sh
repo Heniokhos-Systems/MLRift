@@ -17819,16 +17819,26 @@ rm -rf "$OM_DIR"
 # it again under a 1-block file-size limit with SIGXFSZ ignored: write() comes
 # back short, and the harness must fail with "short write" and leave the file
 # NOT executable. Before b721405 the second run returned 0 and chmod'ed a
-# truncated executable.
+# truncated executable. The ELF the harness writes is always x86-64 and
+# dynamically linked, so it is run only on an x86-64 host with the x86-64
+# loader; elsewhere (an arm64 host) its ELF header is checked instead.
 TOTAL=$((TOTAL + 1))
 FE_DIR=$(mktemp -d "$SUITE_TMP/mlrc_fmtelf.XXXXXX")
 FE_WHY=""
+FE_RAN="ran it"
 if (cd "$DIR/../examples" && ulimit -v 2000000 && timeout -k 5 60 $MLRC fmtelf_test.mlr -o "$FE_DIR/fe" >/dev/null 2>&1) && [ -x "$FE_DIR/fe" ]; then
     timeout -k 5 20 "$FE_DIR/fe" "$FE_DIR/hello" >/dev/null 2>&1; FE_RC=$?
     [ "$FE_RC" = 0 ] && [ -x "$FE_DIR/hello" ] || FE_WHY="$FE_WHY [clean run rc=$FE_RC]"
-    if [ -x "$FE_DIR/hello" ]; then
+    if [ -x "$FE_DIR/hello" ] && [ "$(uname -m)" = "x86_64" ] && [ -x /lib64/ld-linux-x86-64.so.2 ]; then
         FE_OUT=$(timeout -k 5 20 "$FE_DIR/hello" 2>/dev/null)
         [ "$FE_OUT" = "hello" ] || FE_WHY="$FE_WHY [the written ELF printed '$FE_OUT', want hello]"
+    elif [ -x "$FE_DIR/hello" ]; then
+        FE_RAN="checked its x86-64 ELF header, not run on $(uname -m)"
+        FE_HDR=$(od -An -tx1 -N20 "$FE_DIR/hello" | tr -d ' \n')
+        case "$FE_HDR" in
+            7f454c46020101*) [ "${FE_HDR:36:4}" = "3e00" ] || FE_WHY="$FE_WHY [the written ELF's machine is ${FE_HDR:36:4}, want 3e00]" ;;
+            *) FE_WHY="$FE_WHY [the written file is not a 64-bit little-endian ELF: ${FE_HDR:0:14}]" ;;
+        esac
     fi
     (trap '' XFSZ; ulimit -f 1; timeout -k 5 20 "$FE_DIR/fe" "$FE_DIR/short" >/dev/null 2>"$FE_DIR/err"); FE_RC2=$?
     [ "$FE_RC2" != 0 ] || FE_WHY="$FE_WHY [short write returned 0]"
@@ -17838,7 +17848,7 @@ else
     FE_WHY=" [examples/fmtelf_test.mlr did not build]"
 fi
 if [ -z "$FE_WHY" ]; then
-    PASS=$((PASS + 1)); echo "  fmtelf_short_write_fails: PASS (clean run writes a working ELF; a short write fails, nothing made executable)"
+    PASS=$((PASS + 1)); echo "  fmtelf_short_write_fails: PASS (clean run writes the ELF, $FE_RAN; a short write fails, nothing made executable)"
 else
     FAIL=$((FAIL + 1)); echo "FAIL: fmtelf_short_write_fails$FE_WHY"
 fi
@@ -17915,7 +17925,8 @@ else
     sed -e "s/^$LB_W\$/    uint64 lbw = len\n    if in_place != 0 \&\& len > 1 { lbw = len - 1 }\n    uint64 wr = file_write(fd, buf, lbw)/" "$LB_SRC" > "$LB_DIR/b.mlr"
     sed -e "s/^$LB_B\$/    uint64 bw = file_write(bfd, orig, orig_len - 1)/" "$LB_SRC" > "$LB_DIR/c.mlr"
     for v in a b c; do
-        if ! (cd "$RR" && ulimit -v 4000000; timeout -k 5 120 $MLRC --arch=x86_64 "$LB_DIR/$v.mlr" -o "$LB_DIR/mlrc_$v" >/dev/null 2>&1); then
+        # $MLRC, not a fixed --arch: the injected compiler must run on this host.
+        if ! (cd "$RR" && ulimit -v 4000000; timeout -k 5 120 $MLRC "$LB_DIR/$v.mlr" -o "$LB_DIR/mlrc_$v" >/dev/null 2>&1); then
             LB_OK=0; LB_WHY="$LB_WHY [$v: fault-injected compiler did not build]"; continue
         fi
         mkdir -p "$LB_DIR/w$v"
