@@ -1528,6 +1528,20 @@ fn ir_coerce_float_store(uint64 val_v, uint64 ftk) -> uint64 {
     return val_v
 }
 
+// A float value stored through `as f16` (#810): narrowed to f32, then
+// IR_F32TOF16 (the f32_to_f16 builtin's op) gives its f16 bits as an
+// integer, which is what an f16 is in this language. An integer value
+// (already an f16 bit pattern) is stored raw.
+fn ir_coerce_f16_store(uint64 val_v) -> uint64 {
+    uint64 vfk = ir_vreg_fkind_get(val_v)
+    if vfk != 1 && vfk != 2 { return val_v }
+    uint64 v = ir_coerce_float_store(val_v, 95)
+    uint64 hv = ir_new_vreg()
+    ir_emit(IR_F32TOF16, hv, v, 0, 0, ir_current_bb)
+    ir_vreg_fkind_set(hv, 0)
+    return hv
+}
+
 fn ir_lower_expr(uint64 node) -> uint64 {
     if node == 0 { return 0xFFFFFFFF }
     uint32 kind = ast_kind(node)
@@ -4957,6 +4971,7 @@ fn ir_lower_stmt(uint64 node) {
         if s_destfk == 1 { s_dk = 96 }
         if s_destfk == 2 { s_dk = 95 }
         if s_dk != 0 { val_v = ir_coerce_float_store(val_v, s_dk) }
+        if s_destfk == 3 { val_v = ir_coerce_f16_store(val_v) }
         if s_vol != 0 {
             // Same lowering as the vstore8/16/32/64 builtins: mfence + sized
             // store on x86, STLRB/H/W/X on arm64. Width goes in the DEST slot
@@ -14542,7 +14557,7 @@ fn ir_emit_x86_function(uint64 fn_node) {
 
     // Record the function's float return kind so later callers can
     // tag their IR_CALL result vreg with the right fkind (mirrors
-    // gen_function's legacy registration at src/codegen.mlr:12088).
+    // gen_function's legacy registration at src/codegen.mlr:12113).
     // Without this, `f64_fn() * local_f64` picks IR_MUL instead of
     // IR_FMUL inside the BinOp lowering.
     uint32 ir_fn_name_tok = ast_data1(fn_node)

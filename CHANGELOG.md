@@ -60,6 +60,11 @@ All notable changes to `mlrc` are documented in this file.
   cast's float kind (narrowed to f32, or widened to f64) as the default
   backend does, in the plain, compound and `volatile` forms.
   `ptr_store_float_dest_converts` covers both arches and both backends.
+- **A float stored through `as f16` is its f16 bits (#810).**
+  `unsafe { *(p as f16) = 1.5 }` wrote 0 on all four backends; it now
+  writes `0x3E00`, the bits `f32_to_f16` gives (an f64 is narrowed to
+  f32 first). An integer value is still stored raw.
+  `ptr_store_f16_dest_converts` covers both arches and both backends.
 
 - **A volatile access on arm64's default backend has its own width.**
   `vload8/16/32`, `vstore8/16/32`, a narrow `device` field and the read half

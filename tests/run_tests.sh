@@ -11832,6 +11832,62 @@ for PSF_ARCH in x86_64 arm64; do
     done
 done
 rm -f $SUITE_TMP/mlrc_psf_$$ $SUITE_TMP/mlrc_psf_$$.mlr
+# #810: a float stored through `as f16` becomes its f16 bits, as
+# f32_to_f16 gives them (an f16 is an integer bit pattern here). All four
+# backends wrote 0: no backend converted for kind 3. The exit code names
+# the first wrong store: 1 f64 literal, 2 f32 local, 3 negative f64 local,
+# 4 the volatile form, 5 an integer value (an f16 bit pattern already,
+# stored raw). Parent compiler: exit 1 on all four.
+PHF_SRC='fn main() {
+    uint64 p = alloc(64)
+    unsafe { *(p as f16) = 1.5 }
+    uint16 a = 0
+    unsafe { *(p as uint16) -> a }
+    if a != 15872 { exit(1) }
+    f32 s = 2.5f
+    unsafe { *(p + 2 as f16) = s }
+    unsafe { *(p + 2 as uint16) -> a }
+    if a != 16640 { exit(2) }
+    f64 d = 0.0 - 2.0
+    unsafe { *(p + 4 as f16) = d }
+    unsafe { *(p + 4 as uint16) -> a }
+    if a != 49152 { exit(3) }
+    volatile { *(p + 6 as f16) = 1.5 }
+    unsafe { *(p + 6 as uint16) -> a }
+    if a != 15872 { exit(4) }
+    unsafe { *(p + 8 as f16) = 15360 }
+    unsafe { *(p + 8 as uint16) -> a }
+    if a != 15360 { exit(5) }
+    exit(42)
+}'
+printf '%s\n' "$PHF_SRC" > $SUITE_TMP/mlrc_phf_$$.mlr
+for PHF_ARCH in x86_64 arm64; do
+    for PHF_MODE in ir legacy; do
+        TOTAL=$((TOTAL + 1))
+        or_runner $PHF_ARCH
+        if [ -n "$OR_NO" ]; then
+            skip_row "ptr_store_f16_dest_converts $PHF_ARCH $PHF_MODE" "$OR_NO"
+            continue
+        fi
+        PHF_FLAG=""
+        [ "$PHF_MODE" = legacy ] && PHF_FLAG="--legacy"
+        rm -f $SUITE_TMP/mlrc_phf_$$
+        PHF_GOT="no binary"
+        if $MLRC --arch=$PHF_ARCH $PHF_FLAG $SUITE_TMP/mlrc_phf_$$.mlr -o $SUITE_TMP/mlrc_phf_$$ > /dev/null 2>&1 && [ -f $SUITE_TMP/mlrc_phf_$$ ]; then
+            chmod +x $SUITE_TMP/mlrc_phf_$$
+            PHF_GOT=0
+            $OR_R $SUITE_TMP/mlrc_phf_$$ > /dev/null 2>&1 || PHF_GOT=$?
+        fi
+        if [ "$PHF_GOT" = 42 ]; then
+            echo "  ptr_store_f16_dest_converts $PHF_ARCH $PHF_MODE: PASS"
+            PASS=$((PASS + 1))
+        else
+            echo "FAIL: ptr_store_f16_dest_converts $PHF_ARCH $PHF_MODE (exit $PHF_GOT, want 42; 1-5 = the first wrong store, see the comment)"
+            FAIL=$((FAIL + 1))
+        fi
+    done
+done
+rm -f $SUITE_TMP/mlrc_phf_$$ $SUITE_TMP/mlrc_phf_$$.mlr
 # STRUCT: two different struct types have nothing to convert between, so these
 # stay hard errors. Both were accepted in silence before.
 for NL_CASE in fieldstruct staticstruct; do
@@ -21009,8 +21065,8 @@ csh_check() {   # <tag> <want rc> <grep -F pattern...>: --check on the copy as i
 csh_doc="$CSH_D/docs/IR_REFERENCE.md"
 cp "$csh_doc" "$CSH_D/doc.orig"
 csh_check control 0
-printf '\nbackwards (`src/ir.mlr:20`\342\200\223`10`) and past the end (`src/ir.mlr:99999999`)\n' >> "$csh_doc"
-csh_check shapes 1 "src/ir.mlr:20-10 runs backwards" "src/ir.mlr:99999999 is past the end of the file"
+printf '\nbackwards (`src/ir.mlr:20`\342\200\223`10`) and past the end (`src/ir.mlr:100000014`)\n' >> "$csh_doc"
+csh_check shapes 1 "src/ir.mlr:20-10 runs backwards" "src/ir.mlr:100000014 is past the end of the file"
 csh_code=$(grep -n '^fn ir_opt_cse_is_pure' "$DIR/../src/ir.mlr" | cut -d: -f1)
 csh_other=$(grep -n '^fn ir_opt_dce(' "$DIR/../src/ir.mlr" | cut -d: -f1)
 cp "$CSH_D/doc.orig" "$csh_doc"
@@ -21042,7 +21098,7 @@ grep -qF "src/ir.mlr:1 " "$CSH_D/tests/$(basename "$CITE_MANIFEST")" \
 csh_check srccontrol 0
 sed -i '1s/$/ \/\/ (edited)/' "$CSH_D/src/ir.mlr"
 printf '// And ir.mlr:%s.\n' 99999999 >> "$CSH_D/src/main.mlr"
-csh_check src 1 "src/ir.mlr:1 moved" "src/ir.mlr:99999999 is past the end of the file"
+csh_check src 1 "src/ir.mlr:1 moved" "src/ir.mlr:100000014 is past the end of the file"
 if [ -z "$CSH_WHY" ]; then
     PASS=$((PASS + 1)); echo "  ir_reference_citations_refuses_bad_shapes: PASS (backwards range, out-of-range line, comment-that-is-code, citation outside its named function, moved and out-of-range .md and src->src citations all fail --check; an example diagnostic and a line named at a commit are not citations; the real prose passes)"
 else

@@ -3492,6 +3492,53 @@ fn emit_unify_float_pair(uint64 lhs_fk, uint64 rhs_fk) -> uint64 {
 // Without this an f64 value stored into an f32 slot wrote the LOW 32 BITS of
 // the f64 -- zero for any ordinary value -- which is why `f32[N] a; a[0] = 1.5`
 // read back 0. Same rule ir_coerce_float_store applies on the IR side.
+// f32 in xmm0 -> its f16 bits in eax (upper rax zero): the f32_to_f16
+// builtin's conversion, also used by a store through `as f16` (#810).
+// IEEE 754: f32 = sign(1) exp(8,bias=127) mant(23)
+//           f16 = sign(1) exp(5,bias=15)  mant(10)
+fn emit_xmm0_f32_to_f16_eax() {
+    // movd eax, xmm0: 66 0F 7E C0
+    emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0)
+    // mov ecx, eax — save f32 bits
+    emit_byte(0x89); emit_byte(0xC1)
+    // sign: shr eax, 16; and eax, 0x8000
+    emit_byte(0xC1); emit_byte(0xE8); emit_byte(16)
+    emit_byte(0x25); emit_u32_le(0x8000)
+    // mov edx, eax — save sign in edx
+    emit_byte(0x89); emit_byte(0xC2)
+    // exp: mov eax, ecx; shr eax, 23; and eax, 0xFF; sub eax, 112
+    emit_byte(0x89); emit_byte(0xC8)
+    emit_byte(0xC1); emit_byte(0xE8); emit_byte(23)
+    emit_byte(0x25); emit_u32_le(0xFF)
+    emit_byte(0x2D); emit_u32_le(112)
+    // clamp exp to 0..31: and eax, 0x1F
+    emit_byte(0x25); emit_u32_le(0x1F)
+    // shl eax, 10; or edx, eax
+    emit_byte(0xC1); emit_byte(0xE0); emit_byte(10)
+    emit_byte(0x09); emit_byte(0xC2)
+    // mantissa: mov eax, ecx; shr eax, 13; and eax, 0x3FF
+    emit_byte(0x89); emit_byte(0xC8)
+    emit_byte(0xC1); emit_byte(0xE8); emit_byte(13)
+    emit_byte(0x25); emit_u32_le(0x3FF)
+    // or eax, edx — final f16 bits in eax
+    emit_byte(0x09); emit_byte(0xD0)
+}
+
+// A float value stored through `as f16` (#810): narrowed to f32, then
+// converted to its f16 bits in eax as f32_to_f16 does; it is an integer
+// from here on, as every f16 is in this language. An integer value (an
+// f16 bit pattern already) is left alone.
+fn emit_f16_store_convert(uint64 dst_fk) {
+    if dst_fk != 3 { return }
+    if expr_is_float == 0 { return }
+    if expr_is_float == 1 {
+        // cvtsd2ss xmm0, xmm0: F2 0F 5A C0
+        emit_byte(0xF2); emit_byte(0x0F); emit_byte(0x5A); emit_byte(0xC0)
+    }
+    emit_xmm0_f32_to_f16_eax()
+    expr_is_float = 0
+}
+
 fn emit_float_store_convert(uint64 dst_fk) {
     if expr_is_float == 0 { return }
     if dst_fk == 2 && expr_is_float == 1 {
@@ -9680,31 +9727,7 @@ fn gen_expr(uint64 node) {
             uint32 first_arg = ast_child(node)
             uint64 wfa = first_arg
             gen_expr(wfa)
-            // movd eax, xmm0: 66 0F 7E C0
-            emit_byte(0x66); emit_byte(0x0F); emit_byte(0x7E); emit_byte(0xC0)
-            // mov ecx, eax — save f32 bits
-            emit_byte(0x89); emit_byte(0xC1)
-            // sign: shr eax, 16; and eax, 0x8000
-            emit_byte(0xC1); emit_byte(0xE8); emit_byte(16)
-            emit_byte(0x25); emit_u32_le(0x8000)
-            // mov edx, eax — save sign in edx
-            emit_byte(0x89); emit_byte(0xC2)
-            // exp: mov eax, ecx; shr eax, 23; and eax, 0xFF; sub eax, 112
-            emit_byte(0x89); emit_byte(0xC8)
-            emit_byte(0xC1); emit_byte(0xE8); emit_byte(23)
-            emit_byte(0x25); emit_u32_le(0xFF)
-            emit_byte(0x2D); emit_u32_le(112)
-            // clamp exp to 0..31: and eax, 0x1F
-            emit_byte(0x25); emit_u32_le(0x1F)
-            // shl eax, 10; or edx, eax
-            emit_byte(0xC1); emit_byte(0xE0); emit_byte(10)
-            emit_byte(0x09); emit_byte(0xC2)
-            // mantissa: mov eax, ecx; shr eax, 13; and eax, 0x3FF
-            emit_byte(0x89); emit_byte(0xC8)
-            emit_byte(0xC1); emit_byte(0xE8); emit_byte(13)
-            emit_byte(0x25); emit_u32_le(0x3FF)
-            // or eax, edx — final f16 bits in eax
-            emit_byte(0x09); emit_byte(0xD0)
+            emit_xmm0_f32_to_f16_eax()
             expr_is_float = 0
             return
         }
@@ -11931,6 +11954,7 @@ fn gen_stmt(uint64 node) {
             emit_store_rax_to_stack(compound_temp_slot)
             gen_expr(wv)
             emit_float_store_convert(ps_dfk)
+            emit_f16_store_convert(ps_dfk)
             emit_float_bits_to_rax(expr_is_float)
             emit_store_rax_to_stack(ps_val_slot)
             emit_load_rax_from_stack(compound_temp_slot)
@@ -11941,6 +11965,7 @@ fn gen_stmt(uint64 node) {
             // Evaluate value → park it
             gen_expr(wv)
             emit_float_store_convert(ps_dfk)
+            emit_f16_store_convert(ps_dfk)
             emit_float_bits_to_rax(expr_is_float)
             emit_store_rax_to_stack(ps_val_slot)
             // Reload the address so the tail below still finds it in rax
