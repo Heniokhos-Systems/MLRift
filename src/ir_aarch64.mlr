@@ -679,11 +679,14 @@ fn ir_a64_resolve_src(uint64 vreg, uint64 scratch) -> uint64 {
 // ---------------------------------------------------------------------------
 // The IR uses x86_64 Linux abstract syscall numbers. Map to ARM64 Linux.
 
+// Callers: IR_SYSCALL (imm 0, 1, 2, 3, 8, 231) and direct calls with 9, 11,
+// 59, 90 (set_executable, macOS too) and, Linux/Android only, 228 (time_ns).
+// A number with no entry is an internal error (KernRift #620,
+// ir_syscall_nr_missing).
 fn ir_a64_syscall_nr(uint64 abstract_nr) -> uint64 {
     if target_os == 1 {
-        // macOS ARM64: same numbers as macOS x86_64 (with 0x2000000 prefix removed,
-        // macOS ARM64 uses the raw Darwin numbers directly)
-        if abstract_nr == 231 { return 1 }    // exit_group -> exit(1)
+        // macOS ARM64: the raw Darwin numbers (x16), no class bit
+        if abstract_nr == 231 { return 1 }    // exit_group -> exit (1)
         if abstract_nr == 1 { return 4 }      // write -> 4
         if abstract_nr == 0 { return 3 }      // read -> 3
         if abstract_nr == 2 { return 5 }      // open -> 5
@@ -692,11 +695,8 @@ fn ir_a64_syscall_nr(uint64 abstract_nr) -> uint64 {
         if abstract_nr == 9 { return 197 }    // mmap -> 197
         if abstract_nr == 11 { return 73 }    // munmap -> 73
         if abstract_nr == 59 { return 59 }    // execve -> 59
-        if abstract_nr == 228 { return 228 }  // clock_gettime
-        if abstract_nr == 15 { return 15 }    // chmod
-        if abstract_nr == 90 { return 15 }    // fchmod -> chmod
-        if abstract_nr == 257 { return 5 }    // openat -> open
-        return abstract_nr
+        if abstract_nr == 90 { return 15 }    // chmod (Linux 90) -> chmod (Darwin 15)
+        return ir_syscall_nr_missing("ir_a64_syscall_nr", abstract_nr)
     }
     // Linux (0) and Android (3): ARM64 Linux syscall numbers
     if abstract_nr == 231 { return 93 }    // exit_group -> exit (93)
@@ -709,10 +709,8 @@ fn ir_a64_syscall_nr(uint64 abstract_nr) -> uint64 {
     if abstract_nr == 11 { return 215 }    // munmap -> 215
     if abstract_nr == 59 { return 221 }    // execve -> 221
     if abstract_nr == 228 { return 113 }   // clock_gettime -> 113
-    if abstract_nr == 15 { return 53 }     // chmod -> fchmodat (53)
-    if abstract_nr == 90 { return 53 }     // fchmod -> fchmodat (53)
-    if abstract_nr == 257 { return 56 }    // openat -> 56
-    return abstract_nr
+    if abstract_nr == 90 { return 53 }     // chmod -> fchmodat (53)
+    return ir_syscall_nr_missing("ir_a64_syscall_nr", abstract_nr)
 }
 
 // ---------------------------------------------------------------------------
@@ -2724,7 +2722,7 @@ fn ir_emit_arm64_insn(uint64 ii) {
             // macOS: chmod(path, 0755) — syscall 15
             emit_a64_mov(0, path_r)
             emit_a64_mov_imm(1, 0x1ED)
-            uint64 chmod_nr_m = ir_a64_syscall_nr(15)
+            uint64 chmod_nr_m = ir_a64_syscall_nr(90)
             emit_a64_syscall_nr(chmod_nr_m)
             emit_a64_svc()
         }
@@ -2751,28 +2749,14 @@ fn ir_emit_arm64_insn(uint64 ii) {
             emit_a64_mul(9, 9, 11)
             emit_a64_add(0, 9, 10)
         } else if target_os == 1 {
-            // macOS arm64: gettimeofday(&tv, NULL), x16=116, svc #0x80.
-            // timeval = { tv_sec: i64, tv_usec: i64 }. Matches the
-            // legacy codegen at src/codegen_aarch64.kr:3539. Without
-            // this, the IR path was issuing clock_gettime-as-Linux
-            // syscall 228 on Darwin, which is an invalid syscall that
-            // silently returned 0 in x0 — so every time_ns() on
-            // native arm64 macOS came back zero and the compiler's
-            // '(X.XX ms)' self-timer stayed hidden.
-            emit_a64_mov_imm(0, ir_a64_scratch_off)
-            ir_a64_add_sp_reg(0, 0)
-            emit_a64_mov_imm(1, 0)
-            emit_a64_mov_imm(16, 116)
-            emit_a64_svc()
-            emit_a64_mov_imm(11, ir_a64_scratch_off)
-            ir_a64_add_sp_reg(11, 11)
-            emit_a64_ldr(9, 11, 0)
-            emit_a64_ldr(10, 11, 8)
-            emit_a64_mov_imm(11, 1000000000)
-            emit_a64_mul(9, 9, 11)
-            emit_a64_mov_imm(11, 1000)
-            emit_a64_mul(10, 10, 11)
-            emit_a64_add(0, 9, 10)
+            // macOS arm64 (KernRift #621): monotonic -- mach_absolute_time
+            // (written by gettimeofday's third argument) scaled by the
+            // timebase from Mach trap 89; the legacy backend emits the same
+            // sequence (emit_a64_darwin_time_ns, codegen_aarch64.mlr). The
+            // 16-byte area is the scratchpad slot. Without a macOS arm here
+            // the IR path used to issue Linux's clock_gettime number, which
+            // returned 0.
+            emit_a64_darwin_time_ns(ir_a64_scratch_off)
         } else if target_os == 2 {
             // Windows arm64: QueryPerformanceFrequency(&freq),
             // QueryPerformanceCounter(&counter), then counter * 1e9 / freq
@@ -2856,6 +2840,28 @@ fn ir_emit_arm64_insn(uint64 ii) {
     // ----- IR_DMB (130): DMB ISH — inner-shareable data-memory barrier -----
     if op == 130 {
         emit_a64(0xD5033BBF)
+        return
+    }
+
+    // ----- IR_DARWIN_TICKS (153, KernRift #621): the hidden __mlr_darwin_ticks_to_ns -----
+    // The macOS time_ns helper on x9 = ticks, w10 = numer, w11 = denom. The
+    // ticks go to x9 first (no allocatable register is x9-x11), then the
+    // packed denom << 32 | numer to x11, each spilled operand reloaded
+    // straight into its own register.
+    if op == 153 {
+        uint64 dk_m = ir_a64_resolve_src(s1_v, 9)
+        if dk_m != 9 { emit_a64_mov(9, dk_m) }
+        uint64 dk_t = ir_a64_resolve_src(s2_v, 11)
+        if dk_t != 11 { emit_a64_mov(11, dk_t) }
+        emit_a64(0x2A0B03EA)                // mov w10, w11      (numer)
+        emit_a64(0xD360FD6B)                // lsr x11, x11, #32 (denom)
+        emit_a64_darwin_ticks_to_ns()
+        if dst_r != 0xFFFFFFFF && dst_r != 0 {
+            emit_a64_mov(dst_r, 0)
+        }
+        if dst_r == 0xFFFFFFFF {
+            ir_a64_emit_store_spill(0, dest_v)
+        }
         return
     }
 

@@ -1,0 +1,117 @@
+// MLRift's copy of KernRift's tests/macos_errno/gtod.kr (tests/smoke/gtod_sentinel.mlr plus mode
+// r). KernRift #618: time_ns() on macOS called gettimeofday(&tv, NULL) but Darwin's syscall takes a THIRD
+// argument, uint64_t *mach_absolute_time, which XNU writes when it is non-NULL. arg 3 (x2 / rdx)
+// was left holding whatever the previous call put there.
+//
+// argv[1] picks a mode (macOS only; elsewhere the mode is always `s` and argv is never read):
+//   s (default)  the previous call is a failing write(9999, s, s), so arg 3 = the address of a
+//                16-byte sentinel; before the fix XNU copied mach_absolute_time into it.
+//   z            the same with write(9999, s, 11): arg 3 = 0xb, the address iDroid faulted on.
+//   r            gettimeofday through syscall_raw with arg 3 = 0, to see what the kernel (or an
+//                emulator) itself returns.
+// On macOS time_ns is monotonic since KernRift #621 (mach_absolute_time ticks x timebase), so the
+// checks are t0 != 0, t0 <= t1 <= t2, and over a 200 ms select() sleep the time_ns delta within 10%
+// of the wall-clock delta (gettimeofday through syscall_raw).
+// Exit status: 42 correct, 11 implausible time (0, or going backwards), 12 sentinel overwritten,
+// 13 a raw gettimeofday returned non-zero, 14 the sleep was shorter than 150 ms of wall time,
+// 15 the time_ns delta is 10% or more off the wall delta. Prints the values it judged.
+//
+// The write and the first time_ns() are in ONE basic block, so arg 3 at the gettimeofday trap is
+// what the write was given (tests/helpers/macho_time_ns.py's sentinel_arg3 checks the image).
+// Built by build.sh for run_macos.sh (real macOS), and by the suite's macos_time_ns rows. MLRift
+// before #622: a raw call's rc is 0 or a POSITIVE errno; either way non-zero is exit 13.
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+
+fn say(uint64 label, uint64 v) {
+    print_str(label)
+    println(v)
+}
+
+fn main() {
+    uint64 mode = 115                 // 's'
+    if get_target_os() == 1 {
+        // On Windows cli_argc is 0xFFFFFFFF and cli_argv the raw command line: read argv only here.
+        if cli_argc != 0xFFFFFFFF && cli_argc >= 2 {
+            mode = load8(load64(cli_argv + 8))
+        }
+    }
+    uint64 sent = 0x6B72363138A5A5A5
+    uint64 s = alloc(16)
+    store64(s, sent)
+    store64(s + 8, sent)
+    if mode == 114 {
+        if get_target_os() == 2 {
+            exit(42)
+        } else {
+            uint64 nr = 116
+            if get_arch_id() == 5 { nr = 0x2000074 }
+            uint64 tv = alloc(16)
+            store64(tv, 0)
+            store64(tv + 8, 0)
+            uint64 rc = syscall_raw(nr, tv, 0, 0, 0, 0, 0)
+            uint64 sec = load64(tv)
+            uint64 usec = load32(tv + 8)
+            say("raw rc=", rc)
+            say("raw tv_sec=", sec)
+            say("raw tv_usec=", usec)
+            if rc != 0 { exit(13) }
+            if sec < 1600000000 || sec > 4000000000 { exit(11) }
+            exit(42)
+        }
+    }
+    uint64 fd = 1
+    uint64 a3 = 0
+    if get_target_os() == 1 {
+        fd = 9999
+        a3 = s
+        if mode == 122 { a3 = 11 }
+    }
+    write(fd, s, a3)
+    uint64 t0 = time_ns()
+    uint64 t1 = time_ns()
+    uint64 t2 = time_ns()
+    say("t0=", t0)
+    say("t1=", t1)
+    say("t2=", t2)
+    say("sentinel0=", load64(s))
+    say("sentinel1=", load64(s + 8))
+    if load64(s) != sent || load64(s + 8) != sent { exit(12) }
+    if t0 == 0 || t1 < t0 || t2 < t1 { exit(11) }
+    if get_target_os() == 1 {
+        uint64 gnr = 116
+        uint64 snr = 93
+        if get_arch_id() == 5 {
+            gnr = 0x2000074
+            snr = 0x200005D
+        }
+        uint64 wv = alloc(16)
+        store64(wv, 0)
+        store64(wv + 8, 0)
+        if syscall_raw(gnr, wv, 0, 0, 0, 0, 0) != 0 { exit(13) }
+        uint64 w0 = load64(wv) * 1000000 + load32(wv + 8)
+        uint64 m0 = time_ns()
+        uint64 tmo = alloc(16)
+        store64(tmo, 0)
+        store64(tmo + 8, 200000)
+        uint64 src = syscall_raw(snr, 0, 0, 0, 0, tmo, 0)
+        uint64 m1 = time_ns()
+        store64(wv, 0)
+        store64(wv + 8, 0)
+        if syscall_raw(gnr, wv, 0, 0, 0, 0, 0) != 0 { exit(13) }
+        uint64 w1 = load64(wv) * 1000000 + load32(wv + 8)
+        say("select rc=", src)
+        say("m0=", m0)
+        say("m1=", m1)
+        if m0 == 0 || m1 < m0 { exit(11) }
+        uint64 dm = (m1 - m0) / 1000
+        uint64 dw = w1 - w0
+        say("dmono_us=", dm)
+        say("dwall_us=", dw)
+        if w1 < w0 || dw < 150000 { exit(14) }
+        uint64 off = 0
+        if dm >= dw { off = dm - dw } else { off = dw - dm }
+        if off * 10 >= dw { exit(15) }
+    }
+    exit(42)
+}

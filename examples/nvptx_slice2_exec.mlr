@@ -1,0 +1,745 @@
+// examples/nvptx_slice2_exec.mlr — hardware execution of the slice-2 PTX
+// constructs, bit-for-bit against CPU references.
+//
+// WHAT SLICE 2 ADDS, AND WHAT RUNS HERE. Slice 2 of the --target=nvptx
+// backend (src/format_ptx.mlr) lowers f64 parameters, locals, loads, stores
+// and arithmetic, int_to_f64 / f64_to_int, if/else and else-if, while loops
+// with break and continue, early return, compares of f64 and f32 values joined
+// by && and ||, and tid_x() as the global thread index. The five kernels below
+// are CHARACTER-FOR-CHARACTER the kernels of tests/golden/nvptx_slice2_f64.mlr
+// and tests/golden/nvptx_slice2_control.mlr (the suite row
+// nvptx_slice2_exec_runs_the_goldens checks that each `.visible .entry` block of
+// this program's sidecar is byte-identical to the golden's), so a green run is
+// evidence about those goldens:
+//
+//   s2_f64_arith    + - * / on f64 for 1000 lanes: lane 0 is the FMA
+//                   discriminator ((1+2^-30)*(1-2^-30) + -1 is +0 rounded
+//                   twice, -2^-60 fused), lanes 1-256 every pair of sixteen
+//                   IEEE edge values (signed zeros, infinities, NaN, the
+//                   smallest and largest subnormals, the largest finite value,
+//                   +-2^63), the rest an LCG (odd lanes raw bit patterns, even
+//                   lanes values in [-10, 10)). The f64 parameter k = -1.0.
+//   s2_convert      f64_to_int (truncation and the host's saturation: NaN -> 0,
+//                   >= 2^63 -> 2^63-1, < -2^63 -> -2^63), int_to_f64 (SIGNED,
+//                   as the host's cvtsi2sd) of raw 64-bit patterns, and both
+//                   chained through a division.
+//   s2_compare      every f64 compare on the same edge-value pairs plus lanes
+//                   where a == b, && and ||, an else-if chain, and f32 compares
+//                   against literals (which widen the f32 to f64, as the host).
+//   s2_loops        early return (twice: the guard and lanes i % 7 == 3, which
+//                   write ONE slot and must leave the other two holding the
+//                   0xFF canary), nested while with break and continue, and an
+//                   f64 accumulation of int_to_f64(c) / int_to_f64(r).
+//   s2_many_params  30 parameters, 14 uint64 and 14 f64 interleaved after two
+//                   uint64; every one is observed in the output.
+//
+// Every kernel is launched with 8 blocks of 128 threads over n = 1000 lanes,
+// so tid_x() must be ctaid.x * ntid.x + tid.x: a kernel that used tid.x alone
+// would write lanes 0-127 eight times and leave 128-999 holding the canary.
+// Threads 1000-1023 must write nothing, and the buffers run on to lane 1039,
+// all prefilled with 0xFF bytes on both sides.
+//
+// THREE RESULTS PER KERNEL. (1) The independent reference in
+// examples/nvptx_slice2_ref.mlr (never in this file); (2) the kernel itself run
+// on the CPU, one call per thread index (tid_x() below is the host stub that
+// hands each call its index) -- the CPU path this backend must agree with;
+// (3) the GPU. (2) must equal (1) BITWISE, and (3) must equal (1) bitwise
+// except that an f64 slot holding a NaN in the reference may hold any NaN on
+// the GPU: the device returns the canonical NaN where x86 keeps an input's
+// payload. A slot whose reference is the 0xFF canary is always compared
+// bitwise, so a stray NaN store into a canary cannot pass. Before any of it,
+// s2r_known_answers() checks the host semantics the reference relies on
+// against hand-derived constants.
+//
+// x86-64 WINDOWS AND x86-64 LINUX (native or WSL2), like the other nvptx
+// launchers. Build and run:
+//
+//   Windows
+//     ./build/mlrc --arch=x86_64 --emit=pe --target=nvptx \
+//         examples/nvptx_slice2_exec.mlr -o nvptx_slice2_exec.exe
+//     (copy nvptx_slice2_exec.exe AND nvptx_slice2_exec.exe.ptx side by side)
+//     nvptx_slice2_exec.exe
+//
+//   Linux / WSL2
+//     ./build/mlrc --arch=x86_64 --target=nvptx \
+//         examples/nvptx_slice2_exec.mlr -o nvptx_slice2_exec
+//     ./nvptx_slice2_exec
+//
+// Prints "NVPTX SLICE2 EXEC: GREEN" and exits 0 when every check passes, or
+// "NVPTX SLICE2 EXEC: RED" and exits 1.
+
+import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
+import "../std/io.mlr"
+import "nvptx_slice2_ref.mlr"
+
+// Host stub for the device intrinsic: the CPU runs of each kernel set g_tid
+// before each call.
+static uint64 g_tid = 0
+fn tid_x() -> uint64 { return g_tid }
+
+@kernel
+fn s2_f64_arith(uint64 a_ptr, uint64 b_ptr, uint64 out_ptr, uint64 n, f64 k) {
+    uint64 i = tid_x()
+    if i < n {
+        f64 a = 0.0
+        unsafe { *((a_ptr + i * 8) as f64) -> a }
+        f64 b = 0.0
+        unsafe { *((b_ptr + i * 8) as f64) -> b }
+        uint64 o = out_ptr + i * 48
+        unsafe { *(o as f64) = a + b }
+        unsafe { *((o + 8) as f64) = a - b }
+        unsafe { *((o + 16) as f64) = a * b }
+        unsafe { *((o + 24) as f64) = a / b }
+        f64 p = a * b + k
+        unsafe { *((o + 32) as f64) = p }
+        f64 q = (a - b) * (a + b)
+        q = q / k
+        unsafe { *((o + 40) as f64) = q }
+    }
+}
+
+@kernel
+fn s2_convert(uint64 a_ptr, uint64 u_ptr, uint64 out_ptr, uint64 n) {
+    uint64 i = tid_x()
+    if i < n {
+        f64 a = 0.0
+        unsafe { *((a_ptr + i * 8) as f64) -> a }
+        uint64 u = 0
+        unsafe { *((u_ptr + i * 8) as uint64) -> u }
+        uint64 o = out_ptr + i * 32
+        uint64 t = f64_to_int(a)
+        unsafe { *(o as uint64) = t }
+        f64 c = int_to_f64(u)
+        unsafe { *((o + 8) as f64) = c }
+        f64 r = int_to_f64(i) * 0.5
+        unsafe { *((o + 16) as f64) = r }
+        uint64 m = 0
+        m = f64_to_int(c / 3.0)
+        unsafe { *((o + 24) as uint64) = m }
+    }
+}
+
+@kernel
+fn s2_compare(uint64 a_ptr, uint64 b_ptr, uint64 h_ptr, uint64 out_ptr, uint64 n) {
+    uint64 i = tid_x()
+    if i < n {
+        f64 a = 0.0
+        unsafe { *((a_ptr + i * 8) as f64) -> a }
+        f64 b = 0.0
+        unsafe { *((b_ptr + i * 8) as f64) -> b }
+        f32 h = 0.0
+        unsafe { *((h_ptr + i * 4) as f32) -> h }
+        uint64 m = 0
+        if a == b { m = m + 1 }
+        if a != b { m = m + 2 }
+        if a < b { m = m + 4 }
+        if a <= b { m = m + 8 }
+        if a > b { m = m + 16 }
+        if a >= b { m = m + 32 }
+        if a < b && b < 1.0 { m = m + 64 }
+        if a > b || a != a { m = m + 128 }
+        if a < 0.0 {
+            m = m + 256
+        } else if a > 0.0 {
+            m = m + 512
+        } else {
+            m = m + 1024
+        }
+        if h < 0.5 { m = m + 2048 }
+        if h != h || h >= 2.0 { m = m + 4096 }
+        unsafe { *((out_ptr + i * 8) as uint64) = m }
+    }
+}
+
+@kernel
+fn s2_loops(uint64 out_ptr, uint64 n, uint64 lim) {
+    uint64 i = tid_x()
+    if i >= n { return }
+    uint64 o = out_ptr + i * 24
+    if i % 7 == 3 {
+        unsafe { *(o as uint64) = 77 }
+        return
+    }
+    uint64 acc = 0
+    f64 fs = 0.0
+    uint64 r = 0
+    while r < lim {
+        r = r + 1
+        if r % 3 == 0 { continue }
+        uint64 c = 0
+        while c < r {
+            if c > i % 11 { break }
+            acc = acc + r * c + i
+            fs = fs + int_to_f64(c) / int_to_f64(r)
+            c = c + 1
+        }
+        if acc > 20000 { break }
+    }
+    unsafe { *(o as uint64) = acc }
+    unsafe { *((o + 8) as f64) = fs }
+    unsafe { *((o + 16) as uint64) = r }
+}
+
+@kernel
+fn s2_many_params(
+    uint64 out_ptr, uint64 n,
+    uint64 p0, f64 q0, uint64 p1, f64 q1, uint64 p2, f64 q2, uint64 p3, f64 q3,
+    uint64 p4, f64 q4, uint64 p5, f64 q5, uint64 p6, f64 q6, uint64 p7, f64 q7,
+    uint64 p8, f64 q8, uint64 p9, f64 q9, uint64 p10, f64 q10, uint64 p11, f64 q11,
+    uint64 p12, f64 q12, uint64 p13, f64 q13
+) {
+    uint64 i = tid_x()
+    if i < n {
+        uint64 o = out_ptr + i * 240
+        unsafe { *(o as uint64) = p0 + i }
+        unsafe { *((o + 8) as uint64) = p1 + i }
+        unsafe { *((o + 16) as uint64) = p2 + i }
+        unsafe { *((o + 24) as uint64) = p3 + i }
+        unsafe { *((o + 32) as uint64) = p4 + i }
+        unsafe { *((o + 40) as uint64) = p5 + i }
+        unsafe { *((o + 48) as uint64) = p6 + i }
+        unsafe { *((o + 56) as uint64) = p7 + i }
+        unsafe { *((o + 64) as uint64) = p8 + i }
+        unsafe { *((o + 72) as uint64) = p9 + i }
+        unsafe { *((o + 80) as uint64) = p10 + i }
+        unsafe { *((o + 88) as uint64) = p11 + i }
+        unsafe { *((o + 96) as uint64) = p12 + i }
+        unsafe { *((o + 104) as uint64) = p13 + i }
+        f64 x = int_to_f64(i)
+        unsafe { *((o + 112) as f64) = q0 + x }
+        unsafe { *((o + 120) as f64) = q1 + x }
+        unsafe { *((o + 128) as f64) = q2 + x }
+        unsafe { *((o + 136) as f64) = q3 + x }
+        unsafe { *((o + 144) as f64) = q4 + x }
+        unsafe { *((o + 152) as f64) = q5 + x }
+        unsafe { *((o + 160) as f64) = q6 + x }
+        unsafe { *((o + 168) as f64) = q7 + x }
+        unsafe { *((o + 176) as f64) = q8 + x }
+        unsafe { *((o + 184) as f64) = q9 + x }
+        unsafe { *((o + 192) as f64) = q10 + x }
+        unsafe { *((o + 200) as f64) = q11 + x }
+        unsafe { *((o + 208) as f64) = q12 + x }
+        unsafe { *((o + 216) as f64) = q13 + x }
+        f64 s = q0 * q1 - q12 / q13
+        unsafe { *((o + 224) as f64) = s }
+        uint64 t = p0 * p1 + p12 / (p13 | 1)
+        unsafe { *((o + 232) as uint64) = t }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry and bookkeeping
+// ---------------------------------------------------------------------------
+
+static u64 S2_N  = 1000    // lanes the kernels are told to cover
+static u64 S2_BX = 128     // threads per block
+static u64 S2_GX = 8       // blocks: 1024 threads, 24 of them past n
+static u64 S2_L  = 1040    // lanes allocated; [S2_N, S2_L) is canary
+
+static u64 g_fail = 0
+static u64 g_words = 0
+
+fn die(u64 msg) {
+    print("[s2exec] ")
+    print_str(msg)
+    print("\n")
+    print("NVPTX SLICE2 EXEC: RED\n")
+    exit(1)
+}
+
+fn print_hex64(u64 v) {
+    u64 b = alloc(24)
+    if b == 0 {
+        print("<oom>")
+    } else {
+        store8(b, 48)
+        store8(b + 1, 120)
+        u64 i = 0
+        while i < 16 {
+            u64 nib = (v >> ((15 - i) * 4)) & 15
+            u64 c = 48 + nib
+            if nib > 9 { c = 87 + nib }
+            store8(b + 2 + i, c)
+            i = i + 1
+        }
+        store8(b + 18, 0)
+        print_str(b)
+        dealloc(b)
+    }
+}
+
+fn halloc(u64 nbytes) -> u64 {
+    u64 p = alloc(nbytes)
+    if p == 0 { die("out of memory allocating a host buffer") }
+    return p
+}
+
+// Compare `nwords` 64-bit words of `got` against `want`. `kinds` is a string
+// with one character per word of a lane's record (`stride` words): 'f' marks
+// an f64 slot, anything else a uint64 slot. nan_ok = 1 lets an f64 slot whose
+// reference is a NaN (other than the all-ones canary) hold any NaN.
+fn verify(u64 name, u64 what, u64 got, u64 want, u64 nwords, u64 stride, u64 kinds, u64 nan_ok) {
+    g_words = g_words + nwords
+    u64 bad = 0
+    u64 fi = 0
+    u64 fg = 0
+    u64 fw = 0
+    u64 nans = 0
+    u64 w = 0
+    while w < nwords {
+        u64 g = load64(got + w * 8)
+        u64 e = load64(want + w * 8)
+        if g != e {
+            u64 ok = 0
+            u64 k = load8(kinds + w % stride)
+            if nan_ok != 0 && k == 102 && e != 0xFFFFFFFFFFFFFFFF {
+                if s2r_is_nan64(g) != 0 && s2r_is_nan64(e) != 0 {
+                    ok = 1
+                    nans = nans + 1
+                }
+            }
+            if ok == 0 {
+                if bad == 0 {
+                    fi = w
+                    fg = g
+                    fw = e
+                }
+                bad = bad + 1
+            }
+        }
+        w = w + 1
+    }
+    print("  ")
+    print_str(name)
+    print(" ")
+    print_str(what)
+    if bad != 0 {
+        print(": FAIL - ")
+        print(bad)
+        print(" of ")
+        print(nwords)
+        print(" words differ; first at lane ")
+        print(fi / stride)
+        print(" slot ")
+        print(fi % stride)
+        print(": got ")
+        print_hex64(fg)
+        print(" want ")
+        print_hex64(fw)
+        print("\n")
+        g_fail = g_fail + 1
+    } else {
+        print(": PASS (")
+        print(nwords)
+        print(" words")
+        if nans != 0 {
+            print(", ")
+            print(nans)
+            print(" NaN slots compared by NaN-ness")
+        }
+        print(")\n")
+    }
+}
+
+// Launch `kf` with `np` parameters whose values are the 64-bit words at `pv`
+// (an f64 parameter's word is the double's bits): kernelParams[i] points at
+// pv + i*8, which outlives the launch.
+fn launch_words(u64 kf, u64 pv, u64 np) {
+    u64 pp = cuda_params_new(np)
+    u64 i = 0
+    while i < np {
+        cuda_params_set(pp, i, pv + i * 8)
+        i = i + 1
+    }
+    cuda_launch(kf, S2_GX, 1, 1, S2_BX, 1, 1, 0, pp)
+    cuda_sync()
+    cuda_params_free(pp)
+}
+
+fn d_upload(u64 h, u64 nbytes) -> u64 {
+    u64 d = cuda_malloc(nbytes)
+    cuda_memcpy_h2d(d, h, nbytes)
+    return d
+}
+
+// Prefill a host and a device output buffer with 0xFF bytes.
+fn canary_out(u64 h, u64 nbytes) -> u64 {
+    memset(h, 0xFF, nbytes)
+    return d_upload(h, nbytes)
+}
+
+// ---------------------------------------------------------------------------
+// Inputs
+// ---------------------------------------------------------------------------
+
+fn gen_arith(u64 a, u64 b) {
+    memset(a, 0xFF, S2_L * 8)
+    memset(b, 0xFF, S2_L * 8)
+    store64(a, 0x3FF0000000400000)        // 1 + 2^-30
+    store64(b, 0x3FEFFFFFFF800000)        // 1 - 2^-30
+    u64 i = 1
+    while i < S2_N {
+        if i <= 256 {
+            store64(a + i * 8, s2r_special(i - 1))
+            store64(b + i * 8, s2r_special((i - 1) / 16))
+        } else if i % 2 == 1 {
+            store64(a + i * 8, s2r_rand64())
+            store64(b + i * 8, s2r_rand64())
+        } else {
+            store64(a + i * 8, s2r_f64_bits(s2r_uniform(-10.0, 10.0)))
+            store64(b + i * 8, s2r_f64_bits(s2r_uniform(-10.0, 10.0)))
+        }
+        i = i + 1
+    }
+}
+
+fn gen_convert(u64 a, u64 u) {
+    memset(a, 0xFF, S2_L * 8)
+    memset(u, 0xFF, S2_L * 8)
+    u64 i = 0
+    while i < S2_N {
+        if i < 16 {
+            store64(a + i * 8, s2r_special(i))
+        } else if i % 4 == 0 {
+            store64(a + i * 8, s2r_f64_bits(s2r_uniform(-20000000000000000000.0, 20000000000000000000.0)))
+        } else if i % 4 == 1 {
+            store64(a + i * 8, s2r_f64_bits(s2r_uniform(-100.0, 100.0)))
+        } else if i % 4 == 2 {
+            store64(a + i * 8, s2r_rand64())
+        } else {
+            store64(a + i * 8, s2r_f64_bits(s2r_uniform(-4.0, 4.0)))
+        }
+        if i % 3 == 0 {
+            store64(u + i * 8, s2r_rand64())
+        } else if i % 3 == 1 {
+            store64(u + i * 8, s2r_rand64() >> 40)
+        } else {
+            store64(u + i * 8, 0 - (s2r_rand64() >> 40))
+        }
+        i = i + 1
+    }
+}
+
+// Twelve f32 patterns around the literals the kernel compares with.
+fn f32_special(u64 i) -> u64 {
+    u64 k = i % 12
+    if k == 0 { return 0x00000000 }    // +0
+    if k == 1 { return 0x80000000 }    // -0
+    if k == 2 { return 0x3F000000 }    // 0.5
+    if k == 3 { return 0x3EFFFFFF }    // just below 0.5
+    if k == 4 { return 0x40000000 }    // 2.0
+    if k == 5 { return 0x3FFFFFFF }    // just below 2.0
+    if k == 6 { return 0x7FC00000 }    // NaN
+    if k == 7 { return 0x7F800000 }    // +inf
+    if k == 8 { return 0xFF800000 }    // -inf
+    if k == 9 { return 0x00000001 }    // smallest subnormal
+    if k == 10 { return 0xFFC00001 }   // negative NaN
+    return 0xBF800000                  // -1.0
+}
+
+fn gen_compare(u64 a, u64 b, u64 h) {
+    memset(a, 0xFF, S2_L * 8)
+    memset(b, 0xFF, S2_L * 8)
+    memset(h, 0xFF, S2_L * 4)
+    u64 i = 0
+    while i < S2_N {
+        if i < 256 {
+            store64(a + i * 8, s2r_special(i))
+            store64(b + i * 8, s2r_special(i / 16))
+        } else if i % 5 == 0 {
+            u64 x = s2r_f64_bits(s2r_uniform(-3.0, 3.0))
+            store64(a + i * 8, x)
+            store64(b + i * 8, x)
+        } else if i % 5 == 1 {
+            store64(a + i * 8, s2r_rand64())
+            store64(b + i * 8, s2r_rand64())
+        } else {
+            store64(a + i * 8, s2r_f64_bits(s2r_uniform(-3.0, 3.0)))
+            store64(b + i * 8, s2r_f64_bits(s2r_uniform(-3.0, 3.0)))
+        }
+        if i < 48 {
+            store32(h + i * 4, f32_special(i))
+        } else {
+            f64 hv = s2r_uniform(-1.0, 3.0)
+            f32 hf = hv
+            u64 ph = h + i * 4
+            unsafe { *(ph as f32) = hf }
+        }
+        i = i + 1
+    }
+}
+
+// The 30 parameter words of s2_many_params after out_ptr and n: uint64
+// p0..p13 random, f64 q0..q13 a mix of small values, edge values and random
+// bit patterns (q12, q13 are the divisor pair of the combination slot).
+fn gen_params(u64 pv) {
+    u64 k = 0
+    while k < 14 {
+        store64(pv + (2 + 2 * k) * 8, s2r_rand64())
+        u64 qb = 0
+        if k % 3 == 0 {
+            qb = s2r_f64_bits(s2r_uniform(-50.0, 50.0))
+        } else if k % 3 == 1 {
+            qb = s2r_special(k + 3)
+        } else {
+            qb = s2r_rand64()
+        }
+        store64(pv + (3 + 2 * k) * 8, qb)
+        k = k + 1
+    }
+    store64(pv + 27 * 8, s2r_f64_bits(s2r_uniform(1.0, 9.0)))      // q12
+    store64(pv + 29 * 8, s2r_f64_bits(s2r_uniform(-9.0, -1.0)))    // q13
+}
+
+fn pf(u64 pv, u64 i) -> f64 {
+    return s2r_bits_f64(load64(pv + i * 8))
+}
+
+// ---------------------------------------------------------------------------
+// CPU runs of the kernels: one call per thread index of the launch grid.
+// ---------------------------------------------------------------------------
+
+fn cpu_threads() -> u64 {
+    return S2_GX * S2_BX
+}
+
+fn cpu_arith(u64 a, u64 b, u64 o, f64 k) {
+    u64 t = 0
+    while t < cpu_threads() {
+        g_tid = t
+        s2_f64_arith(a, b, o, S2_N, k)
+        t = t + 1
+    }
+}
+
+fn cpu_convert(u64 a, u64 u, u64 o) {
+    u64 t = 0
+    while t < cpu_threads() {
+        g_tid = t
+        s2_convert(a, u, o, S2_N)
+        t = t + 1
+    }
+}
+
+fn cpu_compare(u64 a, u64 b, u64 h, u64 o) {
+    u64 t = 0
+    while t < cpu_threads() {
+        g_tid = t
+        s2_compare(a, b, h, o, S2_N)
+        t = t + 1
+    }
+}
+
+fn cpu_loops(u64 o, u64 lim) {
+    u64 t = 0
+    while t < cpu_threads() {
+        g_tid = t
+        s2_loops(o, S2_N, lim)
+        t = t + 1
+    }
+}
+
+fn cpu_many(u64 o, u64 pv) {
+    u64 t = 0
+    while t < cpu_threads() {
+        g_tid = t
+        s2_many_params(o, S2_N,
+            load64(pv + 2 * 8), pf(pv, 3), load64(pv + 4 * 8), pf(pv, 5),
+            load64(pv + 6 * 8), pf(pv, 7), load64(pv + 8 * 8), pf(pv, 9),
+            load64(pv + 10 * 8), pf(pv, 11), load64(pv + 12 * 8), pf(pv, 13),
+            load64(pv + 14 * 8), pf(pv, 15), load64(pv + 16 * 8), pf(pv, 17),
+            load64(pv + 18 * 8), pf(pv, 19), load64(pv + 20 * 8), pf(pv, 21),
+            load64(pv + 22 * 8), pf(pv, 23), load64(pv + 24 * 8), pf(pv, 25),
+            load64(pv + 26 * 8), pf(pv, 27), load64(pv + 28 * 8), pf(pv, 29))
+        t = t + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn main() {
+    print("[s2exec] host known answers\n")
+    if s2r_known_answers() != 0 {
+        die("the host does not compute what the references assume; nothing below would mean anything")
+    }
+    s2r_seed(0x5EED0002)
+
+    // ---- inputs ------------------------------------------------------------
+    u64 ha = halloc(S2_L * 8)
+    u64 hb = halloc(S2_L * 8)
+    gen_arith(ha, hb)
+    u64 ca = halloc(S2_L * 8)
+    u64 cu = halloc(S2_L * 8)
+    gen_convert(ca, cu)
+    u64 qa = halloc(S2_L * 8)
+    u64 qb = halloc(S2_L * 8)
+    u64 qh = halloc(S2_L * 4)
+    gen_compare(qa, qb, qh)
+    u64 pv = halloc(30 * 8)
+    gen_params(pv)
+    u64 lim = 40
+    f64 k = s2r_bits_f64(0xBFF0000000000000)    // -1.0
+
+    // ---- references and CPU runs -------------------------------------------
+    u64 r_ar = halloc(S2_L * 48)
+    u64 c_ar = halloc(S2_L * 48)
+    u64 g_ar = halloc(S2_L * 48)
+    memset(r_ar, 0xFF, S2_L * 48)
+    memset(c_ar, 0xFF, S2_L * 48)
+    s2r_f64_arith(ha, hb, r_ar, S2_N, k)
+    cpu_arith(ha, hb, c_ar, k)
+    u64 r_cv = halloc(S2_L * 32)
+    u64 c_cv = halloc(S2_L * 32)
+    u64 g_cv = halloc(S2_L * 32)
+    memset(r_cv, 0xFF, S2_L * 32)
+    memset(c_cv, 0xFF, S2_L * 32)
+    s2r_convert(ca, cu, r_cv, S2_N)
+    cpu_convert(ca, cu, c_cv)
+    u64 r_cm = halloc(S2_L * 8)
+    u64 c_cm = halloc(S2_L * 8)
+    u64 g_cm = halloc(S2_L * 8)
+    memset(r_cm, 0xFF, S2_L * 8)
+    memset(c_cm, 0xFF, S2_L * 8)
+    s2r_compare(qa, qb, qh, r_cm, S2_N)
+    cpu_compare(qa, qb, qh, c_cm)
+    u64 r_lp = halloc(S2_L * 24)
+    u64 c_lp = halloc(S2_L * 24)
+    u64 g_lp = halloc(S2_L * 24)
+    memset(r_lp, 0xFF, S2_L * 24)
+    memset(c_lp, 0xFF, S2_L * 24)
+    s2r_loops(r_lp, S2_N, lim)
+    cpu_loops(c_lp, lim)
+    u64 r_mp = halloc(S2_L * 240)
+    u64 c_mp = halloc(S2_L * 240)
+    u64 g_mp = halloc(S2_L * 240)
+    memset(r_mp, 0xFF, S2_L * 240)
+    memset(c_mp, 0xFF, S2_L * 240)
+    s2r_many_params(r_mp, S2_N, pv)
+    cpu_many(c_mp, pv)
+
+    print("[s2exec] CPU run of each kernel against its reference\n")
+    verify("s2_f64_arith", "cpu", c_ar, r_ar, S2_L * 6, 6, "ffffff", 0)
+    verify("s2_convert", "cpu", c_cv, r_cv, S2_L * 4, 4, "uffu", 0)
+    verify("s2_compare", "cpu", c_cm, r_cm, S2_L, 1, "u", 0)
+    verify("s2_loops", "cpu", c_lp, r_lp, S2_L * 3, 3, "ufu", 0)
+    verify("s2_many_params", "cpu", c_mp, r_mp, S2_L * 30, 30, "uuuuuuuuuuuuuuffffffffffffffuf", 0)
+    if g_fail != 0 {
+        die("the CPU run of a kernel disagrees with its reference; fix that before reading the GPU")
+    }
+
+    // ---- GPU -----------------------------------------------------------------
+    u64 ir = cuda_init()
+    if ir != 0 {
+        print("[s2exec] cuda_init returned ")
+        print(ir)
+        print("\n")
+        die("no CUDA driver")
+    }
+    u64 path = exe_sidecar_path(".ptx")
+    print("[s2exec] sidecar: ")
+    println_str(path)
+    u64 lenslot = halloc(8)
+    u64 ptx = mlr_map_file(path, lenslot)
+    if ptx == 0 {
+        die("no usable PTX beside this binary (a --target=nvptx build writes it by appending .ptx to -o)")
+    }
+    u64 ptx_len = load64(lenslot)
+    dealloc(lenslot)
+    if sidecar_has_marker(ptx, ptx_len, "// mlrc-nvptx-sidecar v1\n") == 0 {
+        die("the file beside this binary was not written by this toolchain; refusing to JIT it")
+    }
+    u64 mod = cuda_module_load_ptx(ptx, ptx_len)
+    if mod == 0 { die("cuModuleLoadDataEx handed back a null CUmodule") }
+    mlr_unmap_file(ptx, ptx_len)
+
+    u64 k_ar = cuda_get_function(mod, "s2_f64_arith")
+    u64 k_cv = cuda_get_function(mod, "s2_convert")
+    u64 k_cm = cuda_get_function(mod, "s2_compare")
+    u64 k_lp = cuda_get_function(mod, "s2_loops")
+    u64 k_mp = cuda_get_function(mod, "s2_many_params")
+
+    u64 w = halloc(30 * 8)
+    print("[s2exec] GPU run of each kernel against its reference\n")
+
+    // s2_f64_arith(a, b, out, n, k)
+    u64 da = d_upload(ha, S2_L * 8)
+    u64 db = d_upload(hb, S2_L * 8)
+    u64 dout = canary_out(g_ar, S2_L * 48)
+    store64(w, da)
+    store64(w + 8, db)
+    store64(w + 16, dout)
+    store64(w + 24, S2_N)
+    store64(w + 32, s2r_f64_bits(k))
+    launch_words(k_ar, w, 5)
+    cuda_memcpy_d2h(g_ar, dout, S2_L * 48)
+    verify("s2_f64_arith", "gpu", g_ar, r_ar, S2_L * 6, 6, "ffffff", 1)
+    cuda_free(da)
+    cuda_free(db)
+    cuda_free(dout)
+
+    // s2_convert(a, u, out, n)
+    da = d_upload(ca, S2_L * 8)
+    db = d_upload(cu, S2_L * 8)
+    dout = canary_out(g_cv, S2_L * 32)
+    store64(w, da)
+    store64(w + 8, db)
+    store64(w + 16, dout)
+    store64(w + 24, S2_N)
+    launch_words(k_cv, w, 4)
+    cuda_memcpy_d2h(g_cv, dout, S2_L * 32)
+    verify("s2_convert", "gpu", g_cv, r_cv, S2_L * 4, 4, "uffu", 1)
+    cuda_free(da)
+    cuda_free(db)
+    cuda_free(dout)
+
+    // s2_compare(a, b, h, out, n)
+    da = d_upload(qa, S2_L * 8)
+    db = d_upload(qb, S2_L * 8)
+    u64 dh = d_upload(qh, S2_L * 4)
+    dout = canary_out(g_cm, S2_L * 8)
+    store64(w, da)
+    store64(w + 8, db)
+    store64(w + 16, dh)
+    store64(w + 24, dout)
+    store64(w + 32, S2_N)
+    launch_words(k_cm, w, 5)
+    cuda_memcpy_d2h(g_cm, dout, S2_L * 8)
+    verify("s2_compare", "gpu", g_cm, r_cm, S2_L, 1, "u", 1)
+    cuda_free(da)
+    cuda_free(db)
+    cuda_free(dh)
+    cuda_free(dout)
+
+    // s2_loops(out, n, lim)
+    dout = canary_out(g_lp, S2_L * 24)
+    store64(w, dout)
+    store64(w + 8, S2_N)
+    store64(w + 16, lim)
+    launch_words(k_lp, w, 3)
+    cuda_memcpy_d2h(g_lp, dout, S2_L * 24)
+    verify("s2_loops", "gpu", g_lp, r_lp, S2_L * 3, 3, "ufu", 1)
+    cuda_free(dout)
+
+    // s2_many_params(out, n, p0, q0, ..., p13, q13)
+    dout = canary_out(g_mp, S2_L * 240)
+    store64(pv, dout)
+    store64(pv + 8, S2_N)
+    launch_words(k_mp, pv, 30)
+    cuda_memcpy_d2h(g_mp, dout, S2_L * 240)
+    verify("s2_many_params", "gpu", g_mp, r_mp, S2_L * 30, 30, "uuuuuuuuuuuuuuffffffffffffffuf", 1)
+    cuda_free(dout)
+
+    cuda_shutdown()
+    print("[s2exec] ")
+    print(g_words)
+    print(" words compared\n")
+    if g_fail != 0 {
+        print("NVPTX SLICE2 EXEC: RED (")
+        print(g_fail)
+        print(" check(s) failed)\n")
+        exit(1)
+    }
+    print("NVPTX SLICE2 EXEC: GREEN\n")
+    exit(0)
+}

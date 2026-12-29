@@ -1,0 +1,1551 @@
+// MLRift — built on KernRift — general @kernel lowering for AMD RDNA3
+//
+// Behind `--target=amdgpu-native`. Walks the AST of an ordinary @kernel
+// function and writes gfx11 machine code for it. It does not look at the
+// kernel's name or overall shape: it lowers statements and expressions, so any
+// kernel inside the supported subset compiles, whatever it computes.
+//
+// WHERE IT SITS
+// amdgpu_lower_kernel_to_table_probe() tries, in order: the emitters selected
+// by kernel name, this file, then the structural recognisers with hand-tuned
+// output. Anything outside the subset below returns 1 with a reason recorded
+// and nothing pushed, so those kernels reach the recognisers exactly as before.
+//
+// SUBSET
+//   parameters   uint64, f64, uint32 (at most 38)
+//   locals       uint64, uint32, uint16, uint8, f64
+//   integers     + - * / % & | ^ << >> and unary - ~ (64-bit; / and % unsigned)
+//   f64          + - * / and unary -
+//   conditions   == != < <= > >= && || !
+//   memory       unsafe loads and stores of f64, uint64, uint32, uint16, uint8
+//   control      if / else if / else, while, for a..b, break, continue, return
+//   intrinsics   tid_x/y/z, tid_local_x/y/z, block_idx_x/y/z, block_dim_x/y/z,
+//                grid_dim_x/y/z
+// Not covered: f32/f16, shared memory, barriers, atomics, signed integers,
+// arrays, casts between integer and float, calls to other functions.
+// Integer expressions are computed in 64 bits whatever the width of their
+// operands, as on the CPU. Refused because the CPU and C readings differ: a
+// value that may not fit its uint8/16/32 local, and a declaration that shadows
+// another name.
+//
+// FLOAT SEMANTICS
+// Every f64 operation rounds once, and a*b + c is NOT fused, so a kernel gives
+// the bits its CPU compilation gives. (clang's HIP default is
+// -ffp-contract=fast: to compare against a HIP build, build it with
+// -ffp-contract=off.) Division is the correctly rounded hardware sequence.
+//
+// REGISTERS (wave32)
+//   s[0:1]   kernarg pointer          s15..s17  workgroup id x, y, z
+//   s18      block_dim x | y << 16    s19       block_dim z
+//   s20...   parameters, one pair each
+//   the rest (s2..s14, then the registers after the parameters) hold lane masks
+//   v0       packed local thread id   v1...     locals and temporaries, in pairs
+// Each local owns one VGPR pair for its whole scope and is updated in place.
+// Temporaries sit above the locals and are dropped at the end of a statement.
+// There is no spilling: a kernel that needs more than 256 VGPRs is refused.
+//
+// CONTROL FLOW
+// Lanes are masked through exec. Each `if` and `while` saves exec in an SGPR
+// and restores it at the join. break/continue/return remove the current lanes
+// from the saved masks of the constructs they leave, so no join revives them.
+//
+// KERNEL ARGUMENTS
+// Laid out as the HIP compiler does: explicit arguments at natural alignment,
+// then the block counts and block sizes. The runtime (std/hip_kfd.mlr, or ROCm
+// through the metadata) fills the latter. A kernel that asks for none of them
+// (no tid_*, block_dim_* or grid_dim_*) declares only its explicit arguments.
+// For the others the argument-pointer table passed to hipModuleLaunchKernel
+// must end with a null entry, as for a HIP build.
+
+static uint64 AGC_V     = 1     // VGPR pair; value = first register
+static uint64 AGC_S     = 2     // SGPR pair; value = first register
+static uint64 AGC_CONST = 3     // 64-bit constant; value = its bits
+static uint64 AGC_MASK  = 4     // lane mask; value = SGPR
+
+static uint64 AGC_INT  = 0
+static uint64 AGC_F64  = 1
+static uint64 AGC_BOOL = 2
+
+static uint64 AGC_NONE       = 0xFFFFFFFF
+static uint64 AGC_MAX_OPS    = 8192
+static uint64 AGC_MAX_VARS   = 256
+static uint64 AGC_MAX_PARAMS = 38
+static uint64 AGC_MAX_FRAMES = 128
+static uint64 AGC_PARAM_BASE = 20
+static uint64 AGC_EXEC       = 126
+static uint64 AGC_VCC        = 106
+static uint64 AGC_NULL       = 124
+
+static uint64 agc_tables_ready = 0
+
+// Operand pool. Operands are indices into these arrays.
+static uint64 agc_op_kinds = 0
+static uint64 agc_op_types = 0
+static uint64 agc_op_vals  = 0
+static uint64 agc_op_count = 0
+
+// Locals and parameters, innermost last.
+static uint64 agc_var_toks  = 0
+static uint64 agc_var_types = 0
+static uint64 agc_var_bits  = 0     // integer width, 64 for f64
+static uint64 agc_var_ops   = 0
+static uint64 agc_var_count = 0
+
+// Saved-exec frames. Kind 0 = if, 1 = loop exit mask, 2 = loop iteration mask.
+static uint64 agc_frame_kinds = 0
+static uint64 agc_frame_regs  = 0
+static uint64 agc_frame_count = 0
+
+static uint64 agc_vtop      = 0     // next free VGPR
+static uint64 agc_vmax      = 0     // high-water mark
+static uint64 agc_stop      = 0     // next free lane-mask slot
+static uint64 agc_mask_hi   = 0     // first SGPR after the parameters
+static uint64 agc_pend      = 0     // per VGPR: a load into it is in flight
+static uint64 agc_pend_any  = 0
+static uint64 agc_hidden    = 0     // kernarg offset of the block counts
+static uint64 agc_geo_used  = 0     // the kernel reads them
+static uint64 agc_hoist_op  = 0xFFFFFFFF
+
+static uint64 agc_failed    = 0
+static uint64 agc_fail_msg  = 0
+static uint64 agc_fail_tok  = 0
+
+// The literal dword a pending VOP3 instruction carries, if any.
+static uint64 agc_lit_used  = 0
+static uint64 agc_lit       = 0
+
+// ─────────────────────────────────────────────────────────────────────
+// Small helpers
+// ─────────────────────────────────────────────────────────────────────
+
+fn agc_get(uint64 arr, uint64 i) -> uint64 {
+    uint64 v = 0
+    unsafe { *((arr + i * 8) as uint64) -> v }
+    return v
+}
+
+fn agc_set(uint64 arr, uint64 i, uint64 v) {
+    unsafe { *((arr + i * 8) as uint64) = v }
+}
+
+fn agc_kind(uint64 node) -> uint64 {
+    uint32 k = ast_kind(node)
+    uint64 w = k
+    return w
+}
+
+fn agc_child(uint64 node) -> uint64 {
+    uint32 c = ast_child(node)
+    uint64 w = c
+    return w
+}
+
+fn agc_next(uint64 node) -> uint64 {
+    uint32 c = ast_next(node)
+    uint64 w = c
+    return w
+}
+
+fn agc_d1(uint64 node) -> uint64 {
+    uint32 d = ast_data1(node)
+    uint64 w = d
+    return w
+}
+
+fn agc_d2(uint64 node) -> uint64 {
+    uint32 d = ast_data2(node)
+    uint64 w = d
+    return w
+}
+
+fn agc_d3(uint64 node) -> uint64 {
+    uint32 d = ast_data3(node)
+    uint64 w = d
+    return w
+}
+
+// Record why this kernel is outside the subset. The walk carries on emitting
+// into a buffer that is then discarded; only the first reason is kept.
+fn agc_fail(uint64 msg, uint64 tok) {
+    if agc_failed != 0 { return }
+    agc_failed = 1
+    agc_fail_msg = msg
+    agc_fail_tok = tok
+}
+
+fn agc_tables_init() {
+    if agc_tables_ready != 0 { return }
+    agc_op_kinds    = alloc(AGC_MAX_OPS * 8)
+    agc_op_types    = alloc(AGC_MAX_OPS * 8)
+    agc_op_vals     = alloc(AGC_MAX_OPS * 8)
+    agc_var_toks    = alloc(AGC_MAX_VARS * 8)
+    agc_var_types   = alloc(AGC_MAX_VARS * 8)
+    agc_var_bits    = alloc(AGC_MAX_VARS * 8)
+    agc_var_ops     = alloc(AGC_MAX_VARS * 8)
+    agc_frame_kinds = alloc(AGC_MAX_FRAMES * 8)
+    agc_frame_regs  = alloc(AGC_MAX_FRAMES * 8)
+    agc_pend        = alloc(264 * 8)
+    agc_tables_ready = 1
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Operands
+// ─────────────────────────────────────────────────────────────────────
+
+fn agc_op(uint64 kind, uint64 ty, uint64 val) -> uint64 {
+    if agc_op_count >= AGC_MAX_OPS {
+        agc_fail("kernel is too large (operand table full)", 0)
+        agc_op_count = 1024
+    }
+    uint64 i = agc_op_count
+    agc_set(agc_op_kinds, i, kind)
+    agc_set(agc_op_types, i, ty)
+    agc_set(agc_op_vals, i, val)
+    agc_op_count = i + 1
+    return i
+}
+
+fn agc_okind(uint64 op) -> uint64 { return agc_get(agc_op_kinds, op) }
+fn agc_otype(uint64 op) -> uint64 { return agc_get(agc_op_types, op) }
+fn agc_oval(uint64 op)  -> uint64 { return agc_get(agc_op_vals, op) }
+
+fn agc_const(uint64 v) -> uint64 { return agc_op(AGC_CONST, AGC_INT, v) }
+
+fn agc_is_const(uint64 op) -> uint64 {
+    if agc_okind(op) == AGC_CONST { return 1 }
+    return 0
+}
+
+// A fresh VGPR pair, or `dst` when the caller supplied a destination.
+fn agc_valloc(uint64 dst) -> uint64 {
+    if dst != AGC_NONE { return dst }
+    if agc_vtop + 2 > 256 {
+        agc_fail("kernel needs more than 256 vector registers", 0)
+        agc_vtop = 2
+    }
+    uint64 r = agc_vtop
+    agc_vtop = agc_vtop + 2
+    if agc_vtop > agc_vmax { agc_vmax = agc_vtop }
+    return r
+}
+
+// Lane-mask SGPRs: s2..s14 first, then whatever follows the parameters.
+fn agc_salloc() -> uint64 {
+    uint64 slot = agc_stop
+    agc_stop = agc_stop + 1
+    if slot < 13 { return 2 + slot }
+    uint64 r = agc_mask_hi + (slot - 13)
+    if r > 105 {
+        agc_fail("control flow is nested too deeply (out of scalar registers)", 0)
+        return 14
+    }
+    return r
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Instruction encoding
+//
+// Everything on the vector side uses the 64-bit VOP3 form, which takes any
+// register in any source position. Field layouts and opcodes were checked
+// against llvm-mc for gfx1100; tests/amdgpu_general/ re-checks every
+// instruction this file can emit by disassembling it.
+// ─────────────────────────────────────────────────────────────────────
+
+fn agc_wait_loads() {
+    if agc_pend_any == 0 { return }
+    asm_s_waitcnt_vmcnt_zero()
+    uint64 i = 0
+    while i < 256 {
+        agc_set(agc_pend, i, 0)
+        i = i + 1
+    }
+    agc_pend_any = 0
+}
+
+// Call before any instruction that reads or writes VGPR `r`.
+fn agc_touch(uint64 r) {
+    if agc_get(agc_pend, r) != 0 { agc_wait_loads() }
+}
+
+// A 9-bit source field names a VGPR when bit 8 is set.
+fn agc_touch_src(uint64 src, uint64 wide) {
+    if src < 256 { return }
+    agc_touch(src - 256)
+    if wide != 0 { agc_touch(src - 255) }
+}
+
+// Integer constant -> source field; anything not inline becomes the literal.
+fn agc_imm32(uint64 w) -> uint64 {
+    uint64 v = w & 0xFFFFFFFF
+    if v <= 64 { return 128 + v }
+    if v >= 0xFFFFFFF0 { return 192 + (0xFFFFFFFF - v) + 1 }
+    agc_lit_used = 1
+    agc_lit = v
+    return 255
+}
+
+// Source field for the low (hi = 0) or high (hi = 1) dword of an operand.
+fn agc_word(uint64 op, uint64 hi) -> uint64 {
+    uint64 k = agc_okind(op)
+    uint64 v = agc_oval(op)
+    if k == AGC_V { return 256 + v + hi }
+    if k == AGC_S { return v + hi }
+    if hi != 0 { return agc_imm32(v >> 32) }
+    return agc_imm32(v)
+}
+
+fn agc_vop3_tail(uint64 s0, uint64 s1, uint64 s2, uint64 neg) {
+    asm_u32((neg << 29) | (s2 << 18) | (s1 << 9) | s0)
+    if agc_lit_used != 0 { asm_u32(agc_lit) }
+    agc_lit_used = 0
+}
+
+// `wide` bit 0: 64-bit destination; bits 1..3: 64-bit src0..src2.
+// For compares `vdst` is the SGPR receiving the mask and bit 4 is set.
+fn agc_vop3(uint64 opc, uint64 vdst, uint64 s0, uint64 s1, uint64 s2,
+            uint64 neg, uint64 wide) {
+    agc_touch_src(s0, (wide >> 1) & 1)
+    agc_touch_src(s1, (wide >> 2) & 1)
+    agc_touch_src(s2, (wide >> 3) & 1)
+    if (wide & 16) == 0 {
+        agc_touch(vdst)
+        if (wide & 1) != 0 { agc_touch(vdst + 1) }
+    }
+    asm_u32(0xD4000000 | (opc << 16) | vdst)
+    agc_vop3_tail(s0, s1, s2, neg)
+}
+
+// VOP3 with a scalar destination (carry-out, div_scale flag).
+fn agc_vop3s(uint64 opc, uint64 vdst, uint64 sdst, uint64 s0, uint64 s1, uint64 s2,
+             uint64 wide) {
+    agc_touch_src(s0, (wide >> 1) & 1)
+    agc_touch_src(s1, (wide >> 2) & 1)
+    agc_touch_src(s2, (wide >> 3) & 1)
+    agc_touch(vdst)
+    if (wide & 1) != 0 { agc_touch(vdst + 1) }
+    asm_u32(0xD4000000 | (opc << 16) | (sdst << 8) | vdst)
+    agc_vop3_tail(s0, s1, s2, 0)
+}
+
+fn agc_v32(uint64 opc, uint64 vdst, uint64 s0, uint64 s1) {
+    agc_vop3(opc, vdst, s0, s1, 0, 0, 0)
+}
+
+fn agc_mov32(uint64 vdst, uint64 src) {
+    if src == 256 + vdst { return }
+    agc_vop3(0x181, vdst, src, 0, 0, 0, 0)
+}
+
+fn agc_sop2(uint64 opc, uint64 sdst, uint64 s0, uint64 s1) {
+    asm_u32(0x80000000 | (opc << 23) | (sdst << 16) | (s1 << 8) | s0)
+}
+
+fn agc_s_and(uint64 d, uint64 a, uint64 b)     { agc_sop2(0x16, d, a, b) }
+fn agc_s_or(uint64 d, uint64 a, uint64 b)      { agc_sop2(0x18, d, a, b) }
+fn agc_s_and_not(uint64 d, uint64 a, uint64 b) { agc_sop2(0x22, d, a, b) }
+fn agc_s_mov(uint64 d, uint64 a) { asm_u32(0xBE800000 | (d << 16) | a) }
+
+// Retire every outstanding vector ALU write. Required after v_rcp before its
+// result is read, and placed before exec changes so that no instruction sees a
+// register partly forwarded from under the previous mask.
+fn agc_valu_fence() { asm_sopp(0x08, 0x0FFF) }
+
+// s_delay_alu instid0(VALU_DEP_1) ahead of a memory access whose address or
+// data the vector ALU has just produced. Documented as a scheduling hint and
+// emitted by LLVM in the same place; a hand-written kernel of this project gave
+// clock-dependent wrong results on a gfx1100 card without it.
+fn agc_delay_for_memory() { asm_sopp(0x07, 1) }
+
+fn agc_set_exec_and(uint64 a, uint64 b) {
+    agc_valu_fence()
+    agc_s_and(AGC_EXEC, a, b)
+}
+
+fn agc_set_exec(uint64 a) {
+    agc_valu_fence()
+    agc_s_mov(AGC_EXEC, a)
+}
+
+// Forward branch: emits a placeholder and returns its dword index.
+fn agc_branch_fwd(uint64 opc) -> uint64 {
+    uint64 pos = asm_text_len / 4
+    asm_sopp(opc, 0)
+    return pos
+}
+
+fn agc_branch_word(uint64 opc, uint64 from, uint64 to) -> uint64 {
+    uint64 delta = to - from - 1
+    uint64 span = delta
+    if to <= from { span = from + 1 - to }
+    if span > 32000 { agc_fail("kernel is too large (branch out of range)", 0) }
+    return 0xBF800000 | (opc << 16) | (delta & 0xFFFF)
+}
+
+fn agc_patch_here(uint64 pos, uint64 opc) {
+    asm_patch_u32(pos, agc_branch_word(opc, pos, asm_text_len / 4))
+}
+
+fn agc_branch_back(uint64 opc, uint64 target) {
+    asm_u32(agc_branch_word(opc, asm_text_len / 4, target))
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Moves and materialisation
+// ─────────────────────────────────────────────────────────────────────
+
+fn agc_move(uint64 vdst, uint64 op) {
+    agc_mov32(vdst, agc_word(op, 0))
+    agc_mov32(vdst + 1, agc_word(op, 1))
+}
+
+// The operand in a VGPR pair.
+fn agc_to_v(uint64 op) -> uint64 {
+    if agc_okind(op) == AGC_V { return op }
+    uint64 r = agc_valloc(AGC_NONE)
+    agc_move(r, op)
+    return agc_op(AGC_V, agc_otype(op), r)
+}
+
+// 64-bit source field for an f64 instruction. Inline constants cover the common
+// values; a constant whose low half is zero fits the literal, which supplies
+// the high half; the rest go through a register.
+fn agc_src_f64(uint64 op) -> uint64 {
+    if agc_is_const(op) == 0 { return agc_word(op, 0) }
+    uint64 v = agc_oval(op)
+    if v == 0 { return 128 }
+    if v == 0x3FE0000000000000 { return 240 }
+    if v == 0xBFE0000000000000 { return 241 }
+    if v == 0x3FF0000000000000 { return 242 }
+    if v == 0xBFF0000000000000 { return 243 }
+    if v == 0x4000000000000000 { return 244 }
+    if v == 0xC000000000000000 { return 245 }
+    if v == 0x4010000000000000 { return 246 }
+    if v == 0xC010000000000000 { return 247 }
+    if (v & 0xFFFFFFFF) == 0 && agc_lit_used == 0 {
+        agc_lit_used = 1
+        agc_lit = v >> 32
+        return 255
+    }
+    return agc_word(agc_to_v(op), 0)
+}
+
+// Both sources of an f64 instruction. Registers are materialised before the
+// literal is claimed, because materialising emits instructions of its own.
+static uint64 agc_s0 = 0
+static uint64 agc_s1 = 0
+
+fn agc_srcs_f64(uint64 a, uint64 b) {
+    uint64 x = a
+    uint64 y = b
+    if agc_is_const(x) != 0 && agc_is_const(y) != 0 { x = agc_to_v(x) }
+    if agc_is_const(x) != 0 && (agc_oval(x) & 0xFFFFFFFF) != 0 { x = agc_to_v(x) }
+    if agc_is_const(y) != 0 && (agc_oval(y) & 0xFFFFFFFF) != 0 { y = agc_to_v(y) }
+    agc_s0 = agc_src_f64(x)
+    agc_s1 = agc_src_f64(y)
+}
+
+// 64-bit source field for an integer instruction: registers and 0..64.
+fn agc_src_i64(uint64 op) -> uint64 {
+    if agc_is_const(op) != 0 {
+        if agc_oval(op) <= 64 { return 128 + agc_oval(op) }
+        return agc_word(agc_to_v(op), 0)
+    }
+    return agc_word(op, 0)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Integer arithmetic
+// ─────────────────────────────────────────────────────────────────────
+
+fn agc_int_result(uint64 r) -> uint64 { return agc_op(AGC_V, AGC_INT, r) }
+
+// a + b (sub = 0) or a - b (sub = 1), with the carry in vcc.
+fn agc_addsub(uint64 a0, uint64 b0, uint64 sub, uint64 dst) -> uint64 {
+    uint64 a = a0
+    uint64 b = b0
+    // The carry is itself a scalar read, so at most one operand may be scalar.
+    if agc_okind(a) != AGC_V && agc_okind(b) != AGC_V { a = agc_to_v(a) }
+    uint64 r = agc_valloc(dst)
+    uint64 lo0 = agc_word(a, 0)
+    uint64 lo1 = agc_word(b, 0)
+    agc_vop3s(0x300 + sub, r, AGC_VCC, lo0, lo1, 0, 0)
+    uint64 hi0 = agc_word(a, 1)
+    uint64 hi1 = agc_word(b, 1)
+    agc_vop3s(0x120 + sub, r + 1, AGC_VCC, hi0, hi1, AGC_VCC, 0)
+    return agc_int_result(r)
+}
+
+// Bitwise op, one dword at a time.
+fn agc_bitop(uint64 opc, uint64 a0, uint64 b, uint64 dst) -> uint64 {
+    uint64 a = a0
+    if agc_okind(a) != AGC_V && agc_okind(b) != AGC_V { a = agc_to_v(a) }
+    uint64 r = agc_valloc(dst)
+    uint64 lo0 = agc_word(a, 0)
+    uint64 lo1 = agc_word(b, 0)
+    agc_v32(opc, r, lo0, lo1)
+    uint64 hi0 = agc_word(a, 1)
+    uint64 hi1 = agc_word(b, 1)
+    agc_v32(opc, r + 1, hi0, hi1)
+    return agc_int_result(r)
+}
+
+// Shift by a constant or by the low six bits of a register. 0x33C left, 0x33D right.
+fn agc_shift(uint64 opc, uint64 a0, uint64 amt, uint64 dst) -> uint64 {
+    uint64 a = agc_to_v(a0)
+    uint64 sh = 0
+    if agc_is_const(amt) != 0 { sh = 128 + (agc_oval(amt) & 63) } else { sh = agc_word(amt, 0) }
+    uint64 src = agc_word(a, 0)
+    uint64 r = agc_valloc(dst)
+    agc_vop3(opc, r, sh, src, 0, 0, 5)
+    return agc_int_result(r)
+}
+
+fn agc_log2(uint64 v) -> uint64 {
+    if v == 0 { return AGC_NONE }
+    if (v & (v - 1)) != 0 { return AGC_NONE }
+    uint64 k = 0
+    uint64 m = v
+    while m > 1 { m = m >> 1; k = k + 1 }
+    return k
+}
+
+// Low 64 bits of a * b.
+fn agc_mul(uint64 a0, uint64 b0, uint64 dst) -> uint64 {
+    uint64 a = a0
+    uint64 b = b0
+    if agc_is_const(a) != 0 { a = b0; b = a0 }
+    if agc_is_const(b) != 0 {
+        uint64 k = agc_log2(agc_oval(b))
+        if k != AGC_NONE { return agc_shift(0x33C, a, agc_const(k), dst) }
+    }
+    a = agc_to_v(a)
+    // v_mad_u64_u32 must not overwrite its own sources, so the product is
+    // always built in fresh registers.
+    uint64 r = agc_valloc(AGC_NONE)
+    uint64 t = agc_valloc(AGC_NONE)
+    uint64 alo = agc_word(a, 0)
+    uint64 blo = agc_word(b, 0)
+    agc_vop3s(0x2FE, r, AGC_NULL, alo, blo, 128, 9)
+    uint64 b_hi_zero = 0
+    if agc_is_const(b) != 0 && (agc_oval(b) >> 32) == 0 { b_hi_zero = 1 }
+    if b_hi_zero == 0 {
+        uint64 alo2 = agc_word(a, 0)
+        uint64 bhi = agc_word(b, 1)
+        agc_v32(0x32C, t, alo2, bhi)
+        agc_v32(0x125, r + 1, 256 + r + 1, 256 + t)
+    }
+    uint64 ahi = agc_word(a, 1)
+    uint64 blo2 = agc_word(b, 0)
+    agc_v32(0x32C, t, ahi, blo2)
+    agc_v32(0x125, r + 1, 256 + r + 1, 256 + t)
+    return agc_int_result(r)
+}
+
+// mask = v_cmp(opc, s0, s1)
+fn agc_cmp32(uint64 opc, uint64 sdst, uint64 s0, uint64 s1) {
+    agc_vop3(opc, sdst, s0, s1, 0, 0, 16)
+}
+
+fn agc_cndmask(uint64 vdst, uint64 if0, uint64 if1, uint64 mask) {
+    agc_vop3(0x101, vdst, if0, if1, mask, 0, 0)
+}
+
+// Unsigned 64-bit division. Returns the quotient, or the remainder if want_rem.
+//
+// When every live lane has both operands below 2^32 -- indices and sizes, so
+// nearly always -- it takes a short path through a single-precision reciprocal:
+// the estimate is refined once and is then at most 2 low, hence the two
+// correction steps. Otherwise a 64-step shift-and-subtract loop runs. Division
+// by zero gives an unspecified value, as in C; both paths still terminate.
+fn agc_divmod(uint64 a0, uint64 b0, uint64 want_rem, uint64 dst) -> uint64 {
+    if agc_is_const(b0) != 0 {
+        uint64 k = agc_log2(agc_oval(b0))
+        if k != AGC_NONE {
+            if want_rem != 0 { return agc_bitop(0x11B, a0, agc_const(agc_oval(b0) - 1), dst) }
+            return agc_shift(0x33D, a0, agc_const(k), dst)
+        }
+    }
+    uint64 a = agc_oval(agc_to_v(a0))
+    uint64 b = agc_oval(agc_to_v(b0))
+    uint64 q = agc_valloc(AGC_NONE)
+    uint64 r = agc_valloc(AGC_NONE)
+    uint64 t = agc_valloc(AGC_NONE)
+    uint64 u = agc_valloc(AGC_NONE)
+    uint64 m = agc_salloc()
+    uint64 cnt = agc_salloc()
+
+    agc_v32(0x11C, t, 256 + a + 1, 256 + b + 1)          // any high bits set?
+    agc_cmp32(0x4D, m, 256 + t, 128)
+    agc_wait_loads()
+    asm_u32(0xBF078000 | m)                              // s_cmp_lg_u32 m, 0
+    uint64 to_slow = agc_branch_fwd(0x22)                // s_cbranch_scc1
+
+    // 32-bit path.
+    agc_vop3(0x186, t, 256 + b, 0, 0, 0, 0)              // t = f32(b)
+    agc_vop3(0x1AA, t, 256 + t, 0, 0, 0, 0)              // t = 1 / t
+    agc_valu_fence()
+    agc_lit_used = 1
+    agc_lit = 0x4F7FFFFE                                 // 2^32, rounded down a little
+    agc_v32(0x108, t, 256 + t, 255)
+    agc_vop3(0x187, t, 256 + t, 0, 0, 0, 0)              // t = u32(t)
+    agc_v32(0x126, u, 128, 256 + b)                      // u = -b
+    agc_v32(0x32C, u, 256 + u, 256 + t)
+    agc_v32(0x32D, u, 256 + t, 256 + u)
+    agc_v32(0x125, t, 256 + t, 256 + u)
+    agc_v32(0x32D, q, 256 + a, 256 + t)                  // q = mulhi(a, t)
+    agc_v32(0x32C, u, 256 + q, 256 + b)
+    agc_v32(0x126, r, 256 + a, 256 + u)                  // r = a - q*b
+    uint64 step = 0
+    while step < 2 {
+        agc_cmp32(0x4E, m, 256 + r, 256 + b)             // r >= b
+        agc_v32(0x125, t, 256 + q, 129)
+        agc_v32(0x126, u, 256 + r, 256 + b)
+        agc_cndmask(q, 256 + q, 256 + t, m)
+        agc_cndmask(r, 256 + r, 256 + u, m)
+        step = step + 1
+    }
+    agc_mov32(q + 1, 128)
+    agc_mov32(r + 1, 128)
+    uint64 to_done = agc_branch_fwd(0x20)                // s_branch
+
+    // 64-bit path: q starts as the dividend and is shifted out into r. r never
+    // exceeds the part of the dividend already shifted in, so bit 63 of r is
+    // clear before every shift and no carry can be lost.
+    agc_patch_here(to_slow, 0x22)
+    agc_mov32(q, 256 + a)
+    agc_mov32(q + 1, 256 + a + 1)
+    agc_mov32(r, 128)
+    agc_mov32(r + 1, 128)
+    agc_s_mov(cnt, 192)                                  // 64
+    uint64 head = asm_text_len / 4
+    agc_v32(0x119, t, 159, 256 + q + 1)                  // t = top bit of q
+    agc_vop3(0x33C, r, 129, 256 + r, 0, 0, 5)
+    agc_v32(0x11C, r, 256 + r, 256 + t)
+    agc_vop3(0x33C, q, 129, 256 + q, 0, 0, 5)
+    agc_vop3(0x5E, m, 256 + r, 256 + b, 0, 0, 22)        // r >= b
+    agc_vop3s(0x301, t, AGC_VCC, 256 + r, 256 + b, 0, 0)
+    agc_vop3s(0x121, t + 1, AGC_VCC, 256 + r + 1, 256 + b + 1, AGC_VCC, 0)
+    agc_cndmask(r, 256 + r, 256 + t, m)
+    agc_cndmask(r + 1, 256 + r + 1, 256 + t + 1, m)
+    agc_cndmask(t, 128, 129, m)
+    agc_v32(0x11C, q, 256 + q, 256 + t)
+    agc_sop2(0x01, cnt, cnt, 129)                        // s_sub_u32 cnt, cnt, 1
+    asm_u32(0xBF078000 | cnt)                            // s_cmp_lg_u32 cnt, 0
+    agc_branch_back(0x22, head)
+
+    agc_patch_here(to_done, 0x20)
+    if want_rem != 0 { return agc_int_result(r) }
+    return agc_int_result(q)
+}
+
+fn agc_int_binop(uint64 ok, uint64 a, uint64 b, uint64 dst, uint64 tok) -> uint64 {
+    if agc_is_const(a) != 0 && agc_is_const(b) != 0 {
+        uint64 x = agc_oval(a)
+        uint64 y = agc_oval(b)
+        if ok == 30 { return agc_const(x + y) }
+        if ok == 31 { return agc_const(x - y) }
+        if ok == 22 { return agc_const(x * y) }
+        if ok == 32 && y != 0 { return agc_const(x / y) }
+        if ok == 33 && y != 0 { return agc_const(x % y) }
+        if ok == 23 { return agc_const(x & y) }
+        if ok == 24 { return agc_const(x | y) }
+        if ok == 25 { return agc_const(x ^ y) }
+        if ok == 43 { return agc_const(x << (y & 63)) }
+        if ok == 44 { return agc_const(x >> (y & 63)) }
+    }
+    if ok == 30 || ok == 31 {
+        if agc_is_const(b) != 0 && agc_oval(b) == 0 { return a }
+        return agc_addsub(a, b, ok - 30, dst)
+    }
+    if ok == 22 { return agc_mul(a, b, dst) }
+    if ok == 32 { return agc_divmod(a, b, 0, dst) }
+    if ok == 33 { return agc_divmod(a, b, 1, dst) }
+    if ok == 23 { return agc_bitop(0x11B, a, b, dst) }
+    if ok == 24 { return agc_bitop(0x11C, a, b, dst) }
+    if ok == 25 { return agc_bitop(0x11D, a, b, dst) }
+    if ok == 43 { return agc_shift(0x33C, a, b, dst) }
+    if ok == 44 { return agc_shift(0x33D, a, b, dst) }
+    agc_fail("unsupported integer operator", tok)
+    return agc_const(0)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// f64 arithmetic
+// ─────────────────────────────────────────────────────────────────────
+
+fn agc_f64_result(uint64 r) -> uint64 { return agc_op(AGC_V, AGC_F64, r) }
+
+// The standard correctly rounded sequence: scale, reciprocal, two
+// Newton-Raphson steps, quotient, residual, then fmas/fixup for the rounding
+// and the special cases.
+fn agc_fdiv(uint64 a0, uint64 b0, uint64 dst) -> uint64 {
+    uint64 n = 256 + agc_oval(agc_to_v(a0))
+    uint64 d = 256 + agc_oval(agc_to_v(b0))
+    uint64 ds = agc_valloc(AGC_NONE)
+    uint64 ns = agc_valloc(AGC_NONE)
+    uint64 rc = agc_valloc(AGC_NONE)
+    uint64 e  = agc_valloc(AGC_NONE)
+    uint64 q  = agc_valloc(AGC_NONE)
+    agc_vop3s(0x2FD, ds, AGC_NULL, d, d, n, 15)          // scaled denominator
+    agc_vop3(0x1AF, rc, 256 + ds, 0, 0, 0, 3)            // v_rcp_f64
+    agc_valu_fence()
+    agc_vop3(0x214, e, 256 + ds, 256 + rc, 242, 1, 7)    // e = 1 - ds*rc
+    agc_vop3(0x214, rc, 256 + rc, 256 + e, 256 + rc, 0, 15)
+    agc_vop3(0x214, e, 256 + ds, 256 + rc, 242, 1, 7)
+    agc_vop3(0x214, rc, 256 + rc, 256 + e, 256 + rc, 0, 15)
+    agc_vop3s(0x2FD, ns, AGC_VCC, n, d, n, 15)           // scaled numerator
+    agc_vop3(0x328, q, 256 + ns, 256 + rc, 0, 0, 7)
+    agc_vop3(0x214, e, 256 + ds, 256 + q, 256 + ns, 1, 15)
+    agc_vop3(0x238, q, 256 + e, 256 + rc, 256 + q, 0, 15)
+    uint64 r = agc_valloc(dst)
+    agc_vop3(0x228, r, 256 + q, d, n, 0, 15)
+    return agc_f64_result(r)
+}
+
+fn agc_f64_binop(uint64 ok, uint64 a, uint64 b, uint64 dst, uint64 tok) -> uint64 {
+    if ok == 32 { return agc_fdiv(a, b, dst) }
+    uint64 opc = 0
+    uint64 neg = 0
+    if ok == 30 { opc = 0x327 }
+    else if ok == 31 { opc = 0x327; neg = 2 }
+    else if ok == 22 { opc = 0x328 }
+    else {
+        agc_fail("unsupported f64 operator", tok)
+        return a
+    }
+    agc_srcs_f64(a, b)
+    uint64 s0 = agc_s0
+    uint64 s1 = agc_s1
+    uint64 r = agc_valloc(dst)
+    agc_vop3(opc, r, s0, s1, 0, neg, 7)
+    return agc_f64_result(r)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Expressions
+// ─────────────────────────────────────────────────────────────────────
+
+fn agc_var_find(uint64 tok) -> uint64 {
+    uint64 i = agc_var_count
+    while i > 0 {
+        i = i - 1
+        if tok_text_eq(agc_get(agc_var_toks, i), tok) != 0 { return i }
+    }
+    return AGC_NONE
+}
+
+fn agc_var_add(uint64 tok, uint64 ty, uint64 bits, uint64 op) {
+    if agc_var_count >= AGC_MAX_VARS {
+        agc_fail("too many locals", tok)
+        return
+    }
+    uint64 i = agc_var_count
+    agc_set(agc_var_toks, i, tok)
+    agc_set(agc_var_types, i, ty)
+    agc_set(agc_var_bits, i, bits)
+    agc_set(agc_var_ops, i, op)
+    agc_var_count = i + 1
+}
+
+// Lane mask -> 0/1 integer.
+fn agc_mask_to_int(uint64 op, uint64 dst) -> uint64 {
+    uint64 r = agc_valloc(dst)
+    agc_cndmask(r, 128, 129, agc_oval(op))
+    agc_mov32(r + 1, 128)
+    return agc_int_result(r)
+}
+
+// Expression as a 64-bit integer.
+fn agc_int(uint64 node, uint64 dst, uint64 tok) -> uint64 {
+    uint64 op = agc_expr(node, dst)
+    if agc_otype(op) == AGC_BOOL { return agc_mask_to_int(op, dst) }
+    if agc_otype(op) != AGC_INT {
+        agc_fail("f64 value where an integer is needed (no implicit conversion)", tok)
+        return agc_const(0)
+    }
+    return op
+}
+
+// Expression as a lane mask. Lanes outside exec are always 0 in it.
+fn agc_mask(uint64 node, uint64 tok) -> uint64 {
+    uint64 op = agc_expr(node, AGC_NONE)
+    if agc_otype(op) == AGC_BOOL { return agc_oval(op) }
+    if agc_otype(op) != AGC_INT {
+        agc_fail("f64 value used as a condition", tok)
+        return AGC_VCC
+    }
+    uint64 src = agc_src_i64(op)
+    uint64 m = agc_salloc()
+    agc_vop3(0x5D, m, src, 128, 0, 0, 22)
+    return m
+}
+
+fn agc_compare(uint64 node) -> uint64 {
+    uint64 tok = agc_d1(node)
+    uint64 ok = tok_kind_at_raw(tok)
+    uint64 a = agc_expr(agc_child(node), AGC_NONE)
+    uint64 b = agc_expr(agc_d2(node), AGC_NONE)
+    if agc_otype(a) == AGC_BOOL { a = agc_mask_to_int(a, AGC_NONE) }
+    if agc_otype(b) == AGC_BOOL { b = agc_mask_to_int(b, AGC_NONE) }
+    if agc_otype(a) != agc_otype(b) {
+        agc_fail("comparison between an integer and an f64", tok)
+        return agc_op(AGC_MASK, AGC_BOOL, AGC_VCC)
+    }
+    uint64 rel = 0                                       // lt eq le gt ne ge = 1..6
+    if ok == 37 { rel = 1 }
+    else if ok == 35 { rel = 2 }
+    else if ok == 38 { rel = 3 }
+    else if ok == 39 { rel = 4 }
+    else if ok == 36 { rel = 5 }
+    else if ok == 40 { rel = 6 }
+    else { agc_fail("unsupported comparison", tok) }
+    uint64 m = agc_salloc()
+    if agc_otype(a) == AGC_F64 {
+        // Ordered compares, except != which is true for NaN.
+        uint64 fop = 0x20 + rel
+        if rel == 5 { fop = 0x2D }
+        agc_srcs_f64(a, b)
+        agc_vop3(fop, m, agc_s0, agc_s1, 0, 0, 22)
+    } else {
+        uint64 s0 = agc_src_i64(a)
+        uint64 s1 = agc_src_i64(b)
+        agc_vop3(0x58 + rel, m, s0, s1, 0, 0, 22)
+    }
+    return agc_op(AGC_MASK, AGC_BOOL, m)
+}
+
+// Thread, block and grid geometry.
+// Returns AGC_NONE when the callee is not one of these intrinsics.
+fn agc_geometry(uint64 tok, uint64 dst) -> uint64 {
+    uint64 n = tok_text_len(tok)
+    if n < 5 { return AGC_NONE }
+    // Every name ends in _x, _y or _z.
+    uint64 axis = tok_source_byte(tok, n - 1) - 120
+    if axis > 2 { return AGC_NONE }
+    if tok_source_byte(tok, n - 2) != 95 { return AGC_NONE }
+    uint64 what = 0
+    uint64 text = cg_source + tok_text_start(tok)
+    if n == 5  && agc_prefix(text, "tid_", 4) != 0       { what = 1 }
+    if n == 11 && agc_prefix(text, "tid_local_", 10) != 0 { what = 2 }
+    if n == 11 && agc_prefix(text, "block_idx_", 10) != 0 { what = 3 }
+    if n == 11 && agc_prefix(text, "block_dim_", 10) != 0 { what = 4 }
+    if n == 10 && agc_prefix(text, "grid_dim_", 9) != 0   { what = 5 }
+    if what == 0 { return AGC_NONE }
+    if what == 1 || what >= 4 { agc_geo_used = 1 }
+
+    uint64 r = agc_valloc(dst)
+    if what == 1 || what == 4 {
+        // block_dim: 16-bit fields, x and y sharing s18.
+        uint64 sreg = 18
+        if axis == 2 { sreg = 19 }
+        uint64 off = 128
+        if axis == 1 { off = 144 }
+        agc_vop3(0x210, r, sreg, off, 144, 0, 0)         // v_bfe_u32 r, s, off, 16
+    }
+    if what == 1 || what == 2 {
+        uint64 t = r
+        if what == 1 { t = r + 1 }
+        // Local ids: 10-bit fields of v0.
+        agc_vop3(0x210, t, 256, 128 + axis * 10, 138, 0, 0)
+        if what == 1 {
+            uint64 p = agc_valloc(AGC_NONE)
+            agc_v32(0x32C, p, 256 + r, 15 + axis)
+            agc_v32(0x125, r, 256 + p, 256 + t)
+        }
+    }
+    if what == 3 { agc_mov32(r, 15 + axis) }
+    if what == 5 {
+        uint64 g = agc_salloc()
+        asm_s_load_b32_from_kernarg(g, agc_hidden + axis * 4)
+        asm_s_waitcnt_lgkmcnt_zero()
+        agc_mov32(r, g)
+    }
+    agc_mov32(r + 1, 128)
+    return agc_int_result(r)
+}
+
+// Does a float literal carry the `f` suffix?
+fn agc_text_has_f(uint64 text, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        uint64 c = 0
+        unsafe { *((text + i) as uint8) -> c }
+        if c == 102 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn agc_prefix(uint64 text, uint64 pat, uint64 n) -> uint64 {
+    uint64 i = 0
+    while i < n {
+        uint64 a = 0
+        uint64 b = 0
+        unsafe { *((text + i) as uint8) -> a }
+        unsafe { *((pat + i) as uint8) -> b }
+        if a != b { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// s_load_b32 sdst, s[0:1], offset
+fn asm_s_load_b32_from_kernarg(uint64 sdst, uint64 offset) {
+    asm_u32(0xF4000000 | (sdst << 6))
+    asm_u32(0xF8000000 | offset)
+}
+
+// s_load_b64 s[sdst:sdst+1], s[0:1], offset   (sdst even)
+fn asm_s_load_b64_from_kernarg(uint64 sdst, uint64 offset) {
+    asm_u32(0xF4040000 | (sdst << 6))
+    asm_u32(0xF8000000 | offset)
+}
+
+// Lower an expression. `dst` is a VGPR pair the caller would like the result
+// in, or AGC_NONE; the result may still be elsewhere, so callers check. It is
+// only ever used for the last instruction of the expression, which reads its
+// sources before writing, so `x = x + y` can target x directly.
+fn agc_expr(uint64 node, uint64 dst) -> uint64 {
+    if node == 0 {
+        agc_fail("malformed expression", 0)
+        return agc_const(0)
+    }
+    if agc_failed != 0 { return agc_const(0) }
+    uint64 k = agc_kind(node)
+    uint64 tok = agc_d1(node)
+
+    if k == 30 { return agc_const(parse_int_token(tok)) }          // IntLit
+
+    if k == 46 {                                                   // FloatLit
+        if agc_text_has_f(cg_source + tok_text_start(tok), tok_text_len(tok)) != 0 {
+            agc_fail("f32 literal (only f64 is lowered)", tok)
+            return agc_const(0)
+        }
+        uint64 bits = ptx_float_text_bits(cg_source + tok_text_start(tok), tok_text_len(tok))
+        return agc_op(AGC_CONST, AGC_F64, bits)
+    }
+
+    if k == 32 {                                                   // Ident
+        uint64 slot = agc_var_find(tok)
+        if slot == AGC_NONE {
+            agc_fail("name that is not a kernel parameter or local", tok)
+            return agc_const(0)
+        }
+        return agc_get(agc_var_ops, slot)
+    }
+
+    if k == 38 { return agc_compare(node) }
+
+    if k == 39 || k == 40 {                                        // && ||
+        // Operands have no side effects and cannot trap, so both are evaluated.
+        uint64 ma = agc_mask(agc_child(node), tok)
+        uint64 mb = agc_mask(agc_d2(node), tok)
+        uint64 m = agc_salloc()
+        if k == 39 { agc_s_and(m, ma, mb) } else { agc_s_or(m, ma, mb) }
+        return agc_op(AGC_MASK, AGC_BOOL, m)
+    }
+
+    if k == 33 {                                                   // BinOp
+        uint64 a = agc_expr(agc_child(node), AGC_NONE)
+        uint64 b = agc_expr(agc_d2(node), AGC_NONE)
+        if agc_otype(a) == AGC_BOOL { a = agc_mask_to_int(a, AGC_NONE) }
+        if agc_otype(b) == AGC_BOOL { b = agc_mask_to_int(b, AGC_NONE) }
+        if agc_otype(a) != agc_otype(b) {
+            agc_fail("arithmetic between an integer and an f64", tok)
+            return agc_const(0)
+        }
+        uint64 ok = tok_kind_at_raw(tok)
+        if agc_otype(a) == AGC_F64 { return agc_f64_binop(ok, a, b, dst, tok) }
+        return agc_int_binop(ok, a, b, dst, tok)
+    }
+
+    if k == 34 {                                                   // UnaryOp
+        uint64 uk = tok_kind_at_raw(tok)
+        if uk == 27 {                                              // !
+            uint64 nm = agc_mask(agc_child(node), tok)
+            uint64 inv = agc_salloc()
+            agc_s_and_not(inv, AGC_EXEC, nm)
+            return agc_op(AGC_MASK, AGC_BOOL, inv)
+        }
+        uint64 x = agc_expr(agc_child(node), AGC_NONE)
+        if uk == 31 {
+            // 0 - x, which is what the CPU backends compute for f64 too.
+            if agc_otype(x) == AGC_F64 {
+                return agc_f64_binop(31, agc_op(AGC_CONST, AGC_F64, 0), x, dst, tok)
+            }
+            if agc_otype(x) == AGC_INT { return agc_int_binop(31, agc_const(0), x, dst, tok) }
+        }
+        if uk == 26 && agc_otype(x) == AGC_INT {
+            return agc_int_binop(25, x, agc_const(0xFFFFFFFFFFFFFFFF), dst, tok)
+        }
+        agc_fail("unsupported unary operator", tok)
+        return agc_const(0)
+    }
+
+    if k == 35 {                                                   // Call
+        if agc_child(node) == 0 {
+            uint64 g = agc_geometry(tok, dst)
+            if g != AGC_NONE { return g }
+        }
+        agc_fail("call to a function that is not a thread-geometry intrinsic", tok)
+        return agc_const(0)
+    }
+
+    if k == 57 {                                                   // ForEndHoist
+        if agc_hoist_op == AGC_NONE { agc_fail("misplaced for-range bound", 0) return agc_const(0) }
+        return agc_hoist_op
+    }
+
+    agc_fail("unsupported kind of expression", 0)
+    return agc_const(0)
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Statements
+// ─────────────────────────────────────────────────────────────────────
+
+// Type of a declaration: sets agc_decl_ty / agc_decl_bits.
+static uint64 agc_decl_ty   = 0
+static uint64 agc_decl_bits = 0
+
+fn agc_decl_type(uint64 type_tok) {
+    agc_decl_ty = AGC_INT
+    agc_decl_bits = 64
+    if type_tok == 0 { return }                          // for-range iterator
+    uint64 tk = tok_kind_at_raw(type_tok)
+    if tk == 83 { return }
+    if tk == 96 { agc_decl_ty = AGC_F64 return }
+    if tk == 82 { agc_decl_bits = 32 return }
+    if tk == 81 { agc_decl_bits = 16 return }
+    if tk == 80 { agc_decl_bits = 8 return }
+    agc_fail("unsupported type", type_tok)
+}
+
+// Is the integer expression certain to fit in `bits` bits? The CPU backends
+// keep a uint8/16/32 local in a 64-bit register without truncating it, while C
+// truncates. Accepting only values that fit keeps both readings the same, and
+// makes "a narrow local fits its type" an invariant this function relies on.
+fn agc_fits(uint64 node, uint64 bits) -> uint64 {
+    if bits >= 64 { return 1 }
+    if node == 0 { return 0 }
+    uint64 k = agc_kind(node)
+    uint64 tok = agc_d1(node)
+    if k == 30 {
+        if (parse_int_token(tok) >> bits) == 0 { return 1 }
+        return 0
+    }
+    if k == 32 {
+        uint64 slot = agc_var_find(tok)
+        if slot == AGC_NONE { return 0 }
+        if agc_get(agc_var_bits, slot) <= bits { return 1 }
+        return 0
+    }
+    if k == 38 || k == 39 || k == 40 { return 1 }
+    if k == 34 && tok_kind_at_raw(tok) == 27 { return 1 }
+    if k == 33 {
+        uint64 ok = tok_kind_at_raw(tok)
+        uint64 l = agc_fits(agc_child(node), bits)
+        uint64 r = agc_fits(agc_d2(node), bits)
+        if ok == 23 { return l | r }                     // &
+        if ok == 24 || ok == 25 { return l & r }         // | ^
+        if ok == 32 || ok == 44 { return l }             // / >>
+        if ok == 33 {                                    // %
+            // A remainder is below its divisor, so 2^bits itself is fine too.
+            uint64 d = agc_d2(node)
+            if d != 0 && agc_kind(d) == 30 {
+                uint64 m = parse_int_token(agc_d1(d))
+                if m != 0 && ((m - 1) >> bits) == 0 { return 1 }
+            }
+            return l | r
+        }
+    }
+    return 0
+}
+
+// Evaluate `rhs` into the VGPR pair `reg` of a local.
+fn agc_assign(uint64 rhs, uint64 reg, uint64 ty, uint64 bits, uint64 tok) {
+    uint64 op = 0
+    if ty == AGC_F64 {
+        op = agc_expr(rhs, reg)
+        if agc_otype(op) != AGC_F64 {
+            agc_fail("integer value for an f64 local (no implicit conversion)", tok)
+            return
+        }
+    } else {
+        if agc_fits(rhs, bits) == 0 {
+            agc_fail("value that may not fit its narrow local (mask it with &, or use uint64)", tok)
+            return
+        }
+        op = agc_int(rhs, reg, tok)
+    }
+    if agc_okind(op) == AGC_V && agc_oval(op) == reg { return }
+    agc_move(reg, op)
+}
+
+fn agc_frame_push(uint64 kind, uint64 reg) {
+    if agc_frame_count >= AGC_MAX_FRAMES {
+        agc_fail("control flow is nested too deeply", 0)
+        return
+    }
+    agc_set(agc_frame_kinds, agc_frame_count, kind)
+    agc_set(agc_frame_regs, agc_frame_count, reg)
+    agc_frame_count = agc_frame_count + 1
+}
+
+// Remove the current lanes from every saved mask they must not return through,
+// then switch them off. what: 0 = continue, 1 = break, 2 = return.
+fn agc_leave(uint64 what) {
+    uint64 i = agc_frame_count
+    uint64 found = 0
+    while i > 0 && found == 0 {
+        i = i - 1
+        uint64 fk = agc_get(agc_frame_kinds, i)
+        uint64 fr = agc_get(agc_frame_regs, i)
+        // Frames inside out: ifs, the iteration mask, the loop exit mask.
+        if fk != 0 && what == 0 { found = 1 }
+        if fk == 1 && what == 1 { found = 1 }
+        if found == 0 { agc_s_and_not(fr, fr, AGC_EXEC) }
+    }
+    if found == 0 && what != 2 { agc_fail("break or continue outside a loop", 0) }
+    agc_set_exec(128)
+}
+
+// Does this loop body contain a `continue` of its own?
+fn agc_has_continue(uint64 node) -> uint64 {
+    if node == 0 { return 0 }
+    uint64 k = agc_kind(node)
+    if k == 18 { return 1 }
+    if k == 15 {
+        uint64 c = agc_child(node)
+        while c != 0 {
+            if agc_has_continue(c) != 0 { return 1 }
+            c = agc_next(c)
+        }
+        return 0
+    }
+    if k == 13 {
+        if agc_has_continue(agc_d1(node)) != 0 { return 1 }
+        return agc_has_continue(agc_d2(node))
+    }
+    return 0
+}
+
+fn agc_if(uint64 node) {
+    uint64 s_mark = agc_stop
+    uint64 v_mark = agc_vtop
+    uint64 save = agc_salloc()
+    uint64 c = agc_mask(agc_child(node), 0)
+    agc_vtop = v_mark
+    agc_wait_loads()
+    agc_s_mov(save, AGC_EXEC)
+    agc_set_exec_and(save, c)
+    uint64 to_else = agc_branch_fwd(0x25)                // s_cbranch_execz
+    // Without an else the condition is spent; let nested statements reuse it.
+    if agc_d2(node) == 0 { agc_stop = s_mark + 1 }
+    agc_frame_push(0, save)
+    agc_stmt(agc_d1(node))
+    agc_wait_loads()
+    agc_patch_here(to_else, 0x25)
+    uint64 else_body = agc_d2(node)
+    if else_body != 0 {
+        agc_valu_fence()
+        agc_s_and_not(AGC_EXEC, save, c)
+        uint64 to_end = agc_branch_fwd(0x25)
+        agc_stmt(else_body)
+        agc_wait_loads()
+        agc_patch_here(to_end, 0x25)
+    }
+    agc_frame_count = agc_frame_count - 1
+    agc_set_exec(save)
+    agc_stop = s_mark
+}
+
+fn agc_while(uint64 node) {
+    uint64 s_mark = agc_stop
+    uint64 v_mark = agc_vtop
+    uint64 cond = agc_child(node)
+    uint64 body = agc_d1(node)
+    uint64 saved_hoist = agc_hoist_op
+
+    // `for i in a..b`: the bound is evaluated once, ahead of the loop.
+    if cond != 0 && agc_kind(cond) == 38 && agc_d2(cond) != 0 {
+        if agc_kind(agc_d2(cond)) == 57 {
+            uint64 bound = agc_valloc(AGC_NONE)
+            agc_assign(agc_child(agc_d2(cond)), bound, AGC_INT, 64, 0)
+            agc_vtop = bound + 2
+            agc_hoist_op = agc_int_result(bound)
+        }
+    }
+
+    uint64 exit_mask = agc_salloc()
+    uint64 iter_mask = agc_salloc()
+    uint64 continues = agc_has_continue(body)
+    agc_wait_loads()
+    agc_s_mov(exit_mask, AGC_EXEC)
+    uint64 head = asm_text_len / 4
+    uint64 v_loop = agc_vtop
+    uint64 s_loop = agc_stop
+    uint64 c = agc_mask(cond, 0)
+    agc_vtop = v_loop
+    agc_stop = s_loop
+    agc_wait_loads()
+    agc_set_exec_and(AGC_EXEC, c)
+    uint64 to_exit = agc_branch_fwd(0x25)
+    if agc_failed == 0 {
+        agc_frame_push(1, exit_mask)
+        if continues != 0 {
+            agc_s_mov(iter_mask, AGC_EXEC)
+            agc_frame_push(2, iter_mask)
+        }
+        agc_stmt(body)
+        if continues != 0 {
+            agc_frame_count = agc_frame_count - 1
+            agc_set_exec(iter_mask)
+        }
+        agc_frame_count = agc_frame_count - 1
+    }
+    agc_wait_loads()
+    agc_branch_back(0x20, head)
+    agc_patch_here(to_exit, 0x25)
+    agc_set_exec(exit_mask)
+    agc_hoist_op = saved_hoist
+    agc_vtop = v_mark
+    agc_stop = s_mark
+}
+
+// Float kind of a pointer access: 0 = integer, 1 = f64. Others are refused.
+fn agc_access_type(uint64 node) -> uint64 {
+    uint64 fk = agc_d3(node) & 15
+    if fk == 0 { return AGC_INT }
+    if fk == 1 { return AGC_F64 }
+    agc_fail("f32 or f16 memory access", 0)
+    return AGC_INT
+}
+
+fn agc_load(uint64 node) {
+    uint64 size = agc_d1(node)
+    uint64 tok = agc_d2(node)
+    uint64 ty = agc_access_type(node)
+    uint64 slot = agc_var_find(tok)
+    if slot == AGC_NONE { agc_fail("load into a name that is not a local", tok) return }
+    uint64 var = agc_get(agc_var_ops, slot)
+    if agc_okind(var) != AGC_V { agc_fail("load into a kernel parameter", tok) return }
+    if agc_get(agc_var_types, slot) != ty {
+        agc_fail("load whose type differs from its destination", tok)
+        return
+    }
+    if size * 8 > agc_get(agc_var_bits, slot) {
+        agc_fail("load wider than its destination", tok)
+        return
+    }
+    uint64 addr = agc_oval(agc_to_v(agc_int(agc_child(node), AGC_NONE, tok)))
+    uint64 r = agc_oval(var)
+    uint64 opc = 0x15
+    if size == 1 { opc = 0x10 }
+    if size == 2 { opc = 0x12 }
+    if size == 4 { opc = 0x14 }
+    agc_touch(addr)
+    agc_touch(addr + 1)
+    agc_touch(r)
+    agc_touch(r + 1)
+    agc_delay_for_memory()
+    asm_u32(0xDC020000 | (opc << 18))
+    asm_u32((r << 24) | 0x007C0000 | addr)
+    agc_set(agc_pend, r, 1)
+    agc_pend_any = 1
+    if size == 8 { agc_set(agc_pend, r + 1, 1) } else { agc_mov32(r + 1, 128) }
+}
+
+fn agc_store(uint64 node) {
+    uint64 size = agc_d1(node)
+    uint64 ty = agc_access_type(node)
+    uint64 addr = agc_oval(agc_to_v(agc_int(agc_child(node), AGC_NONE, 0)))
+    uint64 val = 0
+    if ty == AGC_F64 {
+        val = agc_expr(agc_d2(node), AGC_NONE)
+        if agc_otype(val) != AGC_F64 {
+            agc_fail("f64 store of an integer value", 0)
+            return
+        }
+    } else {
+        val = agc_int(agc_d2(node), AGC_NONE, 0)
+    }
+    uint64 v = agc_oval(agc_to_v(val))
+    uint64 opc = 0x1B
+    if size == 1 { opc = 0x18 }
+    if size == 2 { opc = 0x19 }
+    if size == 4 { opc = 0x1A }
+    agc_touch(addr)
+    agc_touch(addr + 1)
+    agc_touch(v)
+    if size == 8 { agc_touch(v + 1) }
+    agc_delay_for_memory()
+    asm_u32(0xDC020000 | (opc << 18))
+    asm_u32(0x007C0000 | (v << 8) | addr)
+}
+
+fn agc_stmt(uint64 node) {
+    if node == 0 { return }
+    if agc_failed != 0 { return }
+    uint64 k = agc_kind(node)
+
+    if k == 15 {                                         // Block
+        uint64 saved_vars = agc_var_count
+        uint64 saved_v = agc_vtop
+        uint64 c = agc_child(node)
+        while c != 0 {
+            agc_stmt(c)
+            c = agc_next(c)
+        }
+        agc_var_count = saved_vars
+        agc_vtop = saved_v
+        return
+    }
+
+    if k == 13 { agc_if(node) return }
+    if k == 14 { agc_while(node) return }
+
+    uint64 s_mark = agc_stop
+
+    if k == 10 {                                         // VarDecl
+        uint64 name = agc_d2(node)
+        if agc_d3(node) != 0 { agc_fail("local array", name) return }
+        // The CPU backends give a shadowing declaration the outer variable's
+        // storage; a block-scoped reading would differ, so neither is chosen.
+        if agc_var_find(name) != AGC_NONE {
+            agc_fail("declaration that shadows another name", name)
+            return
+        }
+        agc_decl_type(agc_d1(node))
+        uint64 ty = agc_decl_ty
+        uint64 bits = agc_decl_bits
+        uint64 reg = agc_valloc(AGC_NONE)
+        uint64 init = agc_child(node)
+        if init != 0 {
+            agc_assign(init, reg, ty, bits, name)
+        } else {
+            agc_mov32(reg, 128)
+            agc_mov32(reg + 1, 128)
+        }
+        agc_vtop = reg + 2
+        agc_stop = s_mark
+        agc_var_add(name, ty, bits, agc_op(AGC_V, ty, reg))
+        return
+    }
+
+    uint64 v_mark = agc_vtop
+
+    if k == 11 {                                         // Assign
+        uint64 tok = agc_d1(node)
+        uint64 slot = agc_var_find(tok)
+        if slot == AGC_NONE { agc_fail("assignment to a name that is not a local", tok) return }
+        uint64 var = agc_get(agc_var_ops, slot)
+        if agc_okind(var) != AGC_V { agc_fail("assignment to a kernel parameter", tok) return }
+        agc_assign(agc_child(node), agc_oval(var), agc_get(agc_var_types, slot),
+                   agc_get(agc_var_bits, slot), tok)
+    }
+    else if k == 41 { agc_load(node) }
+    else if k == 42 { agc_store(node) }
+    else if k == 17 { agc_leave(1) }
+    else if k == 18 { agc_leave(0) }
+    else if k == 12 {
+        if agc_child(node) != 0 { agc_fail("return with a value", 0) }
+        agc_leave(2)
+    }
+    else if k == 16 { agc_fail("expression statement (barriers and atomics are not lowered)", 0) }
+    else { agc_fail("unsupported kind of statement", 0) }
+
+    agc_vtop = v_mark
+    agc_stop = s_mark
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Kernel entry point
+// ─────────────────────────────────────────────────────────────────────
+
+fn agc_arg(uint64 desc, uint64 i, uint64 size, uint64 kind) {
+    agc_set(desc, i * 2, size)
+    agc_set(desc, i * 2 + 1, kind)
+}
+
+// Lower `fn_node` and push it onto the kernel table. Returns 0 on success, or
+// 1 with the reason in agc_fail_msg / agc_fail_tok and the table untouched.
+fn amdgpu_lower_general(uint64 fn_node, uint64 kname_ptr, uint64 kname_len) -> uint64 {
+    agc_tables_init()
+    agc_failed = 0
+    agc_fail_msg = 0
+    agc_fail_tok = 0
+    agc_op_count = 0
+    agc_var_count = 0
+    agc_frame_count = 0
+    agc_vtop = 2
+    agc_vmax = 2
+    agc_stop = 0
+    agc_pend_any = 0
+    agc_hoist_op = AGC_NONE
+    agc_lit_used = 0
+    agc_geo_used = 0
+    uint64 pi = 0
+    while pi < 256 { agc_set(agc_pend, pi, 0); pi = pi + 1 }
+
+    if _amdgpu_target_arch != 0 && _amdgpu_target_arch != 4 {
+        agc_fail("general lowering targets gfx1100 and gfx1101 only", 0)
+        return 1
+    }
+    if agc_d2(fn_node) != 0 {
+        agc_fail("kernel with a return type", agc_d2(fn_node))
+        return 1
+    }
+    uint64 body = agc_d3(fn_node)
+    if body == 0 { agc_fail("kernel with no body", 0) return 1 }
+
+    asm_init()
+
+    // Parameters, one SGPR pair each, whatever their width.
+    uint64 desc = alloc((AGC_MAX_PARAMS + 6) * 16)
+    uint64 np = 0
+    uint64 off = 0
+    uint64 p = agc_child(fn_node)
+    while p != 0 {
+        uint64 tok = agc_d2(p)
+        if np >= AGC_MAX_PARAMS { agc_fail("more than 38 parameters", tok) return 1 }
+        agc_decl_type(agc_d1(p))
+        if agc_decl_bits < 32 { agc_fail("uint8 or uint16 parameter", tok) }
+        if agc_failed != 0 { return 1 }
+        uint64 size = agc_decl_bits / 8
+        off = (off + size - 1) / size * size
+        // The KFD runtime passes every argument in an 8-byte slot. That agrees
+        // with the ABI's natural alignment unless two uint32 are adjacent.
+        if off != np * 8 { agc_fail("uint32 parameter next to another one (use uint64)", tok) return 1 }
+        uint64 sreg = AGC_PARAM_BASE + np * 2
+        if size == 8 {
+            asm_s_load_b64_from_kernarg(sreg, off)
+        } else {
+            asm_s_load_b32_from_kernarg(sreg, off)
+            agc_s_mov(sreg + 1, 128)
+        }
+        agc_arg(desc, np, size, AMD_ARG_KIND_BY_VALUE)
+        agc_var_add(tok, agc_decl_ty, agc_decl_bits, agc_op(AGC_S, agc_decl_ty, sreg))
+        off = off + size
+        np = np + 1
+        p = agc_next(p)
+    }
+    agc_mask_hi = AGC_PARAM_BASE + np * 2
+    agc_hidden = (off + 7) / 8 * 8
+    agc_arg(desc, np + 0, 4, AMD_ARG_KIND_HIDDEN_BLOCK_COUNT_X)
+    agc_arg(desc, np + 1, 4, AMD_ARG_KIND_HIDDEN_BLOCK_COUNT_Y)
+    agc_arg(desc, np + 2, 4, AMD_ARG_KIND_HIDDEN_BLOCK_COUNT_Z)
+    agc_arg(desc, np + 3, 2, AMD_ARG_KIND_HIDDEN_GROUP_SIZE_X)
+    agc_arg(desc, np + 4, 2, AMD_ARG_KIND_HIDDEN_GROUP_SIZE_Y)
+    agc_arg(desc, np + 5, 2, AMD_ARG_KIND_HIDDEN_GROUP_SIZE_Z)
+    uint64 geo_at = asm_text_len / 4
+    asm_s_load_b32_from_kernarg(18, agc_hidden + 12)
+    asm_s_load_b32_from_kernarg(19, agc_hidden + 16)
+    asm_s_waitcnt_lgkmcnt_zero()
+
+    agc_stmt(body)
+    if agc_failed != 0 { return 1 }
+    uint64 n_args = np + 6
+    uint64 kernarg_size = agc_hidden + 24
+    if agc_geo_used == 0 {
+        // Nothing reads the block sizes: drop the two loads and the arguments.
+        uint64 gi = 0
+        while gi < 4 { asm_patch_u32(geo_at + gi, 0xBF800000); gi = gi + 1 }    // s_nop
+        n_args = np
+        kernarg_size = agc_hidden
+    }
+    asm_s_endpgm()
+    uint64 code_len = asm_text_len
+    // The instruction fetcher reads ahead of the program counter: keep it on
+    // defined bytes past the end.
+    uint64 pad = 0
+    while pad < 48 || (asm_text_len & 63) != 0 {
+        asm_u32(0xBF9F0000)                              // s_code_end
+        pad = pad + 1
+    }
+
+    // asm_text_buf is reused by the next kernel, so the table gets a copy.
+    uint64 text = alloc(asm_text_len)
+    memcpy(text, asm_text_buf, asm_text_len)
+
+    uint64 rsrc1 = 0xE0AF0000 | ((agc_vmax + 7) / 8 - 1)
+    uint64 rsrc2 = 0x139E                                // 15 user SGPRs, block ids and local ids x, y, z
+    uint64 pref = (code_len + 127) / 128
+    if pref > 63 { pref = 63 }
+    uint64 rsrc3 = pref << 4                             // instruction prefetch, in 128-byte units
+    uint64 props = 0x0408                                // kernarg pointer, wave32
+    kt_push(kname_ptr, kname_len, text, asm_text_len,
+            desc, n_args, kernarg_size,
+            108, agc_vmax, rsrc1, rsrc2, rsrc3, props)
+    return 0
+}
+
+// What a kernel body contains, for deciding which recognisers may see it.
+static uint64 AGC_HAS_F32    = 1     // an f32 or f16 parameter, local, or memory access
+static uint64 AGC_HAS_MARKER = 2     // a call to a *_marker function
+static uint64 AGC_HAS_CALL   = 4     // a call to anything but tid_x / block_id_x
+
+fn agc_scan_type(uint64 type_tok) -> uint64 {
+    if type_tok == 0 { return 0 }
+    uint64 tk = tok_kind_at_raw(type_tok)
+    if tk == 94 || tk == 95 { return AGC_HAS_F32 }
+    return 0
+}
+
+fn agc_scan(uint64 node) -> uint64 {
+    if node == 0 { return 0 }
+    uint64 k = agc_kind(node)
+    uint64 f = 0
+    if k == 10 { f = agc_scan_type(agc_d1(node)) }
+    if k == 41 || k == 42 || k == 56 {
+        uint64 fk = agc_d3(node) & 15
+        if fk == 2 || fk == 3 { f = AGC_HAS_F32 }
+    }
+    if k == 35 {
+        uint64 tok = agc_d1(node)
+        uint64 n = tok_text_len(tok)
+        uint64 text = cg_source + tok_text_start(tok)
+        if n > 7 && agc_prefix(text + n - 7, "_marker", 7) != 0 { f = f | AGC_HAS_MARKER }
+        if tok_matches(tok, "tid_x", 5) == 0 && tok_matches(tok, "block_id_x", 10) == 0 {
+            f = f | AGC_HAS_CALL
+        }
+    }
+    // Statement lists and argument lists.
+    if k == 15 || k == 35 {
+        uint64 c = agc_child(node)
+        while c != 0 {
+            f = f | agc_scan(c)
+            c = agc_next(c)
+        }
+        return f
+    }
+    f = f | agc_scan(agc_child(node))
+    if k == 13 || k == 14 { f = f | agc_scan(agc_d1(node)) }
+    if k == 13 || k == 33 || k == 38 || k == 39 || k == 40 || k == 42 { f = f | agc_scan(agc_d2(node)) }
+    return f
+}
+
+fn agc_scan_kernel(uint64 fn_node) -> uint64 {
+    uint64 f = agc_scan(agc_d3(fn_node))
+    uint64 p = agc_child(fn_node)
+    while p != 0 {
+        f = f | agc_scan_type(agc_d1(p))
+        p = agc_next(p)
+    }
+    return f
+}
+
+// Why the general lowering refused the last kernel; printed only when no other
+// lowerer accepted it either.
+fn agc_report_refusal() {
+    if agc_fail_msg == 0 { return }
+    uint64 pre = "mlrc: amdgpu-native:   the general lowering refused it: "
+    write(2, pre, str_len(pre))
+    write(2, agc_fail_msg, str_len(agc_fail_msg))
+    if agc_fail_tok != 0 {
+        write(2, ": `", 3)
+        write(2, cg_source + tok_text_start(agc_fail_tok), tok_text_len(agc_fail_tok))
+        write(2, "`", 1)
+    }
+    write(2, "\n", 1)
+}

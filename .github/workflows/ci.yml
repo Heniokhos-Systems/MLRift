@@ -30,10 +30,31 @@ jobs:
           mv build/mlrc.stable build/mlrc
           chmod +x build/mlrc
 
+      - name: Install qemu-user (for the suite's arm64 rows)
+        run: |
+          sudo apt-get update -qq
+          # The inliner argument-effect rows FAIL, not skip, without
+          # qemu-aarch64 on a non-arm64 host. --no-install-recommends keeps out
+          # qemu-user-binfmt (KernRift #272); the check fails the job on one.
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          bash tests/helpers/ci_binfmt_check.sh
+
       - name: Test suite
         run: |
+          # llvm (llvm-objdump, llvm-mc): the #618 macos_time_ns rows decode
+          # the emitted gettimeofday sequence with tests/helpers/macho_time_ns.py;
+          # under CI=true those rows FAIL rather than skip without it.
+          # strace: the std/time.mlr sleep rows (KernRift #642) inject errors
+          # into nanosleep; on an x86_64 host they FAIL without it.
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends llvm strace
+          llvm-objdump --version | head -2
+          strace -V | head -1
+          # An absolute path: rows that cd elsewhere first (the #651 probes,
+          # the syscall-number build set, the time_now listings) run $MLRC
+          # from there.
           echo '#!/bin/bash' > /tmp/mlrc-test
-          echo 'exec ./build/mlrc --arch=x86_64 "$@"' >> /tmp/mlrc-test
+          echo "exec $PWD/build/mlrc --arch=x86_64 \"\$@\"" >> /tmp/mlrc-test
           chmod +x /tmp/mlrc-test
           MLRC=/tmp/mlrc-test bash tests/run_tests.sh
 
@@ -46,8 +67,15 @@ jobs:
       - name: Smoke suite (Linux ARM64 via qemu)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user-static
-          MLRC=./build/mlrc MLRC_FLAGS="--arch=arm64" SMOKE_RUNNER=qemu-aarch64-static bash tests/smoke/run.sh
+          # Ubuntu 26.04 has no qemu-user-static; qemu-user provides qemu-aarch64
+          # (#768). --no-install-recommends keeps out qemu-user-binfmt: with a
+          # binfmt handler a foreign binary exec'd directly would run silently
+          # through qemu (KernRift #272). The check below fails the job on one.
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          bash tests/helpers/ci_binfmt_check.sh
+          . tests/helpers/qemu_bin.sh   # the one qemu-user resolver (#769)
+          QA=$(qemu_bin aarch64) || { echo "FAIL: no qemu-aarch64[-static]"; exit 1; }
+          MLRC=./build/mlrc MLRC_FLAGS="--arch=arm64" SMOKE_RUNNER="$QA" bash tests/smoke/run.sh
 
       - name: Differential harness (legacy vs IR, Linux x86_64)
         run: MLRC=./build/mlrc bash tests/diff/run.sh
@@ -214,7 +242,14 @@ jobs:
       - name: Android ARM64 execution test (QEMU)
         run: |
           sudo apt-get update -qq >/dev/null 2>&1
-          sudo apt-get install -y qemu-user-static gcc-aarch64-linux-gnu >/dev/null 2>&1
+          # gcc-aarch64-linux-gnu with its recommends (libc6-dev-arm64-cross
+          # brings the ld-linux-aarch64 linker64 points at); qemu-user without
+          # them, so no binfmt handler is registered (#768, KernRift #272).
+          sudo apt-get install -y gcc-aarch64-linux-gnu >/dev/null 2>&1
+          sudo apt-get install -y --no-install-recommends qemu-user >/dev/null 2>&1
+          bash tests/helpers/ci_binfmt_check.sh
+          . tests/helpers/qemu_bin.sh   # the one qemu-user resolver (#769)
+          QA=$(qemu_bin aarch64) || { echo "FAIL: no qemu-aarch64[-static]"; exit 1; }
           # Symlink the Linux ARM64 linker as Android's linker64
           sudo mkdir -p /system/bin
           sudo ln -sf /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 /system/bin/linker64
@@ -223,7 +258,7 @@ jobs:
           echo 'fn main() { exit(42) }' > /tmp/android.mlr
           ./build/mlrc --emit=android /tmp/android.mlr -o /tmp/android-exit42
           chmod +x /tmp/android-exit42
-          set +e; qemu-aarch64-static /tmp/android-exit42; CODE=$?; set -e
+          set +e; "$QA" /tmp/android-exit42; CODE=$?; set -e
           [ "$CODE" -eq 42 ] && echo "PASS: Android exit(42)" || { echo "FAIL: expected 42, got $CODE"; exit 1; }
 
           # Test 2: println + statics
@@ -232,17 +267,17 @@ jobs:
           fn main() { println("Android QEMU!"); inc(); inc(); inc(); exit(c) }' > /tmp/android.mlr
           ./build/mlrc --emit=android /tmp/android.mlr -o /tmp/android-static
           chmod +x /tmp/android-static
-          set +e; qemu-aarch64-static /tmp/android-static; CODE=$?; set -e
+          set +e; "$QA" /tmp/android-static; CODE=$?; set -e
           [ "$CODE" -eq 3 ] && echo "PASS: Android statics (exit=3)" || { echo "FAIL: expected 3, got $CODE"; exit 1; }
 
           # Test 3: self-compile on QEMU
           ./build/mlrc --emit=android build/mlrc.mlr -o /tmp/mlrc-android
           chmod +x /tmp/mlrc-android
           echo 'fn main() { exit(99) }' > /tmp/android-selftest.mlr
-          set +e; qemu-aarch64-static /tmp/mlrc-android --emit=android /tmp/android-selftest.mlr -o /tmp/android-selfout; COMP=$?; set -e
+          set +e; "$QA" /tmp/mlrc-android --emit=android /tmp/android-selftest.mlr -o /tmp/android-selfout; COMP=$?; set -e
           [ "$COMP" -eq 0 ] && echo "PASS: Android self-compile" || { echo "FAIL: compile exit=$COMP"; exit 1; }
           chmod +x /tmp/android-selfout
-          set +e; qemu-aarch64-static /tmp/android-selfout; CODE=$?; set -e
+          set +e; "$QA" /tmp/android-selfout; CODE=$?; set -e
           [ "$CODE" -eq 99 ] && echo "PASS: Android self-compiled binary runs (exit=99)" || { echo "FAIL: expected 99, got $CODE"; exit 1; }
 
           # Test 4: Android ARM64 bootstrap fixed point under qemu. Have
@@ -252,7 +287,7 @@ jobs:
           # (~25s on qemu emulation) but covers the scenario the Redmi
           # Note 8 Pro phone runs in production.
           set +e
-          qemu-aarch64-static /tmp/mlrc-android --emit=android build/mlrc.mlr -o /tmp/mlrc-android-2
+          "$QA" /tmp/mlrc-android --emit=android build/mlrc.mlr -o /tmp/mlrc-android-2
           COMP=$?
           set -e
           [ "$COMP" -eq 0 ] && echo "PASS: Android full self-compile" || { echo "FAIL: Android self-compile (exit=$COMP)"; exit 1; }
@@ -300,6 +335,15 @@ jobs:
         with:
           name: mlrc-linux-arm64
           path: /tmp/mlrc-arm64
+
+      - name: Build the real-macOS probes (#651)
+        run: bash tests/macos_errno/build.sh build/mlrc /tmp/ml-macos-errno/macos-errno
+
+      - name: Upload the real-macOS probes (#651)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ml-macos-errno
+          path: /tmp/ml-macos-errno
 
       - name: Upload cross-compiled binaries
         uses: actions/upload-artifact@v4
@@ -349,6 +393,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq binutils-x86-64-linux-gnu
           x86_64-linux-gnu-objdump --version | head -1
+
+      # llvm (llvm-objdump, llvm-mc) for the #618 macos_time_ns rows
+      # (tests/helpers/macho_time_ns.py); under CI=true they FAIL without it.
+      # NOT continue-on-error, for the same reason as the step above.
+      - name: Install llvm (for the macos_time_ns rows)
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y -qq --no-install-recommends llvm
+          llvm-objdump --version | head -2
 
       - name: Self-compile + tests (everything to debug-kit)
         continue-on-error: true
@@ -413,8 +466,11 @@ jobs:
           echo
 
           echo "=== test suite ==="
+          # An absolute path: rows that cd elsewhere first (the #651 probes,
+          # the syscall-number build set, the time_now listings) run $MLRC
+          # from there.
           echo '#!/bin/bash' > /tmp/mlrc-test
-          echo 'exec ./build/mlrc3 --arch=arm64 "$@"' >> /tmp/mlrc-test
+          echo "exec $PWD/build/mlrc3 --arch=arm64 \"\$@\"" >> /tmp/mlrc-test
           chmod +x /tmp/mlrc-test
           MLRC=/tmp/mlrc-test bash tests/run_tests.sh
           TESTEXIT=$?
@@ -473,7 +529,10 @@ jobs:
   test-macos:
     name: Test (macOS)
     needs: build-test
-    runs-on: macos-14
+    # macos-14 is retired: jobs on it are cancelled at once with no steps
+    # (#778). macos-26 is arm64; the x86_64 slice below still runs under
+    # Rosetta here (the native Intel run is cross-platform.yml's macOS x86_64).
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -627,6 +686,23 @@ jobs:
             cmp /tmp/mlrc2.mlrbo /tmp/mlrc3.mlrbo || true
             exit 1
           fi
+
+      # #651: MLRift's rows on real macOS (tests/macos_errno/run_macos.sh), last, so a red row
+      # here never hides the steps above. Arm64 natively, then the x86_64 probes under Rosetta.
+      - name: Download the real-macOS probes (#651)
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ml-macos-errno
+          path: /tmp/ml-macos-errno
+
+      - name: "#651: macOS probes, arm64 native"
+        if: ${{ !cancelled() }}
+        run: bash /tmp/ml-macos-errno/macos-errno/run_macos.sh /tmp/ml-macos-errno arm64
+
+      - name: "#651: macOS probes, x86_64 under Rosetta"
+        if: ${{ !cancelled() }}
+        run: bash /tmp/ml-macos-errno/macos-errno/run_macos.sh /tmp/ml-macos-errno x86_64-rosetta
 
   test-windows-x64:
     name: Test (Windows x86_64)

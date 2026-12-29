@@ -115,7 +115,8 @@ fn hip_emit_header() {
 //   Block (15), VarDecl (10), Assign (11), Return (12), If (13),
 //   While (14), ExprStmt (16), Break (17), Continue (18),
 //   PtrLoad (41), PtrStore (42),
-//   IntLit (30), Ident (32), BinOp (33), Compare (38).
+//   IntLit (30), Ident (32), BinOp (33), UnaryOp (34), Compare (38),
+//   LogicalAnd (39), LogicalOr (40), ForEndHoist (57).
 // Anything else emits a `// unsupported` marker so hipcc produces a
 // clear diagnostic rather than silently skipping structural code.
 
@@ -128,9 +129,8 @@ fn hip_emit_indent(uint64 depth) {
 }
 
 // KernRift operator token kind -> C operator. Falls back to /*op?*/
-// for anything unmapped (logical &&/|| deliberately skipped — short-
-// circuit semantics warrant an explicit translation pass, not a naive
-// emit).
+// for anything unmapped. && and || are separate node kinds, handled in
+// hip_emit_expr.
 fn hip_emit_bin_op(uint32 op_kind) {
     if op_kind == 22 { hip_emit_cstr(" * ") }
     else if op_kind == 30 { hip_emit_cstr(" + ") }
@@ -224,6 +224,39 @@ fn hip_emit_expr(uint64 node) {
         uint64 wr = rhs
         hip_emit_expr(wr)
         hip_emit_byte(41)
+        return
+    }
+    if k == 39 || k == 40 {
+        // LogicalAnd / LogicalOr: same layout as BinOp. C++ short-circuits
+        // them exactly as the host does.
+        hip_emit_byte(40)
+        uint64 la = ast_child(node)
+        hip_emit_expr(la)
+        if k == 39 { hip_emit_cstr(" && ") } else { hip_emit_cstr(" || ") }
+        uint64 lb = ast_data2(node)
+        hip_emit_expr(lb)
+        hip_emit_byte(41)
+        return
+    }
+    if k == 34 {
+        // UnaryOp. Negation is `0 - x`, which is what the host computes: for
+        // floats it differs from a sign flip on +0.0.
+        uint32 uop_tok = ast_data1(node)
+        uint32 uop = tok_kind_at(uop_tok)
+        if uop == 31 { hip_emit_cstr("(0 - ") }
+        else if uop == 27 { hip_emit_cstr("(!") }
+        else if uop == 26 { hip_emit_cstr("(~") }
+        else { hip_emit_cstr("(/* unsupported unary */ ") }
+        uint64 uo = ast_child(node)
+        hip_emit_expr(uo)
+        hip_emit_byte(41)
+        return
+    }
+    if k == 57 {
+        // ForEndHoist: the bound of `for i in a..b`, evaluated once into this
+        // name by the enclosing While (see hip_emit_stmt).
+        hip_emit_cstr("mlr_end_")
+        hip_emit_u64(node)
         return
     }
     if k == 35 {
@@ -399,9 +432,14 @@ fn hip_emit_stmt(uint64 node, uint64 depth) {
         // VarDecl: data1=type_tok, data2=name_tok, child=init_expr (0 if none)
         hip_emit_indent(depth)
         uint32 type_tok = ast_data1(node)
-        uint64 tts = tok_text_start(type_tok)
-        uint64 ttl = tok_text_len(type_tok)
-        hip_emit_str(hip_src + tts, ttl)
+        if type_tok == 0 {
+            // The iterator of a for-range has no type token; it is a uint64.
+            hip_emit_cstr("uint64")
+        } else {
+            uint64 tts = tok_text_start(type_tok)
+            uint64 ttl = tok_text_len(type_tok)
+            hip_emit_str(hip_src + tts, ttl)
+        }
         hip_emit_byte(32)
         uint32 name_tok = ast_data2(node)
         uint64 nns = tok_text_start(name_tok)
@@ -473,10 +511,22 @@ fn hip_emit_stmt(uint64 node, uint64 depth) {
     }
     if k == 14 {
         // While: child=cond, data1=body (Block)
-        hip_emit_indent(depth)
-        hip_emit_cstr("while (")
         uint32 cond = ast_child(node)
         uint64 wc = cond
+        if ast_kind(wc) == 38 {
+            uint64 bound = ast_data2(wc)
+            if ast_kind(bound) == 57 {
+                hip_emit_indent(depth)
+                hip_emit_cstr("uint64 mlr_end_")
+                hip_emit_u64(bound)
+                hip_emit_cstr(" = ")
+                uint64 be = ast_child(bound)
+                hip_emit_expr(be)
+                hip_emit_cstr(";\n")
+            }
+        }
+        hip_emit_indent(depth)
+        hip_emit_cstr("while (")
         hip_emit_expr(wc)
         hip_emit_cstr(") ")
         uint32 body = ast_data1(node)

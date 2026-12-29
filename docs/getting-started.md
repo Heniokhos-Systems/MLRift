@@ -393,7 +393,7 @@ Available modules:
 | `std/mem.mlr` | `realloc`, `memcmp`, `memzero`, `arena_init`, `arena_alloc`, `arena_reset` |
 | `std/vec.mlr` | `vec_new`, `vec_push`, `vec_get`, `vec_set`, `vec_pop`, `vec_len` |
 | `std/map.mlr` | `map_new`, `map_set`, `map_get`, `map_has`, `map_len` |
-| `std/time.mlr` | `time_now`, `time_sleep_ns`, `time_sleep_ms`, `time_elapsed` |
+| `std/time.mlr` | `time_now` (the `time_ns()` clock), `time_sleep_ns`, `time_sleep_ms`, `time_elapsed`. A sleep lasts at least what was asked (it resumes after a signal), except that it returns at once when the OS has no working sleep call or the clock reads 0. Windows x86_64 uses `Sleep` (expect up to one ~15.6 ms timer tick more); **Windows arm64 has no `Sleep` here and busy-waits, keeping a CPU core busy for the whole sleep** (unwitnessed: no Windows arm64 run) |
 | `std/log.mlr` | `log_set_level`, `log_debug`, `log_info`, `log_warn`, `log_error` |
 | `std/net.mlr` | `net_socket`, `net_bind`, `net_listen`, `net_accept`, `net_connect`, `net_send`, `net_recv` |
 | `std/fb.mlr` | Framebuffer: `fb_init(addr,w,h,stride,bpp)`, `fb_pixel`, `fb_rect`, `fb_line`, `fb_blit` |

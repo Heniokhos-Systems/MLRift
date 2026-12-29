@@ -1,0 +1,228 @@
+// tests/golden/nvptx_slice2_csr_lif.mlr — golden fixture for slice 2 of the
+// PTX backend: a batched leaky integrate-and-fire network over a CSR synapse
+// list, one thread per independent network instance. It is the large slice-2
+// kernel: 31 parameters (8 of them f64), IEEE f64 state and arithmetic, uint64
+// and f64 loads and stores through computed addresses, sparse indirection,
+// four nested while loops with break and continue, early return, if/else and
+// else-if chains, every f64 compare joined by && and ||, int_to_f64 and
+// f64_to_int, and the tid_x() guard. Kernel-only on purpose: imports nothing.
+// examples/nvptx_slice2_csr_lif_exec.mlr runs this kernel, verbatim, on
+// hardware.
+//
+// The model. Instance b simulates network g = b % n_graphs for `steps` steps
+// of `sub` forward-Euler substeps each. Network g has n neurons with a time
+// constant tau[g*n + j] and a bias current bias[g*n + j] (f64), and a padded
+// CSR synapse list: the synapses of presynaptic neuron i are slots
+// rp[g*(n+1) + i] .. rp[g*(n+1) + i + 1] - 1 of ci (target, uint64) and cw
+// (weight, f64), targets ascending, and a target >= n ends the row early
+// (padding). The external input of instance b at step t is
+// stim[(b / n_graphs)*n_stim + t % n_stim], driving neurons 0 .. n/2 - 1 (and,
+// when it is negative, the last neuron with the opposite sign).
+//
+//   V' = V + dt * (I - V) / tau,   I = bias + ext + w_scale * sum_i x_i * w_ij
+//
+// clamped to [v_floor, vmax]; a neuron spikes when V >= vth and it has fired
+// fewer than max_spikes times, or whenever V reaches vmax; it is then reset to
+// v_reset and held for `refrac` substeps. The presynaptic signal x_i is the
+// spike (0/1), or with flags & 2 a trace x_i = tr_decay * x_i + spike that is
+// flushed to 0 once it decays to 1e-7 or below. flags & 1 resets membrane,
+// trace and refractory state (not the counts) at the start of step
+// reset_step. With
+// quiet_after != 0 the run stops after quiet_after consecutive silent steps.
+// With flags & 4 an instance that never fired returns before writing its rate.
+//
+// Per-instance buffers (n words each): v (f64 membrane), sc (2n f64: trace |
+// synaptic drive), ref (uint64 refractory counter), cnt (uint64 spike count),
+// first (uint64 first spike substep, or steps * sub if none). sum (4 words):
+// total spikes, steps run, mean rate per neuron (f64), and f64_to_int(1024 *
+// mean final V) -- 0 when the mean is NaN or above vmax, 1024 * v_floor when
+// it is below v_floor. Words 2 and 3 are not written on the early return.
+
+fn tid_x() -> uint64 { return 0 }
+
+@kernel
+fn s2_csr_lif(
+    uint64 rp_ptr, uint64 ci_ptr, uint64 cw_ptr, uint64 bias_ptr, uint64 tau_ptr,
+    uint64 stim_ptr, uint64 v_ptr, uint64 sc_ptr, uint64 ref_ptr, uint64 cnt_ptr,
+    uint64 first_ptr, uint64 sum_ptr,
+    uint64 n_inst, uint64 n_graphs, uint64 n, uint64 n_stim, uint64 steps, uint64 sub,
+    uint64 refrac, uint64 max_spikes, uint64 quiet_after, uint64 reset_step, uint64 flags,
+    f64 dt, f64 vth, f64 v_reset, f64 v_floor, f64 vmax, f64 tr_decay, f64 stim_gain, f64 w_scale
+) {
+    uint64 b = tid_x()
+    if b >= n_inst { return }
+    uint64 g = b % n_graphs
+    uint64 RP = rp_ptr + g * (n + 1) * 8
+    uint64 BIAS = bias_ptr + g * n * 8
+    uint64 TAU = tau_ptr + g * n * 8
+    uint64 V = v_ptr + b * n * 8
+    uint64 TR = sc_ptr + b * 2 * n * 8
+    uint64 DRV = TR + n * 8
+    uint64 REF = ref_ptr + b * n * 8
+    uint64 CNT = cnt_ptr + b * n * 8
+    uint64 FIRST = first_ptr + b * n * 8
+    uint64 never = steps * sub
+    uint64 j = 0
+    while j < n {
+        unsafe { *((V + j * 8) as f64) = 0.0 }
+        unsafe { *((TR + j * 8) as f64) = 0.0 }
+        unsafe { *((REF + j * 8) as uint64) = 0 }
+        unsafe { *((CNT + j * 8) as uint64) = 0 }
+        unsafe { *((FIRST + j * 8) as uint64) = never }
+        j = j + 1
+    }
+    uint64 total = 0
+    uint64 quiet = 0
+    uint64 run = 0
+    uint64 t = 0
+    while t < steps {
+        if (flags & 1) != 0 && t == reset_step {
+            j = 0
+            while j < n {
+                unsafe { *((V + j * 8) as f64) = 0.0 }
+                unsafe { *((TR + j * 8) as f64) = 0.0 }
+                unsafe { *((REF + j * 8) as uint64) = 0 }
+                j = j + 1
+            }
+        }
+        f64 u = 0.0
+        unsafe { *((stim_ptr + ((b / n_graphs) * n_stim + t % n_stim) * 8) as f64) -> u }
+        uint64 fired = 0
+        uint64 s = 0
+        while s < sub {
+            // synaptic drive: sum over presynaptic neurons with a nonzero signal
+            j = 0
+            while j < n {
+                unsafe { *((DRV + j * 8) as f64) = 0.0 }
+                j = j + 1
+            }
+            uint64 i = 0
+            while i < n {
+                uint64 pre = i
+                i = i + 1
+                f64 x = 0.0
+                unsafe { *((TR + pre * 8) as f64) -> x }
+                if x == 0.0 { continue }
+                uint64 e = 0
+                uint64 e_end = 0
+                unsafe { *((RP + pre * 8) as uint64) -> e }
+                unsafe { *((RP + (pre + 1) * 8) as uint64) -> e_end }
+                while e < e_end {
+                    uint64 tgt = 0
+                    unsafe { *((ci_ptr + e * 8) as uint64) -> tgt }
+                    if tgt >= n { break }
+                    f64 w = 0.0
+                    unsafe { *((cw_ptr + e * 8) as f64) -> w }
+                    f64 d = 0.0
+                    unsafe { *((DRV + tgt * 8) as f64) -> d }
+                    d = d + x * w
+                    unsafe { *((DRV + tgt * 8) as f64) = d }
+                    e = e + 1
+                }
+            }
+            // neuron update
+            j = 0
+            while j < n {
+                uint64 k = j
+                j = j + 1
+                f64 sp = 0.0
+                uint64 r = 0
+                unsafe { *((REF + k * 8) as uint64) -> r }
+                if r > 0 {
+                    uint64 r1 = r - 1
+                    unsafe { *((REF + k * 8) as uint64) = r1 }
+                } else {
+                    f64 bias = 0.0
+                    unsafe { *((BIAS + k * 8) as f64) -> bias }
+                    f64 tau = 0.0
+                    unsafe { *((TAU + k * 8) as f64) -> tau }
+                    f64 syn = 0.0
+                    unsafe { *((DRV + k * 8) as f64) -> syn }
+                    f64 ext = 0.0
+                    if k < n / 2 {
+                        ext = stim_gain * u
+                    } else if u < 0.0 && k + 1 == n {
+                        ext = 0.0 - stim_gain * u
+                    }
+                    f64 cur = bias + ext
+                    cur = cur + w_scale * syn
+                    f64 v = 0.0
+                    unsafe { *((V + k * 8) as f64) -> v }
+                    f64 dv = cur - v
+                    dv = dt * dv
+                    dv = dv / tau
+                    v = v + dv
+                    if v < v_floor {
+                        v = v_floor
+                    } else if v > vmax {
+                        v = vmax
+                    }
+                    uint64 c = 0
+                    unsafe { *((CNT + k * 8) as uint64) -> c }
+                    if (v >= vth && c < max_spikes) || v == vmax {
+                        sp = 1.0
+                        v = v_reset
+                        unsafe { *((REF + k * 8) as uint64) = refrac }
+                        uint64 c1 = c + 1
+                        unsafe { *((CNT + k * 8) as uint64) = c1 }
+                        uint64 f0 = 0
+                        unsafe { *((FIRST + k * 8) as uint64) -> f0 }
+                        if f0 == never {
+                            uint64 now = t * sub + s
+                            unsafe { *((FIRST + k * 8) as uint64) = now }
+                        }
+                        fired = fired + 1
+                    }
+                    unsafe { *((V + k * 8) as f64) = v }
+                }
+                if (flags & 2) != 0 {
+                    f64 tr = 0.0
+                    unsafe { *((TR + k * 8) as f64) -> tr }
+                    tr = tr_decay * tr
+                    tr = tr + sp
+                    if tr <= 0.0000001 && sp != 1.0 { tr = 0.0 }
+                    unsafe { *((TR + k * 8) as f64) = tr }
+                } else {
+                    unsafe { *((TR + k * 8) as f64) = sp }
+                }
+            }
+            s = s + 1
+        }
+        total = total + fired
+        run = t + 1
+        t = t + 1
+        if fired == 0 {
+            quiet = quiet + 1
+        } else {
+            quiet = 0
+        }
+        if quiet_after != 0 && quiet >= quiet_after { break }
+    }
+    uint64 o = sum_ptr + b * 32
+    unsafe { *(o as uint64) = total }
+    unsafe { *((o + 8) as uint64) = run }
+    if (flags & 4) != 0 && total == 0 { return }
+    f64 rate = int_to_f64(total) / (int_to_f64(run * sub) * dt)
+    rate = rate / int_to_f64(n)
+    unsafe { *((o + 16) as f64) = rate }
+    f64 vsum = 0.0
+    j = 0
+    while j < n {
+        f64 vj = 0.0
+        unsafe { *((V + j * 8) as f64) -> vj }
+        vsum = vsum + vj
+        j = j + 1
+    }
+    vsum = vsum / int_to_f64(n)
+    uint64 vq = 0
+    if vsum > vmax || vsum != vsum {
+        vq = 0
+    } else {
+        uint64 q = f64_to_int(vsum * 1024.0)
+        vq = q
+        if vsum < v_floor { vq = f64_to_int(v_floor * 1024.0) }
+    }
+    unsafe { *((o + 24) as uint64) = vq }
+}
+
+fn main() { exit(0) }

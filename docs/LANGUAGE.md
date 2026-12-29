@@ -127,6 +127,42 @@ char bad = 97              // compile error — int literal not assignable
 - f-string: `f"pi = {3.14}, answer = {x}"` — `{expr}` interpolates with type-directed
   formatting (integers, floats, bools, chars, `@string` slots), `{{`/`}}` escape.
 
+### Type aliases
+
+```kr
+type Size = uint64         // an alias of a type keyword
+type Real = f64            // a float alias carries the float type
+type Fwd = Later           // may name an alias declared further down
+type Later = uint64
+type PA = P                // an alias of a struct (declared before or after)
+```
+
+- `type NAME = TARGET` is a top-level declaration; its name is visible in
+  the whole program, imported modules included. TARGET is a type keyword,
+  another alias, or a struct name; an alias may name one declared later in
+  the program, through any number of aliases. Any other name is accepted
+  silently and taken as a 64-bit word (`type J = Nope` compiles).
+- A struct's name ends a chain, so `struct P { ... }` followed by
+  `type P = P` names the struct.
+- A cycle of aliases (`type S = S`, or `type A = B` with `type B = A`) names
+  no type and is a compile error at the declaration that closes the cycle:
+  `file.mlr:3: error: type alias 'B' is defined in terms of itself`.
+- A name is declared once across the program, including imported modules: a
+  second `type A = ...` is a compile error that names the first declaration
+  (`type alias 'A' is already defined at other.mlr:1`). Before this rule the
+  second declaration was silently ignored.
+- At most 64 aliases per program (`type_alias_table overflow (max 64)`).
+- Known defects:
+  - An integer alias is a 64-bit word whatever its target: `sizeof` gives 8
+    and nothing narrows, so `type W = uint32` does not wrap at 2^32 (the
+    MLRift twin of KernRift #132).
+  - A function parameter typed by a struct alias reads its fields as 0
+    (#753).
+  - A plain (not inlined) call passes a float-alias argument as the float's
+    bits (#727).
+
+  Use the struct, float or sized integer type directly where these matter.
+
 ---
 
 ## 3. Variables and assignment
@@ -1205,6 +1241,7 @@ signed_le(a, b)    signed_ge(a, b)
 | `get_arch_id()` | Compile-time arch ID: `1` Linux x86_64, `2` Linux arm64, `3` Win x86_64, `4` Win arm64, `5` macOS x86_64, `6` macOS arm64, `7` Android arm64, `8` Android x86_64. |
 | `exec_process(path)` | Spawn and wait for a process. Returns exit code. |
 | `set_executable(path)` | `chmod +x` equivalent. |
+| `time_ns()` | Monotonic clock reading in nanoseconds (`CLOCK_MONOTONIC` on Linux and Android, `QueryPerformanceCounter` on Windows). On macOS: `mach_absolute_time` scaled by the timebase (KernRift #621), so it also stops while the machine sleeps, like `CLOCK_MONOTONIC`; it needs macOS 10.12 or later (an older kernel does not report `mach_absolute_time`, and time_ns returns 0), and it returns 0 if either trap fails. `std/time.mlr`'s `time_now()` is this same clock. |
 | `get_module_path(buf, size)` | Write the current binary's path into `buf`. |
 | `fmt_uint(buf, val)` | Format `val` as decimal into `buf`. Returns length. |
 | `syscall_raw(nr, a1, a2, a3, a4, a5, a6)` | Raw syscall with up to 6 args. |
@@ -1231,12 +1268,14 @@ signed_le(a, b)    signed_ge(a, b)
 `call_ptr` does. A callee that returns `float`/`double` in xmm0 is therefore
 not supported by either builtin — the value read back is garbage.
 
-`win_load_library` / `win_get_proc_address` are implemented for **x86-64
-Windows (`--emit=pe`) on the default backend only**. Everywhere else — ELF,
-Mach-O, ARM64 Windows — they evaluate their arguments and return `0`, so a
-fat binary containing them still builds and the null check a caller must write
-anyway is the portable guard. Under `--legacy` they are refused at compile
-time. Off `--emit=pe` on x86-64, `call_ptr_win64` is exactly `call_ptr`.
+`win_load_library` / `win_get_proc_address` call `LoadLibraryA` /
+`GetProcAddress` on **x86-64 Windows (`--emit=pe`)**, on both backends (the
+default one and `--legacy`). Everywhere else — ELF, Mach-O, ARM64 Windows —
+they evaluate their arguments and return `0`, so a fat binary containing them
+still builds and the null check a caller must write anyway is the portable
+guard. A Windows COFF object (`--emit=obj --target=windows`) accepts them, but
+the import calls in such an object are not relocated yet (#678), so it does
+not run. Off `--emit=pe` on x86-64, `call_ptr_win64` is exactly `call_ptr`.
 
 Example — passing a comparator to a generic sort-ish loop:
 
@@ -1287,7 +1326,9 @@ Places the function in a named section for kernel / bare-metal
 layouts. Under `--emit=asm` the listing emits a gas-style directive
 (`.section .text.init,"ax",@progbits`) before the function's label,
 so the output round-trips through GNU as + ld with a user-supplied
-linker script.
+linker script. The name is a string literal, escapes decoded
+(`".text.a\x62c"` is `.text.abc`); a NUL, line feed or carriage
+return in it is refused, since it is written on one line of the listing.
 
 ```kr
 @section(".text.init")
@@ -1402,11 +1443,37 @@ mlr --help
 
 The `mlr` runner auto-detects the host architecture (x86_64 / arm64 / Linux
 / Windows / macOS / Android), extracts the matching slice from `.mlrbo`,
-BCJ-unfilters the decompressed code, and execves it. On Android (Linux
-≥ 3.17) it uses `memfd_create` + `execveat(AT_EMPTY_PATH)` to bypass
-SELinux file-exec restrictions without writing to cwd; older kernels
-fall back to a `/data/local/tmp/mlr-exec` / cwd temp file plus a
-`exit(120)` shell-wrapper trampoline.
+BCJ-unfilters the decompressed code, and executes it -- through a name no
+other run shares, so any number of `mlr` runs can happen at once:
+
+- Linux and Android: from an anonymous `memfd_create` descriptor with
+  `execveat(AT_EMPTY_PATH)`, so no file is written. Failing that, from a
+  file created exclusively under `$TMPDIR` (else `/tmp`, or
+  `/data/local/tmp` on Android) as `.mlr-exec.<pid>.<n>`, which is unlinked
+  before the exec. Where no descriptor exec works (a kernel without
+  `execveat`, or qemu-user), the macOS route below.
+- macOS: the same exclusive file under `$TMPDIR`, run as a child; `mlr`
+  waits, removes the file, and exits with the program's status (or dies of
+  its signal). `SIGCHLD` is set to its default in `mlr` while it waits (the
+  program gets the disposition it inherited back), so an ignored `SIGCHLD`
+  cannot turn the program's status into 0; a fork or wait that fails is an
+  error (exit 1), never a status.
+- Windows: `.\mlr-run-<n>.exe` for the first of 64 slots whose lock,
+  `.\mlr-run-<n>.lock`, `mlr` can open for writing. `mlr` holds the lock
+  until it exits -- after the program does -- so no other run can rewrite
+  the `.exe` before the program has started. Neither file is removed
+  afterwards: the runner has no way to delete a file there, and
+  `exec_process` ends the runner with the child's exit code; the next runs
+  reuse the slots.
+- Termux, where SELinux refuses the runner's own exec: the `mlr` shell
+  wrapper (`packaging/mlr.sh`) makes a per-run file with `mktemp` and names
+  it in `MLR_EXEC_FALLBACK`; the runner writes the slice there and exits
+  120, and the wrapper runs the file and removes it.
+
+`MLR_RUNNER_EXEC=file` or `=fork` forces the file or the child route on
+Linux, and `MLR_RUNNER_TRACE=1` makes `mlr` name each route on stderr as it
+tries it (the last one named is the one that ran); the suite uses both to
+test the routes (row `runner_exec_paths_are_per_run`).
 
 ---
 
@@ -1652,6 +1719,32 @@ fn main() {
 }
 ```
 
+### `@dynamic extern fn`
+
+`@dynamic extern fn name(...)` declares a function that the produced
+executable binds at load time from a shared library (libc, libm, libcuda,
+libamdhip64 ...): `mlrc --arch=x86_64` writes a dynamically linked Linux ELF
+with a PLT, a `DT_NEEDED` entry per library and a glibc start stub. No
+external linker is involved.
+
+- Known defects:
+  - `@dynamic extern` is not supported for arm64 yet (#770; the arm64
+    PLT/GOT emitter is #772). An `--arch=arm64` Linux build of a program that
+    declares one, directly or through an import, is refused with
+    `error: @dynamic extern is not supported for arm64 yet (known defect #770;
+    the arm64 PLT/GOT emitter is #772)`. Before the refusal it silently wrote
+    an x86-64 executable.
+  - Only the x86-64 Linux ELF executable links the calls (#774). Every
+    other output -- `--emit=pe`, `--emit=macho`, `--emit=android` and
+    `--emit=obj` on either arch, and every slice of a fat build -- compiles,
+    and a `@dynamic extern` call in it is left unresolved: the program runs
+    and gets a wrong value or crashes when it reaches the call (an x86-64
+    `--emit=pe` or fat build of `examples/libm_smoke.mlr` prints
+    `tanhf(0.5) = 0.5000000`). These are not refused, because a program that
+    reaches its `@dynamic` calls only on x86-64 Linux (`std/exe_path.mlr`
+    guards `readlink` by `get_arch_id()`) works in the other formats. Use
+    `--arch=x86_64` for any program that calls one.
+
 ---
 
 ## 25. Binary formats
@@ -1766,6 +1859,12 @@ in `rax`; arguments go in `rdi rsi rdx rcx r8 r9` like Linux.
 | `write`    | `0x2000004` | `write`  |
 | `read`     | `0x2000003` | `read`   |
 | `alloc`    | `0x20000C5` | `mmap`   |
+| `time_ns`  | `0x2000074`, then `0x1000059` | `gettimeofday(NULL, NULL, &mach_absolute_time)`, then Mach trap 89 `mach_timebase_info_trap` |
+
+A Mach trap is class 1 (`0x1000000 | n`) and reports failure as a non-zero
+`kern_return_t` in `rax`, without the carry flag. (MLRift adds no errno
+fix-up after any macOS trap yet, KernRift #622; none will ever follow a Mach
+trap.)
 
 ### macOS arm64
 
@@ -1778,6 +1877,9 @@ Linux). Numbers are the plain Darwin numbers, not the class-tagged form.
 | `write`    | 4   |
 | `read`     | 3   |
 | `alloc`    | 197 |
+| `time_ns`  | 116 (`gettimeofday`), then -89 (Mach trap 89, `mach_timebase_info_trap`) |
+
+A Mach trap's number is negative in `x16` (`movn x16, #88` is -89).
 
 Darwin syscall table (both arches): xnu
 [`bsd/kern/syscalls.master`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master).
