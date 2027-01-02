@@ -1,0 +1,195 @@
+// Stage 1 GPU Self-Host Milestone:
+// Run MLRift's real `src/lexer.mlr` on the RTX 5080 via `--target=nvptx --nvptx-general`
+// over the entire 5.37 MB `build/mlrc.mlr` compiler source and verify EVERY SINGLE BYTE
+// of the token stream bit-for-bit against CPU `lexer_run()`.
+
+import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
+import "../std/io.mlr"
+import "../src/lexer.mlr"
+
+// Minimal compiler globals/helpers expected by src/lexer.mlr
+static uint64 import_buf = 0
+static uint64 srcmap_count = 0
+static uint64 srcmap_table = 0
+
+fn srcmap_file(uint64 off) -> uint64 { return 0 }
+fn srcmap_line(uint64 off) -> uint64 { return 1 }
+fn cg_exit(uint64 code) { exit(code) }
+
+@builtin_fallback
+fn str_len(uint64 s) -> uint64 {
+    uint64 i = 0
+    while 1 == 1 {
+        uint64 p = s + i
+        uint64 c = 0
+        unsafe { *(p as uint8) -> c }
+        if c == 0 { return i }
+        i = i + 1
+    }
+    return i
+}
+
+@builtin_fallback
+fn fmt_uint(uint64 buf, uint64 val) -> uint64 {
+    if val == 0 {
+        unsafe { *(buf as uint8) = 48 }
+        return 1
+    }
+    uint8[24] tmp
+    uint64 n = 0
+    uint64 v = val
+    while v > 0 {
+        uint64 d = v % 10
+        uint64 tp = tmp + n
+        uint8 ch = 48 + d
+        unsafe { *(tp as uint8) = ch }
+        n = n + 1
+        v = v / 10
+    }
+    uint64 i = 0
+    while i < n {
+        uint64 sp = tmp + (n - 1 - i)
+        uint64 c = 0
+        unsafe { *(sp as uint8) -> c }
+        uint64 dp = buf + i
+        uint8 c8 = c
+        unsafe { *(dp as uint8) = c8 }
+        i = i + 1
+    }
+    return n
+}
+
+@kernel
+fn gpu_lex_kernel(uint64 d_src, uint64 d_slen, uint64 d_tok_buf, uint64 max_toks, uint64 d_out_count) {
+    lexer_init(d_src, d_slen, d_tok_buf, max_toks)
+    uint64 nt = lexer_run()
+    unsafe { *(d_out_count as uint64) = nt }
+}
+
+fn main() {
+    print("=== Stage 1: GPU Self-Host Lexer on RTX 5080 ===\n")
+
+    // 1. Load build/mlrc.mlr (full compiler source)
+    u64 src_len_slot = alloc(8)
+    u64 src_ptr_h = mlr_map_file("build/mlrc.mlr", src_len_slot)
+    if src_ptr_h == 0 {
+        print("[err] failed to open build/mlrc.mlr\n")
+        exit(1)
+    }
+    u64 src_len_h = load64(src_len_slot)
+    dealloc(src_len_slot)
+    print("[host] loaded build/mlrc.mlr: ")
+    print(src_len_h)
+    print(" bytes\n")
+
+    // 2. Run CPU reference lexer
+    u64 max_toks = 1000000
+    u64 tok_bytes = max_toks * 16
+    u64 cpu_toks = alloc(tok_bytes)
+    u64 gpu_toks = alloc(tok_bytes)
+    if cpu_toks == 0 || gpu_toks == 0 {
+        print("[err] OOM allocating host token buffers\n")
+        exit(1)
+    }
+    lexer_init(src_ptr_h, src_len_h, cpu_toks, max_toks)
+    u64 cpu_ntok = lexer_run()
+    print("[cpu]  lexed ")
+    print(cpu_ntok)
+    print(" tokens\n")
+
+    // 3. Init CUDA & load PTX sidecar
+    cuda_init()
+    u64 sidecar = exe_sidecar_path(".ptx")
+    u64 ptx_len_slot = alloc(8)
+    u64 ptx = mlr_map_file(sidecar, ptx_len_slot)
+    if ptx == 0 {
+        print("[err] failed to open PTX sidecar\n")
+        exit(1)
+    }
+    u64 ptx_len = load64(ptx_len_slot)
+    dealloc(ptx_len_slot)
+    print("[gpu]  loaded PTX sidecar: ")
+    print(ptx_len)
+    print(" bytes\n")
+
+    u64 mod = cuda_module_load_ptx(ptx, ptx_len)
+    mlr_unmap_file(ptx, ptx_len)
+    u64 kf = cuda_get_function(mod, "gpu_lex_kernel")
+
+    // 4. Upload source & launch 1-thread GPU lexer
+    u64 d_src = cuda_malloc(src_len_h + 16)
+    u64 d_toks = cuda_malloc(tok_bytes)
+    u64 d_cnt = cuda_malloc(8)
+    cuda_memcpy_h2d(d_src, src_ptr_h, src_len_h)
+
+    u64 s0 = alloc(8); store64(s0, d_src)
+    u64 s1 = alloc(8); store64(s1, src_len_h)
+    u64 s2 = alloc(8); store64(s2, d_toks)
+    u64 s3 = alloc(8); store64(s3, max_toks)
+    u64 s4 = alloc(8); store64(s4, d_cnt)
+
+    u64 pp = cuda_params_new(5)
+    cuda_params_set(pp, 0, s0)
+    cuda_params_set(pp, 1, s1)
+    cuda_params_set(pp, 2, s2)
+    cuda_params_set(pp, 3, s3)
+    cuda_params_set(pp, 4, s4)
+
+    print("[gpu]  launching gpu_lex_kernel on RTX 5080...\n")
+    cuda_launch(kf, 1, 1, 1, 1, 1, 1, 0, pp)
+    cuda_sync()
+
+    // 5. Copy results back & verify bit-for-bit
+    u64 gpu_cnt_slot = alloc(8)
+    cuda_memcpy_d2h(gpu_cnt_slot, d_cnt, 8)
+    u64 gpu_ntok = load64(gpu_cnt_slot)
+    print("[gpu]  lexed ")
+    print(gpu_ntok)
+    print(" tokens\n")
+
+    if gpu_ntok != cpu_ntok {
+        print("FAIL: token count mismatch!\n")
+        exit(1)
+    }
+
+    u64 check_bytes = cpu_ntok * 16
+    cuda_memcpy_d2h(gpu_toks, d_toks, check_bytes)
+
+    u64 i = 0
+    u64 mismatches = 0
+    while i < check_bytes {
+        u64 pa = cpu_toks + i
+        u64 pb = gpu_toks + i
+        u64 ca = 0
+        u64 cb = 0
+        unsafe { *(pa as uint8) -> ca }
+        unsafe { *(pb as uint8) -> cb }
+        if ca != cb {
+            if mismatches == 0 {
+                print("FAIL: first mismatch at byte ")
+                print(i)
+                print(" cpu=")
+                print(ca)
+                print(" gpu=")
+                print(cb)
+                print("\n")
+            }
+            mismatches = mismatches + 1
+        }
+        i = i + 1
+    }
+
+    cuda_shutdown()
+    if mismatches != 0 {
+        print("FAIL: total byte mismatches = ")
+        print(mismatches)
+        print("\n")
+        exit(1)
+    }
+    print("PASS: RTX 5080 GPU LEXER BIT-IDENTICAL TO CPU (")
+    print(cpu_ntok)
+    print(" tokens, ")
+    print(check_bytes)
+    print(" bytes)!\n")
+}

@@ -260,6 +260,28 @@ static uint64 ptx_stale_path = 0
 // Only the @kernel with that exact name is emitted. Set by src/main.mlr.
 static uint64 ptx_only_kernel = 0
 
+// --nvptx-general: enables Slice 3 general-purpose device lowering (.func,
+// .global statics, string literals, narrow loads/stores, enums, local arrays,
+// short-circuit &&/||, variable shifts, unary ops). Off by default so all
+// Slice 1/2 tests and refusals stay byte-identical.
+static uint64 ptx_general_mode = 0
+static uint64 ptx_lanes = 0
+static uint64 ptx_in_func = 0
+static uint64 ptx_func_ret_cls = 3
+static uint64 ptx_fn_nodes = 0
+static uint64 ptx_fn_reach = 0
+static uint64 ptx_fn_count = 0
+static uint64 ptx_stat_used = 0
+static uint64 ptx_str_buf = 0
+static uint64 ptx_str_cap = 0
+static uint64 ptx_str_len = 0
+static uint64 ptx_str_seq = 0
+static uint64 ptx_loc_buf = 0
+static uint64 ptx_loc_cap = 0
+static uint64 ptx_loc_len = 0
+static uint64 ptx_loc_seq = 0
+static uint64 ptx_gen_enum_val = 0
+
 // The pinned three-directive header. Single source of truth: main.mlr's
 // rc==3 (no @kernel) path writes this same string, so the two cannot drift.
 // `.target sm_120` — never sm_120a/sm_120f, which are not forward-compatible.
@@ -676,15 +698,17 @@ fn ptx_new_reg(uint64 cls) -> uint64 {
 // wrapped: a silently reused slot would alias two variables.
 fn ptx_var_tables_init() {
     if ptx_var_tok != 0 { return }
-    ptx_var_tok = cg_alloc(512 * 8)
-    ptx_var_cls = cg_alloc(512 * 8)
-    ptx_var_reg = cg_alloc(512 * 8)
-    ptx_var_mrk = cg_alloc(512 * 8)
-    ptx_var_uni = cg_alloc(512 * 8)
+    ptx_var_tok = cg_alloc(2048 * 8)
+    ptx_var_cls = cg_alloc(2048 * 8)
+    ptx_var_reg = cg_alloc(2048 * 8)
+    ptx_var_mrk = cg_alloc(2048 * 8)
+    ptx_var_uni = cg_alloc(2048 * 8)
 }
 
 fn ptx_var_add(uint64 name_tok, uint64 cls, uint64 reg) {
-    if ptx_var_count >= 512 {
+    uint64 vcap = 512
+    if ptx_general_mode != 0 { vcap = 2048 }
+    if ptx_var_count >= vcap {
         ptx_refuse("more than 512 locals and parameters in one kernel")
     }
     uint64 p = ptx_var_tok + ptx_var_count * 8
@@ -790,6 +814,31 @@ fn ptx_refuse_if_marker_read(uint64 slot) {
 // Decimal, 0x-hex or 0b-binary integer literal token -> value. Underscores are
 // allowed (the lexer keeps them in the token text) and skipped.
 fn ptx_int_lit_value(uint64 tok) -> uint64 {
+    if ptx_general_mode != 0 {
+        uint64 tk0 = ptx_tok_kind(tok)
+        if tk0 == 77 { return 1 }   // true
+        if tk0 == 78 { return 0 }   // false
+        if tk0 == 4 {
+            // CharLit: 'x' or '\n' etc.
+            uint64 cn = ptx_tok_len(tok)
+            if cn >= 3 {
+                uint64 c1 = ptx_tok_byte(tok, 1)
+                if c1 == 92 && cn >= 4 {
+                    uint64 esc = ptx_tok_byte(tok, 2)
+                    if esc == 110 { return 10 }
+                    if esc == 114 { return 13 }
+                    if esc == 116 { return 9 }
+                    if esc == 48  { return 0 }
+                    if esc == 92  { return 92 }
+                    if esc == 39  { return 39 }
+                    if esc == 34  { return 34 }
+                    return esc
+                }
+                return c1
+            }
+            return 0
+        }
+    }
     uint64 n = ptx_tok_len(tok)
     uint64 val = 0
     if n > 2 {
@@ -1347,11 +1396,13 @@ fn ptx_refuse_barrier_with_loop_cf() {
 }
 
 fn ptx_note_barrier() {
+    if ptx_general_mode != 0 { return }
     ptx_saw_barrier = 1
     if ptx_saw_loop_cf != 0 { ptx_refuse_barrier_with_loop_cf() }
 }
 
 fn ptx_note_loop_cf() {
+    if ptx_general_mode != 0 { return }
     ptx_saw_loop_cf = 1
     if ptx_saw_barrier != 0 { ptx_refuse_barrier_with_loop_cf() }
 }
@@ -1708,7 +1759,7 @@ fn ptx_stage2_gate(uint64 node, uint64 value_position) -> uint64 {
     uint64 s = ptx_call_stage2(node)
     if s == 0 { return 0 }
     ptx_stage2_check_args(node, s)
-    if ptx_nonuniform_depth != 0 && ptx_stage2_has_barrier(s) != 0 {
+    if ptx_general_mode == 0 && ptx_nonuniform_depth != 0 && ptx_stage2_has_barrier(s) != 0 {
         ptx_refuse("barrier-bearing intrinsic under a non-uniform condition")
     }
     // Slice 2. Both checks sit with the uniformity rule they extend: a barrier
@@ -1777,11 +1828,1002 @@ fn ptx_admit_stage2(uint64 node, uint64 value_position) -> uint64 {
 // FloatLit). A binary operator whose operands are one f32 and one f64 is f64,
 // because the host widens the f32 side (ir.mlr BinOp); otherwise it has its
 // LEFT operand's class, as the host takes the op kind from the left operand.
+// ─────────────────────────────────────────────────────────────────────
+// Slice 3 (--nvptx-general): device functions, globals, strings, enums
+// ─────────────────────────────────────────────────────────────────────
+
+fn ptx_gen_init() {
+    if ptx_fn_nodes == 0 {
+        ptx_fn_nodes = cg_alloc(4096 * 8)
+        ptx_fn_reach = cg_alloc(4096 * 8)
+        ptx_stat_used = cg_alloc(4096 * 8)
+        ptx_str_cap = 16777216
+        ptx_str_buf = cg_alloc(ptx_str_cap)
+        ptx_loc_cap = 262144
+        ptx_loc_buf = cg_alloc(ptx_loc_cap)
+    }
+    ptx_fn_count = 0
+    ptx_str_len = 0
+    ptx_str_seq = 0
+    ptx_loc_len = 0
+    ptx_loc_seq = 0
+    uint64 i = 0
+    while i < 4096 {
+        uint64 p1 = ptx_fn_reach + i * 8
+        unsafe { *(p1 as uint64) = 0 }
+        uint64 p2 = ptx_stat_used + i * 8
+        unsafe { *(p2 as uint64) = 0 }
+        i = i + 1
+    }
+}
+
+fn ptx_str_put(uint64 ptr, uint64 n) {
+    if ptx_str_len + n > ptx_str_cap { ptx_overflow(0) }
+    memcpy(ptx_str_buf + ptx_str_len, ptr, n)
+    ptx_str_len = ptx_str_len + n
+}
+
+fn ptx_str_s(uint64 s) {
+    ptx_str_put(s, str_len(s))
+}
+
+fn ptx_str_dec(uint64 v) {
+    uint8[24] dbuf
+    uint64 n = fmt_uint(dbuf, v)
+    ptx_str_put(dbuf, n)
+}
+
+fn ptx_loc_put(uint64 ptr, uint64 n) {
+    if ptx_loc_len + n > ptx_loc_cap { ptx_overflow(1) }
+    memcpy(ptx_loc_buf + ptx_loc_len, ptr, n)
+    ptx_loc_len = ptx_loc_len + n
+}
+
+fn ptx_loc_s(uint64 s) {
+    ptx_loc_put(s, str_len(s))
+}
+
+fn ptx_loc_dec(uint64 v) {
+    uint8[24] dbuf
+    uint64 n = fmt_uint(dbuf, v)
+    ptx_loc_put(dbuf, n)
+}
+
+fn ptx_gen_fn_find(uint64 name_tok) -> uint64 {
+    uint64 i = 0
+    while i < ptx_fn_count {
+        uint64 p = ptx_fn_nodes + i * 8
+        uint64 fn_n = 0
+        unsafe { *(p as uint64) -> fn_n }
+        uint32 ft = ast_data1(fn_n)
+        uint64 wft = ft
+        if ptx_tok_same(wft, name_tok) != 0 { return i }
+        i = i + 1
+    }
+    return 0xFFFFFFFF
+}
+
+fn ptx_gen_fn_node_at(uint64 idx) -> uint64 {
+    uint64 p = ptx_fn_nodes + idx * 8
+    uint64 fn_n = 0
+    unsafe { *(p as uint64) -> fn_n }
+    return fn_n
+}
+
+fn ptx_gen_fn_ret_cls(uint64 fn_node) -> uint64 {
+    uint32 rt = ast_data2(fn_node)
+    uint64 wrt = rt
+    if wrt == 0 { return 3 }
+    return ptx_class_of_type_tok(wrt)
+}
+
+fn ptx_gen_find_static(uint64 name_tok) -> uint64 {
+    uint64 i = 0
+    while i < static_count {
+        uint64 entry = static_table + i * 8
+        uint32 st = 0
+        unsafe { *(entry as uint32) -> st }
+        uint64 wst = st
+        if ptx_tok_same(wst, name_tok) != 0 { return i }
+        i = i + 1
+    }
+    return 0xFFFFFFFF
+}
+
+fn ptx_gen_mark_static(uint64 idx) {
+    if idx < 4096 {
+        uint64 p = ptx_stat_used + idx * 8
+        unsafe { *(p as uint64) = 1 }
+    }
+}
+
+fn ptx_gen_static_tok(uint64 idx) -> uint64 {
+    uint64 entry = static_table + idx * 8
+    uint32 st = 0
+    unsafe { *(entry as uint32) -> st }
+    uint64 wst = st
+    return wst
+}
+
+fn ptx_gen_static_arr_size(uint64 idx) -> uint64 {
+    uint64 ae = static_array_sizes + idx * 4
+    uint32 sz = 0
+    unsafe { *(ae as uint32) -> sz }
+    uint64 wsz = sz
+    return wsz
+}
+
+fn ptx_gen_static_init_val(uint64 idx) -> uint64 {
+    uint64 iv = static_init_values + idx * 8
+    uint64 v = 0
+    unsafe { *(iv as uint64) -> v }
+    return v
+}
+
+// Under --nvptx-lanes=N (N > 1), IR + per-function codegen statics become
+// N-element `.global` arrays indexed by `%ctaid.x` so N GPU blocks compile
+// independent functions in parallel with zero changes to src/ir.mlr.
+fn ptx_gen_static_is_per_lane(uint64 idx) -> uint64 {
+    if ptx_lanes <= 1 { return 0 }
+    if ptx_gen_static_arr_size(idx) != 0 { return 0 }
+    uint64 t = ptx_gen_static_tok(idx)
+    uint64 n = ptx_tok_len(t)
+    if n >= 3 {
+        if ptx_tok_byte(t, 0) == 105 && ptx_tok_byte(t, 1) == 114 && ptx_tok_byte(t, 2) == 95 {
+            return 1
+        }
+    }
+    if ptx_tok_is(t, "out_buf", 7) != 0 { return 1 }
+    if ptx_tok_is(t, "out_len", 7) != 0 { return 1 }
+    if ptx_tok_is(t, "out_cap", 7) != 0 { return 1 }
+    if ptx_tok_is(t, "out_vzero", 9) != 0 { return 1 }
+    if ptx_tok_is(t, "cg_vzero_ok", 11) != 0 { return 1 }
+    if ptx_tok_is(t, "fixup_table", 11) != 0 { return 1 }
+    if ptx_tok_is(t, "fixup_count", 11) != 0 { return 1 }
+    if ptx_tok_is(t, "str_buf", 7) != 0 { return 1 }
+    if ptx_tok_is(t, "str_len", 7) != 0 { return 1 }
+    if ptx_tok_is(t, "str_cap", 7) != 0 { return 1 }
+    if ptx_tok_is(t, "str_fixups", 10) != 0 { return 1 }
+    if ptx_tok_is(t, "str_fixup_count", 15) != 0 { return 1 }
+    if ptx_tok_is(t, "str_fixup_cap", 13) != 0 { return 1 }
+    if ptx_tok_is(t, "static_fixups", 13) != 0 { return 1 }
+    if ptx_tok_is(t, "static_fixup_count", 18) != 0 { return 1 }
+    if ptx_tok_is(t, "win_iat_fixups", 14) != 0 { return 1 }
+    if ptx_tok_is(t, "win_iat_fixup_count", 19) != 0 { return 1 }
+    if ptx_tok_is(t, "fnaddr_fixup_table", 18) != 0 { return 1 }
+    if ptx_tok_is(t, "fnaddr_fixup_count", 18) != 0 { return 1 }
+    if ptx_tok_is(t, "teardown_fixup_table", 20) != 0 { return 1 }
+    if ptx_tok_is(t, "teardown_fixup_count", 20) != 0 { return 1 }
+    if ptx_tok_is(t, "teardown_fixup_cap", 18) != 0 { return 1 }
+    if ptx_tok_is(t, "var_table", 9) != 0 { return 1 }
+    if ptx_tok_is(t, "var_count", 9) != 0 { return 1 }
+    if ptx_tok_is(t, "var_frame_size", 14) != 0 { return 1 }
+    if ptx_tok_is(t, "arr_elem_table", 14) != 0 { return 1 }
+    if ptx_tok_is(t, "arr_elem_count", 14) != 0 { return 1 }
+    if ptx_tok_is(t, "slice_len_table", 15) != 0 { return 1 }
+    if ptx_tok_is(t, "ret_fixups", 10) != 0 { return 1 }
+    if ptx_tok_is(t, "ret_fixup_count", 15) != 0 { return 1 }
+    if ptx_tok_is(t, "break_fixups", 12) != 0 { return 1 }
+    if ptx_tok_is(t, "break_fixup_count", 17) != 0 { return 1 }
+    if ptx_tok_is(t, "match_end_fixups", 16) != 0 { return 1 }
+    if ptx_tok_is(t, "match_end_fixup_count", 21) != 0 { return 1 }
+    if ptx_tok_is(t, "loop_stack", 10) != 0 { return 1 }
+    if ptx_tok_is(t, "loop_depth", 10) != 0 { return 1 }
+    if ptx_tok_is(t, "pin_param0_offset", 17) != 0 { return 1 }
+    if ptx_tok_is(t, "pin_param1_offset", 17) != 0 { return 1 }
+    if ptx_tok_is(t, "extern_call_sites", 17) != 0 { return 1 }
+    if ptx_tok_is(t, "extern_call_count", 17) != 0 { return 1 }
+    if ptx_tok_is(t, "line_table", 10) != 0 { return 1 }
+    if ptx_tok_is(t, "line_table_count", 16) != 0 { return 1 }
+    if ptx_tok_is(t, "src_ptr", 7) != 0 { return 1 }
+    if ptx_tok_is(t, "src_len", 7) != 0 { return 1 }
+    if ptx_tok_is(t, "pos", 3) != 0 { return 1 }
+    if ptx_tok_is(t, "line", 4) != 0 { return 1 }
+    if ptx_tok_is(t, "tok_buf", 7) != 0 { return 1 }
+    if ptx_tok_is(t, "tok_count", 9) != 0 { return 1 }
+    if ptx_tok_is(t, "tok_capacity", 12) != 0 { return 1 }
+    if ptx_tok_is(t, "lang_profile", 12) != 0 { return 1 }
+    if ptx_tok_is(t, "lex_err_count", 13) != 0 { return 1 }
+    if ptx_tok_is(t, "p_tok_pos", 9) != 0 { return 1 }
+    if ptx_tok_is(t, "p_fence_end", 11) != 0 { return 1 }
+    if ptx_tok_is(t, "p_err_off", 9) != 0 { return 1 }
+    if ptx_tok_is(t, "p_err_len", 9) != 0 { return 1 }
+    if ptx_tok_is(t, "p_err_count", 11) != 0 { return 1 }
+    if ptx_tok_is(t, "p_err_reported", 14) != 0 { return 1 }
+    if ptx_tok_is(t, "p_last_err_pos", 14) != 0 { return 1 }
+    if ptx_tok_is(t, "inline_current_fn_tok", 21) != 0 { return 1 }
+    if ptx_tok_is(t, "inline_current_fn_node", 22) != 0 { return 1 }
+    if ptx_tok_is(t, "inline_locals_buf", 17) != 0 { return 1 }
+    if ptx_tok_is(t, "inline_locals_count", 19) != 0 { return 1 }
+    if ptx_tok_is(t, "iic_name", 8) != 0 { return 1 }
+    if ptx_tok_is(t, "iic_count", 9) != 0 { return 1 }
+    if ptx_tok_is(t, "iic_node", 8) != 0 { return 1 }
+    if ptx_tok_is(t, "iic_bad", 7) != 0 { return 1 }
+    if ptx_tok_is(t, "iic_asm_out", 11) != 0 { return 1 }
+    if ptx_tok_is(t, "iic_struct", 10) != 0 { return 1 }
+    if ptx_tok_is(t, "iic_nonscalar", 13) != 0 { return 1 }
+    if ptx_tok_is(t, "iic_rebind", 10) != 0 { return 1 }
+    if ptx_tok_is(t, "ast_par_cur", 11) != 0 { return 1 }
+    if ptx_tok_is(t, "ast_par_end", 11) != 0 { return 1 }
+    if ptx_tok_is(t, "sema_scope_stack", 16) != 0 { return 1 }
+    if ptx_tok_is(t, "sema_scope_depth", 16) != 0 { return 1 }
+    if ptx_tok_is(t, "sema_var_table_v", 16) != 0 { return 1 }
+    if ptx_tok_is(t, "sema_var_count_v", 16) != 0 { return 1 }
+    if ptx_tok_is(t, "sema_var_hash_tbl", 17) != 0 { return 1 }
+    if ptx_tok_is(t, "sema_var_prev", 13) != 0 { return 1 }
+    if ptx_tok_is(t, "sema_var_bucket", 15) != 0 { return 1 }
+    if ptx_tok_is(t, "sema_var_gen", 12) != 0 { return 1 }
+    if ptx_tok_is(t, "sema_errors", 11) != 0 { return 1 }
+    if ptx_tok_is(t, "diag_table", 10) != 0 { return 1 }
+    if ptx_tok_is(t, "diag_count", 10) != 0 { return 1 }
+    if ptx_tok_is(t, "diag_error_count", 16) != 0 { return 1 }
+    if ptx_tok_is(t, "diag_warn_count", 15) != 0 { return 1 }
+    if ptx_tok_is(t, "tc_local_table", 14) != 0 { return 1 }
+    if ptx_tok_is(t, "tc_local_count", 14) != 0 { return 1 }
+    if ptx_tok_is(t, "tc_local_cap", 12) != 0 { return 1 }
+    if ptx_tok_is(t, "tc_current_ret_kind", 19) != 0 { return 1 }
+    if ptx_tok_is(t, "tc_current_fn_tok", 17) != 0 { return 1 }
+    if ptx_tok_is(t, "tc_local_hash_tbl", 17) != 0 { return 1 }
+    if ptx_tok_is(t, "tc_local_gen", 12) != 0 { return 1 }
+    if ptx_tok_is(t, "tc_error_count", 14) != 0 { return 1 }
+    if ptx_tok_is(t, "rv_noc_ranges", 13) != 0 { return 1 }
+    if ptx_tok_is(t, "rv_noc_count", 12) != 0 { return 1 }
+    if ptx_tok_is(t, "IR_NUM_REGS", 11) != 0 { return 1 }
+    return 0
+}
+
+fn ptx_gen_per_lane_addr(uint64 stok) -> uint64 {
+    uint64 rl32 = ptx_new_r32()
+    uint64 rl64 = ptx_new_r64()
+    uint64 rbase = ptx_new_r64()
+    uint64 raddr = ptx_new_r64()
+    ptx_s("    mov.u32 %r")
+    ptx_dec(rl32)
+    ptx_s(", %ctaid.x;\n    cvt.u64.u32 %rd")
+    ptx_dec(rl64)
+    ptx_s(", %r")
+    ptx_dec(rl32)
+    ptx_s(";\n    shl.b64 %rd")
+    ptx_dec(rl64)
+    ptx_s(", %rd")
+    ptx_dec(rl64)
+    ptx_s(", 3;\n    mov.u64 %rd")
+    ptx_dec(rbase)
+    ptx_s(", dg_")
+    ptx_tok_text(stok)
+    ptx_s(";\n    add.u64 %rd")
+    ptx_dec(raddr)
+    ptx_s(", %rd")
+    ptx_dec(rbase)
+    ptx_s(", %rd")
+    ptx_dec(rl64)
+    ptx_s(";\n")
+    return raddr
+}
+
+fn ptx_gen_enum_lookup(uint64 enum_tok, uint64 field_tok) -> uint64 {
+    uint64 i = 0
+    while i < enum_count {
+        uint64 entry = enum_table + i * 16
+        uint32 se = 0
+        unsafe { *(entry as uint32) -> se }
+        uint64 wse = se
+        if ptx_tok_same(wse, enum_tok) != 0 {
+            uint64 e4 = entry + 4
+            uint32 sf = 0
+            unsafe { *(e4 as uint32) -> sf }
+            uint64 wsf = sf
+            if ptx_tok_same(wsf, field_tok) != 0 {
+                uint64 e8 = entry + 8
+                uint64 val = 0
+                unsafe { *(e8 as uint64) -> val }
+                ptx_gen_enum_val = val
+                return 1
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn ptx_gen_is_builtin(uint64 name_tok) -> uint64 {
+    if ptx_tok_is(name_tok, "write", 5) != 0 { return 1 }
+    if ptx_tok_is(name_tok, "dealloc", 7) != 0 { return 2 }
+    if ptx_tok_is(name_tok, "cg_exit", 7) != 0 { return 3 }
+    if ptx_tok_is(name_tok, "exit", 4) != 0 { return 3 }
+    if ptx_tok_is(name_tok, "memcpy", 6) != 0 { return 4 }
+    if ptx_tok_is(name_tok, "memset", 6) != 0 { return 5 }
+    if ptx_tok_is(name_tok, "alloc", 5) != 0 { return 6 }
+    if ptx_tok_is(name_tok, "ptx_arena_init", 14) != 0 { return 7 }
+    if ptx_tok_is(name_tok, "f32_to_f16", 10) != 0 { return 8 }
+    if ptx_tok_is(name_tok, "get_target_os", 13) != 0 { return 9 }
+    if ptx_tok_is(name_tok, "get_arch_id", 11) != 0 { return 10 }
+    if ptx_tok_is(name_tok, "file_open", 9) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "file_close", 10) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "file_write", 10) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "file_read", 9) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "file_unlink", 11) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "file_rename", 11) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "file_create", 11) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "time_ns", 7) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "win_load_library", 16) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "win_get_proc_address", 20) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "call_ptr_win64", 14) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "call_ptr", 8) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "getpid", 6) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "syscall", 7) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "syscall_raw", 11) != 0 { return 11 }
+    if ptx_tok_is(name_tok, "atomic_add", 10) != 0 { return 12 }
+    if ptx_tok_is(name_tok, "gpu_clock_ns", 12) != 0 { return 13 }
+    if ptx_tok_is(name_tok, "atomic_or", 9) != 0 { return 14 }
+    return 0
+}
+
+fn ptx_gen_hex_nib(uint64 c) -> uint64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return 0
+}
+
+// Parse a StrLit token (including surrounding quotes) and emit a module-scope
+// `.global .align 1 .b8 _str_<id>[<len+1>] = { ... , 0 };` into ptx_str_buf.
+fn ptx_gen_add_str_lit(uint64 tok) -> uint64 {
+    uint64 id = ptx_str_seq
+    ptx_str_seq = ptx_str_seq + 1
+    uint64 tlen = ptx_tok_len(tok)
+    uint64 tstart = ptx_tok_start(tok)
+    // First pass: decode into a small stack/heap buffer to know exact byte count.
+    uint64 cap = tlen + 4
+    uint64 tmp = cg_alloc(cap)
+    uint64 out_n = 0
+    uint64 i = 1
+    uint64 lim = 0
+    if tlen >= 2 { lim = tlen - 1 }
+    while i < lim {
+        uint64 p = ptx_src + tstart + i
+        uint64 c = 0
+        unsafe { *(p as uint8) -> c }
+        if c == 92 && i + 1 < lim {
+            i = i + 1
+            uint64 p2 = ptx_src + tstart + i
+            uint64 e = 0
+            unsafe { *(p2 as uint8) -> e }
+            if e == 110 { c = 10 }
+            else if e == 114 { c = 13 }
+            else if e == 116 { c = 9 }
+            else if e == 48  { c = 0 }
+            else if e == 92  { c = 92 }
+            else if e == 34  { c = 34 }
+            else if e == 39  { c = 39 }
+            else if e == 120 && i + 2 < lim {
+                uint64 ph1 = ptx_src + tstart + i + 1
+                uint64 ph2 = ptx_src + tstart + i + 2
+                uint64 h1 = 0
+                uint64 h2 = 0
+                unsafe { *(ph1 as uint8) -> h1 }
+                unsafe { *(ph2 as uint8) -> h2 }
+                c = (ptx_gen_hex_nib(h1) << 4) | ptx_gen_hex_nib(h2)
+                i = i + 2
+            } else {
+                c = e
+            }
+        }
+        uint64 dp = tmp + out_n
+        uint8 c8 = c
+        unsafe { *(dp as uint8) = c8 }
+        out_n = out_n + 1
+        i = i + 1
+    }
+    ptx_str_s(".global .align 1 .b8 _str_")
+    ptx_str_dec(id)
+    ptx_str_s("[")
+    ptx_str_dec(out_n + 1)
+    ptx_str_s("] = {")
+    uint64 j = 0
+    while j < out_n {
+        if j != 0 { ptx_str_s(",") }
+        uint64 sp = tmp + j
+        uint64 b = 0
+        unsafe { *(sp as uint8) -> b }
+        ptx_str_dec(b)
+        j = j + 1
+    }
+    if out_n != 0 { ptx_str_s(",") }
+    ptx_str_s("0};\n")
+    return id
+}
+
+fn ptx_gen_scan_list(uint64 first) {
+    uint64 cur = first
+    while cur != 0 {
+        ptx_gen_scan_node(cur)
+        uint32 nx = ast_next(cur)
+        cur = nx
+    }
+}
+
+fn ptx_gen_scan_node(uint64 node) {
+    if node == 0 { return }
+    uint32 k = ast_kind(node)
+    uint64 wk = k
+    if wk == 35 {
+        uint32 ct = ast_data1(node)
+        uint64 wct = ct
+        uint64 fi = ptx_gen_fn_find(wct)
+        if fi != 0xFFFFFFFF {
+            uint64 rp = ptx_fn_reach + fi * 8
+            uint64 already = 0
+            unsafe { *(rp as uint64) -> already }
+            if already == 0 {
+                uint64 fn_n = ptx_gen_fn_node_at(fi)
+                if ast_fn_is_kernel(fn_n) == 0 {
+                    unsafe { *(rp as uint64) = 1 }
+                    uint32 fbody = ast_data3(fn_n)
+                    uint64 wfb = fbody
+                    ptx_gen_scan_node(wfb)
+                }
+            }
+        }
+    }
+    uint32 ch = ast_child(node)
+    uint64 wch = ch
+    if wch != 0 { ptx_gen_scan_list(wch) }
+    if wk == 13 {
+        uint32 d1 = ast_data1(node)
+        uint32 d2 = ast_data2(node)
+        uint64 wd1 = d1
+        uint64 wd2 = d2
+        ptx_gen_scan_node(wd1)
+        ptx_gen_scan_node(wd2)
+    } else if wk == 14 {
+        uint32 wb = ast_data1(node)
+        uint64 wwb = wb
+        ptx_gen_scan_node(wwb)
+    } else if wk == 33 || wk == 38 || wk == 39 || wk == 40 || wk == 42 {
+        uint32 rhs = ast_data2(node)
+        uint64 wrhs = rhs
+        ptx_gen_scan_node(wrhs)
+    } else if wk == 19 {
+        uint32 arms = ast_data1(node)
+        uint64 warms = arms
+        ptx_gen_scan_list(warms)
+    } else if wk == 20 {
+        uint32 mv = ast_data1(node)
+        uint32 mb = ast_data2(node)
+        uint64 wmv = mv
+        uint64 wmb = mb
+        ptx_gen_scan_node(wmv)
+        ptx_gen_scan_node(wmb)
+    } else if wk == 51 {
+        uint32 db = ast_data1(node)
+        uint64 wdb = db
+        ptx_gen_scan_node(wdb)
+    }
+}
+
+// Emit a call to a user-defined device `.func` or a device-side builtin shim.
+fn ptx_gen_emit_call(uint64 call_node, uint64 want_val) -> uint64 {
+    uint32 ct = ast_data1(call_node)
+    uint64 wct = ct
+    if ptx_tok_is(wct, "gpu_clock_ns", 12) != 0 {
+        uint64 dclk = ptx_new_r64()
+        ptx_s("    mov.u64 %rd")
+        ptx_dec(dclk)
+        ptx_s(", %globaltimer;\n")
+        ptx_last_fresh = 1
+        return dclk
+    }
+    if ptx_tok_is(wct, "gpu_arena_used", 14) != 0 {
+        uint64 dau_c = ptx_new_r64()
+        uint64 dau_b = ptx_new_r64()
+        uint64 dau_d = ptx_new_r64()
+        ptx_s("    ld.global.u64 %rd"); ptx_dec(dau_c); ptx_s(", [_ptx_arena_cur];\n")
+        ptx_s("    ld.global.u64 %rd"); ptx_dec(dau_b); ptx_s(", [_ptx_arena_base];\n")
+        ptx_s("    sub.u64 %rd"); ptx_dec(dau_d); ptx_s(", %rd"); ptx_dec(dau_c); ptx_s(", %rd"); ptx_dec(dau_b); ptx_s(";\n")
+        ptx_last_fresh = 1
+        return dau_d
+    }
+    if ptx_tok_is(wct, "gpu_lane_alloc_bytes", 20) != 0 {
+        uint64 dla_d = ptx_new_r64()
+        if ptx_lanes > 1 {
+            uint64 dla_c32 = ptx_new_r32()
+            uint64 dla_c64 = ptx_new_r64()
+            uint64 dla_off = ptx_new_r64()
+            uint64 dla_b   = ptx_new_r64()
+            uint64 dla_p   = ptx_new_r64()
+            ptx_s("    mov.u32 %r"); ptx_dec(dla_c32); ptx_s(", %ctaid.x;\n")
+            ptx_s("    cvt.u64.u32 %rd"); ptx_dec(dla_c64); ptx_s(", %r"); ptx_dec(dla_c32); ptx_s(";\n")
+            ptx_s("    shl.b64 %rd"); ptx_dec(dla_off); ptx_s(", %rd"); ptx_dec(dla_c64); ptx_s(", 3;\n")
+            ptx_s("    mov.u64 %rd"); ptx_dec(dla_b); ptx_s(", _ptx_lane_alloc;\n")
+            ptx_s("    add.u64 %rd"); ptx_dec(dla_p); ptx_s(", %rd"); ptx_dec(dla_b); ptx_s(", %rd"); ptx_dec(dla_off); ptx_s(";\n")
+            ptx_s("    ld.global.u64 %rd"); ptx_dec(dla_d); ptx_s(", [%rd"); ptx_dec(dla_p); ptx_s("];\n")
+        } else {
+            ptx_s("    ld.global.u64 %rd"); ptx_dec(dla_d); ptx_s(", [_ptx_lane_alloc];\n")
+        }
+        ptx_last_fresh = 1
+        return dla_d
+    }
+    if ptx_tok_is(wct, "lds_u64_set", 11) != 0 {
+        uint64 ls_i = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 ls_v = ptx_eval_u64(ptx_call_arg(call_node, 1))
+        uint64 ls_off = ptx_new_r64()
+        uint64 ls_b   = ptx_new_r64()
+        uint64 ls_p   = ptx_new_r64()
+        ptx_s("    shl.b64 %rd"); ptx_dec(ls_off); ptx_s(", %rd"); ptx_dec(ls_i); ptx_s(", 3;\n")
+        ptx_s("    mov.u64 %rd"); ptx_dec(ls_b); ptx_s(", _ptx_lds_blk;\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(ls_p); ptx_s(", %rd"); ptx_dec(ls_b); ptx_s(", %rd"); ptx_dec(ls_off); ptx_s(";\n")
+        ptx_s("    st.shared.u64 [%rd"); ptx_dec(ls_p); ptx_s("], %rd"); ptx_dec(ls_v); ptx_s(";\n")
+        return 0
+    }
+    if ptx_tok_is(wct, "lds_u64_get", 11) != 0 {
+        uint64 lg_i = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 lg_off = ptx_new_r64()
+        uint64 lg_b   = ptx_new_r64()
+        uint64 lg_p   = ptx_new_r64()
+        uint64 lg_d   = ptx_new_r64()
+        ptx_s("    shl.b64 %rd"); ptx_dec(lg_off); ptx_s(", %rd"); ptx_dec(lg_i); ptx_s(", 3;\n")
+        ptx_s("    mov.u64 %rd"); ptx_dec(lg_b); ptx_s(", _ptx_lds_blk;\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(lg_p); ptx_s(", %rd"); ptx_dec(lg_b); ptx_s(", %rd"); ptx_dec(lg_off); ptx_s(";\n")
+        ptx_s("    ld.shared.u64 %rd"); ptx_dec(lg_d); ptx_s(", [%rd"); ptx_dec(lg_p); ptx_s("];\n")
+        ptx_last_fresh = 1
+        return lg_d
+    }
+    if ptx_tok_is(wct, "lds_atomic_or", 13) != 0 {
+        uint64 lo_i = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 lo_v = ptx_eval_u64(ptx_call_arg(call_node, 1))
+        uint64 lo_off = ptx_new_r64()
+        uint64 lo_b   = ptx_new_r64()
+        uint64 lo_p   = ptx_new_r64()
+        ptx_s("    shl.b64 %rd"); ptx_dec(lo_off); ptx_s(", %rd"); ptx_dec(lo_i); ptx_s(", 3;\n")
+        ptx_s("    mov.u64 %rd"); ptx_dec(lo_b); ptx_s(", _ptx_lds_blk;\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(lo_p); ptx_s(", %rd"); ptx_dec(lo_b); ptx_s(", %rd"); ptx_dec(lo_off); ptx_s(";\n")
+        ptx_s("    red.shared.or.b64 [%rd"); ptx_dec(lo_p); ptx_s("], %rd"); ptx_dec(lo_v); ptx_s(";\n")
+        return 0
+    }
+    if ptx_tok_is(wct, "lds_atomic_add", 14) != 0 {
+        uint64 la_i = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 la_v = ptx_eval_u64(ptx_call_arg(call_node, 1))
+        uint64 la_off = ptx_new_r64()
+        uint64 la_b   = ptx_new_r64()
+        uint64 la_p   = ptx_new_r64()
+        ptx_s("    shl.b64 %rd"); ptx_dec(la_off); ptx_s(", %rd"); ptx_dec(la_i); ptx_s(", 3;\n")
+        ptx_s("    mov.u64 %rd"); ptx_dec(la_b); ptx_s(", _ptx_lds_blk;\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(la_p); ptx_s(", %rd"); ptx_dec(la_b); ptx_s(", %rd"); ptx_dec(la_off); ptx_s(";\n")
+        ptx_s("    red.shared.add.u64 [%rd"); ptx_dec(la_p); ptx_s("], %rd"); ptx_dec(la_v); ptx_s(";\n")
+        return 0
+    }
+    // ptx_arena_init is always lowered as a device intrinsic even when the
+    // launcher defines an empty host stub for x86_64 compilation.
+    if ptx_tok_is(wct, "ptx_arena_init", 14) != 0 {
+        uint64 rbase0 = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 rasz0 = ptx_eval_u64(ptx_call_arg(call_node, 1))
+        uint64 raend0 = ptx_new_r64()
+        ptx_s("    st.global.u64 [_ptx_arena_base], %rd")
+        ptx_dec(rbase0)
+        ptx_s(";\n    st.global.u64 [_ptx_arena_cur], %rd")
+        ptx_dec(rbase0)
+        ptx_s(";\n    add.u64 %rd")
+        ptx_dec(raend0)
+        ptx_s(", %rd")
+        ptx_dec(rbase0)
+        ptx_s(", %rd")
+        ptx_dec(rasz0)
+        ptx_s(";\n    st.global.u64 [_ptx_arena_end], %rd")
+        ptx_dec(raend0)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return 0
+    }
+    if ptx_tok_is(wct, "atomic_or", 9) != 0 {
+        uint64 aptr14i = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 aval14i = ptx_eval_u64(ptx_call_arg(call_node, 1))
+        uint64 dres14i = ptx_new_r64()
+        ptx_s("    atom.or.b64 %rd")
+        ptx_dec(dres14i)
+        ptx_s(", [%rd")
+        ptx_dec(aptr14i)
+        ptx_s("], %rd")
+        ptx_dec(aval14i)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return dres14i
+    }
+    uint64 fi = ptx_gen_fn_find(wct)
+    if fi != 0xFFFFFFFF {
+        uint64 fn_n = ptx_gen_fn_node_at(fi)
+        uint64 rcls = ptx_gen_fn_ret_cls(fn_n)
+        // Evaluate arguments into registers first (outside the call param block).
+        uint64[32] arg_regs
+        uint64[32] arg_clss
+        uint64 argc = 0
+        uint32 ap = ast_child(call_node)
+        uint64 wap = ap
+        uint32 fp = ast_child(fn_n)
+        uint64 wfp = fp
+        while wap != 0 {
+            if argc >= 32 { ptx_refuse("device function call with more than 32 arguments") }
+            uint64 pcls = 0
+            if wfp != 0 {
+                uint32 ptt = ast_data1(wfp)
+                uint64 wptt = ptt
+                pcls = ptx_class_of_type_tok(wptt)
+                uint32 fpn = ast_next(wfp)
+                wfp = fpn
+            } else {
+                pcls = ptx_class_of(wap)
+            }
+            uint64 areg = 0
+            if pcls == 1 { areg = ptx_eval_to_f32(wap) }
+            else if pcls == 2 { areg = ptx_eval_as_f64(wap) }
+            else { areg = ptx_eval_u64(wap) }
+            uint64 pr = arg_regs + argc * 8
+            unsafe { *(pr as uint64) = areg }
+            uint64 pc = arg_clss + argc * 8
+            unsafe { *(pc as uint64) = pcls }
+            argc = argc + 1
+            uint32 an = ast_next(wap)
+            wap = an
+        }
+        ptx_s("    {\n")
+        uint64 i = 0
+        while i < argc {
+            uint64 pc2 = arg_clss + i * 8
+            uint64 pr2 = arg_regs + i * 8
+            uint64 acls = 0
+            uint64 areg2 = 0
+            unsafe { *(pc2 as uint64) -> acls }
+            unsafe { *(pr2 as uint64) -> areg2 }
+            ptx_s("        .param .")
+            ptx_s(ptx_class_type_name(acls))
+            ptx_s(" _ca")
+            ptx_dec(i)
+            ptx_s(";\n        st.param.")
+            ptx_s(ptx_class_type_name(acls))
+            ptx_s(" [_ca")
+            ptx_dec(i)
+            ptx_s("], ")
+            ptx_reg(acls, areg2)
+            ptx_s(";\n")
+            i = i + 1
+        }
+        if rcls != 3 {
+            ptx_s("        .param .")
+            ptx_s(ptx_class_type_name(rcls))
+            ptx_s(" _cret;\n        call (_cret), df_")
+        } else {
+            ptx_s("        call df_")
+        }
+        ptx_tok_text(wct)
+        ptx_s(", (")
+        uint64 j = 0
+        while j < argc {
+            if j != 0 { ptx_s(", ") }
+            ptx_s("_ca")
+            ptx_dec(j)
+            j = j + 1
+        }
+        ptx_s(");\n")
+        uint64 dreg = 0
+        if rcls != 3 && want_val != 0 {
+            dreg = ptx_new_reg(rcls)
+            ptx_s("        ld.param.")
+            ptx_s(ptx_class_type_name(rcls))
+            ptx_s(" ")
+            ptx_reg(rcls, dreg)
+            ptx_s(", [_cret];\n")
+        }
+        ptx_s("    }\n")
+        if rcls == 3 && want_val != 0 {
+            dreg = ptx_new_r64()
+            ptx_s("    mov.u64 %rd")
+            ptx_dec(dreg)
+            ptx_s(", 0;\n")
+        }
+        ptx_last_fresh = 1
+        return dreg
+    }
+
+    // Device-side builtin shims (write, dealloc, cg_exit/exit, memcpy, memset).
+    uint64 bi = ptx_gen_is_builtin(wct)
+    if bi == 1 {
+        // write(fd, ptr, len) -> no-op returning len
+        uint64 a2 = ptx_call_arg(call_node, 2)
+        if want_val != 0 && a2 != 0 {
+            return ptx_eval_u64(a2)
+        }
+        ptx_last_fresh = 1
+        return 0
+    }
+    if bi == 2 {
+        // dealloc(ptr) -> no-op on bump arena
+        ptx_last_fresh = 1
+        return 0
+    }
+    if bi == 3 {
+        // cg_exit(code) / exit(code) -> trap
+        ptx_s("    trap;\n")
+        ptx_last_fresh = 1
+        return 0
+    }
+    if bi == 4 {
+        // memcpy(dst, src, len): fast 8-byte word loop when aligned, byte tail
+        uint64 rdst = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 rsrc = ptx_eval_u64(ptx_call_arg(call_node, 1))
+        uint64 rlen = ptx_eval_u64(ptx_call_arg(call_node, 2))
+        uint64 ri = ptx_new_r64()
+        uint64 rps = ptx_new_r64()
+        uint64 rpd = ptx_new_r64()
+        uint64 ral = ptx_new_r64()
+        uint64 rlim8 = ptx_new_r64()
+        uint64 rw64 = ptx_new_r64()
+        uint64 rb = ptx_new_r32()
+        uint64 pm = ptx_new_pred()
+        uint64 lh8 = ptx_new_label()
+        uint64 lh = ptx_new_label()
+        uint64 lx = ptx_new_label()
+        ptx_s("    mov.u64 %rd"); ptx_dec(ri); ptx_s(", 0;\n")
+        // Only take 8-byte loop when (dst | src) & 7 == 0 and len >= 8
+        ptx_s("    or.b64 %rd"); ptx_dec(ral); ptx_s(", %rd"); ptx_dec(rdst); ptx_s(", %rd"); ptx_dec(rsrc); ptx_s(";\n")
+        ptx_s("    and.b64 %rd"); ptx_dec(ral); ptx_s(", %rd"); ptx_dec(ral); ptx_s(", 7;\n")
+        ptx_s("    setp.ne.u64 %p"); ptx_dec(pm); ptx_s(", %rd"); ptx_dec(ral); ptx_s(", 0;\n")
+        ptx_s("    @%p"); ptx_dec(pm); ptx_s(" bra $L"); ptx_dec(lh); ptx_s(";\n")
+        ptx_s("    and.b64 %rd"); ptx_dec(rlim8); ptx_s(", %rd"); ptx_dec(rlen); ptx_s(", -8;\n")
+        ptx_place_label(lh8)
+        ptx_s("    setp.ge.u64 %p"); ptx_dec(pm); ptx_s(", %rd"); ptx_dec(ri); ptx_s(", %rd"); ptx_dec(rlim8); ptx_s(";\n")
+        ptx_s("    @%p"); ptx_dec(pm); ptx_s(" bra $L"); ptx_dec(lh); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(rps); ptx_s(", %rd"); ptx_dec(rsrc); ptx_s(", %rd"); ptx_dec(ri); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(rpd); ptx_s(", %rd"); ptx_dec(rdst); ptx_s(", %rd"); ptx_dec(ri); ptx_s(";\n")
+        ptx_s("    ld.u64 %rd"); ptx_dec(rw64); ptx_s(", [%rd"); ptx_dec(rps); ptx_s("];\n")
+        ptx_s("    st.u64 [%rd"); ptx_dec(rpd); ptx_s("], %rd"); ptx_dec(rw64); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(ri); ptx_s(", %rd"); ptx_dec(ri); ptx_s(", 8;\n")
+        ptx_bra(lh8)
+        ptx_place_label(lh)
+        ptx_s("    setp.ge.u64 %p"); ptx_dec(pm); ptx_s(", %rd"); ptx_dec(ri); ptx_s(", %rd"); ptx_dec(rlen); ptx_s(";\n")
+        ptx_s("    @%p"); ptx_dec(pm); ptx_s(" bra $L"); ptx_dec(lx); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(rps); ptx_s(", %rd"); ptx_dec(rsrc); ptx_s(", %rd"); ptx_dec(ri); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(rpd); ptx_s(", %rd"); ptx_dec(rdst); ptx_s(", %rd"); ptx_dec(ri); ptx_s(";\n")
+        ptx_s("    ld.u8 %r"); ptx_dec(rb); ptx_s(", [%rd"); ptx_dec(rps); ptx_s("];\n")
+        ptx_s("    st.u8 [%rd"); ptx_dec(rpd); ptx_s("], %r"); ptx_dec(rb); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(ri); ptx_s(", %rd"); ptx_dec(ri); ptx_s(", 1;\n")
+        ptx_bra(lh)
+        ptx_place_label(lx)
+        ptx_last_fresh = 0
+        return rdst
+    }
+    if bi == 5 {
+        // memset(dst, val, len): fast 4x-unrolled 8-byte (32 B/iter) word loop when aligned, byte tail
+        uint64 rdst2 = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 rval2 = ptx_eval_u64(ptx_call_arg(call_node, 1))
+        uint64 rlen2 = ptx_eval_u64(ptx_call_arg(call_node, 2))
+        uint64 ri2 = ptx_new_r64()
+        uint64 rpd2 = ptx_new_r64()
+        uint64 ral2 = ptx_new_r64()
+        uint64 rlim32 = ptx_new_r64()
+        uint64 rlim8_2 = ptx_new_r64()
+        uint64 rv64 = ptx_new_r64()
+        uint64 rb2 = ptx_new_r32()
+        uint64 pm2 = ptx_new_pred()
+        uint64 lh32 = ptx_new_label()
+        uint64 lh8_2 = ptx_new_label()
+        uint64 lh2 = ptx_new_label()
+        uint64 lx2 = ptx_new_label()
+        ptx_s("    and.b64 %rd"); ptx_dec(rv64); ptx_s(", %rd"); ptx_dec(rval2); ptx_s(", 255;\n")
+        ptx_s("    cvt.u32.u64 %r"); ptx_dec(rb2); ptx_s(", %rd"); ptx_dec(rv64); ptx_s(";\n")
+        // Broadcast low byte to all 8 bytes: v * 0x0101010101010101
+        ptx_s("    mul.lo.u64 %rd"); ptx_dec(rv64); ptx_s(", %rd"); ptx_dec(rv64); ptx_s(", 72340172838076673;\n")
+        ptx_s("    mov.u64 %rd"); ptx_dec(ri2); ptx_s(", 0;\n")
+        ptx_s("    and.b64 %rd"); ptx_dec(ral2); ptx_s(", %rd"); ptx_dec(rdst2); ptx_s(", 7;\n")
+        ptx_s("    setp.ne.u64 %p"); ptx_dec(pm2); ptx_s(", %rd"); ptx_dec(ral2); ptx_s(", 0;\n")
+        ptx_s("    @%p"); ptx_dec(pm2); ptx_s(" bra $L"); ptx_dec(lh2); ptx_s(";\n")
+        ptx_s("    and.b64 %rd"); ptx_dec(rlim32); ptx_s(", %rd"); ptx_dec(rlen2); ptx_s(", -32;\n")
+        ptx_place_label(lh32)
+        ptx_s("    setp.ge.u64 %p"); ptx_dec(pm2); ptx_s(", %rd"); ptx_dec(ri2); ptx_s(", %rd"); ptx_dec(rlim32); ptx_s(";\n")
+        ptx_s("    @%p"); ptx_dec(pm2); ptx_s(" bra $L"); ptx_dec(lh8_2); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(rpd2); ptx_s(", %rd"); ptx_dec(rdst2); ptx_s(", %rd"); ptx_dec(ri2); ptx_s(";\n")
+        ptx_s("    st.u64 [%rd"); ptx_dec(rpd2); ptx_s("], %rd"); ptx_dec(rv64); ptx_s(";\n")
+        ptx_s("    st.u64 [%rd"); ptx_dec(rpd2); ptx_s("+8], %rd"); ptx_dec(rv64); ptx_s(";\n")
+        ptx_s("    st.u64 [%rd"); ptx_dec(rpd2); ptx_s("+16], %rd"); ptx_dec(rv64); ptx_s(";\n")
+        ptx_s("    st.u64 [%rd"); ptx_dec(rpd2); ptx_s("+24], %rd"); ptx_dec(rv64); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(ri2); ptx_s(", %rd"); ptx_dec(ri2); ptx_s(", 32;\n")
+        ptx_bra(lh32)
+        ptx_place_label(lh8_2)
+        ptx_s("    and.b64 %rd"); ptx_dec(rlim8_2); ptx_s(", %rd"); ptx_dec(rlen2); ptx_s(", -8;\n")
+        ptx_s("    setp.ge.u64 %p"); ptx_dec(pm2); ptx_s(", %rd"); ptx_dec(ri2); ptx_s(", %rd"); ptx_dec(rlim8_2); ptx_s(";\n")
+        ptx_s("    @%p"); ptx_dec(pm2); ptx_s(" bra $L"); ptx_dec(lh2); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(rpd2); ptx_s(", %rd"); ptx_dec(rdst2); ptx_s(", %rd"); ptx_dec(ri2); ptx_s(";\n")
+        ptx_s("    st.u64 [%rd"); ptx_dec(rpd2); ptx_s("], %rd"); ptx_dec(rv64); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(ri2); ptx_s(", %rd"); ptx_dec(ri2); ptx_s(", 8;\n")
+        ptx_bra(lh8_2)
+        ptx_place_label(lh2)
+        ptx_s("    setp.ge.u64 %p"); ptx_dec(pm2); ptx_s(", %rd"); ptx_dec(ri2); ptx_s(", %rd"); ptx_dec(rlen2); ptx_s(";\n")
+        ptx_s("    @%p"); ptx_dec(pm2); ptx_s(" bra $L"); ptx_dec(lx2); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(rpd2); ptx_s(", %rd"); ptx_dec(rdst2); ptx_s(", %rd"); ptx_dec(ri2); ptx_s(";\n")
+        ptx_s("    st.u8 [%rd"); ptx_dec(rpd2); ptx_s("], %r"); ptx_dec(rb2); ptx_s(";\n")
+        ptx_s("    add.u64 %rd"); ptx_dec(ri2); ptx_s(", %rd"); ptx_dec(ri2); ptx_s(", 1;\n")
+        ptx_bra(lh2)
+        ptx_place_label(lx2)
+        ptx_last_fresh = 0
+        return rdst2
+    }
+    if bi == 6 {
+        // alloc(n): 16-byte aligned bump allocator over VRAM arena.
+        // Uses atom.global.add.u64 so N parallel GPU lanes can allocate lock-free!
+        uint64 rsz = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 raln = ptx_new_r64()
+        uint64 rcur = ptx_new_r64()
+        uint64 rnxt = ptx_new_r64()
+        uint64 rend = ptx_new_r64()
+        uint64 poom = ptx_new_pred()
+        uint64 lok = ptx_new_label()
+        ptx_s("    add.u64 %rd")
+        ptx_dec(raln)
+        ptx_s(", %rd")
+        ptx_dec(rsz)
+        ptx_s(", 15;\n    and.b64 %rd")
+        ptx_dec(raln)
+        ptx_s(", %rd")
+        ptx_dec(raln)
+        ptx_s(", -16;\n    atom.global.add.u64 %rd")
+        ptx_dec(rcur)
+        ptx_s(", [_ptx_arena_cur], %rd")
+        ptx_dec(raln)
+        ptx_s(";\n")
+        if ptx_lanes > 1 {
+            uint64 la_c32 = ptx_new_r32()
+            uint64 la_c64 = ptx_new_r64()
+            uint64 la_off = ptx_new_r64()
+            uint64 la_b   = ptx_new_r64()
+            uint64 la_p   = ptx_new_r64()
+            ptx_s("    mov.u32 %r"); ptx_dec(la_c32); ptx_s(", %ctaid.x;\n")
+            ptx_s("    cvt.u64.u32 %rd"); ptx_dec(la_c64); ptx_s(", %r"); ptx_dec(la_c32); ptx_s(";\n")
+            ptx_s("    shl.b64 %rd"); ptx_dec(la_off); ptx_s(", %rd"); ptx_dec(la_c64); ptx_s(", 3;\n")
+            ptx_s("    mov.u64 %rd"); ptx_dec(la_b); ptx_s(", _ptx_lane_alloc;\n")
+            ptx_s("    add.u64 %rd"); ptx_dec(la_p); ptx_s(", %rd"); ptx_dec(la_b); ptx_s(", %rd"); ptx_dec(la_off); ptx_s(";\n")
+            ptx_s("    red.global.add.u64 [%rd"); ptx_dec(la_p); ptx_s("], %rd"); ptx_dec(raln); ptx_s(";\n")
+        } else {
+            ptx_s("    red.global.add.u64 [_ptx_lane_alloc], %rd"); ptx_dec(raln); ptx_s(";\n")
+        }
+        ptx_s("    add.u64 %rd")
+        ptx_dec(rnxt)
+        ptx_s(", %rd")
+        ptx_dec(rcur)
+        ptx_s(", %rd")
+        ptx_dec(raln)
+        ptx_s(";\n    ld.global.u64 %rd")
+        ptx_dec(rend)
+        ptx_s(", [_ptx_arena_end];\n    setp.le.u64 %p")
+        ptx_dec(poom)
+        ptx_s(", %rd")
+        ptx_dec(rnxt)
+        ptx_s(", %rd")
+        ptx_dec(rend)
+        ptx_s(";\n    @%p")
+        ptx_dec(poom)
+        ptx_s(" bra $L")
+        ptx_dec(lok)
+        ptx_s(";\n    mov.u64 %rd")
+        ptx_dec(rcur)
+        ptx_s(", 0;\n")
+        ptx_place_label(lok)
+        ptx_last_fresh = 1
+        return rcur
+    }
+    if bi == 7 {
+        // ptx_arena_init(base, size)
+        uint64 rbase = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 rasz = ptx_eval_u64(ptx_call_arg(call_node, 1))
+        uint64 raend = ptx_new_r64()
+        ptx_s("    st.global.u64 [_ptx_arena_cur], %rd")
+        ptx_dec(rbase)
+        ptx_s(";\n    add.u64 %rd")
+        ptx_dec(raend)
+        ptx_s(", %rd")
+        ptx_dec(rbase)
+        ptx_s(", %rd")
+        ptx_dec(rasz)
+        ptx_s(";\n    st.global.u64 [_ptx_arena_end], %rd")
+        ptx_dec(raend)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return 0
+    }
+    if bi == 8 {
+        // f32_to_f16(x) -> uint64 (IEEE-754 binary16 in low 16 bits)
+        uint64 fx = ptx_eval_to_f32(ptx_call_arg(call_node, 0))
+        uint64 hd = ptx_new_r64()
+        ptx_s("    { .reg .b16 _h; .reg .u16 _hu; cvt.rn.f16.f32 _h, %f")
+        ptx_dec(fx)
+        ptx_s("; mov.b16 _hu, _h; cvt.u64.u16 %rd")
+        ptx_dec(hd)
+        ptx_s(", _hu; }\n")
+        ptx_last_fresh = 1
+        return hd
+    }
+    if bi == 9 || bi == 10 || bi == 11 {
+        uint64 cd9 = ptx_new_r64()
+        uint64 cv9 = 0
+        if bi == 9 { cv9 = 2 }
+        else if bi == 10 { cv9 = 3 }
+        ptx_s("    mov.u64 %rd")
+        ptx_dec(cd9)
+        ptx_s(", ")
+        ptx_dec(cv9)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return cd9
+    }
+    if bi == 12 {
+        // atomic_add(ptr, val) -> old value (generic global atomic add)
+        uint64 aptr12 = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 aval12 = ptx_eval_u64(ptx_call_arg(call_node, 1))
+        uint64 dres12 = ptx_new_r64()
+        ptx_s("    atom.add.u64 %rd")
+        ptx_dec(dres12)
+        ptx_s(", [%rd")
+        ptx_dec(aptr12)
+        ptx_s("], %rd")
+        ptx_dec(aval12)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return dres12
+    }
+    if bi == 13 {
+        uint64 dres13 = ptx_new_r64()
+        ptx_s("    mov.u64 %rd")
+        ptx_dec(dres13)
+        ptx_s(", %globaltimer;\n")
+        ptx_last_fresh = 1
+        return dres13
+    }
+    if bi == 14 {
+        // atomic_or(ptr, val) -> old value (generic global atomic bitwise OR)
+        uint64 aptr14 = ptx_eval_u64(ptx_call_arg(call_node, 0))
+        uint64 aval14 = ptx_eval_u64(ptx_call_arg(call_node, 1))
+        uint64 dres14 = ptx_new_r64()
+        ptx_s("    atom.or.b64 %rd")
+        ptx_dec(dres14)
+        ptx_s(", [%rd")
+        ptx_dec(aptr14)
+        ptx_s("], %rd")
+        ptx_dec(aval14)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return dres14
+    }
+    ptx_refuse_tok("call to unknown device function ", wct, " in --nvptx-general mode")
+    return 0
+}
+
 // So `a * b + 0.2` is class 2 with a class-1 product inside it.
 fn ptx_class_of(uint64 node) -> uint64 {
     uint32 k = ast_kind(node)
     uint64 wk = k
     if wk == 30 { return 0 }
+    if ptx_general_mode != 0 {
+        if wk == 31 || wk == 49 { return 0 }
+        if wk == 58 {
+            uint32 ic = ast_child(node)
+            uint64 wic = ic
+            return ptx_class_of(wic)
+        }
+        if wk == 38 || wk == 39 || wk == 40 { return 0 }
+        if wk == 36 {
+            uint32 fobj = ast_child(node)
+            uint64 wfobj = fobj
+            if wfobj != 0 {
+                uint32 fok = ast_kind(wfobj)
+                uint64 wfok = fok
+                if wfok == 32 {
+                    uint32 etok = ast_data1(wfobj)
+                    uint32 ftok = ast_data2(node)
+                    uint64 wetok = etok
+                    uint64 wftok = ftok
+                    if ptx_gen_enum_lookup(wetok, wftok) != 0 { return 0 }
+                }
+            }
+        }
+    }
     if wk == 46 {
         uint32 lt = ast_data1(node)
         uint64 wlt = lt
@@ -1792,6 +2834,10 @@ fn ptx_class_of(uint64 node) -> uint64 {
         uint32 t = ast_data1(node)
         uint64 slot = ptx_var_find(t)
         if slot == 0xFFFFFFFF {
+            if ptx_general_mode != 0 {
+                uint64 si = ptx_gen_find_static(t)
+                if si != 0xFFFFFFFF { return 0 }
+            }
             ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
         }
         ptx_refuse_if_marker_read(slot)
@@ -1861,6 +2907,22 @@ fn ptx_class_of(uint64 node) -> uint64 {
         // refusal from here never evaluates.
         ptx_refuse_deferred(node, 1)
         if ptx_admit_stage2(node, 1) != 0 { return 1 }
+        if ptx_general_mode != 0 {
+            uint32 gct = ast_data1(node)
+            uint64 wgct = gct
+            if ptx_tok_is(wgct, "f64_to_f32", 10) != 0 { return 1 }
+            if ptx_tok_is(wgct, "f32_to_f64", 10) != 0 { return 2 }
+            if ptx_tok_is(wgct, "f16_to_f32", 10) != 0 { return 1 }
+            uint64 gfi = ptx_gen_fn_find(wgct)
+            if gfi != 0xFFFFFFFF {
+                uint64 gfn = ptx_gen_fn_node_at(gfi)
+                uint64 grc = ptx_gen_fn_ret_cls(gfn)
+                if grc == 3 { return 0 }
+                return grc
+            }
+            if ptx_gen_is_builtin(wgct) != 0 { return 0 }
+            ptx_refuse_tok("call to unknown device function ", wgct, " in --nvptx-general mode")
+        }
         ptx_refuse("call to a function other than tid_x/block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32/lds_reduce_sum_f32/lds_reduce_max_f32/rsqrt_f32/rcp_f32/causal_mask_f32/lds_load_f32/lds_store_f32/lds_barrier/atomic_add_u64/int_to_f64/f64_to_int (device-side calls are not lowered; intrinsics are recognised by name)")
     }
     ptx_refuse_kind_named("expression", wk)
@@ -2131,10 +3193,110 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
         return d
     }
 
+    if wk == 49 && ptx_general_mode != 0 {
+        uint32 szv = ast_data1(node)
+        uint64 wszv = szv
+        uint64 szd = ptx_new_r64()
+        ptx_s("    mov.u64 %rd")
+        ptx_dec(szd)
+        ptx_s(", ")
+        ptx_dec(wszv)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return szd
+    }
+
+    if wk == 58 && ptx_general_mode != 0 {
+        uint32 ic2 = ast_child(node)
+        uint64 wic2 = ic2
+        return ptx_eval_u64(wic2)
+    }
+
+    if wk == 31 && ptx_general_mode != 0 {
+        uint32 st = ast_data1(node)
+        uint64 wst = st
+        uint64 sid = ptx_gen_add_str_lit(wst)
+        uint64 sd = ptx_new_r64()
+        ptx_s("    cvta.global.u64 %rd")
+        ptx_dec(sd)
+        ptx_s(", _str_")
+        ptx_dec(sid)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return sd
+    }
+
+    if wk == 36 && ptx_general_mode != 0 {
+        uint32 fobj2 = ast_child(node)
+        uint64 wfobj2 = fobj2
+        if wfobj2 != 0 {
+            uint32 fok2 = ast_kind(wfobj2)
+            uint64 wfok2 = fok2
+            if wfok2 == 32 {
+                uint32 etok2 = ast_data1(wfobj2)
+                uint32 ftok2 = ast_data2(node)
+                uint64 wetok2 = etok2
+                uint64 wftok2 = ftok2
+                if ptx_gen_enum_lookup(wetok2, wftok2) != 0 {
+                    uint64 ed = ptx_new_r64()
+                    ptx_s("    mov.u64 %rd")
+                    ptx_dec(ed)
+                    ptx_s(", ")
+                    ptx_dec(ptx_gen_enum_val)
+                    ptx_s(";\n")
+                    ptx_last_fresh = 1
+                    return ed
+                }
+            }
+        }
+    }
+
+    if (wk == 38 || wk == 39 || wk == 40) && ptx_general_mode != 0 {
+        uint64 cp = ptx_cond_true(node)
+        uint64 cd = ptx_new_r64()
+        ptx_s("    selp.u64 %rd")
+        ptx_dec(cd)
+        ptx_s(", 1, 0, %p")
+        ptx_dec(cp)
+        ptx_s(";\n")
+        ptx_last_fresh = 1
+        return cd
+    }
+
     if wk == 32 {
         uint32 t2 = ast_data1(node)
         uint64 slot = ptx_var_find(t2)
         if slot == 0xFFFFFFFF {
+            if ptx_general_mode != 0 {
+                uint64 si = ptx_gen_find_static(t2)
+                if si != 0xFFFFFFFF {
+                    ptx_gen_mark_static(si)
+                    uint64 sd2 = ptx_new_r64()
+                    uint64 stok = ptx_gen_static_tok(si)
+                    if ptx_gen_static_arr_size(si) != 0 {
+                        ptx_s("    cvta.global.u64 %rd")
+                        ptx_dec(sd2)
+                        ptx_s(", dg_")
+                        ptx_tok_text(stok)
+                        ptx_s(";\n")
+                    } else if ptx_gen_static_is_per_lane(si) != 0 {
+                        uint64 pl_a = ptx_gen_per_lane_addr(stok)
+                        ptx_s("    ld.global.u64 %rd")
+                        ptx_dec(sd2)
+                        ptx_s(", [%rd")
+                        ptx_dec(pl_a)
+                        ptx_s("];\n")
+                    } else {
+                        ptx_s("    ld.global.u64 %rd")
+                        ptx_dec(sd2)
+                        ptx_s(", [dg_")
+                        ptx_tok_text(stok)
+                        ptx_s("];\n")
+                    }
+                    ptx_last_fresh = 1
+                    return sd2
+                }
+            }
             ptx_refuse("reference to a name that is not a kernel parameter or local (globals and statics are host-side)")
         }
         ptx_refuse_if_marker_read(slot)
@@ -2187,6 +3349,9 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
             ptx_refuse("f64 value used where a uint64 was required")
         }
         if sp == 0 && ptx_call_conv_kind(node) == 2 { ptx_class_of(node) }
+        if sp == 0 && ptx_general_mode != 0 {
+            return ptx_gen_emit_call(node, 1)
+        }
         if sp == 0 {
             ptx_refuse("call to a function other than tid_x/block_idx_x/block_idx_y/tid_local_x/block_dim_x/relu_f32/exp_f32/silu/silu_f32/lds_reduce_sum_f32/lds_reduce_max_f32/rsqrt_f32/rcp_f32/causal_mask_f32/lds_load_f32/lds_store_f32/lds_barrier/atomic_add_u64/int_to_f64/f64_to_int (device-side calls are not lowered; intrinsics are recognised by name)")
         }
@@ -2255,6 +3420,31 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
         // is 0), so no single PTX shift reproduces the host there.
         if ok == 43 || ok == 44 {
             if rhs_is_lit == 0 {
+                if ptx_general_mode != 0 {
+                    uint64 asv = ptx_eval_u64(wl)
+                    uint64 bsv = ptx_eval_u64(wr)
+                    uint64 rsh = ptx_new_r32()
+                    uint64 dsv = ptx_new_r64()
+                    ptx_s("    cvt.u32.u64 %r")
+                    ptx_dec(rsh)
+                    ptx_s(", %rd")
+                    ptx_dec(bsv)
+                    ptx_s(";\n    and.b32 %r")
+                    ptx_dec(rsh)
+                    ptx_s(", %r")
+                    ptx_dec(rsh)
+                    ptx_s(", 63;\n    ")
+                    ptx_s(mn)
+                    ptx_s(" %rd")
+                    ptx_dec(dsv)
+                    ptx_s(", %rd")
+                    ptx_dec(asv)
+                    ptx_s(", %r")
+                    ptx_dec(rsh)
+                    ptx_s(";\n")
+                    ptx_last_fresh = 1
+                    return dsv
+                }
                 ptx_refuse("variable shift amount on uint64 (slices 1 and 2 lower constant shifts only)")
             }
             if rhs_lit > 63 {
@@ -2313,6 +3503,47 @@ fn ptx_eval_u64(uint64 node) -> uint64 {
     }
 
     if wk == 34 {
+        if ptx_general_mode != 0 {
+            uint32 uopt = ast_data1(node)
+            uint64 wuopt = uopt
+            uint64 uok = ptx_tok_kind(wuopt)
+            uint32 uop = ast_child(node)
+            uint64 wuop = uop
+            uint64 uv = ptx_eval_u64(wuop)
+            uint64 ud = ptx_new_r64()
+            if uok == 31 {
+                ptx_s("    sub.u64 %rd")
+                ptx_dec(ud)
+                ptx_s(", 0, %rd")
+                ptx_dec(uv)
+                ptx_s(";\n")
+                ptx_last_fresh = 1
+                return ud
+            }
+            if uok == 26 {
+                ptx_s("    not.b64 %rd")
+                ptx_dec(ud)
+                ptx_s(", %rd")
+                ptx_dec(uv)
+                ptx_s(";\n")
+                ptx_last_fresh = 1
+                return ud
+            }
+            if uok == 27 {
+                uint64 up = ptx_new_pred()
+                ptx_s("    setp.eq.u64 %p")
+                ptx_dec(up)
+                ptx_s(", %rd")
+                ptx_dec(uv)
+                ptx_s(", 0;\n    selp.u64 %rd")
+                ptx_dec(ud)
+                ptx_s(", 1, 0, %p")
+                ptx_dec(up)
+                ptx_s(";\n")
+                ptx_last_fresh = 1
+                return ud
+            }
+        }
         ptx_refuse("unary operator on a uint64 value")
     }
 
@@ -2981,6 +4212,36 @@ fn ptx_eval_f32(uint64 node) -> uint64 {
         ptx_refuse("integer literal used where an f32 was required (write it as a decimal, e.g. 1.0)")
     }
 
+    if wk == 35 && ptx_general_mode != 0 {
+        uint32 fct = ast_data1(node)
+        uint64 wfct = fct
+        if ptx_tok_is(wfct, "f64_to_f32", 10) != 0 {
+            uint64 fa = ptx_eval_as_f64(ptx_call_arg(node, 0))
+            uint64 fd = ptx_new_f32()
+            ptx_s("    cvt.rn.f32.f64 %f")
+            ptx_dec(fd)
+            ptx_s(", %fd")
+            ptx_dec(fa)
+            ptx_s(";\n")
+            ptx_last_fresh = 1
+            return fd
+        }
+        if ptx_tok_is(wfct, "f16_to_f32", 10) != 0 {
+            uint64 ha = ptx_eval_u64(ptx_call_arg(node, 0))
+            uint64 fd2 = ptx_new_f32()
+            ptx_s("    { .reg .u16 _hu; .reg .b16 _h; cvt.u16.u64 _hu, %rd")
+            ptx_dec(ha)
+            ptx_s("; mov.b16 _h, _hu; cvt.f32.f16 %f")
+            ptx_dec(fd2)
+            ptx_s(", _h; }\n")
+            ptx_last_fresh = 1
+            return fd2
+        }
+        if ptx_gen_fn_find(wfct) != 0xFFFFFFFF {
+            return ptx_gen_emit_call(node, 1)
+        }
+    }
+
     // relu_f32(x) = x < 0 ? 0 : x, lowered by name:
     //     mov.f32     %fZ, 0f00000000;
     //     setp.lt.f32 %pN, %fX, %fZ;
@@ -3307,6 +4568,25 @@ fn ptx_eval_f64(uint64 node) -> uint64 {
 
     // int_to_f64(x): cvt.rn.f64.s64, the host's cvtsi2sd (signed source,
     // round to nearest -- the default MXCSR mode the host runs in).
+    if wk == 35 && ptx_general_mode != 0 {
+        uint32 dct = ast_data1(node)
+        uint64 wdct = dct
+        if ptx_tok_is(wdct, "f32_to_f64", 10) != 0 {
+            uint64 da = ptx_eval_to_f32(ptx_call_arg(node, 0))
+            uint64 dd = ptx_new_f64()
+            ptx_s("    cvt.f64.f32 %fd")
+            ptx_dec(dd)
+            ptx_s(", %f")
+            ptx_dec(da)
+            ptx_s(";\n")
+            ptx_last_fresh = 1
+            return dd
+        }
+        if ptx_gen_fn_find(wdct) != 0xFFFFFFFF {
+            return ptx_gen_emit_call(node, 1)
+        }
+    }
+
     if wk == 35 && ptx_call_conv_kind(node) == 1 {
         uint64 iv = ptx_eval_u64(ptx_conv_arg(node))
         uint64 id = ptx_new_f64()
@@ -3454,6 +4734,7 @@ fn ptx_eval_to_f32(uint64 node) -> uint64 {
 // and float kind instead, so a signed pointer access stays under the
 // "type other than f32" refusal.
 fn ptx_refuse_if_signed_type_tok(uint64 type_tok) {
+    if ptx_general_mode != 0 { return }
     uint64 tk = ptx_tok_kind(type_tok)
     if tk >= 84 && tk <= 87 {
         ptx_refuse("signed integer local or parameter")
@@ -3499,6 +4780,9 @@ fn ptx_class_local_phrase(uint64 cls) -> uint64 {
 fn ptx_class_of_type_tok(uint64 type_tok) -> uint64 {
     uint64 tk = ptx_tok_kind(type_tok)
     if tk == 83 { return 0 }
+    if ptx_general_mode != 0 {
+        if (tk >= 80 && tk <= 87) || tk == 98 || tk == 99 { return 0 }
+    }
     if tk == 95 { return 1 }
     if tk == 96 { return 2 }
     ptx_refuse_tok("local of type ", type_tok, " (slices 1 and 2 model uint64, f32 and f64 only)")
@@ -3561,6 +4845,43 @@ fn ptx_cond_true(uint64 c) -> uint64 {
     uint64 r = r32
     if wck == 39 || wck == 40 {
         if l == 0 || r == 0 { ptx_refuse("malformed && or || condition") }
+        if ptx_general_mode != 0 {
+            // Short-circuit evaluation for general-purpose device code.
+            uint64 rsc = ptx_new_r32()
+            uint64 lsc = ptx_new_label()
+            uint64 pa_sc = ptx_cond_true(l)
+            if wck == 39 {
+                ptx_s("    mov.u32 %r")
+                ptx_dec(rsc)
+                ptx_s(", 0;\n    @!%p")
+                ptx_dec(pa_sc)
+                ptx_s(" bra $L")
+                ptx_dec(lsc)
+                ptx_s(";\n")
+            } else {
+                ptx_s("    mov.u32 %r")
+                ptx_dec(rsc)
+                ptx_s(", 1;\n    @%p")
+                ptx_dec(pa_sc)
+                ptx_s(" bra $L")
+                ptx_dec(lsc)
+                ptx_s(";\n")
+            }
+            uint64 pb_sc = ptx_cond_true(r)
+            ptx_s("    selp.u32 %r")
+            ptx_dec(rsc)
+            ptx_s(", 1, 0, %p")
+            ptx_dec(pb_sc)
+            ptx_s(";\n")
+            ptx_place_label(lsc)
+            uint64 pd_sc = ptx_new_pred()
+            ptx_s("    setp.ne.u32 %p")
+            ptx_dec(pd_sc)
+            ptx_s(", %r")
+            ptx_dec(rsc)
+            ptx_s(", 0;\n")
+            return pd_sc
+        }
         ptx_logical_depth = ptx_logical_depth + 1
         uint64 pa = ptx_cond_true(l)
         uint64 pb = ptx_cond_true(r)
@@ -3576,6 +4897,16 @@ fn ptx_cond_true(uint64 c) -> uint64 {
         return pd
     }
     if wck != 38 {
+        if ptx_general_mode != 0 {
+            uint64 tv = ptx_eval_u64(c)
+            uint64 tp = ptx_new_pred()
+            ptx_s("    setp.ne.u64 %p")
+            ptx_dec(tp)
+            ptx_s(", %rd")
+            ptx_dec(tv)
+            ptx_s(", 0;\n")
+            return tp
+        }
         ptx_refuse_kind_named("condition that is not a comparison or a && / || of comparisons", wck)
     }
     if l == 0 || r == 0 { ptx_refuse("malformed comparison") }
@@ -3834,12 +5165,11 @@ fn ptx_refuse_expr_stmt(uint64 node) {
             // emit before the gate could refuse it.
             uint64 s = ptx_stage2_gate(we, 0)
             if ptx_stmt_call_dispatch(node) != 0 { return }
-            // Unreachable for the nine names that exist today: the gate has
-            // already refused the six with an f32 value lowering for
-            // discarding their result, and the dispatch above lowered the
-            // other three. It is the backstop for a tenth name added to
-            // ptx_call_stage2 without a statement lowering.
             if s != 0 { ptx_refuse_stage2_interim(s) }
+            if ptx_general_mode != 0 {
+                ptx_gen_emit_call(we, 0)
+                return
+            }
         }
     }
     ptx_refuse_kind("expression statement", 16)
@@ -3881,6 +5211,42 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
     // VarDecl
     if wk == 10 {
         if ast_data3(node) != 0 {
+            if ptx_general_mode != 0 {
+                uint32 att = ast_data1(node)
+                uint64 watt = att
+                uint64 atk = ptx_tok_kind(watt)
+                uint64 aesz = 8
+                if atk == 80 || atk == 84 || atk == 98 || atk == 99 { aesz = 1 }
+                else if atk == 81 || atk == 85 { aesz = 2 }
+                else if atk == 82 || atk == 86 || atk == 95 { aesz = 4 }
+                uint32 astok = ast_data3(node)
+                uint64 wastok = astok
+                uint64 acnt = ptx_int_lit_value(wastok)
+                uint64 abytes = acnt * aesz
+                if abytes == 0 { abytes = 8 }
+                uint64 lid = ptx_loc_seq
+                ptx_loc_seq = ptx_loc_seq + 1
+                ptx_loc_s("    .local .align 8 .b8 _la_")
+                ptx_loc_dec(lid)
+                ptx_loc_s("[")
+                ptx_loc_dec(abytes)
+                ptx_loc_s("];\n")
+                uint64 lreg = ptx_new_r64()
+                ptx_s("    cvta.local.u64 %rd")
+                ptx_dec(lreg)
+                ptx_s(", _la_")
+                ptx_dec(lid)
+                ptx_s(";\n")
+                uint32 ant = ast_data2(node)
+                uint64 want = ant
+                uint64 aslot = ptx_var_find(want)
+                if aslot != 0xFFFFFFFF {
+                    ptx_mov(0, 0, ptx_var_reg_at(aslot), lreg)
+                } else {
+                    ptx_var_add(want, 0, lreg)
+                }
+                return
+            }
             ptx_refuse("local array declaration (arrays are not lowered; shared memory is reached only through the lds_* intrinsics)")
         }
         uint32 tt = ast_data1(node)
@@ -3910,7 +5276,8 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         // is the same variable either way.
         uint32 dnt = ast_data2(node)
         uint64 wdnt = dnt
-        if ptx_var_find(wdnt) != 0xFFFFFFFF {
+        uint64 existing_slot = ptx_var_find(wdnt)
+        if existing_slot != 0xFFFFFFFF && ptx_general_mode == 0 {
             ptx_refuse_tok("declaration of ", wdnt, " while another declaration of that name (a local or a parameter) is in scope (the host gives locals function scope, so it would rebind the outer variable, possibly changing its type, where PTX would shadow it; rename one of them)")
         }
         ptx_refuse_if_signed_type_tok(wtt)
@@ -3919,6 +5286,23 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 wnt = nt
         uint32 init = ast_child(node)
         uint64 wi = init
+        if existing_slot != 0xFFFFFFFF && ptx_general_mode != 0 {
+            // Host-compatible function-scope rebinding in general mode.
+            uint64 edst = ptx_var_reg_at(existing_slot)
+            uint64 ecls = ptx_var_class_at(existing_slot)
+            if wi == 0 {
+                if ecls == 0 { ptx_s("    mov.u64 %rd"); ptx_dec(edst); ptx_s(", 0;\n") }
+                else if ecls == 2 { ptx_s("    mov.f64 %fd"); ptx_dec(edst); ptx_s(", 0d0000000000000000;\n") }
+                else { ptx_s("    mov.f32 %f"); ptx_dec(edst); ptx_s(", 0f00000000;\n") }
+            } else {
+                uint64 esv = 0
+                if ecls == 1 { esv = ptx_eval_to_f32(wi) }
+                else if ecls == 2 { esv = ptx_eval_as_f64(wi) }
+                else { esv = ptx_eval(wi, ecls) }
+                if esv != edst { ptx_mov(0, ecls, edst, esv) }
+            }
+            return
+        }
         if wi == 0 {
             // A bare declaration has the implicit value 0.
             uint64 z = ptx_new_reg(cls)
@@ -4023,6 +5407,31 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 wnt2 = nt2
         uint64 slot = ptx_var_find(wnt2)
         if slot == 0xFFFFFFFF {
+            if ptx_general_mode != 0 {
+                uint64 gsi = ptx_gen_find_static(wnt2)
+                if gsi != 0xFFFFFFFF {
+                    ptx_gen_mark_static(gsi)
+                    uint32 grhs = ast_child(node)
+                    uint64 wgrhs = grhs
+                    uint64 gsv = ptx_eval_u64(wgrhs)
+                    uint64 gstok = ptx_gen_static_tok(gsi)
+                    if ptx_gen_static_is_per_lane(gsi) != 0 {
+                        uint64 pl_sa = ptx_gen_per_lane_addr(gstok)
+                        ptx_s("    st.global.u64 [%rd")
+                        ptx_dec(pl_sa)
+                        ptx_s("], %rd")
+                        ptx_dec(gsv)
+                        ptx_s(";\n")
+                    } else {
+                        ptx_s("    st.global.u64 [dg_")
+                        ptx_tok_text(gstok)
+                        ptx_s("], %rd")
+                        ptx_dec(gsv)
+                        ptx_s(";\n")
+                    }
+                    return
+                }
+            }
             ptx_refuse("assignment to a name that is not a kernel parameter or local")
         }
         // Refused rather than clearing the flag. Clearing it would let a read
@@ -4097,6 +5506,68 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 wts = ts
         uint32 fk = ast_data3(node)
         uint64 wfk = fk & 15
+        if ptx_general_mode != 0 && wfk == 0 && (wts == 1 || wts == 2 || wts == 4 || wts == 8) {
+            uint32 gae = ast_child(node)
+            uint64 wgae = gae
+            uint64 gar = ptx_eval_u64(wgae)
+            uint32 gdt = ast_data2(node)
+            uint64 wgdt = gdt
+            uint64 gslot = ptx_var_find(wgdt)
+            uint64 gstat = 0xFFFFFFFF
+            if gslot == 0xFFFFFFFF {
+                gstat = ptx_gen_find_static(wgdt)
+                if gstat == 0xFFFFFFFF {
+                    ptx_refuse("unsafe pointer load into unknown variable")
+                }
+                ptx_gen_mark_static(gstat)
+            }
+            uint64 dst_reg = 0
+            if gslot != 0xFFFFFFFF {
+                dst_reg = ptx_var_reg_at(gslot)
+            } else {
+                dst_reg = ptx_new_r64()
+            }
+            if wts == 8 {
+                if (fk & 16) != 0 { ptx_s("    ld.volatile.u64 %rd") } else { ptx_s("    ld.u64 %rd") }
+                ptx_dec(dst_reg)
+                ptx_s(", [%rd")
+                ptx_dec(gar)
+                ptx_s("];\n")
+            } else {
+                uint64 rtmp = ptx_new_r32()
+                if (fk & 16) != 0 { ptx_s("    ld.volatile.") } else { ptx_s("    ld.") }
+                if wts == 1 { ptx_s("u8") }
+                else if wts == 2 { ptx_s("u16") }
+                else { ptx_s("u32") }
+                ptx_s(" %r")
+                ptx_dec(rtmp)
+                ptx_s(", [%rd")
+                ptx_dec(gar)
+                ptx_s("];\n    cvt.u64.u32 %rd")
+                ptx_dec(dst_reg)
+                ptx_s(", %r")
+                ptx_dec(rtmp)
+                ptx_s(";\n")
+            }
+            if gslot == 0xFFFFFFFF {
+                uint64 gstok2 = ptx_gen_static_tok(gstat)
+                if ptx_gen_static_is_per_lane(gstat) != 0 {
+                    uint64 pl_la = ptx_gen_per_lane_addr(gstok2)
+                    ptx_s("    st.global.u64 [%rd")
+                    ptx_dec(pl_la)
+                    ptx_s("], %rd")
+                    ptx_dec(dst_reg)
+                    ptx_s(";\n")
+                } else {
+                    ptx_s("    st.global.u64 [dg_")
+                    ptx_tok_text(gstok2)
+                    ptx_s("], %rd")
+                    ptx_dec(dst_reg)
+                    ptx_s(";\n")
+                }
+            }
+            return
+        }
         if wfk == 3 { ptx_refuse("f16 pointer type (out of scope in slice 1)") }
         uint64 lcls = ptx_ptr_class(wts, wfk)
         if lcls == 3 {
@@ -4166,6 +5637,38 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         uint64 wts2 = ts2
         uint32 fk2 = ast_data3(node)
         uint64 wfk2 = fk2 & 15
+        if ptx_general_mode != 0 && wfk2 == 0 && (wts2 == 1 || wts2 == 2 || wts2 == 4 || wts2 == 8) {
+            uint32 gae2 = ast_child(node)
+            uint64 wgae2 = gae2
+            uint64 gar2 = ptx_eval_u64(wgae2)
+            uint32 gve2 = ast_data2(node)
+            uint64 wgve2 = gve2
+            uint64 gvr2 = ptx_eval_u64(wgve2)
+            if wts2 == 8 {
+                if (fk2 & 16) != 0 { ptx_s("    st.volatile.u64 [%rd") } else { ptx_s("    st.u64 [%rd") }
+                ptx_dec(gar2)
+                ptx_s("], %rd")
+                ptx_dec(gvr2)
+                ptx_s(";\n")
+            } else {
+                uint64 rtmp2 = ptx_new_r32()
+                ptx_s("    cvt.u32.u64 %r")
+                ptx_dec(rtmp2)
+                ptx_s(", %rd")
+                ptx_dec(gvr2)
+                ptx_s(";\n")
+                if (fk2 & 16) != 0 { ptx_s("    st.volatile.") } else { ptx_s("    st.") }
+                if wts2 == 1 { ptx_s("u8") }
+                else if wts2 == 2 { ptx_s("u16") }
+                else { ptx_s("u32") }
+                ptx_s(" [%rd")
+                ptx_dec(gar2)
+                ptx_s("], %r")
+                ptx_dec(rtmp2)
+                ptx_s(";\n")
+            }
+            return
+        }
         if wfk2 == 3 { ptx_refuse("f16 pointer type (out of scope in slice 1)") }
         uint64 scls = ptx_ptr_class(wts2, wfk2)
         if scls == 3 {
@@ -4321,11 +5824,26 @@ fn ptx_stmt(uint64 node, uint64 tail_join) {
         return
     }
 
-    // return: `ret`, from anywhere. A kernel has no return type, so a value is
-    // refused (the kernel-level check refuses a declared return type first).
+    // return: `ret`, from anywhere. In a `.func` with a return type, store
+    // the return value into `_ret` first.
     if wk == 12 {
         uint32 rv32 = ast_child(node)
         uint64 wrv = rv32
+        if ptx_in_func != 0 && ptx_func_ret_cls != 3 {
+            if wrv != 0 {
+                uint64 rvreg = 0
+                if ptx_func_ret_cls == 1 { rvreg = ptx_eval_to_f32(wrv) }
+                else if ptx_func_ret_cls == 2 { rvreg = ptx_eval_as_f64(wrv) }
+                else { rvreg = ptx_eval_u64(wrv) }
+                ptx_s("    st.param.")
+                ptx_s(ptx_class_type_name(ptx_func_ret_cls))
+                ptx_s(" [_ret], ")
+                ptx_reg(ptx_func_ret_cls, rvreg)
+                ptx_s(";\n")
+            }
+            ptx_s("    ret;\n")
+            return
+        }
         if wrv != 0 { ptx_refuse("return with a value (a PTX .entry returns nothing)") }
         ptx_note_loop_cf()
         ptx_s("    ret;\n")
@@ -4394,6 +5912,9 @@ fn ptx_emit_kernel(uint64 fn_node) {
     ptx_saw_loop_cf = 0
     ptx_logical_depth = 0
     ptx_uni_top = 0
+    ptx_in_func = 0
+    ptx_func_ret_cls = 3
+    ptx_loc_len = 0
 
     // Signature. `.visible .entry <name>` is UNMANGLED so
     // cuModuleGetFunction(..., "<name>") resolves it.
@@ -4488,6 +6009,9 @@ fn ptx_emit_kernel(uint64 fn_node) {
         ptx_dec(ptx_lds_need)
         ptx_s("];\n")
     }
+    if ptx_loc_len != 0 {
+        ptx_put(ptx_loc_buf, ptx_loc_len)
+    }
 
     // .reg declarations from the high-water marks, then the body.
     ptx_emit_reg_decl("pred", " ", "%p", ptx_n_pred)
@@ -4502,6 +6026,138 @@ fn ptx_emit_kernel(uint64 fn_node) {
     ptx_put(ptx_body_buf, ptx_body_len)
     ptx_s("}\n")
 
+    ptx_kernel_tok = 0
+}
+
+fn ptx_emit_func_sig(uint64 fn_node, uint64 is_proto) {
+    uint32 fnt = ast_data1(fn_node)
+    uint64 wfnt = fnt
+    uint64 rcls = ptx_gen_fn_ret_cls(fn_node)
+    if is_proto != 0 { ptx_s(".func ") } else { ptx_s("\n.func ") }
+    if rcls != 3 {
+        ptx_s("(.param .")
+        ptx_s(ptx_class_type_name(rcls))
+        ptx_s(" _ret) ")
+    }
+    ptx_s("df_")
+    ptx_tok_text(wfnt)
+    ptx_s("(")
+    uint64 np = 0
+    uint32 p0 = ast_child(fn_node)
+    uint64 wp = p0
+    while wp != 0 {
+        uint32 ptt = ast_data1(wp)
+        uint64 wptt = ptt
+        uint64 pcls = ptx_class_of_type_tok(wptt)
+        if np != 0 { ptx_s(", ") }
+        ptx_s(".param .")
+        ptx_s(ptx_class_type_name(pcls))
+        ptx_s(" _p")
+        ptx_dec(np)
+        np = np + 1
+        uint32 pn = ast_next(wp)
+        wp = pn
+    }
+    if is_proto != 0 { ptx_s(");\n") } else { ptx_s(")\n{\n") }
+}
+
+fn ptx_emit_func(uint64 fn_node) {
+    uint32 fnt = ast_data1(fn_node)
+    ptx_kernel_tok = fnt
+    ptx_in_func = 1
+    ptx_func_ret_cls = ptx_gen_fn_ret_cls(fn_node)
+
+    ptx_n_pred = 0
+    ptx_n_r32 = 0
+    ptx_n_r64 = 0
+    ptx_n_f32 = 0
+    ptx_n_f64 = 0
+    ptx_var_count = 0
+    ptx_label_seq = 0
+    ptx_body_len = 0
+    ptx_nonuniform_depth = 0
+    ptx_lds_need = 0
+    ptx_label_end_pos = 0
+    ptx_label_end_num = 0
+    ptx_loop_head = 0
+    ptx_loop_exit = 0
+    ptx_saw_barrier = 0
+    ptx_saw_loop_cf = 0
+    ptx_logical_depth = 0
+    ptx_uni_top = 0
+    ptx_loc_len = 0
+
+    ptx_to_body = 0
+    ptx_emit_func_sig(fn_node, 0)
+
+    uint64 np = 0
+    uint32 p0 = ast_child(fn_node)
+    uint64 wp = p0
+    while wp != 0 {
+        uint32 ptt = ast_data1(wp)
+        uint64 wptt = ptt
+        uint64 pcls = ptx_class_of_type_tok(wptt)
+        uint64 reg = ptx_new_reg(pcls)
+        uint32 pnt = ast_data2(wp)
+        uint64 wpnt = pnt
+        ptx_to_body = 1
+        ptx_s("    ld.param.")
+        ptx_s(ptx_class_type_name(pcls))
+        ptx_s(" ")
+        ptx_reg(pcls, reg)
+        ptx_s(", [_p")
+        ptx_dec(np)
+        ptx_s("];\n")
+        ptx_to_body = 0
+        ptx_var_add(wpnt, pcls, reg)
+        np = np + 1
+        uint32 pn = ast_next(wp)
+        wp = pn
+    }
+
+    ptx_to_body = 1
+    uint32 body = ast_data3(fn_node)
+    uint64 wb = body
+    if wb != 0 { ptx_stmt(wb, 0) }
+    if ptx_func_ret_cls != 3 {
+        uint64 zret = ptx_new_reg(ptx_func_ret_cls)
+        if ptx_func_ret_cls == 0 {
+            ptx_s("    mov.u64 %rd")
+            ptx_dec(zret)
+            ptx_s(", 0;\n")
+        } else if ptx_func_ret_cls == 2 {
+            ptx_s("    mov.f64 %fd")
+            ptx_dec(zret)
+            ptx_s(", 0d0000000000000000;\n")
+        } else {
+            ptx_s("    mov.f32 %f")
+            ptx_dec(zret)
+            ptx_s(", 0f00000000;\n")
+        }
+        ptx_s("    st.param.")
+        ptx_s(ptx_class_type_name(ptx_func_ret_cls))
+        ptx_s(" [_ret], ")
+        ptx_reg(ptx_func_ret_cls, zret)
+        ptx_s(";\n")
+    }
+    ptx_s("    ret;\n")
+    ptx_to_body = 0
+
+    if ptx_loc_len != 0 {
+        ptx_put(ptx_loc_buf, ptx_loc_len)
+    }
+    ptx_emit_reg_decl("pred", " ", "%p", ptx_n_pred)
+    ptx_emit_reg_decl("u32", "  ", "%r", ptx_n_r32)
+    ptx_emit_reg_decl("u64", "  ", "%rd", ptx_n_r64)
+    ptx_emit_reg_decl("f32", "  ", "%f", ptx_n_f32)
+    ptx_emit_reg_decl("f64", "  ", "%fd", ptx_n_f64)
+    uint64 any_reg = ptx_n_pred + ptx_n_r32 + ptx_n_r64 + ptx_n_f32 + ptx_n_f64
+    if any_reg != 0 { ptx_s("\n") }
+    ptx_put(ptx_body_buf, ptx_body_len)
+    ptx_s("}\n")
+
+    ptx_in_func = 0
+    ptx_func_ret_cls = 3
     ptx_kernel_tok = 0
 }
 
@@ -4529,6 +6185,7 @@ fn ptx_emit_from_module(uint64 root, uint64 source, uint64 out_buf, uint64 out_c
         // Same size as the module buffer main.mlr hands us: a single
         // kernel's body can be almost the whole module.
         ptx_body_cap = 1048576
+        if ptx_general_mode != 0 { ptx_body_cap = 16777216 }
         ptx_body_buf = cg_alloc(ptx_body_cap)
     }
     ptx_body_len = 0
@@ -4561,6 +6218,136 @@ fn ptx_emit_from_module(uint64 root, uint64 source, uint64 out_buf, uint64 out_c
         cg_exit(1)
     }
     if kernels == 0 { return 3 }
+
+    if ptx_general_mode != 0 {
+        ptx_gen_init()
+        // Collect all FnDecls in root.
+        uint32 fc = ast_child(root)
+        uint64 wfc = fc
+        while wfc != 0 {
+            uint32 fk = ast_kind(wfc)
+            uint64 wfk = fk
+            if wfk == 2 {
+                if ptx_fn_count < 4096 {
+                    uint64 fp = ptx_fn_nodes + ptx_fn_count * 8
+                    unsafe { *(fp as uint64) = wfc }
+                    ptx_fn_count = ptx_fn_count + 1
+                }
+            }
+            uint32 fnx = ast_next(wfc)
+            wfc = fnx
+        }
+        // Trace reachability from selected @kernel functions.
+        uint64 fi0 = 0
+        while fi0 < ptx_fn_count {
+            uint64 fn0 = ptx_gen_fn_node_at(fi0)
+            if ast_fn_is_kernel(fn0) != 0 && ptx_kernel_selected(fn0) != 0 {
+                uint32 kb = ast_data3(fn0)
+                uint64 wkb = kb
+                ptx_gen_scan_node(wkb)
+            }
+            fi0 = fi0 + 1
+        }
+        // Emit all reachable .func bodies and selected .entry kernels into a
+        // staging buffer first, so string literals and referenced statics are
+        // discovered automatically during lowering.
+        uint64 stage_buf = cg_alloc(out_cap)
+        ptx_out_buf = stage_buf
+        ptx_out_cap = out_cap
+        ptx_out_len = 0
+        uint64 fi1 = 0
+        while fi1 < ptx_fn_count {
+            uint64 rp1 = ptx_fn_reach + fi1 * 8
+            uint64 r1 = 0
+            unsafe { *(rp1 as uint64) -> r1 }
+            if r1 != 0 {
+                ptx_emit_func(ptx_gen_fn_node_at(fi1))
+            }
+            fi1 = fi1 + 1
+        }
+        uint64 fi2 = 0
+        while fi2 < ptx_fn_count {
+            uint64 fn2 = ptx_gen_fn_node_at(fi2)
+            if ast_fn_is_kernel(fn2) != 0 && ptx_kernel_selected(fn2) != 0 {
+                ptx_emit_kernel(fn2)
+            }
+            fi2 = fi2 + 1
+        }
+        uint64 stage_len = ptx_out_len
+
+        // Now assemble the final PTX module in out_buf:
+        //   1. Header
+        //   2. Referenced .global static variables
+        //   3. .global string literals
+        //   4. .func forward declarations
+        //   5. Staged .func and .entry bodies
+        ptx_out_buf = out_buf
+        ptx_out_cap = out_cap
+        ptx_out_len = 0
+        ptx_to_body = 0
+        ptx_s(ptx_header_text())
+        ptx_s(".global .align 8 .u64 _ptx_arena_base = 0;\n.global .align 8 .u64 _ptx_arena_cur = 0;\n.global .align 8 .u64 _ptx_arena_end = 0;\n.shared .align 8 .u64 _ptx_lds_blk[16];\n")
+        if ptx_lanes > 1 {
+            ptx_s(".global .align 8 .u64 _ptx_lane_alloc[")
+            ptx_dec(ptx_lanes)
+            ptx_s("];\n")
+        } else {
+            ptx_s(".global .align 8 .u64 _ptx_lane_alloc = 0;\n")
+        }
+        uint64 si = 0
+        while si < static_count && si < 4096 {
+            uint64 sup = ptx_stat_used + si * 8
+            uint64 used = 0
+            unsafe { *(sup as uint64) -> used }
+            if used != 0 {
+                uint64 stok = ptx_gen_static_tok(si)
+                uint64 asz = ptx_gen_static_arr_size(si)
+                if asz != 0 {
+                    ptx_s(".global .align 8 .b8 dg_")
+                    ptx_tok_text(stok)
+                    ptx_s("[")
+                    ptx_dec(asz)
+                    ptx_s("];\n")
+                } else if ptx_gen_static_is_per_lane(si) != 0 {
+                    uint64 ivl = ptx_gen_static_init_val(si)
+                    ptx_s(".global .align 8 .u64 dg_")
+                    ptx_tok_text(stok)
+                    ptx_s("[")
+                    ptx_dec(ptx_lanes)
+                    ptx_s("] = {")
+                    uint64 li2 = 0
+                    while li2 < ptx_lanes {
+                        if li2 != 0 { ptx_s(",") }
+                        ptx_dec(ivl)
+                        li2 = li2 + 1
+                    }
+                    ptx_s("};\n")
+                } else {
+                    ptx_s(".global .align 8 .u64 dg_")
+                    ptx_tok_text(stok)
+                    ptx_s(" = ")
+                    ptx_dec(ptx_gen_static_init_val(si))
+                    ptx_s(";\n")
+                }
+            }
+            si = si + 1
+        }
+        if ptx_str_len != 0 {
+            ptx_put(ptx_str_buf, ptx_str_len)
+        }
+        uint64 fi3 = 0
+        while fi3 < ptx_fn_count {
+            uint64 rp3 = ptx_fn_reach + fi3 * 8
+            uint64 r3 = 0
+            unsafe { *(rp3 as uint64) -> r3 }
+            if r3 != 0 {
+                ptx_emit_func_sig(ptx_gen_fn_node_at(fi3), 1)
+            }
+            fi3 = fi3 + 1
+        }
+        ptx_put(stage_buf, stage_len)
+        return ptx_out_len
+    }
 
     ptx_s(ptx_header_text())
     uint32 c1 = ast_child(root)

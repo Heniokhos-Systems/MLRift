@@ -636,50 +636,37 @@ fn ir_emit(uint64 opcode, uint64 dest, uint64 src1, uint64 src2, uint64 imm64, u
     }
 
     uint64 idx = ir_insn_count
-    // Parallel-table the current statement's source token. Per-insn
-    // granularity would be nicer but statement-level is enough for
-    // file:line mapping and keeps the insn layout untouched.
+    // Parallel-table the current statement's source token.
     uint64 st_slot = ir_insn_src_tok + idx * 4
     uint32 st = ir_current_src_tok
     unsafe { *(st_slot as uint32) = st }
-    ir_insn_count = ir_insn_count + 1
-    uint64 base = ir_insn_base(idx)
+    ir_insn_count = idx + 1
+    uint64 base = ir_insn_buf + idx * 32
 
-    // opcode  [0..4)
-    uint32 op32 = opcode
-    unsafe { *(base as uint32) = op32 }
+    // Pack [0..8) = opcode | (dest << 32), [8..16) = src1 | (src2 << 32)
+    uint64 w0 = (opcode & 0xFFFFFFFF) | ((dest & 0xFFFFFFFF) << 32)
+    uint64 w1 = (src1 & 0xFFFFFFFF) | ((src2 & 0xFFFFFFFF) << 32)
+    uint64 w3 = (bb & 0xFFFFFFFF) | (0xFFFFFFFF << 32)
+    unsafe { *(base as uint64) = w0 }
+    unsafe { *((base + 8) as uint64) = w1 }
+    unsafe { *((base + 16) as uint64) = imm64 }
+    unsafe { *((base + 24) as uint64) = w3 }
 
-    // dest_vreg [4..8)
-    uint64 p4 = base + 4
-    uint32 d32 = dest
-    unsafe { *(p4 as uint32) = d32 }
-
-    // src1 [8..12)
-    uint64 p8 = base + 8
-    uint32 s1 = src1
-    unsafe { *(p8 as uint32) = s1 }
-
-    // src2 [12..16)
-    uint64 p12 = base + 12
-    uint32 s2 = src2
-    unsafe { *(p12 as uint32) = s2 }
-
-    // imm64 [16..24)
-    uint64 p16 = base + 16
-    unsafe { *(p16 as uint64) = imm64 }
-
-    // bb_idx [24..28)
-    uint64 p24 = base + 24
-    uint32 bb32 = bb
-    unsafe { *(p24 as uint32) = bb32 }
-
-    // next [28..32) — end of list sentinel
-    uint64 p28 = base + 28
-    uint32 sentinel = 0xFFFFFFFF
-    unsafe { *(p28 as uint32) = sentinel }
-
-    // Append this instruction to the basic block's list
-    ir_bb_append_insn(bb, idx)
+    // Inline ir_bb_append_insn(bb, idx)
+    uint64 bb_base = ir_bb_buf + bb * 16
+    uint32 first = 0
+    unsafe { *(bb_base as uint32) -> first }
+    uint32 ii = idx
+    if first == 0xFFFFFFFF {
+        unsafe { *(bb_base as uint32) = ii }
+        unsafe { *((bb_base + 4) as uint32) = ii }
+    } else {
+        uint32 last = 0
+        unsafe { *((bb_base + 4) as uint32) -> last }
+        uint64 prev_next = ir_insn_buf + last * 32 + 28
+        unsafe { *(prev_next as uint32) = ii }
+        unsafe { *((bb_base + 4) as uint32) = ii }
+    }
 
     return idx
 }
@@ -981,9 +968,9 @@ static uint64 ir_scr_arena = 0
 static uint64 ir_scr_top = 0
 
 fn ir_scr_alloc(uint64 n) -> uint64 {
-    if ir_scr_arena == 0 { ir_scr_arena = cg_alloc(4194304) }
+    if ir_scr_arena == 0 { ir_scr_arena = cg_alloc(524288) }
     uint64 rn = (n + 15) & 0xFFFFFFFFFFFFFFF0
-    if ir_scr_top + rn > 4194304 {
+    if ir_scr_top + rn > 524288 {
         write(2, "error: ir scratch arena overflow\n", 33)
         cg_exit(1)
     }
@@ -997,100 +984,108 @@ fn ir_scr_free(uint64 n) {
     ir_scr_top = ir_scr_top - rn
 }
 
-fn ir_bi_add(uint64 c0, uint64 len) {
-    uint64 p = ir_bi_filter + c0 * 32 + len
+fn ir_bi_add_str(uint64 sp, uint64 len) {
+    if len == 0 || len >= 32 { return }
+    uint64 c0 = 0
+    unsafe { *(sp as uint8) -> c0 }
+    uint64 c1 = 0
+    if len > 1 { unsafe { *((sp + 1) as uint8) -> c1 } }
+    uint64 clast = 0
+    unsafe { *((sp + len - 1) as uint8) -> clast }
+    uint64 h = (((c0 * 31 + c1) * 31 + clast) * 17 + len) & 4095
+    uint64 p = ir_bi_filter + h
     uint8 one = 1
     unsafe { *(p as uint8) = one }
 }
 
 fn ir_bi_filter_init() {
     if ir_bi_filter != 0 { return }
-    ir_bi_filter = cg_alloc(128 * 32)
-    memset(ir_bi_filter, 0, 128 * 32)
-    ir_bi_add(100, 12)   // dcache_flush
-    ir_bi_add(100, 3)   // dmb
-    ir_bi_add(100, 3)   // dsb
-    ir_bi_add(100, 7)   // dealloc
-    ir_bi_add(101, 12)   // exec_process
-    ir_bi_add(101, 17)   // exec_process_argv
-    ir_bi_add(101, 4)   // exit
-    ir_bi_add(102, 10)   // f16_to_f32
-    ir_bi_add(102, 10)   // f32_to_f16
-    ir_bi_add(102, 10)   // f32_to_f64
-    ir_bi_add(102, 10)   // f32_to_int
-    ir_bi_add(102, 10)   // f64_to_f32
-    ir_bi_add(102, 10)   // f64_to_int
-    ir_bi_add(102, 10)   // file_close
-    ir_bi_add(102, 10)   // file_write
-    ir_bi_add(102, 7)   // fma_f64
-    ir_bi_add(102, 7)   // fn_addr
-    ir_bi_add(102, 8)   // fmt_uint
-    ir_bi_add(102, 9)   // file_open
-    ir_bi_add(102, 9)   // file_read
-    ir_bi_add(102, 9)   // file_size
-    ir_bi_add(103, 11)   // get_arch_id
-    ir_bi_add(103, 13)   // get_target_os
-    ir_bi_add(103, 15)   // get_module_path
-    ir_bi_add(105, 10)   // int_to_f32
-    ir_bi_add(105, 10)   // int_to_f64
-    ir_bi_add(105, 17)   // icache_invalidate
-    ir_bi_add(105, 3)   // isb
-    ir_bi_add(108, 5)   // load8
-    ir_bi_add(108, 6)   // load16
-    ir_bi_add(108, 6)   // load32
-    ir_bi_add(108, 6)   // load64
-    ir_bi_add(109, 6)   // memcpy
-    ir_bi_add(109, 6)   // memset
-    ir_bi_add(112, 11)   // println_str
-    ir_bi_add(112, 5)   // print
-    ir_bi_add(112, 7)   // println
-    ir_bi_add(112, 9)   // print_str
-    ir_bi_add(114, 4)   // read
-    ir_bi_add(115, 11)   // syscall_raw
-    ir_bi_add(115, 14)   // set_executable
-    ir_bi_add(115, 4)   // sqrt
-    ir_bi_add(115, 6)   // store8
-    ir_bi_add(115, 6)   // str_eq
-    ir_bi_add(115, 7)   // store16
-    ir_bi_add(115, 7)   // store32
-    ir_bi_add(115, 7)   // store64
-    ir_bi_add(115, 7)   // str_len
-    ir_bi_add(115, 8)   // sqrt_f32
-    ir_bi_add(115, 8)   // sqrt_f64
-    ir_bi_add(115, 9)   // signed_ge
-    ir_bi_add(115, 9)   // signed_gt
-    ir_bi_add(115, 9)   // signed_le
-    ir_bi_add(115, 9)   // signed_lt
-    ir_bi_add(116, 7)   // time_ns
-    ir_bi_add(118, 6)   // vload8
-    ir_bi_add(118, 7)   // vload16
-    ir_bi_add(118, 7)   // vload32
-    ir_bi_add(118, 7)   // vload64
-    ir_bi_add(118, 7)   // vstore8
-    ir_bi_add(118, 8)   // vstore16
-    ir_bi_add(118, 8)   // vstore32
-    ir_bi_add(118, 8)   // vstore64
-    ir_bi_add(119, 5)   // write
-    ir_bi_add(97, 10)   // atomic_add
-    ir_bi_add(97, 10)   // atomic_and
-    ir_bi_add(97, 10)   // atomic_cas
-    ir_bi_add(97, 10)   // atomic_sub
-    ir_bi_add(97, 10)   // atomic_xor
-    ir_bi_add(97, 11)   // atomic_load
-    ir_bi_add(97, 12)   // atomic_store
-    ir_bi_add(97, 5)   // alloc
-    ir_bi_add(97, 9)   // atomic_or
-    ir_bi_add(98, 10)   // bit_insert
-    ir_bi_add(98, 10)   // bit_toggle
-    ir_bi_add(98, 7)   // bit_get
-    ir_bi_add(98, 7)   // bit_set
-    ir_bi_add(98, 9)   // bit_clear
-    ir_bi_add(98, 9)   // bit_range
-    ir_bi_add(99, 8)   // call_ptr
-    ir_bi_add(99, 14)   // call_ptr_win64
-    ir_bi_add(119, 16)   // win_load_library
-    ir_bi_add(119, 20)   // win_get_proc_address
-    ir_bi_add(95, 24)   // __mlr_darwin_ticks_to_ns (hidden, --test-darwin-ticks-to-ns)
+    ir_bi_filter = cg_alloc(4096)
+    memset(ir_bi_filter, 0, 4096)
+    ir_bi_add_str("dcache_flush", 12)
+    ir_bi_add_str("dmb", 3)
+    ir_bi_add_str("dsb", 3)
+    ir_bi_add_str("dealloc", 7)
+    ir_bi_add_str("exec_process", 12)
+    ir_bi_add_str("exec_process_argv", 17)
+    ir_bi_add_str("exit", 4)
+    ir_bi_add_str("f16_to_f32", 10)
+    ir_bi_add_str("f32_to_f16", 10)
+    ir_bi_add_str("f32_to_f64", 10)
+    ir_bi_add_str("f32_to_int", 10)
+    ir_bi_add_str("f64_to_f32", 10)
+    ir_bi_add_str("f64_to_int", 10)
+    ir_bi_add_str("file_close", 10)
+    ir_bi_add_str("file_write", 10)
+    ir_bi_add_str("fma_f64", 7)
+    ir_bi_add_str("fn_addr", 7)
+    ir_bi_add_str("fmt_uint", 8)
+    ir_bi_add_str("file_open", 9)
+    ir_bi_add_str("file_read", 9)
+    ir_bi_add_str("file_size", 9)
+    ir_bi_add_str("get_arch_id", 11)
+    ir_bi_add_str("get_target_os", 13)
+    ir_bi_add_str("get_module_path", 15)
+    ir_bi_add_str("int_to_f32", 10)
+    ir_bi_add_str("int_to_f64", 10)
+    ir_bi_add_str("icache_invalidate", 17)
+    ir_bi_add_str("isb", 3)
+    ir_bi_add_str("load8", 5)
+    ir_bi_add_str("load16", 6)
+    ir_bi_add_str("load32", 6)
+    ir_bi_add_str("load64", 6)
+    ir_bi_add_str("memcpy", 6)
+    ir_bi_add_str("memset", 6)
+    ir_bi_add_str("println_str", 11)
+    ir_bi_add_str("print", 5)
+    ir_bi_add_str("println", 7)
+    ir_bi_add_str("print_str", 9)
+    ir_bi_add_str("read", 4)
+    ir_bi_add_str("syscall_raw", 11)
+    ir_bi_add_str("set_executable", 14)
+    ir_bi_add_str("sqrt", 4)
+    ir_bi_add_str("store8", 6)
+    ir_bi_add_str("str_eq", 6)
+    ir_bi_add_str("store16", 7)
+    ir_bi_add_str("store32", 7)
+    ir_bi_add_str("store64", 7)
+    ir_bi_add_str("str_len", 7)
+    ir_bi_add_str("sqrt_f32", 8)
+    ir_bi_add_str("sqrt_f64", 8)
+    ir_bi_add_str("signed_ge", 9)
+    ir_bi_add_str("signed_gt", 9)
+    ir_bi_add_str("signed_le", 9)
+    ir_bi_add_str("signed_lt", 9)
+    ir_bi_add_str("time_ns", 7)
+    ir_bi_add_str("vload8", 6)
+    ir_bi_add_str("vload16", 7)
+    ir_bi_add_str("vload32", 7)
+    ir_bi_add_str("vload64", 7)
+    ir_bi_add_str("vstore8", 7)
+    ir_bi_add_str("vstore16", 8)
+    ir_bi_add_str("vstore32", 8)
+    ir_bi_add_str("vstore64", 8)
+    ir_bi_add_str("write", 5)
+    ir_bi_add_str("atomic_add", 10)
+    ir_bi_add_str("atomic_and", 10)
+    ir_bi_add_str("atomic_cas", 10)
+    ir_bi_add_str("atomic_sub", 10)
+    ir_bi_add_str("atomic_xor", 10)
+    ir_bi_add_str("atomic_load", 11)
+    ir_bi_add_str("atomic_store", 12)
+    ir_bi_add_str("alloc", 5)
+    ir_bi_add_str("atomic_or", 9)
+    ir_bi_add_str("bit_insert", 10)
+    ir_bi_add_str("bit_toggle", 10)
+    ir_bi_add_str("bit_get", 7)
+    ir_bi_add_str("bit_set", 7)
+    ir_bi_add_str("bit_clear", 9)
+    ir_bi_add_str("bit_range", 9)
+    ir_bi_add_str("call_ptr", 8)
+    ir_bi_add_str("call_ptr_win64", 14)
+    ir_bi_add_str("win_load_library", 16)
+    ir_bi_add_str("win_get_proc_address", 20)
+    ir_bi_add_str("__mlr_darwin_ticks_to_ns", 24)
 }
 
 // Is the slice being emitted right now one where the Microsoft x64 ABI is the
@@ -1125,6 +1120,60 @@ fn ir_win64_abi_active() -> uint64 {
     return 1
 }
 
+static uint64 ir_var_ht_idx = 0
+static uint64 ir_var_ht_gen = 0
+static uint64 ir_var_ht_epoch = 0
+static uint64 ir_var_ht_used = 0
+
+fn ir_var_hash(uint64 q_start, uint64 q_len) -> uint64 {
+    uint64 h = 2166136261
+    uint64 qp = cg_source + q_start
+    uint64 k = 0
+    while k < q_len {
+        uint64 bp = qp + k
+        uint64 c = 0
+        unsafe { *(bp as uint8) -> c }
+        h = (h ^ c) * 16777619
+        k = k + 1
+    }
+    return h & 2047
+}
+
+fn ir_var_ht_insert_one(uint64 ns64, uint64 nl64, uint64 idx) {
+    uint64 h = ir_var_hash(ns64, nl64)
+    uint32 ep32 = ir_var_ht_epoch
+    uint32 idx32_w = idx
+    uint64 step = 0
+    while step < 2048 {
+        uint64 slot = (h + step) & 2047
+        uint64 gp = ir_var_ht_gen + slot * 4
+        uint32 g = 0
+        unsafe { *(gp as uint32) -> g }
+        if g != ep32 {
+            unsafe { *(gp as uint32) = ep32 }
+            uint64 ip = ir_var_ht_idx + slot * 4
+            unsafe { *(ip as uint32) = idx32_w }
+            ir_var_ht_used = ir_var_ht_used + 1
+            return
+        }
+        step = step + 1
+    }
+}
+
+fn ir_var_ht_rebuild() {
+    ir_var_ht_epoch = ir_var_ht_epoch + 1
+    ir_var_ht_used = 0
+    uint64 ri = 0
+    while ri < ir_var_map_count {
+        uint64 sp = ir_var_nstart + ri * 4
+        uint32 ss32 = 0; unsafe { *(sp as uint32) -> ss32 }
+        uint64 lp = ir_var_nlen + ri * 4
+        uint32 sl32 = 0; unsafe { *(lp as uint32) -> sl32 }
+        ir_var_ht_insert_one(ss32, sl32, ri)
+        ri = ri + 1
+    }
+}
+
 fn ir_var_map_init() {
     if ir_var_map == 0 {
         ir_var_map = cg_alloc(1024 * 8)
@@ -1132,6 +1181,13 @@ fn ir_var_map_init() {
         ir_var_nlen = cg_alloc(1024 * 4)
         ir_var_f16 = cg_alloc(1024)
     }
+    if ir_var_ht_idx == 0 {
+        ir_var_ht_idx = cg_alloc(2048 * 4)
+        ir_var_ht_gen = cg_alloc(2048 * 4)
+        memset(ir_var_ht_gen, 0, 2048 * 4)
+    }
+    ir_var_ht_epoch = ir_var_ht_epoch + 1
+    ir_var_ht_used = 0
     ir_var_map_count = 0
     ir_slice_len_count = 0
 }
@@ -1141,24 +1197,30 @@ fn ir_var_find(uint64 name_tok) -> uint64 {
     uint64 q_start = tok_text_start(name_tok)
     uint64 q_len = tok_text_len(name_tok)
     uint64 qp = cg_source + q_start
-    uint64 q_first = 0
-    unsafe { *(qp as uint8) -> q_first }
-    uint64 i = 0
-    while i < ir_var_map_count {
-        uint64 lp = ir_var_nlen + i * 4
-        uint32 sl32 = 0
-        unsafe { *(lp as uint32) -> sl32 }
-        uint64 s_len = sl32
-        if s_len == q_len {
-            uint64 sp = ir_var_nstart + i * 4
-            uint32 ss32 = 0
-            unsafe { *(sp as uint32) -> ss32 }
-            uint64 s_start = ss32
-            uint64 bp = cg_source + s_start
-            uint64 s_first = 0
-            unsafe { *(bp as uint8) -> s_first }
-            if s_first == q_first {
-                uint64 k = 1
+    uint64 h = ir_var_hash(q_start, q_len)
+    uint32 ep32 = ir_var_ht_epoch
+    uint64 step = 0
+    while step < 2048 {
+        uint64 slot = (h + step) & 2047
+        uint64 gp = ir_var_ht_gen + slot * 4
+        uint32 g = 0
+        unsafe { *(gp as uint32) -> g }
+        if g != ep32 { return 0xFFFFFFFF }
+        uint64 ip = ir_var_ht_idx + slot * 4
+        uint32 idx32 = 0
+        unsafe { *(ip as uint32) -> idx32 }
+        uint64 i = idx32
+        if i < ir_var_map_count {
+            uint64 lp = ir_var_nlen + i * 4
+            uint32 sl32 = 0
+            unsafe { *(lp as uint32) -> sl32 }
+            uint64 s_len = sl32
+            if s_len == q_len {
+                uint64 sp = ir_var_nstart + i * 4
+                uint32 ss32 = 0
+                unsafe { *(sp as uint32) -> ss32 }
+                uint64 bp = cg_source + ss32
+                uint64 k = 0
                 uint64 same = 1
                 while k < q_len {
                     uint64 pak = qp + k
@@ -1177,7 +1239,7 @@ fn ir_var_find(uint64 name_tok) -> uint64 {
                 if same != 0 { return i }
             }
         }
-        i = i + 1
+        step = step + 1
     }
     return 0xFFFFFFFF
 }
@@ -1194,20 +1256,25 @@ fn ir_var_set(uint64 name_tok, uint64 vreg) {
     }
     // Add new entry
     if ir_var_map_count >= 1024 { return }
-    uint64 entry = ir_var_map + ir_var_map_count * 8
+    uint64 new_idx = ir_var_map_count
+    uint64 entry = ir_var_map + new_idx * 8
     uint32 nt = name_tok
     unsafe { *(entry as uint32) = nt }
     uint64 e4 = entry + 4
     uint32 vr = vreg
     unsafe { *(e4 as uint32) = vr }
-    uint64 sp = ir_var_nstart + ir_var_map_count * 4
-    uint32 ns32 = tok_text_start(name_tok)
+    uint64 ns64 = tok_text_start(name_tok)
+    uint64 nl64 = tok_text_len(name_tok)
+    uint64 sp = ir_var_nstart + new_idx * 4
+    uint32 ns32 = ns64
     unsafe { *(sp as uint32) = ns32 }
-    uint64 lp = ir_var_nlen + ir_var_map_count * 4
-    uint32 nl32 = tok_text_len(name_tok)
+    uint64 lp = ir_var_nlen + new_idx * 4
+    uint32 nl32 = nl64
     unsafe { *(lp as uint32) = nl32 }
-    uint64 fp = ir_var_f16 + ir_var_map_count
+    uint64 fp = ir_var_f16 + new_idx
     uint8 nf = 0
+    if ir_var_ht_used >= 1536 { ir_var_ht_rebuild() }
+    ir_var_ht_insert_one(ns64, nl64, new_idx)
     unsafe { *(fp as uint8) = nf }
     ir_var_map_count = ir_var_map_count + 1
 }
@@ -2154,16 +2221,19 @@ fn ir_lower_expr(uint64 node) -> uint64 {
         ir_bi_filter_init()
         uint64 bi_maybe = 0
         uint64 bi_len = tok_text_len(wct)
-        if bi_len < 32 {
+        if bi_len > 0 && bi_len < 32 {
             uint64 bi_sp = cg_source + tok_text_start(wct)
             uint64 bi_c0 = 0
             unsafe { *(bi_sp as uint8) -> bi_c0 }
-            if bi_c0 < 128 {
-                uint64 bi_p = ir_bi_filter + bi_c0 * 32 + bi_len
-                uint64 bi_v = 0
-                unsafe { *(bi_p as uint8) -> bi_v }
-                bi_maybe = bi_v
-            }
+            uint64 bi_c1 = 0
+            if bi_len > 1 { unsafe { *((bi_sp + 1) as uint8) -> bi_c1 } }
+            uint64 bi_clast = 0
+            unsafe { *((bi_sp + bi_len - 1) as uint8) -> bi_clast }
+            uint64 bi_h = (((bi_c0 * 31 + bi_c1) * 31 + bi_clast) * 17 + bi_len) & 4095
+            uint64 bi_p = ir_bi_filter + bi_h
+            uint64 bi_v = 0
+            unsafe { *(bi_p as uint8) -> bi_v }
+            bi_maybe = bi_v
         }
         if bi_maybe != 0 {
         // Check for exit() builtin — shadowed by a `@dynamic extern fn
@@ -5753,17 +5823,12 @@ fn ir_liveness_init() {
     uint64 set_bytes = ir_live_words * 8
     uint64 total = ir_bb_count * set_bytes
 
-    // Oversize once to worst-case: 4096 BBs * 1024 words * 8 B = 32 MB
-    // per bitset. In practice per-function peak is far smaller; this fits
-    // every krc.kr function at the time of writing.
-    if ir_live_cap == 0 {
-        ir_live_cap = 4096 * 1024 * 8
+    if total > ir_live_cap {
+        uint64 new_lcap = total * 2
+        if new_lcap < 262144 { new_lcap = 262144 }
+        ir_live_cap = new_lcap
         ir_live_in = cg_alloc(ir_live_cap)
         ir_live_out = cg_alloc(ir_live_cap)
-    }
-    if total > ir_live_cap {
-        write(2, "error: liveness bitset overflow\n", 32)
-        cg_exit(1)
     }
     memset(ir_live_in, 0, total)
     memset(ir_live_out, 0, total)
@@ -5827,6 +5892,7 @@ fn ir_insn_has_def(uint64 ii) -> uint64 {
 // Then liveness is pure bitset dataflow: in = use | (out & ~def).
 static uint64 ir_live_use = 0
 static uint64 ir_live_def = 0
+static uint64 ir_live_ud_cap = 0
 // PROTOTYPE: per-BB dirty flags — a BB is reprocessed only when a
 // successor's live_in changed (consumer-side check). Sweep 1 does all.
 static uint64 ir_lv_dirty = 0
@@ -5835,9 +5901,10 @@ static uint64 ir_lv_dirty2 = 0
 fn ir_liveness_build_usedef() {
     uint64 set_bytes = ir_live_words * 8
     uint64 total = ir_bb_count * set_bytes
-    if ir_live_use == 0 {
-        ir_live_use = cg_alloc(ir_live_cap)
-        ir_live_def = cg_alloc(ir_live_cap)
+    if total > ir_live_ud_cap {
+        ir_live_ud_cap = ir_live_cap
+        ir_live_use = cg_alloc(ir_live_ud_cap)
+        ir_live_def = cg_alloc(ir_live_ud_cap)
     }
     memset(ir_live_use, 0, total)
     memset(ir_live_def, 0, total)
@@ -6868,13 +6935,11 @@ fn ir_graph_color() {
     uint64 row_words = (vcount + 63) / 64
     uint64 row_bytes = row_words * 8
     uint64 ig_needed = vcount * row_bytes
-    if ir_ig_buf == 0 {
-        ir_ig_cap = 65536 * 1024 * 8
-        ir_ig_buf = cg_alloc(ir_ig_cap)
-    }
     if ig_needed > ir_ig_cap {
-        write(2, "error: interference graph overflow\n", 35)
-        cg_exit(1)
+        uint64 new_ig = ig_needed * 2
+        if new_ig < 1048576 { new_ig = 1048576 }
+        ir_ig_cap = new_ig
+        ir_ig_buf = cg_alloc(ir_ig_cap)
     }
     uint64 ig = ir_ig_buf
     memset(ig, 0, ig_needed)
@@ -7979,6 +8044,7 @@ fn ir_x86_xmm_alloc(uint64 enable) {
     //    side keeps the shared GPR would split the value into two
     //    disagreeing homes. The connecting IR_COPY instead emits a real
     //    movq through the funnels, so the classes never silently alias.
+    uint64 has_f64 = 0
     uint64 pv = 1
     while pv < vcount {
         if ir_vreg_fkind_get(pv) != 1 {
@@ -7986,9 +8052,12 @@ fn ir_x86_xmm_alloc(uint64 enable) {
             uint64 pp = ir_xmm_block_buf + pr
             uint8 pone = 1
             unsafe { *(pp as uint8) = pone }
+        } else {
+            has_f64 = 1
         }
         pv = pv + 1
     }
+    if has_f64 == 0 { return }
     // 2. Call-liveness bar — the x86-only step (no callee-saved XMM
     //    bank exists; see the section header).
     ir_x86_xmm_mark_unsafe()
@@ -12769,7 +12838,8 @@ static uint64 ir_frame_size = 0
 static uint64 ir_opt_level = 1
 
 static uint64 ir_const_values = 0    // vreg -> constant value
-static uint64 ir_const_known = 0     // vreg -> 1 if constant is known
+static uint64 ir_const_known = 0     // vreg -> u32 epoch if constant is known
+static uint64 ir_const_epoch = 0     // current BB epoch for O(1) clear
 
 // Per-vreg flag: is this vreg's value provably ≤ 0xFFFFFFFF (i.e., upper
 // 32 bits known zero)? Set conservatively forward through the IR by
@@ -12818,6 +12888,75 @@ fn ir_opt_const_fold() {
         }
         dscan = dscan + 1
     }
+    // Optimistic all-defs fixed-point for ir_w32_clean: a vreg is 32-bit clean
+    // iff EVERY instruction defining it (including loop back-edges & merges)
+    // provably produces a value <= 0xFFFFFFFF. Enables IR_ROR32 and mask
+    // elision on loop-carried 32-bit state (e.g., SHA-256 a..h, h0..h7).
+    uint64 wvc = ir_vreg_next
+    if wvc > 65536 { wvc = 65536 }
+    uint64 wvi = 1
+    while wvi < wvc {
+        uint64 mp2 = ir_w32_multidef + wvi
+        uint8 mv2 = 0; unsafe { *(mp2 as uint8) -> mv2 }
+        uint64 wp2 = ir_w32_clean + wvi
+        if mv2 != 0 {
+            uint8 w1 = 1; unsafe { *(wp2 as uint8) = w1 }
+        } else {
+            uint8 w0 = 0; unsafe { *(wp2 as uint8) = w0 }
+        }
+        wvi = wvi + 1
+    }
+    uint64 w32_chg = 1
+    uint64 w32_iter = 0
+    while w32_chg != 0 && w32_iter < 16 {
+        w32_chg = 0
+        w32_iter = w32_iter + 1
+        uint64 wi = 0
+        while wi < ir_insn_count {
+            uint64 wop = ir_insn_opcode(wi)
+            if wop != 0 {
+                uint64 wd = ir_insn_dest(wi)
+                if wd > 0 && wd < wvc {
+                    uint64 wp3 = ir_w32_clean + wd
+                    uint8 cur_w = 0; unsafe { *(wp3 as uint8) -> cur_w }
+                    if cur_w != 0 {
+                        uint64 wmark = 0
+                        if wop == 1 && ir_insn_imm(wi) <= 0xFFFFFFFF { wmark = 1 }
+                        else if wop == 30 {
+                            uint64 wim = ir_insn_imm(wi)
+                            if wim == 1 || wim == 2 || wim == 4 { wmark = 1 }
+                        }
+                        else if wop == 137 && ir_insn_imm(wi) == 32 { wmark = 1 }
+                        else if wop == 61 || wop == 7 || wop == 8 || wop == 9 || wop == 11 {
+                            uint64 ws1 = ir_insn_src1(wi)
+                            uint64 ws2 = ir_insn_src2(wi)
+                            uint64 c1 = 0; uint64 c2 = 0
+                            if ws1 > 0 && ws1 < wvc {
+                                uint64 p1 = ir_w32_clean + ws1
+                                uint8 b1 = 0; unsafe { *(p1 as uint8) -> b1 }
+                                c1 = b1
+                            }
+                            if ws2 > 0 && ws2 < wvc {
+                                uint64 p2 = ir_w32_clean + ws2
+                                uint8 b2 = 0; unsafe { *(p2 as uint8) -> b2 }
+                                c2 = b2
+                            }
+                            if wop == 61 && c1 != 0 { wmark = 1 }
+                            if wop == 7 && (c1 != 0 || c2 != 0) { wmark = 1 }
+                            if (wop == 8 || wop == 9) && c1 != 0 && c2 != 0 { wmark = 1 }
+                            if wop == 11 && c1 != 0 { wmark = 1 }
+                        }
+                        if wmark == 0 {
+                            uint8 wz = 0
+                            unsafe { *(wp3 as uint8) = wz }
+                            w32_chg = 1
+                        }
+                    }
+                }
+            }
+            wi = wi + 1
+        }
+    }
     uint64 ii = 0
     uint64 cur_bb = 0xFFFFFFFF
     while ii < ir_insn_count {
@@ -12829,7 +12968,7 @@ fn ir_opt_const_fold() {
         // uses in another BB (loop-carried values, merge points, etc.).
         uint64 bb = ir_insn_bb(ii)
         if bb != cur_bb {
-            memset(ir_const_known, 0, 65536)
+            ir_const_epoch = ir_const_epoch + 1
             cur_bb = bb
         }
 
@@ -12843,9 +12982,9 @@ fn ir_opt_const_fold() {
             if dest > 0 && dest < 65536 {
                 uint64 p = ir_const_values + dest * 8
                 unsafe { *(p as uint64) = imm }
-                uint64 k = ir_const_known + dest
-                uint8 one = 1
-                unsafe { *(k as uint8) = one }
+                uint64 k = ir_const_known + dest * 4
+                uint32 ep32 = ir_const_epoch
+                unsafe { *(k as uint32) = ep32 }
                 // Constants with imm ≤ 0xFFFFFFFF are w32-clean (single-def only).
                 if imm <= 0xFFFFFFFF && ir_w32_single_def(dest) != 0 {
                     uint64 wp = ir_w32_clean + dest
@@ -12863,21 +13002,23 @@ fn ir_opt_const_fold() {
         uint64 v1 = 0
         uint64 v2 = 0
         if s1 > 0 && s1 < 65536 {
-            uint64 k1 = ir_const_known + s1
-            uint8 kv1 = 0
-            unsafe { *(k1 as uint8) -> kv1 }
-            s1_known = kv1
-            if s1_known != 0 {
+            uint64 k1 = ir_const_known + s1 * 4
+            uint32 kv1 = 0
+            unsafe { *(k1 as uint32) -> kv1 }
+            uint64 wkv1 = kv1
+            if wkv1 == ir_const_epoch {
+                s1_known = 1
                 uint64 p1 = ir_const_values + s1 * 8
                 unsafe { *(p1 as uint64) -> v1 }
             }
         }
         if s2 > 0 && s2 < 65536 {
-            uint64 k2 = ir_const_known + s2
-            uint8 kv2 = 0
-            unsafe { *(k2 as uint8) -> kv2 }
-            s2_known = kv2
-            if s2_known != 0 {
+            uint64 k2 = ir_const_known + s2 * 4
+            uint32 kv2 = 0
+            unsafe { *(k2 as uint32) -> kv2 }
+            uint64 wkv2 = kv2
+            if wkv2 == ir_const_epoch {
+                s2_known = 1
                 uint64 p2 = ir_const_values + s2 * 8
                 unsafe { *(p2 as uint64) -> v2 }
             }
@@ -12888,9 +13029,9 @@ fn ir_opt_const_fold() {
             if s1_known != 0 && dest > 0 && dest < 65536 {
                 uint64 p = ir_const_values + dest * 8
                 unsafe { *(p as uint64) = v1 }
-                uint64 k = ir_const_known + dest
-                uint8 one = 1
-                unsafe { *(k as uint8) = one }
+                uint64 k = ir_const_known + dest * 4
+                uint32 ep32 = ir_const_epoch
+                unsafe { *(k as uint32) = ep32 }
             }
             // w32-clean propagates through copy.
             if dest > 0 && dest < 65536 && s1 > 0 && s1 < 65536 {
@@ -13022,9 +13163,9 @@ fn ir_opt_const_fold() {
             if dest > 0 && dest < 65536 {
                 uint64 p = ir_const_values + dest * 8
                 unsafe { *(p as uint64) = result }
-                uint64 k = ir_const_known + dest
-                uint8 one = 1
-                unsafe { *(k as uint8) = one }
+                uint64 k = ir_const_known + dest * 4
+                uint32 ep32 = ir_const_epoch
+                unsafe { *(k as uint32) = ep32 }
             }
             ii = ii + 1
             continue
@@ -13158,9 +13299,9 @@ fn ir_opt_const_fold() {
             if dest > 0 && dest < 65536 {
                 uint64 p = ir_const_values + dest * 8
                 unsafe { *(p as uint64) = nresult }
-                uint64 k = ir_const_known + dest
-                uint8 one = 1
-                unsafe { *(k as uint8) = one }
+                uint64 k = ir_const_known + dest * 4
+                uint32 ep32 = ir_const_epoch
+                unsafe { *(k as uint32) = ep32 }
             }
             ii = ii + 1
             continue
@@ -13176,9 +13317,9 @@ fn ir_opt_const_fold() {
             if dest > 0 && dest < 65536 {
                 uint64 p = ir_const_values + dest * 8
                 unsafe { *(p as uint64) = nresult }
-                uint64 k = ir_const_known + dest
-                uint8 one = 1
-                unsafe { *(k as uint8) = one }
+                uint64 k = ir_const_known + dest * 4
+                uint32 ep32 = ir_const_epoch
+                unsafe { *(k as uint32) = ep32 }
             }
             ii = ii + 1
             continue
@@ -13904,9 +14045,12 @@ static uint64 ir_lea_mem_fused = 0
 @export
 fn ir_optimize() {
     if ir_const_values == 0 { ir_const_values = cg_alloc(65536 * 8) }
-    if ir_const_known == 0 { ir_const_known = cg_alloc(65536) }
+    if ir_const_known == 0 {
+        ir_const_known = cg_alloc(65536 * 4)
+        memset(ir_const_known, 0, 65536 * 4)
+    }
     if ir_w32_clean == 0 { ir_w32_clean = cg_alloc(65536) }
-    memset(ir_const_known, 0, 65536)
+    ir_const_epoch = ir_const_epoch + 1
     memset(ir_w32_clean, 0, 65536)
     ir_opt_const_fold()
     ir_opt_dce()
@@ -14630,7 +14774,12 @@ fn ir_emit_x86_function(uint64 fn_node) {
         ir_regalloc_init()
     }
     ir_graph_color()
+    ir_emit_x86_function_tail(fn_node, is_naked, x86_has_asm, x86_xmm_ok)
+}
 
+fn ir_emit_x86_function_tail(uint64 fn_node, uint64 is_naked, uint64 x86_has_asm, uint64 x86_xmm_ok) {
+    uint32 ir_ret_type_tok = ast_data2(fn_node)
+    uint64 wirt = ir_ret_type_tok
     // 3b. XMM register class: f64 homes in xmm2..xmm15, a second
     // colouring over the same interference graph (see ir_x86_xmm_alloc).
     // Must run unconditionally — with enable=0 it still clears the map,
@@ -14648,8 +14797,8 @@ fn ir_emit_x86_function(uint64 fn_node) {
     // 4a. Snapshot the function's var map for DWARF (if -g)
     ir_snapshot_debug_vars()
 
-    // 4b. Per-vreg use count — consumed by the CMP+JCC fusion peephole.
-    ir_compute_use_count()
+    // 4b. Per-vreg use count was already computed by ir_graph_color() right above
+    //     and nothing between ir_graph_color() and here modifies IR instructions.
 
     // 5a. For main(): set up argc/argv BEFORE prologue modifies RSP
     uint32 fn_name_tok = ast_data1(fn_node)

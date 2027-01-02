@@ -145,6 +145,7 @@ static uint64 STATIC_TABLE_CAP = 2048
 // [name_tok_idx(4), data_offset(4)] × STATIC_TABLE_CAP
 static uint64 static_table = 0
 static uint64 static_count = 0
+static uint64 static_ht = 0
 static uint64 static_data_size = 0
 // Parallel byte array: 0 = scalar static, >0 = array static (byte size)
 static uint64 static_array_sizes = 0
@@ -409,6 +410,8 @@ fn codegen_init(uint64 capacity, uint64 source, uint64 tokens) {
     extern_call_count = 0
     static_count = 0
     static_data_size = 0
+    static_ht = cg_alloc(4096 * 4)
+    memset(static_ht, 0, 4096 * 4)
     static_fixups = cg_alloc(32768 * 8)
     static_fixup_count = 0
     str_buf = cg_alloc(65536)
@@ -1053,14 +1056,29 @@ fn int_literal_too_big(uint64 tok_idx) {
     cg_exit(1)
 }
 
-// Compare two token texts for equality
+// Compare two token texts for equality (direct token+source loads, no per-byte call)
 fn tok_text_eq(uint64 tok_a, uint64 tok_b) -> uint64 {
-    uint64 la = tok_text_len(tok_a)
-    uint64 lb = tok_text_len(tok_b)
-    if la != lb { return 0 }
+    uint64 pa_tok = cg_tokens + tok_a * 16
+    uint64 pb_tok = cg_tokens + tok_b * 16
+    uint32 la32 = 0
+    uint32 lb32 = 0
+    unsafe { *((pa_tok + 8) as uint32) -> la32 }
+    unsafe { *((pb_tok + 8) as uint32) -> lb32 }
+    if la32 != lb32 { return 0 }
+    uint32 sa32 = 0
+    uint32 sb32 = 0
+    unsafe { *((pa_tok + 4) as uint32) -> sa32 }
+    unsafe { *((pb_tok + 4) as uint32) -> sb32 }
+    uint64 pa = cg_source + sa32
+    uint64 pb = cg_source + sb32
+    uint64 n = la32
     uint64 i = 0
-    while i < la {
-        if tok_source_byte(tok_a, i) != tok_source_byte(tok_b, i) { return 0 }
+    while i < n {
+        uint64 ca = 0
+        uint64 cb = 0
+        unsafe { *((pa + i) as uint8) -> ca }
+        unsafe { *((pb + i) as uint8) -> cb }
+        if ca != cb { return 0 }
         i = i + 1
     }
     return 1
@@ -1068,17 +1086,20 @@ fn tok_text_eq(uint64 tok_a, uint64 tok_b) -> uint64 {
 
 // Check if token text matches a string
 fn tok_matches(uint64 tok_idx, uint64 str_ptr, uint64 str_len) -> uint64 {
-    uint64 tlen = tok_text_len(tok_idx)
+    uint64 p_tok = cg_tokens + tok_idx * 16
+    uint32 tlen32 = 0
+    unsafe { *((p_tok + 8) as uint32) -> tlen32 }
+    uint64 tlen = tlen32
     if tlen != str_len { return 0 }
-    uint64 start = tok_text_start(tok_idx)
+    uint32 start32 = 0
+    unsafe { *((p_tok + 4) as uint32) -> start32 }
+    uint64 sp_base = cg_source + start32
     uint64 i = 0
     while i < tlen {
-        uint64 sp = cg_source + start + i
         uint64 sc = 0
-        unsafe { *(sp as uint8) -> sc }
-        uint64 kp = str_ptr + i
         uint64 kc = 0
-        unsafe { *(kp as uint8) -> kc }
+        unsafe { *((sp_base + i) as uint8) -> sc }
+        unsafe { *((str_ptr + i) as uint8) -> kc }
         if sc != kc { return 0 }
         i = i + 1
     }
@@ -1755,6 +1776,72 @@ fn enum_lookup(uint64 enum_tok, uint64 field_tok) -> uint64 {
 // ---------------------------------------------------------------------------
 
 @export
+fn static_ht_hash(uint64 name_tok) -> uint64 {
+    uint64 qs = tok_text_start(name_tok)
+    uint64 ql = tok_text_len(name_tok)
+    uint64 qp = cg_source + qs
+    uint64 h = 2166136261
+    uint64 k = 0
+    while k < ql {
+        uint64 bp = qp + k
+        uint64 c = 0
+        unsafe { *(bp as uint8) -> c }
+        h = (h ^ c) * 16777619
+        k = k + 1
+    }
+    return h & 4095
+}
+
+fn static_ht_insert(uint64 name_tok, uint64 idx) {
+    if static_ht == 0 { return }
+    uint64 h = static_ht_hash(name_tok)
+    uint32 val = idx + 1
+    uint64 step = 0
+    while step < 4096 {
+        uint64 slot = (h + step) & 4095
+        uint64 p = static_ht + slot * 4
+        uint32 cur = 0
+        unsafe { *(p as uint32) -> cur }
+        if cur == 0 {
+            unsafe { *(p as uint32) = val }
+            return
+        }
+        step = step + 1
+    }
+}
+
+fn static_find_idx(uint64 name_tok) -> uint64 {
+    if static_ht != 0 {
+        uint64 h = static_ht_hash(name_tok)
+        uint64 step = 0
+        while step < 4096 {
+            uint64 slot = (h + step) & 4095
+            uint64 p = static_ht + slot * 4
+            uint32 cur = 0
+            unsafe { *(p as uint32) -> cur }
+            if cur == 0 { return 0xFFFFFFFF }
+            uint64 idx = cur - 1
+            uint64 entry = static_table + idx * 8
+            uint32 stored_tok = 0
+            unsafe { *(entry as uint32) -> stored_tok }
+            uint64 ws = stored_tok
+            if tok_text_eq(ws, name_tok) != 0 { return idx }
+            step = step + 1
+        }
+        return 0xFFFFFFFF
+    }
+    uint64 i = 0
+    while i < static_count {
+        uint64 entry = static_table + i * 8
+        uint32 stored_tok = 0
+        unsafe { *(entry as uint32) -> stored_tok }
+        uint64 ws = stored_tok
+        if tok_text_eq(ws, name_tok) != 0 { return i }
+        i = i + 1
+    }
+    return 0xFFFFFFFF
+}
+
 fn static_declare(uint64 name_tok) -> uint64 {
     if static_count >= STATIC_TABLE_CAP {
         write(2, "error: static_table overflow (max 2048)\n", 40)
@@ -1777,6 +1864,7 @@ fn static_declare(uint64 name_tok) -> uint64 {
     // Default fkind = 0 (int/other)
     uint64 fk = static_fkinds + static_count * 4
     unsafe { *(fk as uint32) = zero32 }
+    static_ht_insert(name_tok, static_count)
     static_count = static_count + 1
     static_data_size = static_data_size + 8
     return offset
@@ -1810,21 +1898,12 @@ fn static_set_fkind_last(uint64 fk) {
 // if not found or if the static isn't a float type.
 @export
 fn static_fkind_of(uint64 name_tok) -> uint64 {
-    uint64 i = 0
-    while i < static_count {
-        uint64 entry = static_table + i * 8
-        uint32 stored_tok = 0
-        unsafe { *(entry as uint32) -> stored_tok }
-        uint64 ws = stored_tok
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 ep = static_fkinds + i * 4
-            uint32 fk = 0
-            unsafe { *(ep as uint32) -> fk }
-            return fk
-        }
-        i = i + 1
-    }
-    return 0
+    uint64 idx = static_find_idx(name_tok)
+    if idx == 0xFFFFFFFF { return 0 }
+    uint64 ep = static_fkinds + idx * 4
+    uint32 fk = 0
+    unsafe { *(ep as uint32) -> fk }
+    return fk
 }
 
 // Device table helpers: device_register returns the new device index.
@@ -2068,6 +2147,7 @@ fn static_declare_array(uint64 name_tok, uint64 byte_size) -> uint64 {
     uint64 fkp = static_fkinds + static_count * 4
     uint32 zero_fk = 0
     unsafe { *(fkp as uint32) = zero_fk }
+    static_ht_insert(name_tok, static_count)
     static_count = static_count + 1
     // Allocate byte_size bytes, padded to 8-byte boundary
     uint64 padded = byte_size
@@ -2093,58 +2173,32 @@ fn static_set_elem_size_last(uint64 elem_size) {
 // the name isn't a static array.
 @export
 fn static_elem_size_of(uint64 name_tok) -> uint64 {
-    uint64 i = 0
-    while i < static_count {
-        uint64 entry = static_table + i * 8
-        uint32 stored = 0
-        unsafe { *(entry as uint32) -> stored }
-        uint64 ws = stored
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 es = static_elem_sizes + i * 4
-            uint32 sz = 0
-            unsafe { *(es as uint32) -> sz }
-            return sz
-        }
-        i = i + 1
-    }
-    return 1
+    uint64 idx = static_find_idx(name_tok)
+    if idx == 0xFFFFFFFF { return 1 }
+    uint64 es = static_elem_sizes + idx * 4
+    uint32 sz = 0
+    unsafe { *(es as uint32) -> sz }
+    return sz
 }
 
 // Return byte size if name_tok refers to a static array, 0 if scalar, 0xFFFFFFFF if not found
 fn static_array_size_of(uint64 name_tok) -> uint64 {
-    uint64 i = 0
-    while i < static_count {
-        uint64 entry = static_table + i * 8
-        uint32 stored_tok = 0
-        unsafe { *(entry as uint32) -> stored_tok }
-        uint64 ws = stored_tok
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 ae = static_array_sizes + i * 4
-            uint32 sz = 0
-            unsafe { *(ae as uint32) -> sz }
-            return sz
-        }
-        i = i + 1
-    }
-    return 0xFFFFFFFF
+    uint64 idx = static_find_idx(name_tok)
+    if idx == 0xFFFFFFFF { return 0xFFFFFFFF }
+    uint64 ae = static_array_sizes + idx * 4
+    uint32 sz = 0
+    unsafe { *(ae as uint32) -> sz }
+    return sz
 }
 
 fn static_lookup(uint64 name_tok) -> uint64 {
-    uint64 i = 0
-    while i < static_count {
-        uint64 entry = static_table + i * 8
-        uint32 stored_tok = 0
-        unsafe { *(entry as uint32) -> stored_tok }
-        uint64 ws = stored_tok
-        if tok_text_eq(ws, name_tok) != 0 {
-            uint64 e4 = entry + 4
-            uint32 off = 0
-            unsafe { *(e4 as uint32) -> off }
-            return off
-        }
-        i = i + 1
-    }
-    return 0xFFFFFFFF
+    uint64 idx = static_find_idx(name_tok)
+    if idx == 0xFFFFFFFF { return 0xFFFFFFFF }
+    uint64 entry = static_table + idx * 8
+    uint64 e4 = entry + 4
+    uint32 off = 0
+    unsafe { *(e4 as uint32) -> off }
+    return off
 }
 
 // Look up a static by literal name (for generated code, not user code)

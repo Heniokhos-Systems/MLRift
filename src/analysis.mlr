@@ -671,10 +671,41 @@ static uint64 sema_scope_depth = 0
 // flags: bit 0 = initialized, bit 1 = used, bit 2 = is_param
 static uint64 sema_var_table_v = 0
 static uint64 sema_var_count_v = 0
+// O(1) scoped variable hash table (4096 buckets × 8B: [gen(u32), head_idx_p1(u32)])
+static uint64 sema_var_hash_tbl = 0
+static uint64 sema_var_prev = 0
+static uint64 sema_var_bucket = 0
+static uint64 sema_var_gen = 0
+
+fn sema_var_hash(uint64 name_tok) -> uint64 {
+    uint64 tp = sema_tok_buf + name_tok * 16
+    uint32 s32 = 0; uint64 tp4 = tp + 4; unsafe { *(tp4 as uint32) -> s32 }
+    uint32 l32 = 0; uint64 tp8 = tp + 8; unsafe { *(tp8 as uint32) -> l32 }
+    uint64 p = sema_source + s32
+    uint64 l = l32
+    uint64 h = 2166136261
+    uint64 i = 0
+    while i < l {
+        uint64 c = 0
+        uint64 pc = p + i
+        unsafe { *(pc as uint8) -> c }
+        h = (h ^ c) * 16777619
+        h = h & 0xFFFFFFFF
+        i = i + 1
+    }
+    return h & 4095
+}
 
 fn sema_scope_init() {
     if sema_scope_stack == 0 { sema_scope_stack = cg_alloc(64 * 8) }
     if sema_var_table_v == 0 { sema_var_table_v = cg_alloc(4096 * 8) }
+    if sema_var_hash_tbl == 0 {
+        sema_var_hash_tbl = cg_alloc(4096 * 8)
+        memset(sema_var_hash_tbl, 0, 4096 * 8)
+    }
+    if sema_var_prev == 0 { sema_var_prev = cg_alloc(4096 * 4) }
+    if sema_var_bucket == 0 { sema_var_bucket = cg_alloc(4096 * 4) }
+    sema_var_gen = sema_var_gen + 1
     sema_scope_depth = 0
     sema_var_count_v = 0
 }
@@ -718,19 +749,44 @@ fn sema_scope_pop() {
         }
         vi = vi + 1
     }
+    // Unlink popped variables from O(1) scoped hash table in reverse order
+    uint64 uvi = sema_var_count_v
+    uint32 cur_g_pop = sema_var_gen
+    while uvi > wfirst {
+        uvi = uvi - 1
+        uint64 bp_u = sema_var_bucket + uvi * 4
+        uint32 bk32 = 0; unsafe { *(bp_u as uint32) -> bk32 }
+        uint64 pp_u = sema_var_prev + uvi * 4
+        uint32 pv32 = 0; unsafe { *(pp_u as uint32) -> pv32 }
+        uint64 slot_u = sema_var_hash_tbl + bk32 * 8
+        unsafe { *(slot_u as uint32) = cur_g_pop }
+        uint64 s4_u = slot_u + 4
+        unsafe { *(s4_u as uint32) = pv32 }
+    }
     sema_var_count_v = wfirst
 }
 
 fn sema_var_declare(uint64 name_tok, uint64 type_id, uint64 is_param) {
-    // Check for redeclaration in current scope
-    if sema_scope_depth > 0 {
+    uint64 h = sema_var_hash(name_tok)
+    uint64 slot = sema_var_hash_tbl + h * 8
+    uint32 sg = 0; unsafe { *(slot as uint32) -> sg }
+    uint32 cur_g = sema_var_gen
+    uint32 head = 0
+    if sg == cur_g {
+        uint64 s4 = slot + 4
+        unsafe { *(s4 as uint32) -> head }
+    }
+    // Check for redeclaration in current scope via O(1) hash chain
+    if sema_scope_depth > 0 && head != 0 {
         uint64 scope_entry = sema_scope_stack + (sema_scope_depth - 1) * 8
         uint32 scope_first = 0
         unsafe { *(scope_entry as uint32) -> scope_first }
         uint64 wfirst = scope_first
-        uint64 vi = wfirst
-        while vi < sema_var_count_v {
-            uint64 ve = sema_var_table_v + vi * 8
+        uint64 cur = head
+        while cur != 0 {
+            uint64 ci = cur - 1
+            if ci < wfirst { break }
+            uint64 ve = sema_var_table_v + ci * 8
             uint32 existing = 0
             unsafe { *(ve as uint32) -> existing }
             uint64 we = existing
@@ -738,12 +794,15 @@ fn sema_var_declare(uint64 name_tok, uint64 type_id, uint64 is_param) {
                 diag_emit(name_tok, 0, 3)  // error: redefinition
                 return
             }
-            vi = vi + 1
+            uint64 pp = sema_var_prev + ci * 4
+            uint32 nxt = 0; unsafe { *(pp as uint32) -> nxt }
+            cur = nxt
         }
     }
     // Register new variable
     if sema_var_count_v >= 4096 { return }
-    uint64 entry = sema_var_table_v + sema_var_count_v * 8
+    uint64 idx = sema_var_count_v
+    uint64 entry = sema_var_table_v + idx * 8
     uint32 nt = name_tok
     unsafe { *(entry as uint32) = nt }
     uint64 tid_addr = entry + 4
@@ -753,21 +812,40 @@ fn sema_var_declare(uint64 name_tok, uint64 type_id, uint64 is_param) {
     uint16 fl = 0
     if is_param != 0 { fl = 5 }  // bits 0+2 = initialized + is_param
     unsafe { *(flags_addr as uint16) = fl }
-    sema_var_count_v = sema_var_count_v + 1
+    // Push onto O(1) hash bucket chain
+    uint64 pp2 = sema_var_prev + idx * 4
+    unsafe { *(pp2 as uint32) = head }
+    uint64 bp2 = sema_var_bucket + idx * 4
+    uint32 h32 = h
+    unsafe { *(bp2 as uint32) = h32 }
+    unsafe { *(slot as uint32) = cur_g }
+    uint64 s4_2 = slot + 4
+    uint32 idx_p1 = idx + 1
+    unsafe { *(s4_2 as uint32) = idx_p1 }
+    sema_var_count_v = idx + 1
 }
 
 fn sema_var_lookup_v(uint64 name_tok) -> uint64 {
-    // Walk backwards through all variables (inner scopes first)
-    uint64 vi = sema_var_count_v
-    while vi > 0 {
-        vi = vi - 1
-        uint64 ve = sema_var_table_v + vi * 8
+    uint64 h = sema_var_hash(name_tok)
+    uint64 slot = sema_var_hash_tbl + h * 8
+    uint32 sg = 0; unsafe { *(slot as uint32) -> sg }
+    uint32 cur_g = sema_var_gen
+    if sg != cur_g { return 0xFFFFFFFF }
+    uint64 s4 = slot + 4
+    uint32 head = 0; unsafe { *(s4 as uint32) -> head }
+    uint64 cur = head
+    while cur != 0 {
+        uint64 ci = cur - 1
+        uint64 ve = sema_var_table_v + ci * 8
         uint32 stored = 0
         unsafe { *(ve as uint32) -> stored }
         uint64 ws = stored
         if sema_tok_matches_tok(ws, name_tok) != 0 {
-            return vi
+            return ci
         }
+        uint64 pp = sema_var_prev + ci * 4
+        uint32 nxt = 0; unsafe { *(pp as uint32) -> nxt }
+        cur = nxt
     }
     return 0xFFFFFFFF
 }
@@ -804,19 +882,22 @@ fn sema_var_type_id(uint64 var_idx) -> uint64 {
 }
 
 fn sema_tok_matches_tok(uint64 tok_a, uint64 tok_b) -> uint64 {
-    uint64 a_start = sema_tok_text_start(tok_a)
-    uint64 a_len = sema_tok_text_len(tok_a)
-    uint64 b_start = sema_tok_text_start(tok_b)
-    uint64 b_len = sema_tok_text_len(tok_b)
-    if a_len != b_len { return 0 }
+    uint64 tpa = sema_tok_buf + tok_a * 16
+    uint64 tpb = sema_tok_buf + tok_b * 16
+    uint32 la = 0; uint64 tpa8 = tpa + 8; unsafe { *(tpa8 as uint32) -> la }
+    uint32 lb = 0; uint64 tpb8 = tpb + 8; unsafe { *(tpb8 as uint32) -> lb }
+    if la != lb { return 0 }
+    uint32 sa = 0; uint64 tpa4 = tpa + 4; unsafe { *(tpa4 as uint32) -> sa }
+    uint32 sb = 0; uint64 tpb4 = tpb + 4; unsafe { *(tpb4 as uint32) -> sb }
+    uint64 pa = sema_source + sa
+    uint64 pb = sema_source + sb
     uint64 i = 0
-    while i < a_len {
-        uint64 pa = sema_source + a_start + i
-        uint64 pb = sema_source + b_start + i
-        uint64 ca = 0
-        uint64 cb = 0
-        unsafe { *(pa as uint8) -> ca }
-        unsafe { *(pb as uint8) -> cb }
+    uint64 len = la
+    while i < len {
+        uint64 ca = 0; uint64 cb = 0
+        uint64 qa = pa + i; uint64 qb = pb + i
+        unsafe { *(qa as uint8) -> ca }
+        unsafe { *(qb as uint8) -> cb }
         if ca != cb { return 0 }
         i = i + 1
     }
@@ -1164,87 +1245,170 @@ fn sema_collect_signatures(uint64 root) {
 
 // Check if a token refers to a builtin function
 fn is_builtin(uint64 tok_idx) -> uint64 {
-    if sema_tok_matches(tok_idx, "exit", 4) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "print", 5) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "println", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "alloc", 5) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "dealloc", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "write", 5) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "memcpy", 6) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "memset", 6) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "str_len", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "str_eq", 6) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "file_open", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "file_read", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "file_write", 10) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "file_close", 10) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "file_size", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "call_ptr", 8) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "call_ptr_win64", 14) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "win_load_library", 16) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "win_get_proc_address", 20) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "fn_addr", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "bit_get", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "bit_set", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "bit_clear", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "bit_range", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "bit_insert", 10) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "signed_lt", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "signed_gt", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "signed_le", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "signed_ge", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "get_target_os", 13) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "get_arch_id", 11) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "time_ns", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "isb", 3) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "dsb", 3) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "dmb", 3) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "dcache_flush", 12) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "icache_invalidate", 17) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "exec_process", 12) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "exec_process_argv", 17) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "set_executable", 14) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "atomic_load", 11) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "atomic_store", 12) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "atomic_cas", 10) != 0 { return 1 }
-    if cg_test_darwin_ticks != 0 && sema_tok_matches(tok_idx, "__mlr_darwin_ticks_to_ns", 24) != 0 { return 1 }  // KernRift #621, hidden
-    if sema_tok_matches(tok_idx, "atomic_add", 10) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "atomic_sub", 10) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "atomic_and", 10) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "atomic_or", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "atomic_xor", 10) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "get_module_path", 15) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "fmt_uint", 8) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "asm", 3) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "syscall_raw", 11) != 0 { return 1 }
-    // String output (null-terminated, variable pointer safe)
-    if sema_tok_matches(tok_idx, "print_str", 9) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "println_str", 11) != 0 { return 1 }
-    // Easy pointer loads — zero-extended
-    if sema_tok_matches(tok_idx, "load8", 5) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "load16", 6) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "load32", 6) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "load64", 6) != 0 { return 1 }
-    // Easy pointer stores
-    if sema_tok_matches(tok_idx, "store8", 6) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "store16", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "store32", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "store64", 7) != 0 { return 1 }
-    // Volatile loads — with memory barrier
-    if sema_tok_matches(tok_idx, "vload8", 6) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "vload16", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "vload32", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "vload64", 7) != 0 { return 1 }
-    // Volatile stores — with memory barrier
-    if sema_tok_matches(tok_idx, "vstore8", 7) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "vstore16", 8) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "vstore32", 8) != 0 { return 1 }
-    if sema_tok_matches(tok_idx, "vstore64", 8) != 0 { return 1 }
-    // GPU mega-kernel cross-WG barrier intrinsic.
-    // mega_barrier(counter_ptr, phase_idx, wg_persist) -> void
-    // Lowered by the AMDGPU emitter to the validated global_atomic_add_u32
-    // + spin-loop ISA sequence.  Not a real function call; no IR_CALL emitted.
-    if sema_tok_matches(tok_idx, "mega_barrier", 12) != 0 { return 1 }
+    uint64 tp = sema_tok_buf + tok_idx * 16
+    uint32 tl32 = 0; uint64 tp8 = tp + 8; unsafe { *(tp8 as uint32) -> tl32 }
+    uint64 tlen = tl32
+    if tlen < 3 || tlen > 24 { return 0 }
+    uint32 ts32 = 0; uint64 tp4 = tp + 4; unsafe { *(tp4 as uint32) -> ts32 }
+    uint64 c0 = 0; uint64 p0 = sema_source + ts32; unsafe { *(p0 as uint8) -> c0 }
+    if c0 == 97 { // 'a'
+        if tlen == 3 { return sema_tok_matches(tok_idx, "asm", 3) }
+        if tlen == 5 { return sema_tok_matches(tok_idx, "alloc", 5) }
+        if tlen == 9 { return sema_tok_matches(tok_idx, "atomic_or", 9) }
+        if tlen == 10 {
+            if sema_tok_matches(tok_idx, "atomic_cas", 10) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "atomic_add", 10) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "atomic_sub", 10) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "atomic_and", 10) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "atomic_xor", 10) != 0 { return 1 }
+            return 0
+        }
+        if tlen == 11 { return sema_tok_matches(tok_idx, "atomic_load", 11) }
+        if tlen == 12 { return sema_tok_matches(tok_idx, "atomic_store", 12) }
+        return 0
+    }
+    if c0 == 98 { // 'b'
+        if tlen == 7 {
+            if sema_tok_matches(tok_idx, "bit_get", 7) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "bit_set", 7) != 0 { return 1 }
+            return 0
+        }
+        if tlen == 9 {
+            if sema_tok_matches(tok_idx, "bit_clear", 9) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "bit_range", 9) != 0 { return 1 }
+            return 0
+        }
+        if tlen == 10 { return sema_tok_matches(tok_idx, "bit_insert", 10) }
+        return 0
+    }
+    if c0 == 99 { // 'c'
+        if tlen == 8 { return sema_tok_matches(tok_idx, "call_ptr", 8) }
+        if tlen == 14 { return sema_tok_matches(tok_idx, "call_ptr_win64", 14) }
+        return 0
+    }
+    if c0 == 100 { // 'd'
+        if tlen == 3 {
+            if sema_tok_matches(tok_idx, "dsb", 3) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "dmb", 3) != 0 { return 1 }
+            return 0
+        }
+        if tlen == 7 { return sema_tok_matches(tok_idx, "dealloc", 7) }
+        if tlen == 12 { return sema_tok_matches(tok_idx, "dcache_flush", 12) }
+        return 0
+    }
+    if c0 == 101 { // 'e'
+        if tlen == 4 { return sema_tok_matches(tok_idx, "exit", 4) }
+        if tlen == 12 { return sema_tok_matches(tok_idx, "exec_process", 12) }
+        if tlen == 17 { return sema_tok_matches(tok_idx, "exec_process_argv", 17) }
+        return 0
+    }
+    if c0 == 102 { // 'f'
+        if tlen == 7 { return sema_tok_matches(tok_idx, "fn_addr", 7) }
+        if tlen == 8 { return sema_tok_matches(tok_idx, "fmt_uint", 8) }
+        if tlen == 9 {
+            if sema_tok_matches(tok_idx, "file_open", 9) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "file_read", 9) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "file_size", 9) != 0 { return 1 }
+            return 0
+        }
+        if tlen == 10 {
+            if sema_tok_matches(tok_idx, "file_write", 10) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "file_close", 10) != 0 { return 1 }
+            return 0
+        }
+        return 0
+    }
+    if c0 == 103 { // 'g'
+        if tlen == 11 { return sema_tok_matches(tok_idx, "get_arch_id", 11) }
+        if tlen == 13 { return sema_tok_matches(tok_idx, "get_target_os", 13) }
+        if tlen == 15 { return sema_tok_matches(tok_idx, "get_module_path", 15) }
+        return 0
+    }
+    if c0 == 105 { // 'i'
+        if tlen == 3 { return sema_tok_matches(tok_idx, "isb", 3) }
+        if tlen == 17 { return sema_tok_matches(tok_idx, "icache_invalidate", 17) }
+        return 0
+    }
+    if c0 == 108 { // 'l'
+        if tlen == 5 { return sema_tok_matches(tok_idx, "load8", 5) }
+        if tlen == 6 {
+            if sema_tok_matches(tok_idx, "load16", 6) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "load32", 6) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "load64", 6) != 0 { return 1 }
+            return 0
+        }
+        return 0
+    }
+    if c0 == 109 { // 'm'
+        if tlen == 6 {
+            if sema_tok_matches(tok_idx, "memcpy", 6) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "memset", 6) != 0 { return 1 }
+            return 0
+        }
+        if tlen == 12 { return sema_tok_matches(tok_idx, "mega_barrier", 12) }
+        return 0
+    }
+    if c0 == 112 { // 'p'
+        if tlen == 5 { return sema_tok_matches(tok_idx, "print", 5) }
+        if tlen == 7 { return sema_tok_matches(tok_idx, "println", 7) }
+        if tlen == 9 { return sema_tok_matches(tok_idx, "print_str", 9) }
+        if tlen == 11 { return sema_tok_matches(tok_idx, "println_str", 11) }
+        return 0
+    }
+    if c0 == 115 { // 's'
+        if tlen == 6 {
+            if sema_tok_matches(tok_idx, "str_eq", 6) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "store8", 6) != 0 { return 1 }
+            return 0
+        }
+        if tlen == 7 {
+            if sema_tok_matches(tok_idx, "str_len", 7) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "store16", 7) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "store32", 7) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "store64", 7) != 0 { return 1 }
+            return 0
+        }
+        if tlen == 9 {
+            if sema_tok_matches(tok_idx, "signed_lt", 9) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "signed_gt", 9) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "signed_le", 9) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "signed_ge", 9) != 0 { return 1 }
+            return 0
+        }
+        if tlen == 11 { return sema_tok_matches(tok_idx, "syscall_raw", 11) }
+        if tlen == 14 { return sema_tok_matches(tok_idx, "set_executable", 14) }
+        return 0
+    }
+    if c0 == 116 { // 't'
+        if tlen == 7 { return sema_tok_matches(tok_idx, "time_ns", 7) }
+        return 0
+    }
+    if c0 == 118 { // 'v'
+        if tlen == 6 { return sema_tok_matches(tok_idx, "vload8", 6) }
+        if tlen == 7 {
+            if sema_tok_matches(tok_idx, "vload16", 7) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "vload32", 7) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "vload64", 7) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "vstore8", 7) != 0 { return 1 }
+            return 0
+        }
+        if tlen == 8 {
+            if sema_tok_matches(tok_idx, "vstore16", 8) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "vstore32", 8) != 0 { return 1 }
+            if sema_tok_matches(tok_idx, "vstore64", 8) != 0 { return 1 }
+            return 0
+        }
+        return 0
+    }
+    if c0 == 119 { // 'w'
+        if tlen == 5 { return sema_tok_matches(tok_idx, "write", 5) }
+        if tlen == 16 { return sema_tok_matches(tok_idx, "win_load_library", 16) }
+        if tlen == 20 { return sema_tok_matches(tok_idx, "win_get_proc_address", 20) }
+        return 0
+    }
+    if c0 == 95 && tlen == 24 && cg_test_darwin_ticks != 0 {
+        return sema_tok_matches(tok_idx, "__mlr_darwin_ticks_to_ns", 24)
+    }
     return 0
 }
 

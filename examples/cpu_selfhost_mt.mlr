@@ -1,0 +1,595 @@
+// ZERO-LIBC MULTI-CORE CPU SELF-COMPILATION OF MLRift (Linux x86-64 ELF64)
+//   - Raw SYS_mmap(MAP_SHARED|MAP_ANONYMOUS) + SYS_fork + SYS_wait4 (0 libc!)
+//   - Phase 1: Single-threaded CPU Lex + Parse + Sema + TC + Inline + DCE + LPT Sort
+//   - Phase 2: N-core parallel LPT work-stealing via atomic_add in MAP_SHARED
+//   - Phase 3: Exact-AST-order Stitch + Fixup + ELF64 Finalize -> BIT-IDENTICAL to mlrc_linux!
+//
+// Build:
+//   mlrc --arch=x86_64 --emit=elf examples/cpu_selfhost_mt.mlr -o build/cpu_selfhost_mt
+
+import "../std/io.mlr"
+import "../src/lexer.mlr"
+import "../src/ast.mlr"
+import "../src/parser.mlr"
+import "../src/codegen.mlr"
+import "../src/ir.mlr"
+import "../src/inliner.mlr"
+import "../src/analysis.mlr"
+import "../src/format_pe.mlr"
+import "../src/dyn_sym_registry.mlr"
+
+static uint64 import_buf = 0
+static uint64 srcmap_count = 0
+static uint64 srcmap_table = 0
+static uint64 codegen_will_use_legacy = 0
+static uint64 a64_var_base = 0
+static uint64 a64_win_iat_fixups = 0
+static uint64 a64_win_iat_fixup_count = 0
+static uint64 a64_digit_buf = 0
+static uint64 target_amdgpu_native = 0
+static uint64 target_nvptx = 0
+static uint64 target_gpu = 0
+static uint64 freestanding = 0
+static uint64 debug_info_mode = 0
+static uint64 emit_ir_mode = 1
+static uint64 auto_teardown_disabled = 0
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+static uint64 cli_in_path = 0
+static uint64 cli_out_path = 0
+static uint64 cli_workers = 8
+
+static uint64 g_src = 0
+static uint64 g_slen = 0
+static uint64 g_live_fns = 0
+static uint64 g_live_fn_count = 0
+static uint64 g_work_order = 0
+static uint64 g_p3_fn_hash = 0
+
+fn srcmap_file(uint64 off) -> uint64 { return 0 }
+fn srcmap_line(uint64 off) -> uint64 { return 1 }
+fn diag_line_in(uint64 src, uint64 start) -> uint64 { return 1 }
+fn diag_col_in(uint64 src, uint64 start) -> uint64 { return 1 }
+fn diag_head_at(uint64 src, uint64 start, uint64 severity) {}
+fn diag_loc_head(uint64 tok_idx, uint64 severity) {}
+fn diag_span_of(uint64 tok_idx) {}
+fn wzm_check_launcher_const(uint64 a, uint64 b) {}
+fn report_error_at(uint64 a, uint64 b) {}
+fn report_warn_at(uint64 a, uint64 b) {}
+fn dyn_call_record(uint64 a, uint64 b) {}
+fn ir_a64_spill_offset(uint64 v) -> uint64 { return 0 }
+fn ir_a64_op_widesafe(uint64 o) -> uint64 { return 0 }
+
+@builtin_fallback
+fn str_len(uint64 s) -> uint64 {
+    uint64 i = 0
+    while 1 == 1 {
+        uint64 c = 0
+        unsafe { *((s + i) as uint8) -> c }
+        if c == 0 { return i }
+        i = i + 1
+    }
+    return 0
+}
+
+@builtin_fallback
+fn fmt_uint(uint64 buf, uint64 val) -> uint64 {
+    if val == 0 {
+        uint8 z = 48
+        unsafe { *(buf as uint8) = z }
+        return 1
+    }
+    uint8[24] tmp
+    uint64 n = 0
+    uint64 v = val
+    while v > 0 {
+        uint64 d = v % 10
+        tmp[n] = d + 48
+        v = v / 10
+        n = n + 1
+    }
+    uint64 i = 0
+    while i < n {
+        uint8 c = tmp[n - 1 - i]
+        unsafe { *((buf + i) as uint8) = c }
+        i = i + 1
+    }
+    return n
+}
+
+fn print_ms(u64 dt_ns) {
+    u64 ms_whole = dt_ns / 1000000
+    u64 ms_frac = (dt_ns % 1000000) / 10000
+    print(ms_whole)
+    print(".")
+    if ms_frac < 10 { print("0") }
+    print(ms_frac)
+    print(" ms")
+}
+
+fn mt_hash_bytes(uint64 ptr, uint64 len) -> uint64 {
+    uint64 h = 14695981039346656037
+    uint64 i = 0
+    while i < len {
+        uint64 b = 0
+        unsafe { *((ptr + i) as uint8) -> b }
+        h = (h ^ b) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+fn mt_bytes_eq(uint64 p1, uint64 l1, uint64 p2, uint64 l2) -> uint64 {
+    if l1 != l2 { return 0 }
+    uint64 i = 0
+    while i < l1 {
+        uint64 b1 = 0; uint64 b2 = 0
+        unsafe { *((p1 + i) as uint8) -> b1 }
+        unsafe { *((p2 + i) as uint8) -> b2 }
+        if b1 != b2 { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn mt_streq(u64 a, u64 alen, u64 b, u64 blen) -> u64 {
+    if alen != blen { return 0 }
+    return mt_bytes_eq(a, alen, b, blen)
+}
+
+fn mt_starts_with(u64 a, u64 alen, u64 p, u64 plen) -> u64 {
+    if alen < plen { return 0 }
+    return mt_bytes_eq(a, plen, p, plen)
+}
+
+fn mt_parse_u64(u64 s, u64 len) -> u64 {
+    u64 v = 0
+    u64 i = 0
+    while i < len {
+        u64 c = 0; unsafe { *((s + i) as u8) -> c }
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48) }
+        i = i + 1
+    }
+    return v
+}
+
+fn p3_fn_hash_lookup(uint64 ptr, uint64 len) -> uint64 {
+    uint64 h = mt_hash_bytes(ptr, len) & 8191
+    uint64 probes = 0
+    while probes < 8192 {
+        uint64 slot = g_p3_fn_hash + h * 16
+        uint64 off = 0; unsafe { *(slot as uint64) -> off }
+        if off == 0xFFFFFFFF { return 0xFFFFFFFF }
+        uint64 ntok = 0; unsafe { *((slot + 8) as uint64) -> ntok }
+        if mt_bytes_eq(ptr, len, g_src + tok_text_start(ntok), tok_text_len(ntok)) != 0 { return off }
+        h = (h + 1) & 8191
+        probes = probes + 1
+    }
+    return 0xFFFFFFFF
+}
+
+fn p3_patch_u32(uint64 buf, uint64 offset, uint64 val) {
+    uint64 p = buf + offset
+    uint8 b0 = val & 0xFF
+    uint8 b1 = (val >> 8) & 0xFF
+    uint8 b2 = (val >> 16) & 0xFF
+    uint8 b3 = (val >> 24) & 0xFF
+    unsafe { *(p as uint8) = b0 }
+    unsafe { *((p + 1) as uint8) = b1 }
+    unsafe { *((p + 2) as uint8) = b2 }
+    unsafe { *((p + 3) as uint8) = b3 }
+}
+
+fn cpu_phase1_dce_and_lpt(uint64 root) {
+    dce_init()
+    dce_scan(root)
+
+    g_live_fns = alloc(4096 * 8)
+    g_live_fn_count = 0
+    uint32 ch = ast_child(root)
+    uint64 wc = ch
+    while wc != 0 {
+        if ast_kind(wc) == 2 {
+            uint32 fnt = ast_data1(wc)
+            uint64 wfnt = fnt
+            if dce_is_live(wfnt) != 0 {
+                unsafe { *((g_live_fns + g_live_fn_count * 8) as uint64) = wc }
+                g_live_fn_count = g_live_fn_count + 1
+            }
+        }
+        uint32 nx = ast_next(wc)
+        wc = nx
+    }
+
+    // LPT work order: sort descending by token span so largest fns start at t=0
+    uint64 spans = alloc((g_live_fn_count + 1) * 8)
+    uint64 i = 0
+    while i < g_live_fn_count {
+        uint64 fn_n = 0; unsafe { *((g_live_fns + i * 8) as uint64) -> fn_n }
+        uint32 t0 = ast_data1(fn_n)
+        uint64 span = 50
+        if i + 1 < g_live_fn_count {
+            uint64 fn_nx = 0; unsafe { *((g_live_fns + (i + 1) * 8) as uint64) -> fn_nx }
+            uint32 t1 = ast_data1(fn_nx)
+            if t1 > t0 { span = t1 - t0 }
+        }
+        unsafe { *((spans + i * 8) as uint64) = span }
+        i = i + 1
+    }
+    g_work_order = alloc((g_live_fn_count + 1) * 8)
+    uint64 used = alloc(g_live_fn_count + 1)
+    memset(used, 0, g_live_fn_count + 1)
+    // Top 64 exact descending selection, then remaining in order
+    uint64 k_sel = 64
+    if k_sel > g_live_fn_count { k_sel = g_live_fn_count }
+    uint64 wi = 0
+    while wi < k_sel {
+        uint64 best_i = 0
+        uint64 best_s = 0
+        uint64 j = 0
+        while j < g_live_fn_count {
+            uint64 u = 0; unsafe { *((used + j) as uint8) -> u }
+            if u == 0 {
+                uint64 s = 0; unsafe { *((spans + j * 8) as uint64) -> s }
+                if s >= best_s { best_s = s; best_i = j }
+            }
+            j = j + 1
+        }
+        uint8 one = 1; unsafe { *((used + best_i) as uint8) = one }
+        unsafe { *((g_work_order + wi * 8) as uint64) = best_i }
+        wi = wi + 1
+    }
+    i = 0
+    while i < g_live_fn_count {
+        uint64 u = 0; unsafe { *((used + i) as uint8) -> u }
+        if u == 0 {
+            unsafe { *((g_work_order + wi * 8) as uint64) = i }
+            wi = wi + 1
+        }
+        i = i + 1
+    }
+}
+
+fn worker_compile_loop(uint64 shm) {
+    out_cap = 4194304
+    out_buf = alloc(out_cap)
+    out_len = 0
+    out_vzero = 0
+    cg_vzero_ok = 0
+    fixup_table = alloc(131072 * 8)
+    fixup_count = 0
+    str_cap = 1048576
+    str_buf = alloc(str_cap)
+    str_len = 0
+    str_fixup_cap = 65536
+    str_fixups = alloc(str_fixup_cap * 8)
+    str_fixup_count = 0
+    static_fixups = alloc(32768 * 8)
+    static_fixup_count = 0
+    win_iat_fixups = alloc(16384 * 8)
+    win_iat_fixup_count = 0
+    fnaddr_fixup_table = alloc(4096 * 8)
+    fnaddr_fixup_count = 0
+    teardown_fixup_cap = 1024
+    teardown_fixup_table = alloc(1024 * 8)
+    teardown_fixup_count = 0
+
+    while 1 == 1 {
+        uint64 w = atomic_add(shm, 1)
+        if w >= g_live_fn_count { break }
+        uint64 idx = 0; unsafe { *((g_work_order + w * 8) as uint64) -> idx }
+        uint64 fn_node = 0; unsafe { *((g_live_fns + idx * 8) as uint64) -> fn_node }
+        uint32 fnam32 = ast_data1(fn_node)
+        uint64 wfn_name = fnam32
+
+        uint64 o0  = out_len
+        uint64 f0  = fixup_count
+        uint64 s0  = str_len
+        uint64 sf0 = str_fixup_count
+        uint64 st0 = static_fixup_count
+        uint64 fa0 = fnaddr_fixup_count
+        fn_count = 0
+        ir_init()
+        ir_emit_x86_function(fn_node)
+
+        uint64 l_olen = out_len - o0
+        uint64 l_fcnt = fixup_count - f0
+        uint64 l_slen = str_len - s0
+        uint64 l_sfcn = str_fixup_count - sf0
+        uint64 l_stcn = static_fixup_count - st0
+        uint64 l_facn = fnaddr_fixup_count - fa0
+
+        uint64 need = ((l_olen + 7) & ~7) + ((l_slen + 7) & ~7) + (l_fcnt + l_sfcn + l_stcn + l_facn) * 8 + 64
+        uint64 off = atomic_add(shm + 8, need)
+        uint64 p = shm + off
+
+        uint64 off_code = p - shm
+        if l_olen > 0 { memcpy(p, out_buf + o0, l_olen) }
+        p = p + ((l_olen + 7) & ~7)
+
+        uint64 off_str = p - shm
+        if l_slen > 0 { memcpy(p, str_buf + s0, l_slen) }
+        p = p + ((l_slen + 7) & ~7)
+
+        uint64 off_ftab = p - shm
+        if l_fcnt > 0 { memcpy(p, fixup_table + f0 * 8, l_fcnt * 8) }
+        p = p + l_fcnt * 8
+
+        uint64 off_sfix = p - shm
+        if l_sfcn > 0 { memcpy(p, str_fixups + sf0 * 8, l_sfcn * 8) }
+        p = p + l_sfcn * 8
+
+        uint64 off_stfx = p - shm
+        if l_stcn > 0 { memcpy(p, static_fixups + st0 * 8, l_stcn * 8) }
+        p = p + l_stcn * 8
+
+        uint64 off_fafx = p - shm
+        if l_facn > 0 { memcpy(p, fnaddr_fixup_table + fa0 * 8, l_facn * 8) }
+
+        uint64 d = shm + 64 + idx * 144
+        unsafe { *((d + 0) as uint64)   = off_code }
+        unsafe { *((d + 8) as uint64)   = l_olen }
+        unsafe { *((d + 16) as uint64)  = o0 }
+        unsafe { *((d + 24) as uint64)  = off_ftab }
+        unsafe { *((d + 32) as uint64)  = l_fcnt }
+        unsafe { *((d + 40) as uint64)  = off_str }
+        unsafe { *((d + 48) as uint64)  = l_slen }
+        unsafe { *((d + 56) as uint64)  = s0 }
+        unsafe { *((d + 64) as uint64)  = off_sfix }
+        unsafe { *((d + 72) as uint64)  = l_sfcn }
+        unsafe { *((d + 80) as uint64)  = off_stfx }
+        unsafe { *((d + 88) as uint64)  = l_stcn }
+        unsafe { *((d + 112) as uint64) = off_fafx }
+        unsafe { *((d + 120) as uint64) = l_facn }
+        unsafe { *((d + 128) as uint64) = wfn_name }
+    }
+}
+
+fn phase3_stitch_elf(uint64 shm, uint64 out_path) -> uint64 {
+    out_cap = 4194304 + static_data_size + 65536
+    out_buf = alloc(out_cap)
+    out_len = 0
+    out_vzero = 0
+    cg_vzero_ok = 0
+
+    emit_elf_header()
+    emit_program_header(0)
+    uint64 hdr_sz = 120
+    uint64 text_start = codegen_output_len()
+
+    uint64 base_code_arr = alloc((g_live_fn_count + 1) * 8)
+    uint64 base_str_arr  = alloc((g_live_fn_count + 1) * 8)
+    g_p3_fn_hash = alloc(8192 * 16)
+    uint64 hi = 0
+    while hi < 8192 {
+        unsafe { *((g_p3_fn_hash + hi * 16) as uint64) = 0xFFFFFFFF }
+        hi = hi + 1
+    }
+
+    uint64 cur_code = out_len
+    uint64 cur_str  = 0
+    uint64 main_off = 0xFFFFFFFF
+    uint64 idx = 0
+    while idx < g_live_fn_count {
+        uint64 d = shm + 64 + idx * 144
+        uint64 l_olen = 0; unsafe { *((d + 8) as uint64)   -> l_olen }
+        uint64 l_slen = 0; unsafe { *((d + 48) as uint64)  -> l_slen }
+        uint64 l_fnam = 0; unsafe { *((d + 128) as uint64) -> l_fnam }
+        unsafe { *((base_code_arr + idx * 8) as uint64) = cur_code }
+        unsafe { *((base_str_arr + idx * 8) as uint64)  = cur_str }
+        uint64 ns = tok_text_start(l_fnam)
+        uint64 nl = tok_text_len(l_fnam)
+        if nl == 4 && mt_bytes_eq(g_src + ns, 4, "main", 4) != 0 { main_off = cur_code }
+        uint64 h = mt_hash_bytes(g_src + ns, nl) & 8191
+        while 1 == 1 {
+            uint64 hp = g_p3_fn_hash + h * 16
+            uint64 cur = 0; unsafe { *(hp as uint64) -> cur }
+            if cur == 0xFFFFFFFF {
+                unsafe { *(hp as uint64) = cur_code }
+                unsafe { *((hp + 8) as uint64) = l_fnam }
+                break
+            }
+            h = (h + 1) & 8191
+        }
+        cur_code = cur_code + l_olen
+        cur_str  = cur_str + l_slen
+        idx = idx + 1
+    }
+    if main_off == 0xFFFFFFFF { exit(1) }
+
+    uint64 str_start  = cur_code
+    uint64 data_start = cur_code + cur_str
+    out_len = data_start
+    emit_static_data()
+
+    uint64 text_size = out_len - text_start
+    uint64 entry_va = 0x400000 + main_off
+    patch_u32(24, entry_va & 0xFFFFFFFF)
+    patch_u32(28, (entry_va >> 32) & 0xFFFFFFFF)
+    uint64 total_size = hdr_sz + text_size
+    uint64 p_filesz = total_size
+    uint64 tail_end = out_len
+    while tail_end > data_start {
+        uint64 bv = 0; unsafe { *((out_buf + tail_end - 1) as uint8) -> bv }
+        if bv != 0 { break }
+        tail_end = tail_end - 1
+    }
+    if total_size - tail_end >= 4096 {
+        out_len = tail_end
+        p_filesz = tail_end
+    }
+    patch_u32(96, p_filesz & 0xFFFFFFFF)
+    patch_u32(100, (p_filesz >> 32) & 0xFFFFFFFF)
+    patch_u32(104, total_size & 0xFFFFFFFF)
+    patch_u32(108, (total_size >> 32) & 0xFFFFFFFF)
+
+    uint64 obuf = out_buf
+    idx = 0
+    while idx < g_live_fn_count {
+        uint64 d = shm + 64 + idx * 144
+        uint64 off_c = 0; unsafe { *((d + 0) as uint64)   -> off_c }
+        uint64 l_olen = 0; unsafe { *((d + 8) as uint64)  -> l_olen }
+        uint64 l_o0   = 0; unsafe { *((d + 16) as uint64) -> l_o0 }
+        uint64 off_f  = 0; unsafe { *((d + 24) as uint64) -> off_f }
+        uint64 l_fcnt = 0; unsafe { *((d + 32) as uint64) -> l_fcnt }
+        uint64 off_s  = 0; unsafe { *((d + 40) as uint64) -> off_s }
+        uint64 l_slen = 0; unsafe { *((d + 48) as uint64) -> l_slen }
+        uint64 l_s0   = 0; unsafe { *((d + 56) as uint64) -> l_s0 }
+        uint64 off_sf = 0; unsafe { *((d + 64) as uint64) -> off_sf }
+        uint64 l_sfcn = 0; unsafe { *((d + 72) as uint64) -> l_sfcn }
+        uint64 off_st = 0; unsafe { *((d + 80) as uint64) -> off_st }
+        uint64 l_stcn = 0; unsafe { *((d + 88) as uint64) -> l_stcn }
+        uint64 off_fa = 0; unsafe { *((d + 112) as uint64) -> off_fa }
+        uint64 l_facn = 0; unsafe { *((d + 120) as uint64) -> l_facn }
+
+        uint64 base_code = 0; unsafe { *((base_code_arr + idx * 8) as uint64) -> base_code }
+        uint64 base_str  = 0; unsafe { *((base_str_arr + idx * 8) as uint64)  -> base_str }
+
+        if l_olen > 0 { memcpy(obuf + base_code, shm + off_c, l_olen) }
+        if l_slen > 0 { memcpy(obuf + str_start + base_str, shm + off_s, l_slen) }
+
+        uint64 i = 0
+        while i < l_fcnt {
+            uint64 se = shm + off_f + i * 8
+            uint32 co = 0; unsafe { *(se as uint32) -> co }
+            uint32 ttok = 0; unsafe { *((se + 4) as uint32) -> ttok }
+            uint64 wpo = (co - l_o0) + base_code
+            uint64 wtt = ttok
+            uint64 toff = p3_fn_hash_lookup(g_src + tok_text_start(wtt), tok_text_len(wtt))
+            if toff == 0xFFFFFFFF { exit(1) }
+            p3_patch_u32(obuf, wpo, toff - wpo - 4)
+            i = i + 1
+        }
+        i = 0
+        while i < l_sfcn {
+            uint64 se = shm + off_sf + i * 8
+            uint32 co = 0; unsafe { *(se as uint32) -> co }
+            uint32 so = 0; unsafe { *((se + 4) as uint32) -> so }
+            uint64 wpo = (co - l_o0) + base_code
+            uint64 wso = (so - l_s0) + base_str
+            p3_patch_u32(obuf, wpo, (str_start + wso) - (wpo + 4))
+            i = i + 1
+        }
+        i = 0
+        while i < l_stcn {
+            uint64 se = shm + off_st + i * 8
+            uint32 co = 0; unsafe { *(se as uint32) -> co }
+            uint32 doff = 0; unsafe { *((se + 4) as uint32) -> doff }
+            uint64 wpo = (co - l_o0) + base_code
+            uint64 wdo = doff
+            p3_patch_u32(obuf, wpo, (data_start + wdo) - (wpo + 4))
+            i = i + 1
+        }
+        i = 0
+        while i < l_facn {
+            uint64 se = shm + off_fa + i * 8
+            uint32 co = 0; unsafe { *(se as uint32) -> co }
+            uint32 stok = 0; unsafe { *((se + 4) as uint32) -> stok }
+            uint64 wpo = (co - l_o0) + base_code
+            uint64 wst = stok
+            uint64 ss = tok_text_start(wst)
+            uint64 sl = tok_text_len(wst)
+            if sl < 2 { exit(1) }
+            uint64 toff = p3_fn_hash_lookup(g_src + ss + 1, sl - 2)
+            if toff == 0xFFFFFFFF { exit(1) }
+            p3_patch_u32(obuf, wpo, toff - (wpo + 4))
+            i = i + 1
+        }
+        idx = idx + 1
+    }
+
+    uint64 fd = cg_out_open(out_path)
+    if fd > 0xFFFFFFFFFFFFF000 { exit(1) }
+    file_write(fd, obuf, out_len)
+    cg_out_close(fd)
+    set_executable(out_path)
+    return out_len
+}
+
+fn main() {
+    u64 expect_out = 0
+    u64 ai = 1
+    while ai < cli_argc {
+        u64 a = 0; unsafe { *((cli_argv + ai * 8) as u64) -> a }
+        if a != 0 {
+            u64 al = str_len(a)
+            if expect_out != 0 { cli_out_path = a; expect_out = 0 }
+            else if mt_streq(a, al, "-o", 2) != 0 { expect_out = 1 }
+            else if mt_starts_with(a, al, "-j", 2) != 0 { cli_workers = mt_parse_u64(a + 2, al - 2) }
+            else if cli_in_path == 0 { cli_in_path = a }
+        }
+        ai = ai + 1
+    }
+    if cli_workers < 1 { cli_workers = 1 }
+    if cli_workers > 32 { cli_workers = 32 }
+
+    u64 src_path = "build/mlrc.mlr"
+    if cli_in_path != 0 { src_path = cli_in_path }
+    u64 out_path = "build/mlrc_from_cpu_mt"
+    if cli_out_path != 0 { out_path = cli_out_path }
+
+    u64 t0 = time_ns()
+    u64 slen_slot = alloc(8)
+    u64 src_ptr_h = mlr_map_file(src_path, slen_slot)
+    if src_ptr_h == 0 { exit(1) }
+    u64 src_len_h = load64(slen_slot)
+
+    // Phase 1 on parent CPU
+    u64 t_p1_0 = time_ns()
+    target_arch = 0
+    target_os = 0
+    g_src = src_ptr_h
+    g_slen = src_len_h
+    u64 h_tok_buf = alloc(1048576 * 16)
+    lexer_init(src_ptr_h, src_len_h, h_tok_buf, 1048576)
+    lexer_run()
+    ast_init(524288)
+    codegen_init(4194304, src_ptr_h, tok_buf)
+    parser_init(tok_buf, tok_count)
+    u64 root = parse_module()
+    if p_err_count != 0 { exit(1) }
+    if run_semantic_checks(root, src_ptr_h, tok_buf) != 0 { exit(1) }
+    if tc_check_module(root) != 0 { exit(1) }
+    inline_pass(root)
+    cpu_phase1_dce_and_lpt(root)
+    u64 t_p1_1 = time_ns()
+
+    // Phase 2: N-core raw SYS_fork + MAP_SHARED LPT work-stealing (ZERO libc!)
+    u64 t_p2_0 = time_ns()
+    u64 shm = syscall_raw(9, 0, 67108864, 3, 33, 0xFFFFFFFFFFFFFFFF, 0)
+    if shm > 0xFFFFFFFFFFFFF000 { exit(1) }
+    atomic_store(shm, 0)
+    atomic_store(shm + 8, 1048576)
+
+    u64 pids = alloc(cli_workers * 8)
+    u64 w = 0
+    while w < cli_workers {
+        u64 pid = syscall_raw(57, 0, 0, 0, 0, 0, 0)
+        if pid == 0 {
+            worker_compile_loop(shm)
+            syscall_raw(60, 0, 0, 0, 0, 0, 0)
+        }
+        unsafe { *((pids + w * 8) as u64) = pid }
+        w = w + 1
+    }
+    w = 0
+    while w < cli_workers {
+        u64 pid = 0; unsafe { *((pids + w * 8) as u64) -> pid }
+        if pid > 0 { syscall_raw(61, pid, 0, 0, 0, 0, 0) }
+        w = w + 1
+    }
+    u64 t_p2_1 = time_ns()
+
+    // Phase 3: Stitch + Fixup + ELF64 Finalize
+    u64 t_p3_0 = time_ns()
+    u64 out_n = phase3_stitch_elf(shm, out_path)
+    u64 t_p3_1 = time_ns()
+
+    print("[CPU-MT -j"); print(cli_workers); print("] P1="); print_ms(t_p1_1 - t_p1_0)
+    print(" P2="); print_ms(t_p2_1 - t_p2_0)
+    print(" P3="); print_ms(t_p3_1 - t_p3_0)
+    print(" TOTAL="); print_ms(t_p3_1 - t0)
+    print(" ("); print(out_n); print(" B)\n")
+    exit(0)
+}

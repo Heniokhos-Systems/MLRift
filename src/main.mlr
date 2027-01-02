@@ -3860,6 +3860,126 @@ fn clear_stale_ptx_sidecar(uint64 output_path) {
     write(1, " (built without --target=nvptx)\n", 32)
 }
 
+static uint64 nvptx_emit_cubin = 0
+
+// Ahead-of-time PTX -> CUBIN compilation at mlrc compile time using the
+// NVIDIA driver's built-in cuLink* API (nvcuda.dll on Windows). Zero CUDA
+// toolkit required; eliminates runtime JIT completely.
+fn emit_nvptx_cubin_from_ptx(uint64 output_path, uint64 ptx_ptr, uint64 ptx_len) {
+    if get_arch_id() != 3 {
+        write(2, "error: --nvptx-cubin is currently wired for Windows x86_64 (nvcuda.dll)\n", 72)
+        cg_exit(1)
+    }
+    uint64 lib = win_load_library("nvcuda.dll")
+    if lib == 0 {
+        write(2, "error: --nvptx-cubin: failed to load nvcuda.dll\n", 48)
+        cg_exit(1)
+    }
+    uint64 f_init    = win_get_proc_address(lib, "cuInit")
+    uint64 f_devget  = win_get_proc_address(lib, "cuDeviceGet")
+    uint64 f_retain  = win_get_proc_address(lib, "cuDevicePrimaryCtxRetain")
+    uint64 f_setctx  = win_get_proc_address(lib, "cuCtxSetCurrent")
+    uint64 f_lcreate = win_get_proc_address(lib, "cuLinkCreate_v2")
+    uint64 f_ladd    = win_get_proc_address(lib, "cuLinkAddData_v2")
+    uint64 f_lcomp   = win_get_proc_address(lib, "cuLinkComplete")
+    uint64 f_ldest   = win_get_proc_address(lib, "cuLinkDestroy")
+    uint64 f_rel     = win_get_proc_address(lib, "cuDevicePrimaryCtxRelease")
+    if f_init == 0 || f_lcreate == 0 || f_ladd == 0 || f_lcomp == 0 {
+        write(2, "error: --nvptx-cubin: missing cuLink* exports in nvcuda.dll\n", 60)
+        cg_exit(1)
+    }
+    uint64 rc = call_ptr_win64(f_init, 0) & 0xFFFFFFFF
+    if rc != 0 {
+        write(2, "error: --nvptx-cubin: cuInit failed\n", 36)
+        cg_exit(1)
+    }
+    uint64 dev_slot = cg_alloc(8)
+    uint64 ctx_slot = cg_alloc(8)
+    uint64 lnk_slot = cg_alloc(8)
+    uint64 cub_ptr_slot = cg_alloc(8)
+    uint64 cub_len_slot = cg_alloc(8)
+    rc = call_ptr_win64(f_devget, dev_slot, 0) & 0xFFFFFFFF
+    if rc != 0 { write(2, "error: --nvptx-cubin: cuDeviceGet failed\n", 41); cg_exit(1) }
+    uint64 dev = 0
+    unsafe { *(dev_slot as uint32) -> dev }
+    rc = call_ptr_win64(f_retain, ctx_slot, dev) & 0xFFFFFFFF
+    if rc != 0 { write(2, "error: --nvptx-cubin: cuDevicePrimaryCtxRetain failed\n", 54); cg_exit(1) }
+    uint64 ctx = 0
+    unsafe { *(ctx_slot as uint64) -> ctx }
+    rc = call_ptr_win64(f_setctx, ctx) & 0xFFFFFFFF
+    if rc != 0 { write(2, "error: --nvptx-cubin: cuCtxSetCurrent failed\n", 45); cg_exit(1) }
+
+    // NUL-terminate a copy of PTX for cuLinkAddData_v2.
+    uint64 ptx_z = cg_alloc(ptx_len + 1)
+    memcpy(ptx_z, ptx_ptr, ptx_len)
+    uint64 zend = ptx_z + ptx_len
+    uint8 zb = 0
+    unsafe { *(zend as uint8) = zb }
+
+    uint64 t_aot0 = time_ns()
+    rc = call_ptr_win64(f_lcreate, 0, 0, 0, lnk_slot) & 0xFFFFFFFF
+    if rc != 0 { write(2, "error: --nvptx-cubin: cuLinkCreate_v2 failed\n", 45); cg_exit(1) }
+    uint64 lnk = 0
+    unsafe { *(lnk_slot as uint64) -> lnk }
+
+    // CU_JIT_INPUT_PTX = 1
+    rc = call_ptr_win64(f_ladd, lnk, 1, ptx_z, ptx_len + 1, "mlrc.ptx", 0, 0, 0) & 0xFFFFFFFF
+    if rc != 0 {
+        write(2, "error: --nvptx-cubin: cuLinkAddData_v2(PTX) failed\n", 51)
+        cg_exit(1)
+    }
+    rc = call_ptr_win64(f_lcomp, lnk, cub_ptr_slot, cub_len_slot) & 0xFFFFFFFF
+    if rc != 0 {
+        write(2, "error: --nvptx-cubin: cuLinkComplete failed\n", 44)
+        cg_exit(1)
+    }
+    uint64 cub_ptr = 0
+    uint64 cub_len = 0
+    unsafe { *(cub_ptr_slot as uint64) -> cub_ptr }
+    unsafe { *(cub_len_slot as uint64) -> cub_len }
+    uint64 t_aot1 = time_ns()
+
+    // Write <output_path>.cubin
+    uint64 opl = str_len(output_path)
+    uint8[1024] cub_path
+    memcpy(cub_path, output_path, opl)
+    uint64 cp = cub_path + opl
+    uint8 c0 = 46;  unsafe { *(cp as uint8) = c0 }       // '.'
+    uint64 cp1 = cp + 1; uint8 c1 = 99;  unsafe { *(cp1 as uint8) = c1 }  // 'c'
+    uint64 cp2 = cp + 2; uint8 c2 = 117; unsafe { *(cp2 as uint8) = c2 }  // 'u'
+    uint64 cp3 = cp + 3; uint8 c3 = 98;  unsafe { *(cp3 as uint8) = c3 }  // 'b'
+    uint64 cp4 = cp + 4; uint8 c4 = 105; unsafe { *(cp4 as uint8) = c4 }  // 'i'
+    uint64 cp5 = cp + 5; uint8 c5 = 110; unsafe { *(cp5 as uint8) = c5 }  // 'n'
+    uint64 cp6 = cp + 6; uint8 c6 = 0;   unsafe { *(cp6 as uint8) = c6 }
+
+    uint64 cfd = cg_out_open(cub_path)
+    if cfd > 0xFFFFFFFFFFFFF000 {
+        write(2, "error: --nvptx-cubin: cannot open .cubin for writing\n", 53)
+        cg_exit(1)
+    }
+    uint64 cwr = file_write(cfd, cub_ptr, cub_len)
+    if cwr != cub_len {
+        write(2, "error: --nvptx-cubin: short write on .cubin\n", 44)
+        cg_exit(1)
+    }
+    cg_out_close(cfd)
+
+    if f_ldest != 0 { call_ptr_win64(f_ldest, lnk) }
+    if f_rel != 0 { call_ptr_win64(f_rel, dev) }
+
+    write(1, "wrote ", 6)
+    write(1, cub_path, opl + 6)
+    write(1, " (AOT cubin, ", 13)
+    uint8[24] nb
+    uint64 nl = fmt_uint(nb, cub_len)
+    write(1, nb, nl)
+    write(1, " bytes, ", 8)
+    uint64 ms = (t_aot1 - t_aot0) / 1000000
+    uint64 ml = fmt_uint(nb, ms)
+    write(1, nb, ml)
+    write(1, " ms)\n", 5)
+}
+
 fn emit_nvptx_sidecar(uint64 output_path) {
     uint64 opl_nv = str_len(output_path)
     // ptx_path_buf is 1024 bytes and holds output_path + ".ptx" + NUL.
@@ -3906,6 +4026,7 @@ fn emit_nvptx_sidecar(uint64 output_path) {
     // ptx_emit_from_module exits with a diagnostic naming this constant if a
     // module ever outgrows it, rather than truncating silently.
     uint64 ptx_cap = 1048576
+    if ptx_general_mode != 0 { ptx_cap = 67108864 }
     uint64 ptx_buf = cg_alloc(ptx_cap)
 
     // Let a refusal inside the emitter truncate a sidecar left by an EARLIER
@@ -3949,6 +4070,9 @@ fn emit_nvptx_sidecar(uint64 output_path) {
     write(1, "wrote ", 6)
     write(1, ptx_path_buf, opl_nv + 4)
     write(1, " (nvptx module)\n", 16)
+    if nvptx_emit_cubin != 0 && ptx_n != 3 {
+        emit_nvptx_cubin_from_ptx(output_path, ptx_src_ptr, ptx_out_n)
+    }
 }
 
 // --nvptx-dump-literals. One line per DISTINCT float literal spelling in the
@@ -7234,6 +7358,128 @@ fn stk_guard_init(uint64 top) {
 }
 
 @export
+fn dispatch_gpu_compiler(uint64 gpu_mode) {
+    uint64 exe_buf = cg_alloc(1024)
+    uint64 exe_len = get_module_path(exe_buf, 1024)
+    if exe_len == 0 && cli_argv != 0 {
+        uint64 a0 = 0
+        unsafe { *(cli_argv as uint64) -> a0 }
+        if a0 != 0 {
+            uint64 c0_a = 0; unsafe { *(a0 as uint8) -> c0_a }
+            if c0_a == 34 { a0 = a0 + 1 }
+            exe_len = str_len(a0)
+            if exe_len > 1000 { exe_len = 1000 }
+            memcpy(exe_buf, a0, exe_len)
+        }
+    }
+    uint64 dir_len = 0
+    uint64 k = 0
+    while k < exe_len {
+        uint64 ch = 0
+        uint64 ep = exe_buf + k
+        unsafe { *(ep as uint8) -> ch }
+        if ch == 47 || ch == 92 { dir_len = k + 1 }
+        k = k + 1
+    }
+    uint64 base = "gpu_selfhost_parallel_linux"
+    if get_arch_id() == 3 {
+        base = "gpu_selfhost_parallel.exe"
+        if gpu_mode == 2 { base = "gpu_selfhost_hybrid.exe" }
+    } else {
+        if gpu_mode == 2 { base = "gpu_selfhost_hybrid_linux" }
+    }
+    uint64 blen = str_len(base)
+    uint64 cpath = cg_alloc(dir_len + blen + 2)
+    if dir_len > 0 { memcpy(cpath, exe_buf, dir_len) }
+    memcpy(cpath + dir_len, base, blen)
+    uint8 z0 = 0
+    uint64 cpz = cpath + dir_len + blen
+    unsafe { *(cpz as uint8) = z0 }
+
+    if get_arch_id() == 3 {
+        // Windows: CreateProcessA with forwarded args (kernel32.dll only, 0 extra deps)
+        uint64 cmd = cg_alloc(4096)
+        uint64 pos = 0
+        uint64 q = 34
+        uint8 q8 = q
+        unsafe { *((cmd + pos) as uint8) = q8 }
+        pos = pos + 1
+        memcpy(cmd + pos, cpath, dir_len + blen)
+        pos = pos + dir_len + blen
+        unsafe { *((cmd + pos) as uint8) = q8 }
+        pos = pos + 1
+        uint64 ai = 1
+        while ai < cli_argc {
+            uint64 ap = cli_argv + ai * 8
+            uint64 a = 0
+            unsafe { *(ap as uint64) -> a }
+            if a != 0 && str_eq_full(a, "--gpu") == 0 && str_eq_full(a, "--hybrid") == 0 {
+                uint8 sp8 = 32
+                unsafe { *((cmd + pos) as uint8) = sp8 }
+                pos = pos + 1
+                uint64 al = str_len(a)
+                memcpy(cmd + pos, a, al)
+                pos = pos + al
+            }
+            ai = ai + 1
+        }
+        unsafe { *((cmd + pos) as uint8) = z0 }
+
+        uint64 k32 = win_load_library("kernel32.dll")
+        uint64 f_cp = win_get_proc_address(k32, "CreateProcessA")
+        uint64 f_wf = win_get_proc_address(k32, "WaitForSingleObject")
+        uint64 f_ge = win_get_proc_address(k32, "GetExitCodeProcess")
+        uint64 f_ch = win_get_proc_address(k32, "CloseHandle")
+        uint64 si = cg_alloc(128)
+        memset(si, 0, 128)
+        uint32 cb = 104
+        unsafe { *(si as uint32) = cb }
+        uint64 pi = cg_alloc(32)
+        memset(pi, 0, 32)
+        uint64 ok = call_ptr_win64(f_cp, cpath, cmd, 0, 0, 1, 0, 0, 0, si, pi) & 0xFFFFFFFF
+        if ok == 0 {
+            write(2, "mlrc: failed to launch GPU compiler: ", 37)
+            write(2, cpath, dir_len + blen)
+            write(2, "\n", 1)
+            cg_exit(1)
+        }
+        uint64 hproc = 0; unsafe { *(pi as uint64) -> hproc }
+        uint64 hthr  = 0; unsafe { *((pi + 8) as uint64) -> hthr }
+        call_ptr_win64(f_wf, hproc, 0xFFFFFFFF)
+        uint64 ec_slot = cg_alloc(8)
+        uint32 ec0 = 1; unsafe { *(ec_slot as uint32) = ec0 }
+        call_ptr_win64(f_ge, hproc, ec_slot)
+        uint32 ec = 0; unsafe { *(ec_slot as uint32) -> ec }
+        call_ptr_win64(f_ch, hproc)
+        call_ptr_win64(f_ch, hthr)
+        cg_exit(ec)
+    } else {
+        // Linux: raw SYS_execve via exec_process_argv (ZERO libc!)
+        uint64 nav = cg_alloc((cli_argc + 2) * 8)
+        unsafe { *(nav as uint64) = cpath }
+        uint64 wi = 1
+        uint64 ai = 1
+        while ai < cli_argc {
+            uint64 ap = cli_argv + ai * 8
+            uint64 a = 0
+            unsafe { *(ap as uint64) -> a }
+            if a != 0 && str_eq_full(a, "--gpu") == 0 && str_eq_full(a, "--hybrid") == 0 {
+                uint64 np = nav + wi * 8
+                unsafe { *(np as uint64) = a }
+                wi = wi + 1
+            }
+            ai = ai + 1
+        }
+        uint64 npz = nav + wi * 8
+        unsafe { *(npz as uint64) = 0 }
+        exec_process_argv(cpath, nav)
+        write(2, "mlrc: failed to exec GPU compiler: ", 35)
+        write(2, cpath, dir_len + blen)
+        write(2, "\n", 1)
+        cg_exit(1)
+    }
+}
+
 fn main() {
     // Out of stack is a clean error on Linux and Android (stk_guard_init).
     uint8[8] stk_probe
@@ -7241,6 +7487,21 @@ fn main() {
     // Windows: parse raw GetCommandLineA result into argc/argv
     if cli_argc == 0xFFFFFFFF {
         win_init_args()
+    }
+
+    // First-class --gpu / --hybrid dispatch (keeps mlrc itself 0-dep static ELF/PE)
+    if cli_argc > 1 {
+        uint64 gi = 1
+        while gi < cli_argc {
+            uint64 gap = cli_argv + gi * 8
+            uint64 ga = 0
+            unsafe { *(gap as uint64) -> ga }
+            if ga != 0 {
+                if str_eq_full(ga, "--gpu") != 0 { dispatch_gpu_compiler(1) }
+                if str_eq_full(ga, "--hybrid") != 0 { dispatch_gpu_compiler(2) }
+            }
+            gi = gi + 1
+        }
     }
 
     uint64 input_path = 0
@@ -8557,6 +8818,23 @@ fn main() {
                 cg_exit(0)
             } else if str_starts_with(arg, "--nvptx-kernel=", 15) != 0 {
                 ptx_only_kernel = arg + 15
+            } else if str_eq_full(arg, "--nvptx-general") != 0 {
+                ptx_general_mode = 1
+            } else if str_eq_full(arg, "--nvptx-cubin") != 0 {
+                nvptx_emit_cubin = 1
+            } else if str_starts_with(arg, "--nvptx-lanes=", 14) != 0 {
+                uint64 lstr = arg + 14
+                uint64 lval = 0
+                uint64 li = 0
+                while 1 == 1 {
+                    uint64 lp = lstr + li
+                    uint64 lc = 0
+                    unsafe { *(lp as uint8) -> lc }
+                    if lc < 48 || lc > 57 { break }
+                    lval = lval * 10 + (lc - 48)
+                    li = li + 1
+                }
+                ptx_lanes = lval
             } else if str_eq_full(arg, "--nvptx-dump-literals") != 0 {
                 nvptx_dump_lits = 1
             } else if str_eq_full(arg, "--hip-source-only") != 0 {
@@ -8691,17 +8969,35 @@ fn main() {
                 write(1, "  --target-arch=<gfxNNNN>   AMDGPU sub-target (gfx1030/1100/1200/...)\n", 70)
                 uint64 nvt_help = "  --target=nvptx            also emit an NVIDIA PTX module to <output>.ptx\n"
                 write(1, nvt_help, str_len(nvt_help))
+                uint64 nvg_help = "  --nvptx-general           --target=nvptx: enable general-purpose device codegen\n"
+                write(1, nvg_help, str_len(nvg_help))
+                uint64 nvl_help = "  --nvptx-lanes=<N>         --target=nvptx: per-lane static array slots (e.g. 256)\n"
+                write(1, nvl_help, str_len(nvl_help))
+                uint64 nvc_help = "  --nvptx-cubin             --target=nvptx: AOT-compile <output>.ptx -> <output>.cubin\n"
+                write(1, nvc_help, str_len(nvc_help))
                 uint64 nvk_help = "  --nvptx-kernel=NAME       --target=nvptx: emit only the @kernel named NAME\n"
                 write(1, nvk_help, str_len(nvk_help))
                 uint64 nvd_help = "  --nvptx-dump-literals     print each float literal's PTX bits (needs --arch=)\n"
                 write(1, nvd_help, str_len(nvd_help))
+                uint64 gpu_help = "\ngpu-accelerated compilation (NVIDIA CUDA, zero-dep dispatch):\n"
+                write(1, gpu_help, str_len(gpu_help))
+                uint64 gpu_h1 = "  --gpu                     100% GPU-parallel compiler (x86_64 PE/ELF64, riscv32 ELF32)\n"
+                write(1, gpu_h1, str_len(gpu_h1))
+                uint64 gpu_h2 = "  --hybrid                  CPU Top-K + 64-SM GPU overlapped compiler (x86_64 PE/ELF64)\n"
+                write(1, gpu_h2, str_len(gpu_h2))
+                uint64 gpu_h3 = "  --cpu-top=<N>             --hybrid: number of largest functions on CPU (default 32)\n"
+                write(1, gpu_h3, str_len(gpu_h3))
+                uint64 gpu_h4 = "  --no-prof                 --gpu/--hybrid: suppress per-function GPU profiler report\n"
+                write(1, gpu_h4, str_len(gpu_h4))
+                uint64 gpu_h5 = "  --prof-csv=<path>         --gpu: write per-function GPU timings/VRAM to CSV\n\n"
+                write(1, gpu_h5, str_len(gpu_h5))
                 uint64 hip_help = "  --target=hip-amd          also emit <output>.hip for each @kernel and compile\n                            it with /opt/rocm/bin/hipcc (FORKS hipcc; prefer\n                            amdgpu-native)\n"
                 write(1, hip_help, str_len(hip_help))
                 uint64 hso_help = "  --hip-source-only         --target=hip-amd: write <output>.hip, do not run\n                            hipcc\n"
                 write(1, hso_help, str_len(hso_help))
                 write(1, "  --targets=<list>         custom fat binary subset\n", 52)
                 write(1, "                              e.g. linux-x64,macos-arm64,win-x64\n", 65)
-                write(1, "  --emit=elfexe|macho|pe|android        single-target executable\n", 65)
+                write(1, "  --emit=elf|elfexe|macho|pe|android    single-target executable\n", 65)
                 write(1, "  --emit=obj                relocatable .o (.obj on Windows)\n", 61)
                 write(1, "  --emit=asm                annotated assembly listing\n", 55)
                 write(1, "  --emit=ir                 dump SSA IR per function\n", 53)

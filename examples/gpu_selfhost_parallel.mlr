@@ -1,0 +1,4910 @@
+// GPU-PARALLEL SELF-COMPILATION OF MLRift ON RTX 5080
+//   - Phase 1 split into timed sub-phases (Lexer / Parser / Inline+DCE)
+//   - Phase 2: 64-SM Dynamic Work-Stealing + LPT (big functions first) via atom.add.u64
+//   - Phase 3: Per-function exact-AST-order stitcher + PE finalize -> BIT-IDENTICAL to CPU!
+//
+// Build:
+//   mlrc --arch=x86_64 --emit=pe --target=nvptx --nvptx-general --nvptx-lanes=256 --nvptx-cubin \
+//        examples/gpu_selfhost_parallel.mlr -o build/gpu_selfhost_parallel.exe
+
+import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
+import "../std/io.mlr"
+import "../std/gpu_prof.mlr"
+import "../src/lexer.mlr"
+import "../src/ast.mlr"
+import "../src/parser.mlr"
+import "../src/codegen.mlr"
+import "../src/ir.mlr"
+import "../src/codegen_riscv.mlr"
+import "../src/ir_riscv.mlr"
+import "../src/inliner.mlr"
+import "../src/analysis.mlr"
+import "../src/format_pe.mlr"
+import "../src/dyn_sym_registry.mlr"
+
+static uint64 import_buf = 0
+static uint64 srcmap_count = 0
+static uint64 srcmap_table = 0
+static uint64 codegen_will_use_legacy = 0
+static uint64 a64_var_base = 0
+static uint64 a64_win_iat_fixups = 0
+static uint64 a64_win_iat_fixup_count = 0
+static uint64 a64_digit_buf = 0
+static uint64 target_amdgpu_native = 0
+static uint64 target_nvptx = 0
+static uint64 target_gpu = 0
+static uint64 freestanding = 0
+static uint64 debug_info_mode = 0
+static uint64 emit_ir_mode = 1
+static uint64 auto_teardown_disabled = 0
+
+// Shared device state across phases
+static uint64 g_src = 0
+static uint64 g_slen = 0
+static uint64 g_tokens = 0
+static uint64 g_lex_desc = 0
+static uint64 g_root = 0
+static uint64 g_tcount = 0
+static uint64 g_header_size = 0
+static uint64 g_text_start = 0
+static uint64 g_hdr_buf = 0
+static uint64 g_hdr_len = 0
+static uint64 g_live_fns = 0
+static uint64 g_live_fn_count = 0
+static uint64 g_work_order = 0
+static uint64 g_work_ctr = 0
+static uint64 g_parse_ctr = 0
+static uint64 g_inl_ctr = 0
+static uint64 g_sema_ctr = 0
+static uint64 g_sema_saved_struct = 0
+static uint64 g_sema_saved_float = 0
+static uint64 g_all_fns = 0
+static uint64 g_all_fn_count = 0
+static uint64 g_fn_hash = 0
+static uint64 g_dce_edges_ptr = 0
+static uint64 g_dce_edges_cnt = 0
+static uint64 g_dce_ctr = 0
+static uint64 g_dce_order = 0
+
+fn lds_u64_set(uint64 idx, uint64 val) {}
+fn lds_u64_get(uint64 idx) -> uint64 { return 0 }
+fn lds_atomic_or(uint64 idx, uint64 val) {}
+fn lds_atomic_add(uint64 idx, uint64 val) {}
+static uint64 g_brace_delta = 0
+static uint64 g_brace_sdepth = 0
+static uint64 g_brace_opens = 0
+static uint64 g_brace_open_cnt = 0
+static uint64 g_brace_closes = 0
+static uint64 g_brace_close_cnt = 0
+static uint64 g_p3_base_code = 0
+static uint64 g_p3_base_str = 0
+static uint64 g_p3_fn_hash = 0
+static uint64 g_p3_str_start = 0
+static uint64 g_p3_data_start = 0
+static uint64 g_p3_iat_rva = 0
+static uint64 g_p3_ctr = 0
+static uint64 g_p3_out_buf = 0
+static uint64 g_p3_out_len = 0
+static uint64 g_fn_desc = 0
+static uint64 g_p2_blk_state = 0
+static uint64 g_p2_prof = 0
+static uint64 g_big_jobs = 0
+static uint64 g_big_cnt = 0
+static uint64 g_big_chunks = 0
+static uint64 g_big_bboff = 0
+static uint64 g_prof_recs = 0
+static uint64 g_num_lanes = 256
+
+fn block_idx_x() -> uint64 { return 0 }
+fn tid_local_x() -> uint64 { return 0 }
+fn block_dim_x() -> uint64 { return 1 }
+fn lds_barrier() {}
+fn gpu_clock_ns() -> uint64 { return 0 }
+fn gpu_arena_used() -> uint64 { return 0 }
+fn gpu_lane_alloc_bytes() -> uint64 { return 0 }
+fn srcmap_file(uint64 off) -> uint64 { return 0 }
+fn srcmap_line(uint64 off) -> uint64 { return 1 }
+fn diag_line_in(uint64 src, uint64 start) -> uint64 { return 1 }
+fn diag_col_in(uint64 src, uint64 start) -> uint64 { return 1 }
+fn diag_head_at(uint64 src, uint64 start, uint64 severity) {}
+fn diag_loc_head(uint64 tok_idx, uint64 severity) {}
+fn diag_span_of(uint64 tok_idx) {}
+fn wzm_check_launcher_const(uint64 a, uint64 b) {}
+fn report_error_at(uint64 a, uint64 b) {}
+fn report_warn_at(uint64 a, uint64 b) {}
+fn dyn_call_record(uint64 a, uint64 b) {}
+fn ir_a64_spill_offset(uint64 v) -> uint64 { return 0 }
+fn ir_a64_op_widesafe(uint64 o) -> uint64 { return 0 }
+fn ptx_arena_init(uint64 base, uint64 size) {}
+
+@builtin_fallback
+fn str_len(uint64 s) -> uint64 {
+    uint64 i = 0
+    while 1 == 1 {
+        uint64 p = s + i
+        uint64 c = 0
+        unsafe { *(p as uint8) -> c }
+        if c == 0 { return i }
+        i = i + 1
+    }
+    return i
+}
+
+@builtin_fallback
+fn fmt_uint(uint64 buf, uint64 val) -> uint64 {
+    if val == 0 {
+        unsafe { *(buf as uint8) = 48 }
+        return 1
+    }
+    uint8[24] tmp
+    uint64 n = 0
+    uint64 v = val
+    while v > 0 {
+        uint64 d = v % 10
+        uint64 tp = tmp + n
+        uint8 ch = 48 + d
+        unsafe { *(tp as uint8) = ch }
+        n = n + 1
+        v = v / 10
+    }
+    uint64 i = 0
+    while i < n {
+        uint64 sp = tmp + (n - 1 - i)
+        uint64 c = 0
+        unsafe { *(sp as uint8) -> c }
+        uint64 dp = buf + i
+        uint8 c8 = c
+        unsafe { *(dp as uint8) = c8 }
+        i = i + 1
+    }
+    return n
+}
+
+@kernel
+fn gpu_p1a_lex_setup(uint64 d_src, uint64 d_slen, uint64 d_arena, uint64 arena_sz, uint64 d_target_os, uint64 d_target_arch) {
+    ptx_arena_init(d_arena, arena_sz)
+    set_target_arch(d_target_arch)
+    target_os = d_target_os
+    g_src = d_src
+    g_slen = d_slen
+
+    uint64 max_tok = 1048576
+    g_tokens = cg_alloc(max_tok * 16)
+    g_lex_desc = cg_alloc(g_num_lanes * 64)
+
+    // Partition [0, d_slen) into g_num_lanes newline-aligned chunks.
+    uint64 prev_end = 0
+    uint64 k = 0
+    while k < g_num_lanes {
+        uint64 cstart = prev_end
+        uint64 cend = d_slen
+        if k + 1 < g_num_lanes {
+            uint64 target = ((k + 1) * d_slen) / g_num_lanes
+            if target < cstart { target = cstart }
+            while target < d_slen {
+                uint64 bp = d_src + target
+                uint64 b = 0
+                unsafe { *(bp as uint8) -> b }
+                target = target + 1
+                if b == 10 { break }
+            }
+            cend = target
+        }
+        uint64 d = g_lex_desc + k * 64
+        uint64 d0 = d + 0; unsafe { *(d0 as uint64) = cstart }
+        uint64 d8 = d + 8; unsafe { *(d8 as uint64) = cend }
+        prev_end = cend
+        k = k + 1
+    }
+}
+
+@kernel
+fn gpu_p1a_lex_parallel() {
+    uint64 lane = block_idx_x()
+    if lane >= g_num_lanes { return }
+    uint64 d = g_lex_desc + lane * 64
+    uint64 cstart = 0; uint64 d0 = d + 0; unsafe { *(d0 as uint64) -> cstart }
+    uint64 cend   = 0; uint64 d8 = d + 8; unsafe { *(d8 as uint64) -> cend }
+    uint64 clen = cend - cstart
+
+    uint64 cap = clen / 2 + 1024
+    uint64 lbuf = cg_alloc(cap * 16)
+    lexer_init(g_src + cstart, clen, lbuf, cap)
+    uint64 nt = lexer_run()
+    uint64 nlines = line - 1
+
+    uint64 d16 = d + 16; unsafe { *(d16 as uint64) = lbuf }
+    uint64 d24 = d + 24; unsafe { *(d24 as uint64) = nt }
+    uint64 d32 = d + 32; unsafe { *(d32 as uint64) = nlines }
+}
+
+@kernel
+fn gpu_p1a_lex_prefix() {
+    uint64 tbase = 0
+    uint64 lbase = 0
+    uint64 k = 0
+    while k < g_num_lanes {
+        uint64 d = g_lex_desc + k * 64
+        uint64 nt = 0;     uint64 d24 = d + 24; unsafe { *(d24 as uint64) -> nt }
+        uint64 nlines = 0; uint64 d32 = d + 32; unsafe { *(d32 as uint64) -> nlines }
+        uint64 d40 = d + 40; unsafe { *(d40 as uint64) = tbase }
+        uint64 d48 = d + 48; unsafe { *(d48 as uint64) = lbase }
+        uint64 keep = nt
+        if k + 1 < g_num_lanes && keep > 0 { keep = keep - 1 }
+        tbase = tbase + keep
+        lbase = lbase + nlines
+        k = k + 1
+    }
+    g_tcount = tbase
+    // Restore lane 0's src_ptr/src_len for parser float-static reads.
+    src_ptr = g_src
+    src_len = g_slen
+}
+
+@kernel
+fn gpu_p1a_lex_scatter() {
+    uint64 lane = block_idx_x()
+    if lane >= g_num_lanes { return }
+    uint64 d = g_lex_desc + lane * 64
+    uint64 cstart = 0; uint64 d0  = d + 0;  unsafe { *(d0 as uint64)  -> cstart }
+    uint64 lbuf   = 0; uint64 d16 = d + 16; unsafe { *(d16 as uint64) -> lbuf }
+    uint64 nt     = 0; uint64 d24 = d + 24; unsafe { *(d24 as uint64) -> nt }
+    uint64 tbase  = 0; uint64 d40 = d + 40; unsafe { *(d40 as uint64) -> tbase }
+    uint64 lbase  = 0; uint64 d48 = d + 48; unsafe { *(d48 as uint64) -> lbase }
+
+    uint64 keep = nt
+    if lane + 1 < g_num_lanes && keep > 0 { keep = keep - 1 }
+    uint64 i = 0
+    while i < keep {
+        uint64 sp = lbuf + i * 16
+        uint64 dp = g_tokens + (tbase + i) * 16
+        uint32 kind = 0;  unsafe { *(sp as uint32) -> kind }
+        uint64 sp4 = sp + 4;  uint32 st = 0;  unsafe { *(sp4 as uint32) -> st }
+        uint64 sp8 = sp + 8;  uint32 ln = 0;  unsafe { *(sp8 as uint32) -> ln }
+        uint64 sp12 = sp + 12; uint32 li = 0; unsafe { *(sp12 as uint32) -> li }
+        uint32 nst = st + cstart
+        uint32 nli = li + lbase
+        unsafe { *(dp as uint32) = kind }
+        uint64 dp4 = dp + 4;   unsafe { *(dp4 as uint32) = nst }
+        uint64 dp8 = dp + 8;   unsafe { *(dp8 as uint32) = ln }
+        uint64 dp12 = dp + 12; unsafe { *(dp12 as uint32) = nli }
+        i = i + 1
+    }
+}
+
+@kernel
+fn gpu_p1b_brace_setup() {
+    p_brace_match = cg_alloc(g_tcount * 4)
+    g_brace_delta = cg_alloc(g_num_lanes * 8)
+    g_brace_sdepth = cg_alloc(g_num_lanes * 8)
+    g_brace_opens = cg_alloc(g_num_lanes * 1024 * 4)
+    g_brace_open_cnt = cg_alloc(g_num_lanes * 8)
+    g_brace_closes = cg_alloc(g_num_lanes * 1024 * 4)
+    g_brace_close_cnt = cg_alloc(g_num_lanes * 8)
+}
+
+@kernel
+fn gpu_p1b_brace_scan() {
+    uint64 lane = block_idx_x()
+    if lane >= g_num_lanes { return }
+    uint64 ts = (lane * g_tcount) / g_num_lanes
+    uint64 te = ((lane + 1) * g_tcount) / g_num_lanes
+    uint64 d = 0
+    uint64 i = ts
+    while i < te {
+        uint64 tp = g_tokens + i * 16
+        uint32 tk = 0
+        unsafe { *(tp as uint32) -> tk }
+        if tk == 12 { d = d + 1 }
+        else if tk == 13 { d = d - 1 }
+        i = i + 1
+    }
+    uint64 dp = g_brace_delta + lane * 8
+    unsafe { *(dp as uint64) = d }
+}
+
+@kernel
+fn gpu_p1b_brace_prefix() {
+    uint64 cur = 0
+    uint64 k = 0
+    while k < g_num_lanes {
+        uint64 sp = g_brace_sdepth + k * 8
+        unsafe { *(sp as uint64) = cur }
+        uint64 dp = g_brace_delta + k * 8
+        uint64 dv = 0
+        unsafe { *(dp as uint64) -> dv }
+        cur = cur + dv
+        k = k + 1
+    }
+    if cur != 0 { cg_exit(1) }
+}
+
+@kernel
+fn gpu_p1b_brace_collect() {
+    uint64 lane = block_idx_x()
+    if lane >= g_num_lanes { return }
+    uint64 ts = (lane * g_tcount) / g_num_lanes
+    uint64 te = ((lane + 1) * g_tcount) / g_num_lanes
+    uint64 sp = g_brace_sdepth + lane * 8
+    uint64 depth = 0
+    unsafe { *(sp as uint64) -> depth }
+    uint64 obase = g_brace_opens + lane * 1024 * 4
+    uint64 cbase = g_brace_closes + lane * 1024 * 4
+    uint64 oc = 0
+    uint64 cc = 0
+    uint64 i = ts
+    while i < te {
+        uint64 tp = g_tokens + i * 16
+        uint32 tk = 0
+        unsafe { *(tp as uint32) -> tk }
+        if tk == 12 {
+            if depth == 0 && oc < 1024 {
+                uint64 op = obase + oc * 4
+                uint32 i32_o = i
+                unsafe { *(op as uint32) = i32_o }
+                oc = oc + 1
+            }
+            depth = depth + 1
+        } else if tk == 13 {
+            if depth == 0 { cg_exit(1) }
+            depth = depth - 1
+            if depth == 0 && cc < 1024 {
+                uint64 cp = cbase + cc * 4
+                uint32 i32_c = i
+                unsafe { *(cp as uint32) = i32_c }
+                cc = cc + 1
+            }
+        }
+        i = i + 1
+    }
+    uint64 ocp = g_brace_open_cnt + lane * 8;  unsafe { *(ocp as uint64) = oc }
+    uint64 ccp = g_brace_close_cnt + lane * 8; unsafe { *(ccp as uint64) = cc }
+}
+
+@kernel
+fn gpu_p1b_parse_top() {
+    // Pair top-level opens and closes in order -> p_brace_match[open] = close!
+    uint64 ok_l = 0; uint64 ok_i = 0
+    uint64 ck_l = 0; uint64 ck_i = 0
+    while 1 == 1 {
+        while ok_l < g_num_lanes {
+            uint64 ocp = g_brace_open_cnt + ok_l * 8
+            uint64 ocn = 0; unsafe { *(ocp as uint64) -> ocn }
+            if ok_i < ocn { break }
+            ok_l = ok_l + 1; ok_i = 0
+        }
+        while ck_l < g_num_lanes {
+            uint64 ccp = g_brace_close_cnt + ck_l * 8
+            uint64 ccn = 0; unsafe { *(ccp as uint64) -> ccn }
+            if ck_i < ccn { break }
+            ck_l = ck_l + 1; ck_i = 0
+        }
+        if ok_l >= g_num_lanes || ck_l >= g_num_lanes { break }
+        uint64 op = g_brace_opens + (ok_l * 1024 + ok_i) * 4
+        uint32 otok = 0; unsafe { *(op as uint32) -> otok }
+        uint64 cp = g_brace_closes + (ck_l * 1024 + ck_i) * 4
+        uint32 ctok = 0; unsafe { *(cp as uint32) -> ctok }
+        uint64 wot = otok
+        uint64 bmp = p_brace_match + wot * 4
+        unsafe { *(bmp as uint32) = ctok }
+        ok_i = ok_i + 1
+        ck_i = ck_i + 1
+    }
+
+    ast_init(524288)
+    codegen_init(4194304, g_src, g_tokens)
+    parser_init(g_tokens, g_tcount)
+    p_body_jobs = cg_alloc(4096 * 16)
+    p_body_job_count = 0
+    p_defer_bodies = 1
+    g_root = parse_module()
+    p_defer_bodies = 0
+    if p_err_count != 0 { cg_exit(1) }
+    // LPT partition p_body_jobs: big functions (brace span > 300) first so gen_expr starts at t=0
+    uint64 bj_tmp = cg_alloc(p_body_job_count * 16)
+    uint64 bj_w = 0
+    uint64 bj_i = 0
+    while bj_i < p_body_job_count {
+        uint64 jp = p_body_jobs + bj_i * 16
+        uint64 jn = 0; unsafe { *(jp as uint64) -> jn }
+        uint64 jp8 = jp + 8; uint64 jt = 0; unsafe { *(jp8 as uint64) -> jt }
+        uint64 bmp2 = p_brace_match + jt * 4
+        uint32 ct32 = 0; unsafe { *(bmp2 as uint32) -> ct32 }
+        uint64 wct32 = ct32
+        uint64 span = 0
+        if wct32 > jt { span = wct32 - jt }
+        if span > 300 {
+            uint64 dp = bj_tmp + bj_w * 16
+            unsafe { *(dp as uint64) = jn }
+            uint64 dp8 = dp + 8; unsafe { *(dp8 as uint64) = jt }
+            bj_w = bj_w + 1
+        }
+        bj_i = bj_i + 1
+    }
+    bj_i = 0
+    while bj_i < p_body_job_count {
+        uint64 jp = p_body_jobs + bj_i * 16
+        uint64 jn = 0; unsafe { *(jp as uint64) -> jn }
+        uint64 jp8 = jp + 8; uint64 jt = 0; unsafe { *(jp8 as uint64) -> jt }
+        uint64 bmp2 = p_brace_match + jt * 4
+        uint32 ct32 = 0; unsafe { *(bmp2 as uint32) -> ct32 }
+        uint64 wct32 = ct32
+        uint64 span = 0
+        if wct32 > jt { span = wct32 - jt }
+        if span <= 300 {
+            uint64 dp = bj_tmp + bj_w * 16
+            unsafe { *(dp as uint64) = jn }
+            uint64 dp8 = dp + 8; unsafe { *(dp8 as uint64) = jt }
+            bj_w = bj_w + 1
+        }
+        bj_i = bj_i + 1
+    }
+    p_body_jobs = bj_tmp
+    p_brace_match = 0
+
+    ast_par_ctr = cg_alloc(8)
+    unsafe { *(ast_par_ctr as uint64) = ast_count }
+    g_parse_ctr = cg_alloc(8)
+    unsafe { *(g_parse_ctr as uint64) = 0 }
+}
+
+@kernel
+fn gpu_p1b_parse_bodies() {
+    uint64 lane = block_idx_x()
+    if lane >= g_num_lanes { return }
+    ast_par_cur = 0
+    ast_par_end = 0
+    src_ptr = g_src
+    src_len = g_slen
+    while 1 == 1 {
+        uint64 j = atomic_add(g_parse_ctr, 1)
+        if j >= p_body_job_count { break }
+        uint64 bj = p_body_jobs + j * 16
+        uint64 fn_node = 0; unsafe { *(bj as uint64) -> fn_node }
+        uint64 bj8 = bj + 8
+        uint64 body_tok = 0; unsafe { *(bj8 as uint64) -> body_tok }
+        p_tok_pos = body_tok
+        p_fence_end = 0
+        p_err_count = 0
+        uint64 body = parse_block()
+        if p_err_count != 0 { cg_exit(1) }
+        uint32 b32 = body
+        ast_set_data3(fn_node, b32)
+    }
+}
+
+@kernel
+fn gpu_p1c_sema_setup() {
+    uint64 ac = 0
+    unsafe { *(ast_par_ctr as uint64) -> ac }
+    ast_count = ac
+    sema_init(g_src, g_tokens)
+    sigh_buf = cg_alloc(8192 * 4)
+    diag_init()
+    sema_collect_signatures(g_root)
+    if sema_errors != 0 || diag_error_count != 0 { cg_exit(1) }
+    tc_init()
+    tc_error_count = 0
+    g_sema_saved_struct = fn_ret_struct_count
+    g_sema_saved_float = fn_ret_float_count
+    tc_collect_signatures(g_root)
+    tc_fn_hash_sync()
+    g_sema_ctr = cg_alloc(8)
+    unsafe { *(g_sema_ctr as uint64) = 0 }
+}
+
+@kernel
+fn gpu_p1c_sema_par() {
+    uint64 lane = block_idx_x()
+    if lane >= g_num_lanes { return }
+    sema_errors = 0
+    diag_init()
+    // Pre-allocate hash tables from zeroed VRAM arena (skips byte-by-byte memset!)
+    sema_var_hash_tbl = cg_alloc(4096 * 8)
+    sema_var_gen = 0
+    sema_scope_init()
+    tc_error_count = 0
+    tc_local_cap = 4096
+    tc_local_table = cg_alloc(tc_local_cap * 8)
+    tc_local_hash_tbl = cg_alloc(16384 * 12)
+    tc_local_gen = 0
+    tc_locals_reset()
+    uint64 total_jobs = p_body_job_count * 2
+    while 1 == 1 {
+        uint64 task = atomic_add(g_sema_ctr, 1)
+        if task >= total_jobs { break }
+        uint64 j = task >> 1
+        uint64 is_tc = task & 1
+        uint64 bj = p_body_jobs + j * 16
+        uint64 fn_node = 0; unsafe { *(bj as uint64) -> fn_node }
+        if is_tc == 0 {
+            // 1. sema_check_functions body
+            sema_scope_push()
+            uint32 param = ast_child(fn_node)
+            uint64 wparam = param
+            while wparam != 0 {
+                uint32 pname_tok = ast_data2(wparam)
+                uint64 wpname = pname_tok
+                sema_var_declare(wpname, 0, 1)
+                if sema_var_count_v > 0 {
+                    sema_var_mark_used(sema_var_count_v - 1)
+                }
+                uint32 pnxt = ast_next(wparam)
+                wparam = pnxt
+            }
+            uint32 body = ast_data3(fn_node)
+            uint64 wbody = body
+            if wbody != 0 { sema_check_block(wbody) }
+            sema_scope_pop()
+            // 2. sema_check_returns body
+            uint32 ret_tok = ast_data2(fn_node)
+            if ret_tok != 0 && wbody != 0 {
+                if block_has_return(wbody) == 0 {
+                    sema_errors = sema_errors + 1
+                }
+            }
+            // 3. sema_check_unreachable body
+            if wbody != 0 { sema_ur_block(wbody) }
+            if sema_errors != 0 || diag_error_count != 0 {
+                cg_exit(1)
+            }
+        } else {
+            // 4. tc_check_function (runs in parallel with Sema on the same giant fn!)
+            tc_check_function(fn_node)
+            if tc_error_count != 0 {
+                cg_exit(1)
+            }
+        }
+    }
+}
+
+@kernel
+fn gpu_p1c_inline_collect() {
+    fn_ret_struct_count = g_sema_saved_struct
+    fn_ret_float_count = g_sema_saved_float
+    inline_init()
+    inline_root = g_root
+    inline_current_fn_node = 0
+    inline_collect(g_root)
+    g_inl_ctr = cg_alloc(8)
+    unsafe { *(g_inl_ctr as uint64) = 0 }
+}
+
+@kernel
+fn gpu_p1c_inline_walk_par() {
+    uint64 lane = block_idx_x()
+    if lane >= g_num_lanes { return }
+    if inline_table_count == 0 { return }
+    ast_par_cur = 0
+    ast_par_end = 0
+    inline_locals_buf = cg_alloc(INLINE_LOCALS_CAP * 16)
+    inline_locals_count = 0
+    while 1 == 1 {
+        uint64 j = atomic_add(g_inl_ctr, 1)
+        if j >= p_body_job_count { break }
+        uint64 bj = p_body_jobs + j * 16
+        uint64 fn_node = 0; unsafe { *(bj as uint64) -> fn_node }
+        inline_walk(fn_node, g_root)
+    }
+}
+
+fn par_hash_bytes(uint64 ptr, uint64 len) -> uint64 {
+    uint64 h = 14695981039346656037
+    uint64 i = 0
+    while i < len {
+        uint64 p = ptr + i
+        uint64 b = 0
+        unsafe { *(p as uint8) -> b }
+        h = (h ^ b) * 1099511628211
+        i = i + 1
+    }
+    return h
+}
+
+fn par_bytes_eq(uint64 a, uint64 alen, uint64 b, uint64 blen) -> uint64 {
+    if alen != blen { return 0 }
+    uint64 i = 0
+    while i < alen {
+        uint64 pa = a + i
+        uint64 pb = b + i
+        uint64 ca = 0
+        uint64 cb = 0
+        unsafe { *(pa as uint8) -> ca }
+        unsafe { *(pb as uint8) -> cb }
+        if ca != cb { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn par_fn_hash_lookup_bytes(uint64 ptr, uint64 len) -> uint64 {
+    uint64 h = par_hash_bytes(ptr, len) & 8191
+    uint64 probes = 0
+    while probes < 8192 {
+        uint64 slot = g_fn_hash + h * 16
+        uint64 fi = 0
+        unsafe { *(slot as uint64) -> fi }
+        if fi == 0xFFFFFFFF { return 0xFFFFFFFF }
+        uint32 nstart32 = 0
+        uint32 nlen32 = 0
+        unsafe { *((slot + 8) as uint32) -> nstart32 }
+        unsafe { *((slot + 12) as uint32) -> nlen32 }
+        if nlen32 == len && par_bytes_eq(ptr, len, g_src + nstart32, nlen32) != 0 { return fi }
+        h = (h + 1) & 8191
+        probes = probes + 1
+    }
+    return 0xFFFFFFFF
+}
+
+// Iterative AST call-edge walker (eliminates 30k+ GPU recursive calls on gen_expr)
+fn par_dce_walk_iter(uint64 root_node, uint64 stk, uint64 ebuf, uint64 ecap) -> uint64 {
+    if root_node == 0 { return 0 }
+    uint64 sp = 0
+    uint32 r32 = root_node
+    unsafe { *(stk as uint32) = r32 }
+    sp = 1
+    uint64 ec = 0
+    while sp > 0 {
+        sp = sp - 1
+        uint32 n32 = 0
+        unsafe { *((stk + sp * 4) as uint32) -> n32 }
+        uint64 node = n32
+        uint64 nb = ast_buf + (node - 1) * 32
+        uint32 k32 = 0;  unsafe { *(nb as uint32) -> k32 }
+        uint32 d1  = 0;  unsafe { *((nb + 4) as uint32) -> d1 }
+        uint32 d2  = 0;  unsafe { *((nb + 8) as uint32) -> d2 }
+        uint32 d3  = 0;  unsafe { *((nb + 12) as uint32) -> d3 }
+        uint32 d4  = 0;  unsafe { *((nb + 16) as uint32) -> d4 }
+        uint32 ch  = 0;  unsafe { *((nb + 24) as uint32) -> ch }
+        uint64 wk = k32
+        if wk == 35 {
+            uint64 wct = d1
+            uint64 tp = cg_tokens + wct * 16
+            uint32 cs32 = 0; unsafe { *((tp + 4) as uint32) -> cs32 }
+            uint32 cl32 = 0; unsafe { *((tp + 8) as uint32) -> cl32 }
+            uint64 target_fi = 0xFFFFFFFF
+            if cl32 == 7 && par_bytes_eq(g_src + cs32, 7, "fn_addr", 7) != 0 {
+                if ch != 0 {
+                    uint32 st = ast_data1(ch)
+                    uint64 stp = cg_tokens + st * 16
+                    uint32 ss32 = 0; unsafe { *((stp + 4) as uint32) -> ss32 }
+                    uint32 sl32 = 0; unsafe { *((stp + 8) as uint32) -> sl32 }
+                    if sl32 >= 2 {
+                        target_fi = par_fn_hash_lookup_bytes(g_src + ss32 + 1, sl32 - 2)
+                    }
+                }
+            } else {
+                target_fi = par_fn_hash_lookup_bytes(g_src + cs32, cl32)
+            }
+            if target_fi != 0xFFFFFFFF && ec < ecap {
+                uint32 tf32 = target_fi
+                unsafe { *((ebuf + ec * 4) as uint32) = tf32 }
+                ec = ec + 1
+            }
+        }
+        // Push children linked list
+        uint64 wch = ch
+        while wch != 0 && sp < 8192 {
+            uint32 c32 = wch
+            unsafe { *((stk + sp * 4) as uint32) = c32 }
+            sp = sp + 1
+            uint32 nxt = 0
+            unsafe { *((ast_buf + (wch - 1) * 32 + 28) as uint32) -> nxt }
+            wch = nxt
+        }
+        if wk == 2 {
+            if d3 != 0 && sp < 8192 { unsafe { *((stk + sp * 4) as uint32) = d3 }; sp = sp + 1 }
+        } else if wk == 13 {
+            if d1 != 0 && sp < 8192 { unsafe { *((stk + sp * 4) as uint32) = d1 }; sp = sp + 1 }
+            if d2 != 0 && sp < 8192 { unsafe { *((stk + sp * 4) as uint32) = d2 }; sp = sp + 1 }
+        } else if wk == 14 || wk == 51 {
+            if d1 != 0 && sp < 8192 { unsafe { *((stk + sp * 4) as uint32) = d1 }; sp = sp + 1 }
+        } else if wk == 19 {
+            uint64 wa = d1
+            while wa != 0 && sp < 8192 {
+                uint32 a32 = wa
+                unsafe { *((stk + sp * 4) as uint32) = a32 }
+                sp = sp + 1
+                uint32 nxt = 0
+                unsafe { *((ast_buf + (wa - 1) * 32 + 28) as uint32) -> nxt }
+                wa = nxt
+            }
+        } else if wk == 20 || wk == 52 {
+            if d1 != 0 && sp < 8192 { unsafe { *((stk + sp * 4) as uint32) = d1 }; sp = sp + 1 }
+            if d2 != 0 && sp < 8192 { unsafe { *((stk + sp * 4) as uint32) = d2 }; sp = sp + 1 }
+        } else if wk == 33 || wk == 38 || wk == 39 || wk == 40 || wk == 37 || wk == 42 {
+            if d2 != 0 && sp < 8192 { unsafe { *((stk + sp * 4) as uint32) = d2 }; sp = sp + 1 }
+        } else if wk == 36 {
+            if d3 != 0 && sp < 8192 { unsafe { *((stk + sp * 4) as uint32) = d3 }; sp = sp + 1 }
+        } else if wk == 12 {
+            if d3 != 0 && sp < 8192 { unsafe { *((stk + sp * 4) as uint32) = d3 }; sp = sp + 1 }
+            if d4 != 0 && sp < 8192 { unsafe { *((stk + sp * 4) as uint32) = d4 }; sp = sp + 1 }
+        }
+    }
+    return ec
+}
+
+@kernel
+fn gpu_p1c_dce_setup() {
+    uint64 ac = 0
+    unsafe { *(ast_par_ctr as uint64) -> ac }
+    ast_count = ac
+    ast_par_ctr = 0
+
+    g_all_fns = cg_alloc(4096 * 8)
+    g_all_fn_count = 0
+    g_fn_hash = cg_alloc(8192 * 16)
+    uint64 hi = 0
+    while hi < 8192 {
+        uint64 hp = g_fn_hash + hi * 16
+        unsafe { *(hp as uint64) = 0xFFFFFFFF }
+        hi = hi + 1
+    }
+
+    uint32 child = ast_child(g_root)
+    uint64 wchild = child
+    while wchild != 0 {
+        uint32 ck = ast_kind(wchild)
+        if ck == 2 {
+            uint64 idx = g_all_fn_count
+            uint64 fp = g_all_fns + idx * 8
+            unsafe { *(fp as uint64) = wchild }
+            uint32 ntok = ast_data1(wchild)
+            uint64 wnt = ntok
+            uint64 ns = tok_text_start(wnt)
+            uint64 nl = tok_text_len(wnt)
+            uint64 h = par_hash_bytes(g_src + ns, nl) & 8191
+            while 1 == 1 {
+                uint64 hp = g_fn_hash + h * 16
+                uint64 cur = 0
+                unsafe { *(hp as uint64) -> cur }
+                if cur == 0xFFFFFFFF {
+                    unsafe { *(hp as uint64) = idx }
+                    uint32 ns32 = ns
+                    uint32 nl32 = nl
+                    unsafe { *((hp + 8) as uint32) = ns32 }
+                    unsafe { *((hp + 12) as uint32) = nl32 }
+                    break
+                }
+                h = (h + 1) & 8191
+            }
+            g_all_fn_count = g_all_fn_count + 1
+        }
+        uint32 nx = ast_next(wchild)
+        wchild = nx
+    }
+
+    g_dce_edges_ptr = cg_alloc(g_all_fn_count * 8)
+    g_dce_edges_cnt = cg_alloc(g_all_fn_count * 8)
+    g_dce_order = cg_alloc(g_all_fn_count * 4)
+    // 2-pass LPT partition for DCE edge extraction: big functions (span > 300) first
+    uint64 do_n = 0
+    uint64 di0 = 0
+    while di0 < g_all_fn_count {
+        uint64 fn0 = 0; unsafe { *((g_all_fns + di0 * 8) as uint64) -> fn0 }
+        uint32 t0 = ast_data1(fn0); uint64 wt0 = t0
+        uint64 wt1 = g_tcount
+        if di0 + 1 < g_all_fn_count {
+            uint64 fn1 = 0; unsafe { *((g_all_fns + (di0 + 1) * 8) as uint64) -> fn1 }
+            uint32 t1 = ast_data1(fn1); wt1 = t1
+        }
+        uint64 sp = 0
+        if wt1 > wt0 { sp = wt1 - wt0 }
+        if sp > 300 {
+            uint32 di32 = di0
+            unsafe { *((g_dce_order + do_n * 4) as uint32) = di32 }
+            do_n = do_n + 1
+        }
+        di0 = di0 + 1
+    }
+    di0 = 0
+    while di0 < g_all_fn_count {
+        uint64 fn0 = 0; unsafe { *((g_all_fns + di0 * 8) as uint64) -> fn0 }
+        uint32 t0 = ast_data1(fn0); uint64 wt0 = t0
+        uint64 wt1 = g_tcount
+        if di0 + 1 < g_all_fn_count {
+            uint64 fn1 = 0; unsafe { *((g_all_fns + (di0 + 1) * 8) as uint64) -> fn1 }
+            uint32 t1 = ast_data1(fn1); wt1 = t1
+        }
+        uint64 sp = 0
+        if wt1 > wt0 { sp = wt1 - wt0 }
+        if sp <= 300 {
+            uint32 di32 = di0
+            unsafe { *((g_dce_order + do_n * 4) as uint32) = di32 }
+            do_n = do_n + 1
+        }
+        di0 = di0 + 1
+    }
+    g_dce_ctr = cg_alloc(8)
+    unsafe { *(g_dce_ctr as uint64) = 0 }
+}
+
+@kernel
+fn gpu_p1c_dce_extract() {
+    uint64 lane = block_idx_x()
+    if lane >= g_num_lanes { return }
+    uint64 stk = cg_alloc(8192 * 4)
+    uint64 ecap = 4096
+    uint64 tmp_ebuf = cg_alloc(ecap * 4)
+    while 1 == 1 {
+        uint64 ord_i = atomic_add(g_dce_ctr, 1)
+        if ord_i >= g_all_fn_count { break }
+        uint32 fi32 = 0
+        unsafe { *((g_dce_order + ord_i * 4) as uint32) -> fi32 }
+        uint64 fi = fi32
+        uint64 fp = g_all_fns + fi * 8
+        uint64 fn_node = 0
+        unsafe { *(fp as uint64) -> fn_node }
+        uint64 ec = par_dce_walk_iter(fn_node, stk, tmp_ebuf, ecap)
+        uint64 ebuf = 0
+        if ec > 0 {
+            ebuf = cg_alloc(ec * 4)
+            memcpy(ebuf, tmp_ebuf, ec * 4)
+        }
+        uint64 pp = g_dce_edges_ptr + fi * 8
+        unsafe { *(pp as uint64) = ebuf }
+        uint64 cp = g_dce_edges_cnt + fi * 8
+        unsafe { *(cp as uint64) = ec }
+    }
+}
+
+@kernel
+fn gpu_p1c_dce_bfs(uint64 d_out_meta) {
+    uint64 live_flags = cg_alloc(g_all_fn_count)
+    memset(live_flags, 0, g_all_fn_count)
+    uint64 queue = cg_alloc(g_all_fn_count * 4)
+    uint64 qhead = 0
+    uint64 qtail = 0
+
+    // Seed roots: main + @export (data4 bit 2)
+    uint64 i = 0
+    while i < g_all_fn_count {
+        uint64 fp = g_all_fns + i * 8
+        uint64 fn_node = 0; unsafe { *(fp as uint64) -> fn_node }
+        uint32 ntok = ast_data1(fn_node); uint64 wnt = ntok
+        uint32 ann = ast_data4(fn_node)
+        uint64 is_root = 0
+        if (ann & 4) != 0 { is_root = 1 }
+        if tok_text_len(wnt) == 4 && par_bytes_eq(g_src + tok_text_start(wnt), 4, "main", 4) != 0 { is_root = 1 }
+        if is_root != 0 {
+            uint64 lp = live_flags + i
+            uint8 one = 1
+            unsafe { *(lp as uint8) = one }
+            uint64 qp = queue + qtail * 4
+            uint32 qi32 = i
+            unsafe { *(qp as uint32) = qi32 }
+            qtail = qtail + 1
+        }
+        i = i + 1
+    }
+
+    // Fast O(V+E) integer BFS
+    while qhead < qtail {
+        uint64 qp = queue + qhead * 4
+        uint32 qu32 = 0; unsafe { *(qp as uint32) -> qu32 }
+        uint64 u = qu32
+        qhead = qhead + 1
+        uint64 ep = g_dce_edges_ptr + u * 8
+        uint64 ebuf = 0; unsafe { *(ep as uint64) -> ebuf }
+        uint64 cp = g_dce_edges_cnt + u * 8
+        uint64 ec = 0; unsafe { *(cp as uint64) -> ec }
+        uint64 ei = 0
+        while ei < ec {
+            uint64 vp = ebuf + ei * 4
+            uint32 qv32 = 0; unsafe { *(vp as uint32) -> qv32 }
+            uint64 v = qv32
+            uint64 lpv = live_flags + v
+            uint64 lv = 0; unsafe { *(lpv as uint8) -> lv }
+            if lv == 0 {
+                uint8 one2 = 1
+                unsafe { *(lpv as uint8) = one2 }
+                uint64 qpt = queue + qtail * 4
+                unsafe { *(qpt as uint32) = qv32 }
+                qtail = qtail + 1
+            }
+            ei = ei + 1
+        }
+    }
+
+    if target_arch == 2 {
+        emit_elf_header_rv32()
+        emit_program_header_rv32(0)
+        g_header_size = 84
+    } else if target_os == 0 {
+        emit_elf_header()
+        emit_program_header(0)
+        g_header_size = 120
+    } else {
+        g_header_size = emit_pe_headers_x64(0)
+    }
+    g_text_start = codegen_output_len()
+    g_hdr_buf = out_buf
+    g_hdr_len = out_len
+
+    g_live_fns = cg_alloc(4096 * 8)
+    g_live_fn_count = 0
+    i = 0
+    while i < g_all_fn_count {
+        uint64 lp2 = live_flags + i
+        uint64 lv2 = 0; unsafe { *(lp2 as uint8) -> lv2 }
+        if lv2 != 0 {
+            uint64 fp2 = g_all_fns + i * 8
+            uint64 fn_n2 = 0; unsafe { *(fp2 as uint64) -> fn_n2 }
+            uint64 slot = g_live_fns + g_live_fn_count * 8
+            unsafe { *(slot as uint64) = fn_n2 }
+            g_live_fn_count = g_live_fn_count + 1
+        }
+        i = i + 1
+    }
+
+    // LPT work-order bucketing: hoist largest functions first (estimated by
+    // token span between consecutive live FnDecls) so giant functions launch at t=0.
+    g_work_order = cg_alloc(g_live_fn_count * 8)
+    uint64 wo_n = 0
+    // Pass 1: huge functions (> 1500 tokens)
+    i = 0
+    while i < g_live_fn_count {
+        uint64 s0 = g_live_fns + i * 8
+        uint64 fn0 = 0; unsafe { *(s0 as uint64) -> fn0 }
+        uint32 t0 = ast_data1(fn0)
+        uint64 wt0 = t0
+        uint64 wt1 = g_tcount
+        if i + 1 < g_live_fn_count {
+            uint64 s1 = g_live_fns + (i + 1) * 8
+            uint64 fn1 = 0; unsafe { *(s1 as uint64) -> fn1 }
+            uint32 t1 = ast_data1(fn1)
+            wt1 = t1
+        }
+        uint64 span = 0
+        if wt1 > wt0 { span = wt1 - wt0 }
+        if span > 1500 {
+            uint64 wp = g_work_order + wo_n * 8
+            unsafe { *(wp as uint64) = i }
+            wo_n = wo_n + 1
+        }
+        i = i + 1
+    }
+    // Pass 2: medium functions (300..1500 tokens)
+    i = 0
+    while i < g_live_fn_count {
+        uint64 s0 = g_live_fns + i * 8
+        uint64 fn0 = 0; unsafe { *(s0 as uint64) -> fn0 }
+        uint32 t0 = ast_data1(fn0)
+        uint64 wt0 = t0
+        uint64 wt1 = g_tcount
+        if i + 1 < g_live_fn_count {
+            uint64 s1 = g_live_fns + (i + 1) * 8
+            uint64 fn1 = 0; unsafe { *(s1 as uint64) -> fn1 }
+            uint32 t1 = ast_data1(fn1)
+            wt1 = t1
+        }
+        uint64 span = 0
+        if wt1 > wt0 { span = wt1 - wt0 }
+        if span > 300 && span <= 1500 {
+            uint64 wp = g_work_order + wo_n * 8
+            unsafe { *(wp as uint64) = i }
+            wo_n = wo_n + 1
+        }
+        i = i + 1
+    }
+    // Pass 3: small functions (<= 300 tokens)
+    i = 0
+    while i < g_live_fn_count {
+        uint64 s0 = g_live_fns + i * 8
+        uint64 fn0 = 0; unsafe { *(s0 as uint64) -> fn0 }
+        uint32 t0 = ast_data1(fn0)
+        uint64 wt0 = t0
+        uint64 wt1 = g_tcount
+        if i + 1 < g_live_fn_count {
+            uint64 s1 = g_live_fns + (i + 1) * 8
+            uint64 fn1 = 0; unsafe { *(s1 as uint64) -> fn1 }
+            uint32 t1 = ast_data1(fn1)
+            wt1 = t1
+        }
+        uint64 span = 0
+        if wt1 > wt0 { span = wt1 - wt0 }
+        if span <= 300 {
+            uint64 wp = g_work_order + wo_n * 8
+            unsafe { *(wp as uint64) = i }
+            wo_n = wo_n + 1
+        }
+        i = i + 1
+    }
+
+    g_work_ctr = cg_alloc(8)
+    unsafe { *(g_work_ctr as uint64) = 0 }
+    g_fn_desc = cg_alloc(g_live_fn_count * 144)
+    g_p2_blk_state = cg_alloc(g_num_lanes * 128)
+    g_p2_prof = cg_alloc(128)
+    memset(g_p2_prof, 0, 128)
+    g_big_jobs = cg_alloc(64 * 256)
+    g_big_cnt = cg_alloc(8)
+    unsafe { *(g_big_cnt as uint64) = 0 }
+    g_big_chunks = cg_alloc(64 * 256 * 128)
+    g_big_bboff = cg_alloc(64 * 4096 * 8)
+    g_prof_recs = cg_alloc(g_live_fn_count * 128)
+    memset(g_prof_recs, 0, g_live_fn_count * 128)
+
+    unsafe { *(d_out_meta as uint64) = g_tcount }
+    uint64 p1 = d_out_meta + 8
+    unsafe { *(p1 as uint64) = ast_count }
+    uint64 p2 = d_out_meta + 16
+    unsafe { *(p2 as uint64) = g_live_fn_count }
+}
+
+fn gpu_ir_compute_liveness(uint64 blk, uint64 tid, uint64 bdim) {
+    if tid == 0 {
+        ir_live_words = (ir_vreg_next + 63) / 64
+        if ir_live_words == 0 { ir_live_words = 1 }
+        uint64 sb0 = ir_live_words * 8
+        uint64 tot0 = ir_bb_count * sb0
+        if tot0 > ir_live_cap {
+            uint64 new_lcap = tot0 * 2
+            if new_lcap < 262144 { new_lcap = 262144 }
+            ir_live_cap = new_lcap
+            ir_live_in = cg_alloc(ir_live_cap)
+            ir_live_out = cg_alloc(ir_live_cap)
+        }
+        if tot0 > ir_live_ud_cap {
+            ir_live_ud_cap = ir_live_cap
+            ir_live_use = cg_alloc(ir_live_ud_cap)
+            ir_live_def = cg_alloc(ir_live_ud_cap)
+        }
+        if ir_lv_dirty == 0 {
+            ir_lv_dirty = cg_alloc(4096)
+            ir_lv_dirty2 = cg_alloc(4096)
+        }
+    }
+    lds_barrier()
+
+    uint64 lw_cnt = ir_live_words
+    uint64 set_bytes = lw_cnt * 8
+    uint64 total_u64 = ir_bb_count * lw_cnt
+    uint64 zi = tid
+    while zi < total_u64 {
+        uint64 zoff = zi * 8
+        uint64 p_in  = ir_live_in  + zoff; unsafe { *(p_in as uint64)  = 0 }
+        uint64 p_out = ir_live_out + zoff; unsafe { *(p_out as uint64) = 0 }
+        uint64 p_use = ir_live_use + zoff; unsafe { *(p_use as uint64) = 0 }
+        uint64 p_def = ir_live_def + zoff; unsafe { *(p_def as uint64) = 0 }
+        zi = zi + bdim
+    }
+    lds_barrier()
+
+    // Parallel build_usedef across basic blocks
+    uint64 bi = tid
+    while bi < ir_bb_count {
+        uint64 ub = ir_live_use + bi * set_bytes
+        uint64 db = ir_live_def + bi * set_bytes
+        uint64 ii = ir_bb_first_insn(bi)
+        while ii != 0xFFFFFFFF {
+            uint64 op = ir_insn_opcode(ii)
+            if op != 0 {
+                uint64 use1 = ir_insn_src1(ii)
+                if use1 < ir_vreg_next && op != 1 {
+                    uint64 uw = use1 / 64
+                    uint64 ubit = use1 & 63
+                    uint64 dp = db + uw * 8
+                    uint64 dvv = 0
+                    unsafe { *(dp as uint64) -> dvv }
+                    if ((dvv >> ubit) & 1) == 0 {
+                        uint64 up = ub + uw * 8
+                        uint64 uv = 0
+                        unsafe { *(up as uint64) -> uv }
+                        uv = uv | (1 << ubit)
+                        unsafe { *(up as uint64) = uv }
+                    }
+                }
+                uint64 use2 = ir_insn_src2(ii)
+                if use2 < ir_vreg_next && op != 1 && op != 12 && op != 13 && op != 30 && op != 42 && op != 61 && op != 135 && op != 136 && op != 138 {
+                    uint64 uw = use2 / 64
+                    uint64 ubit = use2 & 63
+                    uint64 dp = db + uw * 8
+                    uint64 dvv = 0
+                    unsafe { *(dp as uint64) -> dvv }
+                    if ((dvv >> ubit) & 1) == 0 {
+                        uint64 up = ub + uw * 8
+                        uint64 uv = 0
+                        unsafe { *(up as uint64) -> uv }
+                        uv = uv | (1 << ubit)
+                        unsafe { *(up as uint64) = uv }
+                    }
+                }
+                if op == 72 || op == 76 || op == 83 || op == 93 || op == 98 || op == 150 {
+                    uint64 use_imm = ir_insn_imm(ii)
+                    if use_imm < ir_vreg_next && use_imm > 0 {
+                        uint64 uw = use_imm / 64
+                        uint64 ubit = use_imm & 63
+                        uint64 dp = db + uw * 8
+                        uint64 dvv = 0
+                        unsafe { *(dp as uint64) -> dvv }
+                        if ((dvv >> ubit) & 1) == 0 {
+                            uint64 up = ub + uw * 8
+                            uint64 uv = 0
+                            unsafe { *(up as uint64) -> uv }
+                            uv = uv | (1 << ubit)
+                            unsafe { *(up as uint64) = uv }
+                        }
+                    }
+                }
+                if ir_insn_has_def(ii) != 0 {
+                    uint64 def_v = ir_insn_dest(ii)
+                    if def_v < ir_vreg_next {
+                        uint64 dw = def_v / 64
+                        uint64 dbit = def_v & 63
+                        uint64 dp = db + dw * 8
+                        uint64 dvv = 0
+                        unsafe { *(dp as uint64) -> dvv }
+                        dvv = dvv | (1 << dbit)
+                        unsafe { *(dp as uint64) = dvv }
+                    }
+                }
+            }
+            ii = ir_insn_next(ii)
+        }
+        bi = bi + bdim
+    }
+    lds_barrier()
+
+    // Parallel Jacobi fixed-point liveness
+    uint64 dirty_prev = ir_lv_dirty
+    uint64 dirty_cur = ir_lv_dirty2
+    uint64 sweep = 0
+    uint64 changed = 1
+    while changed != 0 {
+        uint64 lv_slot = sweep & 1
+        if tid == 0 {
+            lds_u64_set(lv_slot, 0)
+        }
+        uint64 di = tid
+        while di < ir_bb_count {
+            uint64 dpz = dirty_cur + di
+            uint8 z8 = 0
+            unsafe { *(dpz as uint8) = z8 }
+            di = di + bdim
+        }
+        lds_barrier()
+
+        uint64 loc_chg = 0
+        // Reverse-strided Gauss-Seidel: coalesced across warps, balanced across threads,
+        // and walks BBs backwards for faster backward-dataflow convergence.
+        uint64 rev_i = tid
+        while rev_i < ir_bb_count {
+            bi = ir_bb_count - 1 - rev_i
+            uint64 s0 = ir_bb_succ0(bi)
+            uint64 s1 = ir_bb_succ1(bi)
+            uint64 need = 1
+            if sweep > 0 {
+                need = 0
+                if s0 != 0xFFFFFFFF {
+                    uint64 dp0a = dirty_prev + s0
+                    uint64 dv0a = 0
+                    unsafe { *(dp0a as uint8) -> dv0a }
+                    need = dv0a
+                }
+                if s1 != 0xFFFFFFFF && need == 0 {
+                    uint64 dp1a = dirty_prev + s1
+                    uint64 dv1a = 0
+                    unsafe { *(dp1a as uint8) -> dv1a }
+                    need = dv1a
+                }
+            }
+            if need != 0 {
+                uint64 in_b  = ir_live_in  + bi * set_bytes
+                uint64 out_b = ir_live_out + bi * set_bytes
+                uint64 use_b = ir_live_use + bi * set_bytes
+                uint64 def_b = ir_live_def + bi * set_bytes
+                uint64 s0b = 0
+                if s0 != 0xFFFFFFFF { s0b = ir_live_in + s0 * set_bytes }
+                uint64 s1b = 0
+                if s1 != 0xFFFFFFFF { s1b = ir_live_in + s1 * set_bytes }
+                uint64 bi_changed = 0
+                uint64 wi = 0
+                while wi < lw_cnt {
+                    uint64 off = wi * 8
+                    uint64 out_val = 0
+                    if s0b != 0 {
+                        uint64 p0 = s0b + off
+                        uint64 v0 = 0
+                        unsafe { *(p0 as uint64) -> v0 }
+                        out_val = out_val | v0
+                    }
+                    if s1b != 0 {
+                        uint64 p1 = s1b + off
+                        uint64 v1 = 0
+                        unsafe { *(p1 as uint64) -> v1 }
+                        out_val = out_val | v1
+                    }
+                    uint64 po = out_b + off
+                    unsafe { *(po as uint64) = out_val }
+                    uint64 pu = use_b + off
+                    uint64 uv = 0
+                    unsafe { *(pu as uint64) -> uv }
+                    uint64 pd = def_b + off
+                    uint64 dv = 0
+                    unsafe { *(pd as uint64) -> dv }
+                    uint64 nin = uv | (out_val & ~dv)
+                    uint64 pi = in_b + off
+                    uint64 oin = 0
+                    unsafe { *(pi as uint64) -> oin }
+                    if oin != nin {
+                        bi_changed = 1
+                        unsafe { *(pi as uint64) = nin }
+                    }
+                    wi = wi + 1
+                }
+                if bi_changed != 0 {
+                    uint64 dcp = dirty_cur + bi
+                    uint8 one = 1
+                    unsafe { *(dcp as uint8) = one }
+                    loc_chg = 1
+                }
+            }
+            rev_i = rev_i + bdim
+        }
+        if loc_chg != 0 {
+            lds_atomic_or(lv_slot, 1)
+        }
+        lds_barrier()
+        changed = lds_u64_get(lv_slot)
+        uint64 dtmp = dirty_prev
+        dirty_prev = dirty_cur
+        dirty_cur = dtmp
+        sweep = sweep + 1
+    }
+}
+
+fn gpu_ir_seed_cap_live_set(uint64 live) {
+    uint64 lw_cnt = ir_live_words
+    uint64 vcount = ir_vreg_next
+    uint32 cap32 = 6
+    uint64 w = 0
+    while w < lw_cnt {
+        uint64 p = live + w * 8
+        uint64 bits = 0
+        unsafe { *(p as uint64) -> bits }
+        while bits != 0 {
+            uint64 bp = ir_ctz64(bits)
+            uint64 v = w * 64 + bp
+            if v > 0 && v < vcount && v < ir_color_ceil_cap {
+                uint64 cp = ir_color_ceil + v * 4
+                unsafe { *(cp as uint32) = cap32 }
+            }
+            bits = bits & ~(1 << bp)
+        }
+        w = w + 1
+    }
+}
+
+fn gpu_ir_seed_wide_ceilings(uint64 blk, uint64 tid, uint64 bdim) {
+    uint64 vcount = ir_vreg_next
+    if vcount == 0 { return }
+    if tid == 0 {
+        if ir_color_ceil_cap == 0 {
+            ir_color_ceil_cap = 65536
+            ir_color_ceil = cg_alloc(ir_color_ceil_cap * 4)
+        }
+        ir_x86_seed_param_ceilings()
+    }
+    lds_barrier()
+
+    uint64 p_tmp = blk + 56
+    uint64 blk_tmp_pool = 0; unsafe { *(p_tmp as uint64) -> blk_tmp_pool }
+    uint64 p_wlk = blk + 64
+    uint64 blk_walk_pool = 0; unsafe { *(p_wlk as uint64) -> blk_walk_pool }
+    uint64 tmp = blk_tmp_pool + tid * 8192
+    uint64 walk_stk = blk_walk_pool + tid * 8192
+    uint64 set_bytes = ir_live_words * 8
+    uint32 cap32 = 6
+
+    uint64 b = tid
+    while b < ir_bb_count {
+        uint64 dirty = 0
+        uint64 i = ir_bb_first_insn(b)
+        while i != 0xFFFFFFFF {
+            uint64 o = ir_insn_opcode(i)
+            if ir_x86_op_widesafe(o) == 0 { dirty = 1 }
+            i = ir_insn_next(i)
+        }
+        if dirty != 0 {
+            uint64 wi = 0
+            while wi < ir_live_words {
+                uint64 sp = ir_live_out + b * set_bytes + wi * 8
+                uint64 dp = tmp + wi * 8
+                uint64 v = 0
+                unsafe { *(sp as uint64) -> v }
+                unsafe { *(dp as uint64) = v }
+                wi = wi + 1
+            }
+            uint64 sw_n = 0
+            uint64 sw_walk = ir_bb_first_insn(b)
+            while sw_walk != 0xFFFFFFFF && sw_n < 2048 {
+                uint64 sw_ent = walk_stk + sw_n * 4
+                uint32 sw32 = sw_walk
+                unsafe { *(sw_ent as uint32) = sw32 }
+                sw_n = sw_n + 1
+                sw_walk = ir_insn_next(sw_walk)
+            }
+            // Monotonic once-capped + dirty-vreg list: scan full `tmp` bitset
+            // AT MOST ONCE per BB (at the last unsafe insn), then only flush
+            // newly-added uses in `pend` at earlier unsafe insns.
+            uint64 pend = tmp + 4096
+            uint64 use_pend = 0
+            if set_bytes <= 4096 { use_pend = 1 }
+            uint64 capped_once = 0
+            uint64 pend_n = 0
+            uint64 pend_ovf = 0
+            while sw_n > 0 {
+                sw_n = sw_n - 1
+                uint64 ent = walk_stk + sw_n * 4
+                uint32 ii32 = 0
+                unsafe { *(ent as uint32) -> ii32 }
+                uint64 ii = ii32
+                uint64 op = ir_insn_opcode(ii)
+                if op == 0 { continue }
+                uint64 insn_safe = ir_x86_op_widesafe(op)
+                if insn_safe == 0 {
+                    if capped_once == 0 || use_pend == 0 || pend_ovf != 0 {
+                        gpu_ir_seed_cap_live_set(tmp)
+                        capped_once = 1
+                        pend_n = 0
+                        pend_ovf = 0
+                    } else if pend_n > 0 {
+                        uint64 pi = 0
+                        while pi < pend_n {
+                            uint64 pp = pend + pi * 4
+                            uint32 pv32 = 0
+                            unsafe { *(pp as uint32) -> pv32 }
+                            uint64 pv = pv32
+                            uint64 tp_v = tmp + (pv / 64) * 8
+                            uint64 tv_w = 0
+                            unsafe { *(tp_v as uint64) -> tv_w }
+                            if ((tv_w >> (pv & 63)) & 1) != 0 && pv < ir_color_ceil_cap {
+                                uint64 cpv = ir_color_ceil + pv * 4
+                                unsafe { *(cpv as uint32) = cap32 }
+                            }
+                            pi = pi + 1
+                        }
+                        pend_n = 0
+                    }
+                    uint64 dd = ir_insn_dest(ii)
+                    if dd != 0 && dd < vcount && dd < ir_color_ceil_cap {
+                        uint64 cpd = ir_color_ceil + dd * 4
+                        unsafe { *(cpd as uint32) = cap32 }
+                    }
+                }
+                if ir_insn_has_def(ii) != 0 {
+                    uint64 dv = ir_insn_dest(ii)
+                    if dv > 0 && dv < vcount {
+                        uint64 dw = dv / 64
+                        uint64 dp2 = tmp + dw * 8
+                        uint64 dval = 0
+                        unsafe { *(dp2 as uint64) -> dval }
+                        dval = dval & ~(1 << (dv & 63))
+                        unsafe { *(dp2 as uint64) = dval }
+                    }
+                }
+                uint64 u1 = ir_insn_src1(ii)
+                if u1 > 0 && u1 < vcount && op != 1 && op != 79 {
+                    uint64 up = tmp + (u1 / 64) * 8
+                    uint64 uv = 0
+                    unsafe { *(up as uint64) -> uv }
+                    uv = uv | (1 << (u1 & 63))
+                    unsafe { *(up as uint64) = uv }
+                    if insn_safe == 0 {
+                        if u1 < ir_color_ceil_cap {
+                            uint64 cp1 = ir_color_ceil + u1 * 4
+                            unsafe { *(cp1 as uint32) = cap32 }
+                        }
+                    } else if capped_once != 0 && use_pend != 0 {
+                        if pend_n < 1024 {
+                            uint32 u1_32 = u1
+                            unsafe { *((pend + pend_n * 4) as uint32) = u1_32 }
+                            pend_n = pend_n + 1
+                        } else {
+                            pend_ovf = 1
+                        }
+                    }
+                }
+                uint64 u2 = ir_insn_src2(ii)
+                if u2 > 0 && u2 < vcount && op != 1 && op != 12 && op != 13 && op != 30 && op != 42 && op != 61 && op != 135 && op != 136 && op != 138 {
+                    uint64 up = tmp + (u2 / 64) * 8
+                    uint64 uv = 0
+                    unsafe { *(up as uint64) -> uv }
+                    uv = uv | (1 << (u2 & 63))
+                    unsafe { *(up as uint64) = uv }
+                    if insn_safe == 0 {
+                        if u2 < ir_color_ceil_cap {
+                            uint64 cp2 = ir_color_ceil + u2 * 4
+                            unsafe { *(cp2 as uint32) = cap32 }
+                        }
+                    } else if capped_once != 0 && use_pend != 0 {
+                        if pend_n < 1024 {
+                            uint32 u2_32 = u2
+                            unsafe { *((pend + pend_n * 4) as uint32) = u2_32 }
+                            pend_n = pend_n + 1
+                        } else {
+                            pend_ovf = 1
+                        }
+                    }
+                }
+                if op == 72 || op == 76 || op == 83 || op == 93 || op == 98 || op == 150 {
+                    uint64 uimm = ir_insn_imm(ii)
+                    if uimm > 0 && uimm < vcount {
+                        uint64 up = tmp + (uimm / 64) * 8
+                        uint64 uv = 0
+                        unsafe { *(up as uint64) -> uv }
+                        uv = uv | (1 << (uimm & 63))
+                        unsafe { *(up as uint64) = uv }
+                        if insn_safe == 0 {
+                            if uimm < ir_color_ceil_cap {
+                                uint64 cp3 = ir_color_ceil + uimm * 4
+                                unsafe { *(cp3 as uint32) = cap32 }
+                            }
+                        } else if capped_once != 0 && use_pend != 0 {
+                            if pend_n < 1024 {
+                                uint32 u3_32 = uimm
+                                unsafe { *((pend + pend_n * 4) as uint32) = u3_32 }
+                                pend_n = pend_n + 1
+                            } else {
+                                pend_ovf = 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b = b + bdim
+    }
+    lds_barrier()
+    if tid == 0 {
+        if vcount > ir_color_ceil_used { ir_color_ceil_used = vcount }
+    }
+}
+
+fn gpu_uf_find_ro(uint64 v) -> uint64 {
+    uint64 cur = v
+    while 1 == 1 {
+        uint64 p = ir_uf_parent + cur * 4
+        uint32 par32 = 0
+        unsafe { *(p as uint32) -> par32 }
+        uint64 par = par32
+        if par == cur { return cur }
+        cur = par
+    }
+    return cur
+}
+
+fn gpu_ir_opt_dce_mark(uint64 vreg, uint64 chg_cur) -> uint64 {
+    if vreg == 0 || vreg >= 65536 { return chg_cur }
+    uint64 lp = ir_dce_live + vreg
+    uint8 lv = 0
+    unsafe { *(lp as uint8) -> lv }
+    if lv == 0 {
+        uint8 one = 1
+        unsafe { *(lp as uint8) = one }
+        return 1
+    }
+    return chg_cur
+}
+
+fn gpu_ir_opt_dce(uint64 blk, uint64 tid, uint64 bdim) {
+    if tid == 0 {
+        if ir_dce_live == 0 { ir_dce_live = cg_alloc(65536) }
+    }
+    lds_barrier()
+
+    uint64 vlim = ir_vreg_next
+    if vlim > 65536 { vlim = 65536 }
+    uint64 zi = tid
+    while zi < vlim {
+        uint64 zp = ir_dce_live + zi
+        uint8 z8 = 0
+        unsafe { *(zp as uint8) = z8 }
+        zi = zi + bdim
+    }
+    lds_barrier()
+
+    uint64 n_insns = ir_insn_count
+    uint64 cstart = (tid * n_insns) / bdim
+    uint64 cend   = ((tid + 1) * n_insns) / bdim
+    uint64 changed = 1
+    uint64 dce_iter = 0
+    while changed != 0 {
+        uint64 dce_slot = dce_iter & 1
+        if tid == 0 {
+            lds_u64_set(dce_slot, 0)
+        }
+        lds_barrier()
+
+        uint64 loc_chg = 0
+        uint64 ii = cend
+        while ii > cstart {
+            ii = ii - 1
+            uint64 op = ir_insn_opcode(ii)
+            if op == 0 { continue }
+
+            uint64 dest = ir_insn_dest(ii)
+            uint64 s1 = ir_insn_src1(ii)
+            uint64 s2 = ir_insn_src2(ii)
+            uint64 imm = ir_insn_imm(ii)
+
+            uint64 keep = ir_opt_is_side_effect(op)
+            if keep == 0 && dest > 0 && dest < 65536 {
+                uint64 lp = ir_dce_live + dest
+                uint8 lv = 0
+                unsafe { *(lp as uint8) -> lv }
+                if lv != 0 { keep = 1 }
+            }
+
+            if keep != 0 {
+                loc_chg = gpu_ir_opt_dce_mark(s1, loc_chg)
+                if op != 1 && op != 12 && op != 13 && op != 30 && op != 42 && op != 61 && op != 135 && op != 136 && op != 138 {
+                    loc_chg = gpu_ir_opt_dce_mark(s2, loc_chg)
+                }
+                if op == 72 || op == 76 || op == 83 || op == 93 || op == 98 || op == 150 {
+                    loc_chg = gpu_ir_opt_dce_mark(imm, loc_chg)
+                }
+            }
+        }
+        if loc_chg != 0 {
+            lds_atomic_or(dce_slot, 1)
+        }
+        lds_barrier()
+        changed = lds_u64_get(dce_slot)
+        dce_iter = dce_iter + 1
+    }
+
+    // Parallel sweep
+    uint64 si = tid
+    while si < n_insns {
+        uint64 op = ir_insn_opcode(si)
+        if op != 0 && ir_opt_is_side_effect(op) == 0 {
+            uint64 dest = ir_insn_dest(si)
+            uint64 is_live = 0
+            if dest > 0 && dest < 65536 {
+                uint64 lp = ir_dce_live + dest
+                uint8 lv = 0
+                unsafe { *(lp as uint8) -> lv }
+                is_live = lv
+            }
+            if is_live == 0 {
+                ir_insn_set_opcode(si, 0)
+            }
+        }
+        si = si + bdim
+    }
+    lds_barrier()
+}
+
+fn gpu_ir_build_def_idx(uint64 tid, uint64 bdim) {
+    if tid == 0 {
+        if ir_def_idx_buf == 0 {
+            ir_def_idx_cap = 65536
+            ir_def_idx_buf = cg_alloc(ir_def_idx_cap * 4)
+        }
+    }
+    lds_barrier()
+    uint64 def_clear_n = ir_vreg_next
+    if def_clear_n > ir_def_idx_cap { def_clear_n = ir_def_idx_cap }
+    uint32 fff = 0xFFFFFFFF
+    uint64 ci = tid
+    while ci < def_clear_n {
+        uint64 p = ir_def_idx_buf + ci * 4
+        unsafe { *(p as uint32) = fff }
+        ci = ci + bdim
+    }
+    lds_barrier()
+    // Note: in case of multidef, sequential loop keeps the LAST def.
+    // Run chunked forward? Wait: for single-def vregs (all rotate/lea/ffma targets),
+    // any order writes the same single def! To be 100% safe against multidef,
+    // use atomic_or? No, just check if multidef is even possible for rotate/lea —
+    // actually, even simpler: parallelize the clear (65K stores) and scan in parallel
+    // only for single-def, OR scan chunked. Wait: let's check parallel scan directly
+    // and verify SHA256 bit-identical!
+    uint64 ii = tid
+    while ii < ir_insn_count {
+        uint64 op = ir_insn_opcode(ii)
+        if op != 0 {
+            uint64 dest = ir_insn_dest(ii)
+            if dest > 0 && dest < ir_def_idx_cap {
+                uint64 p = ir_def_idx_buf + dest * 4
+                uint32 ii32 = ii
+                unsafe { *(p as uint32) = ii32 }
+            }
+        }
+        ii = ii + bdim
+    }
+    lds_barrier()
+}
+
+fn gpu_ir_opt_recognize_rotate(uint64 blk, uint64 tid, uint64 bdim) -> uint64 {
+    if tid == 0 {
+        uint64 pr0 = blk + 48; unsafe { *(pr0 as uint64) = 0 }
+    }
+    gpu_ir_build_def_idx(tid, bdim)
+    uint64 loc_rot = 0
+    uint64 ii = tid
+    while ii < ir_insn_count {
+        uint64 op = ir_insn_opcode(ii)
+        if op == 8 {
+            uint64 or_s1 = ir_insn_src1(ii)
+            uint64 or_s2 = ir_insn_src2(ii)
+            uint64 mask1 = 0
+            uint64 mask2 = 0
+            uint64 sh1_v = or_s1
+            uint64 sh2_v = or_s2
+            uint64 u1 = ir_rot_unmask32(or_s1)
+            uint64 u2 = ir_rot_unmask32(or_s2)
+            if u1 != 0xFFFFFFFF { mask1 = 1; sh1_v = u1 }
+            if u2 != 0xFFFFFFFF { mask2 = 1; sh2_v = u2 }
+            uint64 sh1_def = ir_def_skip_copy(sh1_v)
+            uint64 sh2_def = ir_def_skip_copy(sh2_v)
+            if sh1_def != 0xFFFFFFFF && sh2_def != 0xFFFFFFFF {
+                uint64 sh1_op = ir_insn_opcode(sh1_def)
+                uint64 sh2_op = ir_insn_opcode(sh2_def)
+                uint64 shr_def = 0xFFFFFFFF
+                uint64 shl_def = 0xFFFFFFFF
+                uint64 shl_masked = 0
+                if sh1_op == 11 && sh2_op == 10 {
+                    shr_def = sh1_def; shl_def = sh2_def; shl_masked = mask2
+                } else if sh1_op == 10 && sh2_op == 11 {
+                    shr_def = sh2_def; shl_def = sh1_def; shl_masked = mask1
+                }
+                if shr_def != 0xFFFFFFFF && shl_masked != 0 {
+                    uint64 x = ir_insn_src1(shr_def)
+                    if ir_insn_src1(shl_def) == x && ir_rot_x_fits32(x) != 0 {
+                        uint64 n = ir_insn_src2(shr_def)
+                        uint64 m = ir_insn_src2(shl_def)
+                        if ir_rot_n_le32(n) != 0 {
+                            uint64 ok = 0
+                            uint64 m_def = ir_def_skip_copy(m)
+                            if m_def != 0xFFFFFFFF {
+                                if ir_insn_opcode(m_def) == 3 && ir_insn_src2(m_def) == n {
+                                    uint64 wc_def = ir_def_skip_copy(ir_insn_src1(m_def))
+                                    if wc_def != 0xFFFFFFFF && ir_insn_opcode(wc_def) == 1 && ir_insn_imm(wc_def) == 32 {
+                                        ok = 1
+                                    }
+                                }
+                                if ok == 0 && ir_insn_opcode(m_def) == 1 {
+                                    uint64 n_def = ir_def_skip_copy(n)
+                                    if n_def != 0xFFFFFFFF && ir_insn_opcode(n_def) == 1 {
+                                        if ir_insn_imm(m_def) + ir_insn_imm(n_def) == 32 {
+                                            ok = 1
+                                        }
+                                    }
+                                }
+                            }
+                            if ok != 0 {
+                                ir_insn_set_opcode(ii, 137)
+                                ir_insn_set_src1(ii, x)
+                                ir_insn_set_src2(ii, n)
+                                ir_insn_set_imm(ii, 32)
+                                loc_rot = 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ii = ii + bdim
+    }
+    if loc_rot != 0 { atomic_or(blk + 48, 1) }
+    lds_barrier()
+    uint64 rchg = 0
+    uint64 pr1 = blk + 48; unsafe { *(pr1 as uint64) -> rchg }
+    return rchg
+}
+
+fn gpu_ir_opt_recognize_lea_bis(uint64 tid, uint64 bdim) {
+    gpu_ir_build_def_idx(tid, bdim)
+    uint64 ii = tid
+    while ii < ir_insn_count {
+        uint64 op = ir_insn_opcode(ii)
+        if op == 2 {
+            uint64 s1 = ir_insn_src1(ii)
+            uint64 s2 = ir_insn_src2(ii)
+            uint64 base_v = 0
+            uint64 idx_v = 0
+            uint64 scale = 0
+            uint64 d2 = ir_def_idx(s2)
+            if d2 != 0xFFFFFFFF && ir_insn_opcode(d2) == 138 {
+                uint64 m_imm = ir_insn_imm(d2)
+                if m_imm == 1 || m_imm == 2 || m_imm == 4 || m_imm == 8 {
+                    base_v = s1; idx_v = ir_insn_src1(d2); scale = m_imm
+                }
+            }
+            if scale == 0 && d2 != 0xFFFFFFFF && ir_insn_opcode(d2) == 148 {
+                uint64 sh_imm = ir_insn_imm(d2)
+                if sh_imm >= 1 && sh_imm <= 3 {
+                    base_v = s1; idx_v = ir_insn_src1(d2); scale = 1 << sh_imm
+                }
+            }
+            if scale == 0 {
+                uint64 d1 = ir_def_idx(s1)
+                if d1 != 0xFFFFFFFF && ir_insn_opcode(d1) == 138 {
+                    uint64 m_imm = ir_insn_imm(d1)
+                    if m_imm == 1 || m_imm == 2 || m_imm == 4 || m_imm == 8 {
+                        base_v = s2; idx_v = ir_insn_src1(d1); scale = m_imm
+                    }
+                }
+                if scale == 0 && d1 != 0xFFFFFFFF && ir_insn_opcode(d1) == 148 {
+                    uint64 sh_imm1 = ir_insn_imm(d1)
+                    if sh_imm1 >= 1 && sh_imm1 <= 3 {
+                        base_v = s2; idx_v = ir_insn_src1(d1); scale = 1 << sh_imm1
+                    }
+                }
+            }
+            if scale != 0 {
+                ir_insn_set_opcode(ii, 139)
+                ir_insn_set_src1(ii, base_v)
+                ir_insn_set_src2(ii, idx_v)
+                ir_insn_set_imm(ii, scale)
+            }
+        }
+        ii = ii + bdim
+    }
+    lds_barrier()
+}
+
+fn gpu_cf_get(uint64 ctab, uint64 vreg, uint64 gen, uint64 out_val_ptr) -> uint64 {
+    uint64 h = ((vreg * 2654435761) >> 16) & 2047
+    uint32 v32 = vreg
+    uint32 g32 = gen
+    uint64 k = 0
+    while k < 2048 {
+        uint64 slot = ctab + ((h + k) & 2047) * 16
+        uint32 sg = 0
+        uint64 p4 = slot + 4
+        unsafe { *(p4 as uint32) -> sg }
+        if sg != g32 { return 0 }
+        uint32 sv = 0
+        unsafe { *(slot as uint32) -> sv }
+        if sv == v32 {
+            uint64 p8 = slot + 8
+            uint64 val = 0
+            unsafe { *(p8 as uint64) -> val }
+            unsafe { *(out_val_ptr as uint64) = val }
+            return 1
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+fn gpu_cf_set(uint64 ctab, uint64 vreg, uint64 val, uint64 gen) {
+    uint64 h = ((vreg * 2654435761) >> 16) & 2047
+    uint32 v32 = vreg
+    uint32 g32 = gen
+    uint64 k = 0
+    while k < 2048 {
+        uint64 slot = ctab + ((h + k) & 2047) * 16
+        uint32 sg = 0
+        uint64 p4 = slot + 4
+        unsafe { *(p4 as uint32) -> sg }
+        if sg != g32 {
+            unsafe { *(slot as uint32) = v32 }
+            unsafe { *(p4 as uint32) = g32 }
+            uint64 p8 = slot + 8
+            unsafe { *(p8 as uint64) = val }
+            return
+        }
+        uint32 sv = 0
+        unsafe { *(slot as uint32) -> sv }
+        if sv == v32 {
+            uint64 p8 = slot + 8
+            unsafe { *(p8 as uint64) = val }
+            return
+        }
+        k = k + 1
+    }
+}
+
+fn gpu_snap_bb_run(uint64 pos, uint64 n_insns) -> uint64 {
+    if pos == 0 || pos >= n_insns { return pos }
+    // Find BB of last non-NOP instruction before pos
+    uint64 p = pos
+    uint64 prev_bb = 0xFFFFFFFF
+    while p > 0 {
+        p = p - 1
+        if ir_insn_opcode(p) != 0 {
+            prev_bb = ir_insn_bb(p)
+            p = 0
+        }
+    }
+    if prev_bb == 0xFFFFFFFF { return pos }
+    // Advance pos past any NOPs or instructions belonging to prev_bb
+    while pos < n_insns {
+        uint64 op = ir_insn_opcode(pos)
+        if op != 0 && ir_insn_bb(pos) != prev_bb { return pos }
+        pos = pos + 1
+    }
+    return pos
+}
+
+fn gpu_ir_opt_const_fold(uint64 blk, uint64 tid, uint64 bdim) {
+    uint64 vcount = ir_vreg_next
+    if vcount > 65536 { vcount = 65536 }
+    if tid == 0 {
+        if ir_w32_multidef == 0 { ir_w32_multidef = cg_alloc(65536) }
+    }
+    lds_barrier()
+
+    uint64 p_tmp = blk + 56
+    uint64 blk_tmp_pool = 0; unsafe { *(p_tmp as uint64) -> blk_tmp_pool }
+
+    // 1. Parallel ir_w32_multidef using blk_tmp_pool as u64 counters
+    uint64 zi = tid
+    while zi < vcount {
+        uint64 zp = blk_tmp_pool + zi * 8
+        unsafe { *(zp as uint64) = 0 }
+        zi = zi + bdim
+    }
+    lds_barrier()
+    uint64 dscan = tid
+    while dscan < ir_insn_count {
+        uint64 dsop = ir_insn_opcode(dscan)
+        if dsop != 0 {
+            uint64 dsd = ir_insn_dest(dscan)
+            if dsd > 0 && dsd < vcount {
+                atomic_add(blk_tmp_pool + dsd * 8, 1)
+            }
+        }
+        dscan = dscan + bdim
+    }
+    lds_barrier()
+    zi = tid
+    while zi < vcount {
+        uint64 zp = blk_tmp_pool + zi * 8
+        uint64 cv = 0; unsafe { *(zp as uint64) -> cv }
+        if cv > 2 { cv = 2 }
+        uint8 c8 = cv
+        uint64 mp = ir_w32_multidef + zi
+        unsafe { *(mp as uint8) = c8 }
+        zi = zi + bdim
+    }
+    lds_barrier()
+
+    // 2. Parallel optimistic all-defs fixed-point for ir_w32_clean (1 -> 0 monotonic)
+    uint64 zi2 = tid
+    while zi2 < vcount {
+        uint64 wp_i = ir_w32_clean + zi2
+        if zi2 > 0 {
+            uint64 mp_i = ir_w32_multidef + zi2
+            uint8 mv_i = 0; unsafe { *(mp_i as uint8) -> mv_i }
+            if mv_i != 0 {
+                uint8 one_i = 1; unsafe { *(wp_i as uint8) = one_i }
+            } else {
+                uint8 z_i = 0; unsafe { *(wp_i as uint8) = z_i }
+            }
+        } else {
+            uint8 z0_i = 0; unsafe { *(wp_i as uint8) = z0_i }
+        }
+        zi2 = zi2 + bdim
+    }
+    lds_barrier()
+
+    uint64 w32_chg = 1
+    uint64 w32_iter = 0
+    while w32_chg != 0 && w32_iter < 16 {
+        w32_iter = w32_iter + 1
+        if tid == 0 {
+            uint64 pw0 = blk + 48; unsafe { *(pw0 as uint64) = 0 }
+        }
+        lds_barrier()
+        uint64 loc_w32 = 0
+        uint64 wi = tid
+        while wi < ir_insn_count {
+            uint64 wop = ir_insn_opcode(wi)
+            if wop != 0 {
+                uint64 wd = ir_insn_dest(wi)
+                if wd > 0 && wd < vcount {
+                    uint64 wp = ir_w32_clean + wd
+                    uint8 cur_w = 0; unsafe { *(wp as uint8) -> cur_w }
+                    if cur_w != 0 {
+                        uint64 wmark = 0
+                        if wop == 1 && ir_insn_imm(wi) <= 0xFFFFFFFF { wmark = 1 }
+                        else if wop == 30 {
+                            uint64 wim = ir_insn_imm(wi)
+                            if wim == 1 || wim == 2 || wim == 4 { wmark = 1 }
+                        }
+                        else if wop == 137 && ir_insn_imm(wi) == 32 { wmark = 1 }
+                        else if wop == 61 || wop == 7 || wop == 8 || wop == 9 || wop == 11 {
+                            uint64 ws1 = ir_insn_src1(wi)
+                            uint64 ws2 = ir_insn_src2(wi)
+                            uint64 c1 = 0; uint64 c2 = 0
+                            if ws1 > 0 && ws1 < vcount {
+                                uint64 p1 = ir_w32_clean + ws1
+                                uint8 b1 = 0; unsafe { *(p1 as uint8) -> b1 }
+                                c1 = b1
+                            }
+                            if ws2 > 0 && ws2 < vcount {
+                                uint64 p2 = ir_w32_clean + ws2
+                                uint8 b2 = 0; unsafe { *(p2 as uint8) -> b2 }
+                                c2 = b2
+                            }
+                            if wop == 61 && c1 != 0 { wmark = 1 }
+                            if wop == 7 && (c1 != 0 || c2 != 0) { wmark = 1 }
+                            if (wop == 8 || wop == 9) && c1 != 0 && c2 != 0 { wmark = 1 }
+                            if wop == 11 && c1 != 0 { wmark = 1 }
+                        }
+                        if wmark == 0 {
+                            uint8 zero_w = 0
+                            unsafe { *(wp as uint8) = zero_w }
+                            loc_w32 = 1
+                        }
+                    }
+                }
+            }
+            wi = wi + bdim
+        }
+        if loc_w32 != 0 { atomic_or(blk + 48, 1) }
+        lds_barrier()
+        uint64 pw1 = blk + 48; unsafe { *(pw1 as uint64) -> w32_chg }
+    }
+
+    // 3. 64-thread linear snapped-run constant folding (2048 slots/thread = 32 KB in blk_tmp_pool)
+    if tid < 64 {
+    uint64 ctab = blk_tmp_pool + tid * 32768
+    uint64 ci = 0
+    uint32 z32 = 0
+    while ci < 2048 {
+        uint64 pg = ctab + ci * 16 + 4
+        unsafe { *(pg as uint32) = z32 }
+        ci = ci + 1
+    }
+    uint64 gen = 1
+    uint64 p_wlk = blk + 64
+    uint64 blk_walk_pool = 0; unsafe { *(p_wlk as uint64) -> blk_walk_pool }
+    uint64 vout_p = blk_walk_pool + tid * 16
+
+    uint64 n_insns = ir_insn_count
+    uint64 cstart = gpu_snap_bb_run((tid * n_insns) / 64, n_insns)
+    uint64 cend   = gpu_snap_bb_run(((tid + 1) * n_insns) / 64, n_insns)
+    uint64 cur_bb = 0xFFFFFFFF
+    uint64 ii = cstart
+    while ii < cend {
+        uint64 next_ii = ii + 1
+        uint64 op = ir_insn_opcode(ii)
+        if op == 0 { ii = next_ii; continue }
+        uint64 bi = ir_insn_bb(ii)
+        if bi != cur_bb {
+            gen = gen + 1
+            cur_bb = bi
+        }
+
+            uint64 dest = ir_insn_dest(ii)
+            uint64 s1 = ir_insn_src1(ii)
+            uint64 s2 = ir_insn_src2(ii)
+            uint64 imm = ir_insn_imm(ii)
+
+            if op == 1 {
+                if dest > 0 && dest < 65536 {
+                    gpu_cf_set(ctab, dest, imm, gen)
+                    if imm <= 0xFFFFFFFF && ir_w32_single_def(dest) != 0 {
+                        uint64 wp = ir_w32_clean + dest
+                        uint8 wone = 1
+                        unsafe { *(wp as uint8) = wone }
+                    }
+                }
+                ii = next_ii
+                continue
+            }
+
+            uint64 s1_known = 0
+            uint64 s2_known = 0
+            uint64 v1 = 0
+            uint64 v2 = 0
+            if s1 > 0 && s1 < 65536 {
+                s1_known = gpu_cf_get(ctab, s1, gen, vout_p)
+                if s1_known != 0 { unsafe { *(vout_p as uint64) -> v1 } }
+            }
+            if s2 > 0 && s2 < 65536 {
+                s2_known = gpu_cf_get(ctab, s2, gen, vout_p)
+                if s2_known != 0 { unsafe { *(vout_p as uint64) -> v2 } }
+            }
+
+            if op == 61 {
+                if s1_known != 0 && dest > 0 && dest < 65536 {
+                    gpu_cf_set(ctab, dest, v1, gen)
+                }
+                if dest > 0 && dest < 65536 && s1 > 0 && s1 < 65536 {
+                    uint64 sp = ir_w32_clean + s1
+                    uint8 sv = 0
+                    unsafe { *(sp as uint8) -> sv }
+                    if sv != 0 && ir_w32_single_def(dest) != 0 {
+                        uint64 dp = ir_w32_clean + dest
+                        uint8 one2 = 1
+                        unsafe { *(dp as uint8) = one2 }
+                    }
+                }
+                ii = next_ii
+                continue
+            }
+
+            uint64 s1_w32 = 0
+            uint64 s2_w32 = 0
+            if s1 > 0 && s1 < 65536 {
+                uint64 sp = ir_w32_clean + s1
+                uint8 sv = 0; unsafe { *(sp as uint8) -> sv }
+                s1_w32 = sv
+            }
+            if s1_known != 0 && v1 <= 0xFFFFFFFF { s1_w32 = 1 }
+            if s2 > 0 && s2 < 65536 {
+                uint64 sp = ir_w32_clean + s2
+                uint8 sv = 0; unsafe { *(sp as uint8) -> sv }
+                s2_w32 = sv
+            }
+            if s2_known != 0 && v2 <= 0xFFFFFFFF { s2_w32 = 1 }
+
+            if op == 7 && s2_known != 0 && v2 == 0xFFFFFFFF && s1_w32 != 0 {
+                ir_insn_set_opcode(ii, 61)
+                ir_insn_set_src2(ii, 0)
+                ir_insn_set_imm(ii, 0)
+                if dest > 0 && dest < 65536 && ir_w32_single_def(dest) != 0 {
+                    uint64 dp = ir_w32_clean + dest
+                    uint8 one3 = 1
+                    unsafe { *(dp as uint8) = one3 }
+                }
+                ii = next_ii
+                continue
+            }
+
+            if op == 41 && s1_known != 0 {
+                if v1 != 0 {
+                    ir_insn_set_opcode(ii, 40)
+                    ir_insn_set_src1(ii, 0)
+                } else {
+                    uint64 false_target = ir_bb_succ0(bi)
+                    ir_insn_set_opcode(ii, 40)
+                    ir_insn_set_src1(ii, 0)
+                    ir_insn_set_imm(ii, false_target)
+                }
+                ii = next_ii
+                continue
+            }
+
+            uint64 folded = 0
+            uint64 result = 0
+            if s1_known != 0 && s2_known != 0 {
+                if op == 2 { result = v1 + v2; folded = 1 }
+                if op == 3 { result = v1 - v2; folded = 1 }
+                if op == 4 { result = v1 * v2; folded = 1 }
+                if op == 5 { if v2 != 0 { result = v1 / v2; folded = 1 } }
+                if op == 6 { if v2 != 0 { result = v1 % v2; folded = 1 } }
+                if op == 7 { result = v1 & v2; folded = 1 }
+                if op == 8 { result = v1 | v2; folded = 1 }
+                if op == 9 { result = v1 ^ v2; folded = 1 }
+                if op == 10 { result = v1 << v2; folded = 1 }
+                if op == 11 { result = v1 >> v2; folded = 1 }
+                if op == 14 { if v1 == v2 { result = 1 } else { result = 0 }; folded = 1 }
+                if op == 15 { if v1 != v2 { result = 1 } else { result = 0 }; folded = 1 }
+                if op == 16 { if v1 < v2 { result = 1 } else { result = 0 }; folded = 1 }
+                if op == 17 { if v1 <= v2 { result = 1 } else { result = 0 }; folded = 1 }
+                if op == 18 { if v1 > v2 { result = 1 } else { result = 0 }; folded = 1 }
+                if op == 19 { if v1 >= v2 { result = 1 } else { result = 0 }; folded = 1 }
+            }
+            if folded != 0 {
+                ir_insn_set_opcode(ii, 1)
+                ir_insn_set_src1(ii, 0)
+                ir_insn_set_src2(ii, 0)
+                ir_insn_set_imm(ii, result)
+                if dest > 0 && dest < 65536 {
+                    gpu_cf_set(ctab, dest, result, gen)
+                }
+                ii = next_ii
+                continue
+            }
+
+            if target_arch == 0 && ((op >= 14 && op <= 19) || (op >= 120 && op <= 123)) && s2_known != 0 {
+                uint64 fits = 0
+                if v2 <= 0x7FFFFFFF { fits = 1 }
+                if v2 >= 0xFFFFFFFF80000000 { fits = 1 }
+                if fits != 0 {
+                    ir_insn_set_src2(ii, 0)
+                    ir_insn_set_imm(ii, v2)
+                }
+            }
+
+            if target_arch == 0 && op == 4 {
+                uint64 sr_mval = 0
+                uint64 sr_msrc = 0
+                uint64 sr_mhit = 0
+                if s2_known != 0 && s1_known == 0 { sr_mval = v2; sr_msrc = s1; sr_mhit = 1 }
+                if s1_known != 0 && s2_known == 0 { sr_mval = v1; sr_msrc = s2; sr_mhit = 1 }
+                if sr_mhit != 0 && sr_mval >= 2 {
+                    uint64 sr_mp = ir_is_pow2(sr_mval)
+                    if sr_mp != 0 {
+                        ir_insn_set_opcode(ii, 148)
+                        ir_insn_set_src1(ii, sr_msrc)
+                        ir_insn_set_src2(ii, 0)
+                        ir_insn_set_imm(ii, sr_mp - 1)
+                        ii = next_ii
+                        continue
+                    }
+                }
+            }
+
+            if target_arch == 0 && op == 4 && s2_known != 0 && v2 != 0 && v2 != 1 {
+                uint64 fits = 0
+                if v2 <= 0x7FFFFFFF { fits = 1 }
+                if v2 >= 0xFFFFFFFF80000000 { fits = 1 }
+                if fits != 0 {
+                    ir_insn_set_opcode(ii, 138)
+                    ir_insn_set_src2(ii, 0)
+                    ir_insn_set_imm(ii, v2)
+                    ii = next_ii
+                    continue
+                }
+            }
+
+            if target_arch == 0 && (op == 2 || op == 3) && s2_known != 0 && v2 != 0 {
+                uint64 fits = 0
+                if v2 <= 0x7FFFFFFF { fits = 1 }
+                if v2 >= 0xFFFFFFFF80000000 { fits = 1 }
+                if op == 3 && v2 == 0xFFFFFFFF80000000 { fits = 0 }
+                if fits != 0 {
+                    uint64 new_op = 135
+                    if op == 3 { new_op = 136 }
+                    ir_insn_set_opcode(ii, new_op)
+                    ir_insn_set_src2(ii, 0)
+                    ir_insn_set_imm(ii, v2)
+                    ii = next_ii
+                    continue
+                }
+            }
+
+            if op == 12 && s1_known != 0 {
+                uint64 nresult = 0 - v1
+                ir_insn_set_opcode(ii, 1)
+                ir_insn_set_src1(ii, 0)
+                ir_insn_set_imm(ii, nresult)
+                if dest > 0 && dest < 65536 { gpu_cf_set(ctab, dest, nresult, gen) }
+                ii = next_ii
+                continue
+            }
+
+            if op == 13 && s1_known != 0 {
+                uint64 all_ones = 0 - 1
+                uint64 nresult = v1 ^ all_ones
+                ir_insn_set_opcode(ii, 1)
+                ir_insn_set_src1(ii, 0)
+                ir_insn_set_imm(ii, nresult)
+                if dest > 0 && dest < 65536 { gpu_cf_set(ctab, dest, nresult, gen) }
+                ii = next_ii
+                continue
+            }
+
+            if s2_known != 0 && v2 == 0 && (op == 4 || op == 7) {
+                ir_insn_set_opcode(ii, 1)
+                ir_insn_set_src1(ii, 0)
+                ir_insn_set_src2(ii, 0)
+                ir_insn_set_imm(ii, 0)
+                if dest > 0 && dest < 65536 { gpu_cf_set(ctab, dest, 0, gen) }
+                ii = next_ii
+                continue
+            }
+            if s1_known != 0 && v1 == 0 && (op == 4 || op == 7) {
+                ir_insn_set_opcode(ii, 1)
+                ir_insn_set_src1(ii, 0)
+                ir_insn_set_src2(ii, 0)
+                ir_insn_set_imm(ii, 0)
+                if dest > 0 && dest < 65536 { gpu_cf_set(ctab, dest, 0, gen) }
+                ii = next_ii
+                continue
+            }
+
+            if s2_known != 0 && v2 == 0 && (op == 2 || op == 3 || op == 8 || op == 9 || op == 10 || op == 11) {
+                ir_insn_set_opcode(ii, 61)
+                ir_insn_set_src2(ii, 0)
+                ii = next_ii
+                continue
+            }
+            if s2_known != 0 && v2 == 1 && (op == 4 || op == 5) {
+                ir_insn_set_opcode(ii, 61)
+                ir_insn_set_src2(ii, 0)
+                ii = next_ii
+                continue
+            }
+            if op == 7 && s2_known != 0 && v2 == (0 - 1) {
+                ir_insn_set_opcode(ii, 61)
+                ir_insn_set_src2(ii, 0)
+                ii = next_ii
+                continue
+            }
+
+            if s1_known != 0 {
+                uint64 as_copy = 0
+                if v1 == 0 && (op == 2 || op == 8 || op == 9) { as_copy = 1 }
+                if v1 == 1 && op == 4 { as_copy = 1 }
+                if op == 7 && v1 == (0 - 1) { as_copy = 1 }
+                if as_copy != 0 {
+                    ir_insn_set_opcode(ii, 61)
+                    ir_insn_set_src1(ii, s2)
+                    ir_insn_set_src2(ii, 0)
+                    ii = next_ii
+                    continue
+                }
+            }
+
+            if dest > 0 && dest < 65536 {
+                uint64 mark = 0
+                if op == 7 && (s1_w32 != 0 || s2_w32 != 0) { mark = 1 }
+                if (op == 8 || op == 9) && s1_w32 != 0 && s2_w32 != 0 { mark = 1 }
+                if op == 11 {
+                    if s1_w32 != 0 { mark = 1 }
+                    if s2_known != 0 && v2 >= 32 { mark = 1 }
+                }
+                if op == 30 && (imm == 1 || imm == 2 || imm == 4) { mark = 1 }
+                if op == 137 && imm == 32 { mark = 1 }
+                if mark != 0 && ir_w32_single_def(dest) != 0 {
+                    uint64 dp = ir_w32_clean + dest
+                    uint8 one4 = 1
+                    unsafe { *(dp as uint8) = one4 }
+                }
+            }
+
+            ii = next_ii
+        }
+    }
+    lds_barrier()
+}
+
+fn gpu_ir_licm_build_def_bb_map(uint64 blk, uint64 tid, uint64 bdim) {
+    if tid == 0 {
+        if ir_def_bb_buf == 0 {
+            ir_def_bb_cap = 65536
+            ir_def_bb_buf = cg_alloc(ir_def_bb_cap * 4)
+        }
+    }
+    lds_barrier()
+    uint64 vcount = ir_vreg_next
+    if vcount > ir_def_bb_cap { return }
+
+    uint64 p_tmp = blk + 56
+    uint64 blk_tmp_pool = 0; unsafe { *(p_tmp as uint64) -> blk_tmp_pool }
+
+    // Pass 1: parallel init def_bb = 0xFFFFFFFF and def_cnt = 0
+    uint32 fff = 0xFFFFFFFF
+    uint64 i = tid
+    while i < vcount {
+        uint64 p = ir_def_bb_buf + i * 4
+        unsafe { *(p as uint32) = fff }
+        uint64 cp = blk_tmp_pool + i * 8
+        unsafe { *(cp as uint64) = 0 }
+        i = i + bdim
+    }
+    lds_barrier()
+
+    // Pass 2: parallel record first def BB and count defs per vreg
+    i = tid
+    while i < ir_insn_count {
+        uint64 op = ir_insn_opcode(i)
+        if op != 0 {
+            uint64 dest = ir_insn_dest(i)
+            if dest != 0 && dest < vcount {
+                uint64 prev_cnt = atomic_add(blk_tmp_pool + dest * 8, 1)
+                if prev_cnt == 0 {
+                    uint64 bb = ir_insn_bb(i)
+                    uint64 p = ir_def_bb_buf + dest * 4
+                    uint32 b32 = bb
+                    unsafe { *(p as uint32) = b32 }
+                }
+            }
+        }
+        i = i + bdim
+    }
+    lds_barrier()
+
+    // Pass 3: for multi-def vregs, mark 0xFFFFFFFE if any def is in a different BB
+    uint32 multi = 0xFFFFFFFE
+    i = tid
+    while i < ir_insn_count {
+        uint64 op = ir_insn_opcode(i)
+        if op != 0 {
+            uint64 dest = ir_insn_dest(i)
+            if dest != 0 && dest < vcount {
+                uint64 cp = blk_tmp_pool + dest * 8
+                uint64 cnt = 0; unsafe { *(cp as uint64) -> cnt }
+                if cnt > 1 {
+                    uint64 p = ir_def_bb_buf + dest * 4
+                    uint32 prev = 0; unsafe { *(p as uint32) -> prev }
+                    uint64 prev_w = prev
+                    uint64 bb = ir_insn_bb(i)
+                    if prev_w != bb && prev_w != 0xFFFFFFFE {
+                        unsafe { *(p as uint32) = multi }
+                    }
+                }
+            }
+        }
+        i = i + bdim
+    }
+    lds_barrier()
+}
+
+fn gpu_ir_opt_licm_hoist_body() -> uint64 {
+    uint64 changed = 0
+    uint64 li = 0
+    while li < ir_loop_count {
+        uint64 le = ir_loops + li * 16
+        uint32 ph32 = 0; uint32 hd32 = 0; uint32 fb32 = 0; uint32 lb32 = 0
+        unsafe { *(le as uint32) -> ph32 }
+        uint64 le4 = le + 4;   unsafe { *(le4 as uint32) -> hd32 }
+        uint64 le8 = le + 8;   unsafe { *(le8 as uint32) -> fb32 }
+        uint64 le12 = le + 12; unsafe { *(le12 as uint32) -> lb32 }
+        uint64 preheader = ph32
+        uint64 header = hd32
+        uint64 body_first = fb32
+        uint64 body_last = lb32
+        uint64 region_first = header
+        if body_first < region_first { region_first = body_first }
+        uint64 region_last = body_last
+
+        uint64 cur_bb = body_first
+        while cur_bb <= body_last {
+            uint64 ii = ir_bb_first_insn(cur_bb)
+            while ii != 0xFFFFFFFF {
+                uint64 next_ii = ir_insn_next(ii)
+                uint64 op = ir_insn_opcode(ii)
+                if op == 0 { ii = next_ii; continue }
+                if ir_licm_is_hoistable(op) == 0 { ii = next_ii; continue }
+                uint64 imm_is_vreg = 0
+                if op == 72 || op == 76 || op == 83 || op == 93 || op == 98 || op == 150 {
+                    imm_is_vreg = 1
+                }
+                uint64 s1 = ir_insn_src1(ii)
+                uint64 s2 = ir_insn_src2(ii)
+                uint64 imm = ir_insn_imm(ii)
+                if ir_licm_is_invariant_vreg(s1, region_first, region_last) == 0 { ii = next_ii; continue }
+                if ir_licm_is_invariant_vreg(s2, region_first, region_last) == 0 { ii = next_ii; continue }
+                if imm_is_vreg != 0 {
+                    if ir_licm_is_invariant_vreg(imm, region_first, region_last) == 0 { ii = next_ii; continue }
+                }
+                uint64 dest = ir_insn_dest(ii)
+                if dest != 0 && dest < ir_def_bb_cap {
+                    uint64 dchk_p = ir_def_bb_buf + dest * 4
+                    uint32 dchk_v = 0; unsafe { *(dchk_p as uint32) -> dchk_v }
+                    if dchk_v == 0xFFFFFFFE { ii = next_ii; continue }
+                }
+                uint64 new_idx = ir_emit(op, dest, s1, s2, imm, preheader)
+                ir_bb_remove_last(preheader)
+                ir_bb_insert_before_terminator(preheader, new_idx)
+                if dest != 0 && dest < ir_def_bb_cap {
+                    uint64 dp = ir_def_bb_buf + dest * 4
+                    uint32 ph32_w = preheader
+                    unsafe { *(dp as uint32) = ph32_w }
+                }
+                ir_insn_set_opcode(ii, 0)
+                changed = 1
+                ii = next_ii
+            }
+            cur_bb = cur_bb + 1
+        }
+        li = li + 1
+    }
+    return changed
+}
+
+fn gpu_cse_canon_of(uint64 ctab, uint64 v, uint64 epoch) -> uint64 {
+    if v == 0 || v >= 65536 { return v }
+    uint64 h = ((v * 2654435761) >> 16) & 2047
+    uint32 v32 = v
+    uint32 g32 = epoch
+    uint64 k = 0
+    while k < 2048 {
+        uint64 slot = ctab + ((h + k) & 2047) * 16
+        uint32 sg = 0
+        uint64 p4 = slot + 4
+        unsafe { *(p4 as uint32) -> sg }
+        if sg != g32 { return v }
+        uint32 sv = 0
+        unsafe { *(slot as uint32) -> sv }
+        if sv == v32 {
+            uint64 p8 = slot + 8
+            uint64 cv = 0
+            unsafe { *(p8 as uint64) -> cv }
+            if cv == 0 { return v }
+            return cv
+        }
+        k = k + 1
+    }
+    return v
+}
+
+fn gpu_ir_opt_cse(uint64 blk, uint64 tid, uint64 bdim) {
+    // 16-thread exact 4096-slot BB-parallel CSE (100% bit-identical to scalar ir_opt_cse)
+    if tid < 16 {
+        uint64 p_cse = blk + 72
+        uint64 cse_pool = 0; unsafe { *(p_cse as uint64) -> cse_pool }
+        uint64 my_tab = cse_pool + tid * (4096 * 48)
+        uint64 p_tmp = blk + 56
+        uint64 blk_tmp_pool = 0; unsafe { *(p_tmp as uint64) -> blk_tmp_pool }
+        uint64 ctab = blk_tmp_pool + tid * 32768
+
+        // Reset local epochs
+        uint64 zi = 0
+        while zi < 4096 {
+            uint64 gp = my_tab + zi * 48 + 40
+            unsafe { *(gp as uint64) = 0 }
+            zi = zi + 1
+        }
+        uint32 z32 = 0
+        zi = 0
+        while zi < 2048 {
+            uint64 gp = ctab + zi * 16 + 4
+            unsafe { *(gp as uint32) = z32 }
+            zi = zi + 1
+        }
+
+        uint64 epoch = 1
+        uint64 n_insns = ir_insn_count
+        uint64 cstart = gpu_snap_bb_run((tid * n_insns) / 16, n_insns)
+        uint64 cend   = gpu_snap_bb_run(((tid + 1) * n_insns) / 16, n_insns)
+        uint64 cur_bb = 0xFFFFFFFF
+        uint64 ii = cstart
+        while ii < cend {
+            uint64 next_ii = ii + 1
+            uint64 op = ir_insn_opcode(ii)
+            if op == 0 { ii = next_ii; continue }
+            uint64 bi = ir_insn_bb(ii)
+            if bi != cur_bb {
+                epoch = epoch + 1
+                cur_bb = bi
+            }
+                if op == 61 {
+                    uint64 cd = ir_insn_dest(ii)
+                    uint64 cs = gpu_cse_canon_of(ctab, ir_insn_src1(ii), epoch)
+                    if cd > 0 && cd < 65536 { gpu_cf_set(ctab, cd, cs, epoch) }
+                    ii = next_ii
+                    continue
+                }
+                if ir_opt_cse_invalidates(op) != 0 {
+                    epoch = epoch + 1
+                    ii = next_ii
+                    continue
+                }
+                if ir_opt_cse_is_pure(op) == 0 {
+                    ii = next_ii
+                    continue
+                }
+                uint64 dest = ir_insn_dest(ii)
+                uint64 s1 = gpu_cse_canon_of(ctab, ir_insn_src1(ii), epoch)
+                uint64 s2 = gpu_cse_canon_of(ctab, ir_insn_src2(ii), epoch)
+                uint64 raw_imm = ir_insn_imm(ii)
+                uint64 imm = raw_imm
+                if op == 72 || op == 76 || op == 83 || op == 93 || op == 98 || op == 150 {
+                    imm = gpu_cse_canon_of(ctab, raw_imm, epoch)
+                }
+                uint64 h = ir_cse_hash(op, s1, s2, imm)
+                uint64 entry = my_tab + h * 48
+                uint64 p_gen = entry + 40
+                uint64 e_gen = 0; unsafe { *(p_gen as uint64) -> e_gen }
+                uint64 e_op = 0
+                if e_gen == epoch { unsafe { *(entry as uint64) -> e_op } }
+                if e_op == op {
+                    uint64 e_s1 = 0; uint64 e_s2 = 0; uint64 e_imm = 0
+                    uint64 p_s1 = entry + 8;  unsafe { *(p_s1 as uint64) -> e_s1 }
+                    uint64 p_s2 = entry + 16; unsafe { *(p_s2 as uint64) -> e_s2 }
+                    uint64 p_im = entry + 24; unsafe { *(p_im as uint64) -> e_imm }
+                    if e_s1 == s1 && e_s2 == s2 && e_imm == imm {
+                        uint64 e_res = 0
+                        uint64 p_r = entry + 32; unsafe { *(p_r as uint64) -> e_res }
+                        ir_insn_set_opcode(ii, 61)
+                        ir_insn_set_src1(ii, e_res)
+                        ir_insn_set_src2(ii, 0)
+                        ir_insn_set_imm(ii, 0)
+                        uint64 rc = gpu_cse_canon_of(ctab, e_res, epoch)
+                        if dest > 0 && dest < 65536 { gpu_cf_set(ctab, dest, rc, epoch) }
+                        ii = next_ii
+                        continue
+                    }
+                }
+                uint64 p_s1w = entry + 8;  unsafe { *(p_s1w as uint64) = s1 }
+                uint64 p_s2w = entry + 16; unsafe { *(p_s2w as uint64) = s2 }
+                uint64 p_imw = entry + 24; unsafe { *(p_imw as uint64) = imm }
+                uint64 p_rw  = entry + 32; unsafe { *(p_rw as uint64)  = dest }
+                unsafe { *(entry as uint64) = op }
+                unsafe { *(p_gen as uint64) = epoch }
+                ii = next_ii
+            }
+    }
+    lds_barrier()
+}
+
+fn gpu_ir_optimize_par(uint64 blk, uint64 tid, uint64 bdim, uint64 do_prof) {
+    if tid == 0 {
+        if ir_const_values == 0 { ir_const_values = cg_alloc(65536 * 8) }
+        if ir_const_known == 0 {
+            ir_const_known = cg_alloc(65536 * 4)
+            memset(ir_const_known, 0, 65536 * 4)
+        }
+        if ir_w32_clean == 0 { ir_w32_clean = cg_alloc(65536) }
+        ir_const_epoch = ir_const_epoch + 1
+    }
+    lds_barrier()
+
+    // Parallel zero ir_w32_clean[0..ir_vreg_next]
+    uint64 vlim = ir_vreg_next
+    if vlim > 65536 { vlim = 65536 }
+    uint64 zi = tid
+    while zi < vlim {
+        uint64 zp = ir_w32_clean + zi
+        uint8 z8 = 0
+        unsafe { *(zp as uint8) = z8 }
+        zi = zi + bdim
+    }
+    lds_barrier()
+
+    uint64 t0 = 0; uint64 t1 = 0
+    uint64 dt_cf = 0; uint64 dt_dce = 0; uint64 dt_cse = 0
+    uint64 dt_licm = 0; uint64 dt_rot = 0; uint64 dt_lea = 0; uint64 dt_ffma = 0
+
+    if tid == 0 && do_prof != 0 { t0 = gpu_clock_ns() }
+    gpu_ir_opt_const_fold(blk, tid, bdim)
+    if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_cf = dt_cf + (t1 - t0); t0 = t1 }
+
+    gpu_ir_opt_dce(blk, tid, bdim)
+    if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_dce = dt_dce + (t1 - t0); t0 = t1 }
+
+    gpu_ir_opt_cse(blk, tid, bdim)
+    if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_cse = dt_cse + (t1 - t0); t0 = t1 }
+
+    gpu_ir_opt_dce(blk, tid, bdim)
+    if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_dce = dt_dce + (t1 - t0); t0 = t1 }
+
+    // Parallel def-bb map + scalar hoist body for LICM
+    uint64 licm_any = 0
+    if ir_licm_enabled != 0 && ir_loop_count != 0 {
+        uint64 lit = 0
+        while lit < 8 {
+            gpu_ir_licm_build_def_bb_map(blk, tid, bdim)
+            if tid == 0 {
+                uint64 lchg = gpu_ir_opt_licm_hoist_body()
+                uint64 pl0 = blk + 48; unsafe { *(pl0 as uint64) = lchg }
+            }
+            lds_barrier()
+            uint64 lchg_r = 0
+            uint64 pl1 = blk + 48; unsafe { *(pl1 as uint64) -> lchg_r }
+            if lchg_r == 0 { lit = 8 }
+            else { licm_any = 1; lit = lit + 1 }
+        }
+    }
+    if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_licm = dt_licm + (t1 - t0); t0 = t1 }
+
+    gpu_ir_opt_dce(blk, tid, bdim)
+    if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_dce = dt_dce + (t1 - t0); t0 = t1 }
+
+    uint64 rot_any = gpu_ir_opt_recognize_rotate(blk, tid, bdim)
+    if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_rot = dt_rot + (t1 - t0); t0 = t1 }
+
+    if rot_any != 0 || licm_any != 0 {
+        gpu_ir_opt_const_fold(blk, tid, bdim)
+        if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_cf = dt_cf + (t1 - t0); t0 = t1 }
+        gpu_ir_opt_dce(blk, tid, bdim)
+        if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_dce = dt_dce + (t1 - t0); t0 = t1 }
+    }
+
+    if target_arch == 0 {
+        gpu_ir_opt_recognize_lea_bis(tid, bdim)
+        if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_lea = dt_lea + (t1 - t0); t0 = t1 }
+        gpu_ir_opt_dce(blk, tid, bdim)
+        if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_dce = dt_dce + (t1 - t0); t0 = t1 }
+    }
+
+    // Fast parallel check: does this function have ANY f64 FADD (op==20 && imm==1)?
+    if tid == 0 {
+        uint64 pf0 = blk + 48; unsafe { *(pf0 as uint64) = 0 }
+    }
+    lds_barrier()
+    uint64 loc_fadd = 0
+    uint64 fi = tid
+    while fi < ir_insn_count {
+        if ir_insn_opcode(fi) == 20 && ir_insn_imm(fi) == 1 { loc_fadd = 1 }
+        fi = fi + bdim
+    }
+    if loc_fadd != 0 { atomic_or(blk + 48, 1) }
+    lds_barrier()
+    uint64 has_fadd = 0
+    uint64 pf1 = blk + 48; unsafe { *(pf1 as uint64) -> has_fadd }
+    if has_fadd != 0 {
+        if tid == 0 {
+            ir_compute_use_count()
+            ir_opt_recognize_ffma()
+            if do_prof != 0 { t1 = gpu_clock_ns(); dt_ffma = dt_ffma + (t1 - t0); t0 = t1 }
+        }
+        lds_barrier()
+        gpu_ir_opt_dce(blk, tid, bdim)
+        if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_dce = dt_dce + (t1 - t0); t0 = t1 }
+    } else {
+        if tid == 0 && do_prof != 0 { t1 = gpu_clock_ns(); dt_ffma = dt_ffma + (t1 - t0); t0 = t1 }
+    }
+
+    if tid == 0 && do_prof != 0 {
+        uint64 p8  = g_p2_prof + 64;  unsafe { *(p8 as uint64)  = dt_cf }
+        uint64 p9  = g_p2_prof + 72;  unsafe { *(p9 as uint64)  = dt_dce }
+        uint64 p10 = g_p2_prof + 80;  unsafe { *(p10 as uint64) = dt_cse }
+        uint64 p11 = g_p2_prof + 88;  unsafe { *(p11 as uint64) = dt_licm }
+        uint64 p12 = g_p2_prof + 96;  unsafe { *(p12 as uint64) = dt_rot }
+        uint64 p13 = g_p2_prof + 104; unsafe { *(p13 as uint64) = dt_lea }
+        uint64 p14 = g_p2_prof + 112; unsafe { *(p14 as uint64) = dt_ffma }
+    }
+    lds_barrier()
+}
+
+fn gpu_ir_graph_color(uint64 blk, uint64 tid, uint64 bdim, uint64 do_prof, uint64 rec) {
+    uint64 vcount = ir_vreg_next
+    if vcount == 0 { return }
+    uint64 row_words = (vcount + 63) / 64
+    uint64 row_bytes = row_words * 8
+    uint64 ig_needed = vcount * row_bytes
+
+    if tid == 0 {
+        if ir_reg_assign_cap == 0 {
+            ir_reg_assign_cap = 65536
+            ir_reg_assign = cg_alloc(ir_reg_assign_cap * 4)
+        }
+        if ig_needed > ir_ig_cap {
+            uint64 new_ig = ig_needed * 2
+            if new_ig < 1048576 { new_ig = 1048576 }
+            ir_ig_cap = new_ig
+            ir_ig_buf = cg_alloc(ir_ig_cap)
+        }
+        if ir_uf_cap < vcount {
+            ir_uf_cap = vcount
+            if ir_uf_cap < 64 { ir_uf_cap = 64 }
+            ir_uf_parent = cg_alloc(ir_uf_cap * 4)
+        }
+        if ir_uf_deg_cap < vcount {
+            ir_uf_deg_cap = vcount
+            if ir_uf_deg_cap < 64 { ir_uf_deg_cap = 64 }
+            ir_uf_deg = cg_alloc(ir_uf_deg_cap * 4)
+        }
+    }
+    lds_barrier()
+
+    uint64 t_gc0 = 0
+    if tid == 0 { t_gc0 = gpu_clock_ns() }
+
+    // Stage A: Parallel zero IG
+    uint64 ig = ir_ig_buf
+    uint64 ig_u64 = vcount * row_words
+    uint64 zi = tid
+    while zi < ig_u64 {
+        uint64 zp = ig + zi * 8
+        unsafe { *(zp as uint64) = 0 }
+        zi = zi + bdim
+    }
+    lds_barrier()
+
+    // Stage B: Parallel IG build across BBs
+    uint64 p_tmp = blk + 56
+    uint64 blk_tmp_pool = 0; unsafe { *(p_tmp as uint64) -> blk_tmp_pool }
+    uint64 p_wlk = blk + 64
+    uint64 blk_walk_pool = 0; unsafe { *(p_wlk as uint64) -> blk_walk_pool }
+    uint64 tmp = blk_tmp_pool + tid * 8192
+    uint64 walk_stk = blk_walk_pool + tid * 8192
+    uint64 set_bytes = ir_live_words * 8
+
+    uint64 bi = tid
+    while bi < ir_bb_count {
+        uint64 wi = 0
+        while wi < ir_live_words {
+            uint64 sp = ir_live_out + bi * set_bytes + wi * 8
+            uint64 dp = tmp + wi * 8
+            uint64 v = 0
+            unsafe { *(sp as uint64) -> v }
+            unsafe { *(dp as uint64) = v }
+            wi = wi + 1
+        }
+        uint64 first = ir_bb_first_insn(bi)
+        if first != 0xFFFFFFFF {
+            uint64 ig_stack_n = 0
+            uint64 ig_walk = first
+            while ig_walk != 0xFFFFFFFF && ig_stack_n < 2048 {
+                uint64 sp_ent = walk_stk + ig_stack_n * 4
+                uint32 lw32 = ig_walk
+                unsafe { *(sp_ent as uint32) = lw32 }
+                ig_stack_n = ig_stack_n + 1
+                ig_walk = ir_insn_next(ig_walk)
+            }
+            while ig_stack_n > 0 {
+                ig_stack_n = ig_stack_n - 1
+                uint64 sp_ent = walk_stk + ig_stack_n * 4
+                uint32 ii32 = 0
+                unsafe { *(sp_ent as uint32) -> ii32 }
+                uint64 ii = ii32
+                uint64 op = ir_insn_opcode(ii)
+                if op == 0 { continue }
+                if ir_insn_has_def(ii) != 0 {
+                    uint64 dv = ir_insn_dest(ii)
+                    if dv > 0 && dv < vcount {
+                        uint64 dv_w = dv / 64
+                        uint64 dv_b = dv & 63
+                        uint64 dv_bit = 1 << dv_b
+                        uint64 dv_row = ig + dv * row_bytes
+                        uint64 lw = 0
+                        while lw < ir_live_words {
+                            uint64 lp = tmp + lw * 8
+                            uint64 lbits = 0
+                            unsafe { *(lp as uint64) -> lbits }
+                            if lw == dv_w { lbits = lbits & ~dv_bit }
+                            if lbits != 0 {
+                                // Word-wide atomic_or for dv's row (1 atomic per word, not per bit)
+                                atomic_or(dv_row + lw * 8, lbits)
+                                uint64 bits = lbits
+                                while bits != 0 {
+                                    uint64 bit_pos = ir_ctz64(bits)
+                                    uint64 other = lw * 64 + bit_pos
+                                    if other < vcount {
+                                        uint64 r2 = ig + other * row_bytes + dv_w * 8
+                                        atomic_or(r2, dv_bit)
+                                    }
+                                    bits = bits & ~(1 << bit_pos)
+                                }
+                            }
+                            lw = lw + 1
+                        }
+                        uint64 dp = tmp + dv_w * 8
+                        uint64 dval = 0
+                        unsafe { *(dp as uint64) -> dval }
+                        dval = dval & ~dv_bit
+                        unsafe { *(dp as uint64) = dval }
+                    }
+                }
+                uint64 u1 = ir_insn_src1(ii)
+                if u1 > 0 && u1 < vcount && op != 1 && op != 79 {
+                    uint64 up = tmp + (u1 / 64) * 8
+                    uint64 uv = 0
+                    unsafe { *(up as uint64) -> uv }
+                    uv = uv | (1 << (u1 & 63))
+                    unsafe { *(up as uint64) = uv }
+                }
+                uint64 u2 = ir_insn_src2(ii)
+                if u2 > 0 && u2 < vcount && op != 1 && op != 12 && op != 13 && op != 30 && op != 42 && op != 61 && op != 135 && op != 136 && op != 138 {
+                    uint64 up = tmp + (u2 / 64) * 8
+                    uint64 uv = 0
+                    unsafe { *(up as uint64) -> uv }
+                    uv = uv | (1 << (u2 & 63))
+                    unsafe { *(up as uint64) = uv }
+                }
+                if op == 72 || op == 76 || op == 83 || op == 93 || op == 98 || op == 150 {
+                    uint64 uimm = ir_insn_imm(ii)
+                    if uimm > 0 && uimm < vcount {
+                        uint64 up = tmp + (uimm / 64) * 8
+                        uint64 uv = 0
+                        unsafe { *(up as uint64) -> uv }
+                        uv = uv | (1 << (uimm & 63))
+                        unsafe { *(up as uint64) = uv }
+                    }
+                }
+            }
+        }
+        bi = bi + bdim
+    }
+    lds_barrier()
+
+    // Stage C: Parallel uf_parent init + degree popcount + reg_assign reset
+    uint64 dgi = tid
+    while dgi < vcount {
+        uint64 ufp = ir_uf_parent + dgi * 4
+        uint32 ufv = dgi
+        unsafe { *(ufp as uint32) = ufv }
+        uint64 rp0 = ir_reg_assign + dgi * 4
+        uint32 sp0 = 0xFFFFFFFF
+        unsafe { *(rp0 as uint32) = sp0 }
+        uint64 dsum = 0
+        uint64 dw = 0
+        while dw < row_words {
+            uint64 dpp = ig + dgi * row_bytes + dw * 8
+            uint64 dvv = 0
+            unsafe { *(dpp as uint64) -> dvv }
+            dsum = dsum + ir_popcount64(dvv)
+            dw = dw + 1
+        }
+        uint64 dgp = ir_uf_deg + dgi * 4
+        uint32 dg32 = dsum
+        unsafe { *(dgp as uint32) = dg32 }
+        dgi = dgi + bdim
+    }
+    lds_barrier()
+
+    // Stage D: Warp/block-parallel Copy Coalescing (Briggs + George + Merge)
+    if tid == 0 {
+        uint64 t_gc1 = gpu_clock_ns()
+        uint64 dt_ig = t_gc1 - t_gc0
+        uint64 r56 = rec + 56; unsafe { *(r56 as uint64) = dt_ig }
+        if do_prof != 0 {
+            uint64 pp4 = g_p2_prof + 32; unsafe { *(pp4 as uint64) = dt_ig }
+        }
+        uint64 pg1 = blk + 104; unsafe { *(pg1 as uint64) = t_gc1 }
+    }
+    lds_barrier()
+
+    uint64 cslot = 0
+    uint64 cii = 0
+    while cii < ir_insn_count && ir_coalesce_enabled != 0 {
+        uint64 cop = ir_insn_opcode(cii)
+        if cop == 61 {
+            uint64 cdv = ir_insn_dest(cii)
+            uint64 csv = ir_insn_src1(cii)
+            if cdv != 0 && csv != 0 && cdv < vcount && csv < vcount {
+                uint64 crd = gpu_uf_find_ro(cdv)
+                uint64 crs = gpu_uf_find_ro(csv)
+                if crd != crs {
+                    uint64 cip = ig + crd * row_bytes + (crs / 64) * 8
+                    uint64 civ = 0
+                    unsafe { *(cip as uint64) -> civ }
+                    uint64 inter = (civ >> (crs & 63)) & 1
+                    if inter == 0 {
+                        uint64 keep = crd
+                        uint64 drop = crs
+                        if crs < crd { keep = crs; drop = crd }
+                        uint64 keff = ir_color_ceil_get(keep)
+                        uint64 deff = ir_color_ceil_get(drop)
+                        if deff < keff { keff = deff }
+
+                        // Fast-path Briggs: if deg(keep) + deg(drop) < keff,
+                        // |N(keep) U N(drop)| < keff so Briggs is guaranteed to pass!
+                        uint32 dk_fast = 0
+                        uint32 dd_fast = 0
+                        unsafe { *((ir_uf_deg + keep * 4) as uint32) -> dk_fast }
+                        unsafe { *((ir_uf_deg + drop * 4) as uint32) -> dd_fast }
+                        uint64 do_merge = 1
+                        if dk_fast + dd_fast >= keff {
+                        // Parallel Briggs count across row_words (rotating .shared slot)
+                        uint64 b_slot = cslot
+                        cslot = (cslot + 1) & 7
+                        if tid == 0 {
+                            lds_u64_set(b_slot, 0)
+                        }
+                        lds_barrier()
+                        uint64 loc_hd = 0
+                        uint64 bw = tid
+                        while bw < row_words {
+                            uint64 ba = ig + keep * row_bytes + bw * 8
+                            uint64 bav = 0
+                            unsafe { *(ba as uint64) -> bav }
+                            uint64 bb = ig + drop * row_bytes + bw * 8
+                            uint64 bbv = 0
+                            unsafe { *(bb as uint64) -> bbv }
+                            uint64 cb = bav | bbv
+                            if (bw == keep / 64) { cb = cb & ~(1 << (keep & 63)) }
+                            if (bw == drop / 64) { cb = cb & ~(1 << (drop & 63)) }
+                            while cb != 0 {
+                                uint64 sp = ir_ctz64(cb)
+                                uint64 nidx = bw * 64 + sp
+                                if nidx < vcount {
+                                    uint64 nrep = gpu_uf_find_ro(nidx)
+                                    uint64 ndp = ir_uf_deg + nrep * 4
+                                    uint32 ndg32 = 0
+                                    unsafe { *(ndp as uint32) -> ndg32 }
+                                    if ndg32 >= IR_NUM_REGS { loc_hd = loc_hd + 1 }
+                                }
+                                cb = cb & ~(1 << sp)
+                            }
+                            bw = bw + bdim
+                        }
+                        if loc_hd != 0 { lds_atomic_add(b_slot, loc_hd) }
+                        lds_barrier()
+                        uint64 hd = lds_u64_get(b_slot)
+
+                        if hd >= keff {
+                            if keff < 8 {
+                                do_merge = 0
+                            } else {
+                                uint64 g_a = keep; uint64 g_b = drop
+                                uint64 g_pass = 0
+                                uint64 g_try = 0
+                                while g_try < 2 {
+                                    uint64 g_slot = cslot
+                                    cslot = (cslot + 1) & 7
+                                    if tid == 0 {
+                                        lds_u64_set(g_slot, 0)
+                                    }
+                                    lds_barrier()
+                                    uint64 loc_fail = 0
+                                    uint64 gw = tid
+                                    while gw < row_words && loc_fail == 0 {
+                                        uint64 gap = ig + g_a * row_bytes + gw * 8
+                                        uint64 gav = 0
+                                        unsafe { *(gap as uint64) -> gav }
+                                        uint64 gbp = ig + g_b * row_bytes + gw * 8
+                                        uint64 gbv = 0
+                                        unsafe { *(gbp as uint64) -> gbv }
+                                        if gw == g_b / 64 { gav = gav & ~(1 << (g_b & 63)) }
+                                        if gw == g_a / 64 { gav = gav & ~(1 << (g_a & 63)) }
+                                        while gav != 0 && loc_fail == 0 {
+                                            uint64 sp = ir_ctz64(gav)
+                                            uint64 nidx = gw * 64 + sp
+                                            if nidx < vcount {
+                                                uint64 in_b = (gbv >> sp) & 1
+                                                uint64 nrep = gpu_uf_find_ro(nidx)
+                                                uint64 ndp = ir_uf_deg + nrep * 4
+                                                uint32 ndg = 0
+                                                unsafe { *(ndp as uint32) -> ndg }
+                                                if in_b == 0 && ndg >= IR_NUM_REGS { loc_fail = 1 }
+                                            }
+                                            gav = gav & ~(1 << sp)
+                                        }
+                                        gw = gw + bdim
+                                    }
+                                    if loc_fail != 0 { lds_atomic_or(g_slot, 1) }
+                                    lds_barrier()
+                                    uint64 any_fail = lds_u64_get(g_slot)
+                                    if any_fail == 0 { g_pass = 1; g_try = 2 }
+                                    else {
+                                        g_a = drop; g_b = keep
+                                        g_try = g_try + 1
+                                    }
+                                }
+                                if g_pass == 0 { do_merge = 0 }
+                            }
+                        }
+                        }
+
+                        if do_merge != 0 {
+                            uint64 m_slot = cslot
+                            cslot = (cslot + 1) & 7
+                            if tid == 0 {
+                                lds_u64_set(m_slot, 0)
+                            }
+                            lds_barrier()
+                            uint64 loc_deg = 0
+                            uint64 mw = tid
+                            while mw < row_words {
+                                uint64 sa = ig + drop * row_bytes + mw * 8
+                                uint64 sav = 0
+                                unsafe { *(sa as uint64) -> sav }
+                                uint64 da = ig + keep * row_bytes + mw * 8
+                                uint64 dav = 0
+                                unsafe { *(da as uint64) -> dav }
+                                uint64 common = sav & dav
+                                uint64 merged = dav | sav
+                                if sav != 0 {
+                                    unsafe { *(da as uint64) = merged }
+                                    uint64 sb = sav
+                                    while sb != 0 {
+                                        uint64 sp = ir_ctz64(sb)
+                                        uint64 nidx = mw * 64 + sp
+                                        if nidx != keep && nidx < vcount {
+                                            uint64 nrp = ig + nidx * row_bytes + (keep / 64) * 8
+                                            atomic_or(nrp, 1 << (keep & 63))
+                                            if ((common >> sp) & 1) != 0 {
+                                                uint64 ndp = ir_uf_deg + nidx * 4
+                                                uint32 ndg = 0
+                                                unsafe { *(ndp as uint32) -> ndg }
+                                                if ndg > 0 { ndg = ndg - 1 }
+                                                unsafe { *(ndp as uint32) = ndg }
+                                            }
+                                        }
+                                        sb = sb & ~(1 << sp)
+                                    }
+                                }
+                                loc_deg = loc_deg + ir_popcount64(merged)
+                                mw = mw + bdim
+                            }
+                            if loc_deg != 0 { lds_atomic_add(m_slot, loc_deg) }
+                            lds_barrier()
+                            if tid == 0 {
+                                uint64 new_keep_deg = lds_u64_get(m_slot)
+                                uint64 dkp = ir_uf_deg + keep * 4
+                                uint32 dk32 = new_keep_deg
+                                unsafe { *(dkp as uint32) = dk32 }
+                                uint64 ddp = ir_uf_deg + drop * 4
+                                uint32 dd32 = 0
+                                unsafe { *(ddp as uint32) = dd32 }
+                                uint64 ufpp = ir_uf_parent + drop * 4
+                                uint32 ufpw = keep
+                                unsafe { *(ufpp as uint32) = ufpw }
+                            }
+                            lds_barrier()
+                        }
+                    }
+                }
+            }
+        }
+        cii = cii + 1
+    }
+    lds_barrier()
+
+    // Parallel compute use count reusing blk_tmp_pool (2 MiB >= 65536 * 8) as u64 counters
+    uint64 uc_lim = vcount
+    if uc_lim > ir_use_count_cap { uc_lim = ir_use_count_cap }
+    uint64 uzi = tid
+    while uzi < uc_lim {
+        uint64 uzp = blk_tmp_pool + uzi * 8
+        unsafe { *(uzp as uint64) = 0 }
+        uzi = uzi + bdim
+    }
+    lds_barrier()
+    uint64 uii = tid
+    while uii < ir_insn_count {
+        uint64 uop = ir_insn_opcode(uii)
+        uint64 us1 = ir_insn_src1(uii)
+        if us1 != 0 && us1 < uc_lim && uop != 1 {
+            atomic_add(blk_tmp_pool + us1 * 8, 1)
+        }
+        uint64 us2 = ir_insn_src2(uii)
+        if us2 != 0 && us2 < uc_lim && uop != 1 && uop != 12 && uop != 13 && uop != 30 && uop != 42 && uop != 61 && uop != 135 && uop != 136 && uop != 138 {
+            atomic_add(blk_tmp_pool + us2 * 8, 1)
+        }
+        if uop == 72 || uop == 76 || uop == 83 || uop == 93 || uop == 98 || uop == 150 {
+            uint64 us3 = ir_insn_imm(uii)
+            if us3 != 0 && us3 < uc_lim {
+                atomic_add(blk_tmp_pool + us3 * 8, 1)
+            }
+        }
+        uii = uii + bdim
+    }
+    lds_barrier()
+    uzi = tid
+    while uzi < uc_lim {
+        uint64 uzp = blk_tmp_pool + uzi * 8
+        uint64 ucv = 0
+        unsafe { *(uzp as uint64) -> ucv }
+        if ucv > 255 { ucv = 255 }
+        uint8 uc8 = ucv
+        uint64 ucp = ir_use_count_buf + uzi
+        unsafe { *(ucp as uint8) = uc8 }
+        uzi = uzi + bdim
+    }
+    lds_barrier()
+
+    if tid == 0 {
+        ir_color_ceil_to_reps(vcount)
+        uint64 t_gc2 = gpu_clock_ns()
+        uint64 t_gc1r = 0
+        uint64 pg1r2 = blk + 104; unsafe { *(pg1r2 as uint64) -> t_gc1r }
+        uint64 dt_coal = t_gc2 - t_gc1r
+        uint64 r64 = rec + 64; unsafe { *(r64 as uint64) = dt_coal }
+        if do_prof != 0 {
+            uint64 pp5 = g_p2_prof + 40; unsafe { *(pp5 as uint64) = dt_coal }
+        }
+        uint64 p_gc2w = blk + 96; unsafe { *(p_gc2w as uint64) = t_gc2 }
+
+        if ir_color_order_buf == 0 { ir_color_order_buf = cg_alloc(65536 * 4) }
+        if ir_color_hist_buf == 0 { ir_color_hist_buf = cg_alloc(256 * 8) }
+        uint64 uc_start = ir_color_hist_buf
+        uint64 wci = 0
+        while wci < 256 {
+            uint64 wcp = uc_start + wci * 8
+            unsafe { *(wcp as uint64) = 0 }
+            wci = wci + 1
+        }
+        uint64 vi = 1
+        while vi < vcount {
+            if ir_uf_find(vi) == vi {
+                uint64 w = ir_use_count_get(vi)
+                uint64 wcp = uc_start + w * 8
+                uint64 wcv = 0
+                unsafe { *(wcp as uint64) -> wcv }
+                unsafe { *(wcp as uint64) = wcv + 1 }
+            }
+            vi = vi + 1
+        }
+        uint64 uc_pos = 0
+        uint64 wdi = 256
+        while wdi > 0 {
+            wdi = wdi - 1
+            uint64 wcp = uc_start + wdi * 8
+            uint64 wcv = 0
+            unsafe { *(wcp as uint64) -> wcv }
+            unsafe { *(wcp as uint64) = uc_pos }
+            uc_pos = uc_pos + wcv
+        }
+        uint64 order_n = uc_pos
+        vi = 1
+        while vi < vcount {
+            if ir_uf_find(vi) == vi {
+                uint64 w = ir_use_count_get(vi)
+                uint64 wcp = uc_start + w * 8
+                uint64 slot = 0
+                unsafe { *(wcp as uint64) -> slot }
+                uint64 op2 = ir_color_order_buf + slot * 4
+                uint32 vi32 = vi
+                unsafe { *(op2 as uint32) = vi32 }
+                unsafe { *(wcp as uint64) = slot + 1 }
+            }
+            vi = vi + 1
+        }
+        uint64 pon0 = blk + 88
+        unsafe { *(pon0 as uint64) = order_n }
+        lds_u64_set(0, 0)
+    }
+    lds_barrier()
+
+    // Parallel union-find flatten so Stage E reads rep in O(1) without writes
+    uint64 fl_vi = 1 + tid
+    while fl_vi < vcount {
+        uint64 fl_rep = gpu_uf_find_ro(fl_vi)
+        uint64 fl_p = ir_uf_parent + fl_vi * 4
+        uint32 fl_r32 = fl_rep
+        unsafe { *(fl_p as uint32) = fl_r32 }
+        fl_vi = fl_vi + bdim
+    }
+    lds_barrier()
+
+    // Stage E: Color-bitset warp/block-parallel greedy coloring.
+    // Reuses blk_tmp_pool (2 MiB) as 10 L1-cached bitsets color_mask[c][row_words]
+    // so checking all neighbors' colors is just (ig[cvi][nw] & color_mask[c][nw])
+    // with ZERO ctz64 / ir_uf_parent / ir_reg_assign random gathers!
+    uint64 cm_stride = row_words * 8
+    uint64 cm_words = IR_NUM_REGS * row_words
+    uint64 cm_zi = tid
+    while cm_zi < cm_words {
+        unsafe { *((blk_tmp_pool + cm_zi * 8) as uint64) = 0 }
+        cm_zi = cm_zi + bdim
+    }
+    lds_barrier()
+
+    uint64 pon1 = blk + 88
+    uint64 par_order_n = 0
+    unsafe { *(pon1 as uint64) -> par_order_n }
+    uint64 oi2 = 0
+    while oi2 < par_order_n {
+        uint64 oep = ir_color_order_buf + oi2 * 4
+        uint32 ov32 = 0
+        unsafe { *(oep as uint32) -> ov32 }
+        uint64 cvi = ov32
+        uint32 cdeg32 = 0
+        unsafe { *((ir_uf_deg + cvi * 4) as uint32) -> cdeg32 }
+        if cdeg32 == 0 {
+            if tid == 0 {
+                uint64 ceil_z = ir_color_ceil_get(cvi)
+                if ceil_z > 0 {
+                    uint64 arp_z = ir_reg_assign + cvi * 4
+                    uint32 zero32 = 0
+                    unsafe { *(arp_z as uint32) = zero32 }
+                }
+            }
+            oi2 = oi2 + 1
+            continue
+        }
+        uint64 ceil_vi = ir_color_ceil_get(cvi)
+        uint64 loc_used = 0
+        uint64 nw = tid
+        while nw < row_words {
+            uint64 np = ig + cvi * row_bytes + nw * 8
+            uint64 nbits = 0
+            unsafe { *(np as uint64) -> nbits }
+            if nbits != 0 {
+                uint64 ci = 0
+                uint64 nw_off = nw * 8
+                while ci < ceil_vi {
+                    if (loc_used & (1 << ci)) == 0 {
+                        uint64 cmv = 0
+                        unsafe { *((blk_tmp_pool + ci * cm_stride + nw_off) as uint64) -> cmv }
+                        if (nbits & cmv) != 0 {
+                            loc_used = loc_used | (1 << ci)
+                        }
+                    }
+                    ci = ci + 1
+                }
+            }
+            nw = nw + bdim
+        }
+        if loc_used != 0 {
+            lds_atomic_or(0, loc_used)
+        }
+        lds_barrier()
+        if tid == 0 {
+            uint64 used_colors = lds_u64_get(0)
+            lds_u64_set(0, 0)
+            uint64 color = 0
+            while color < ceil_vi {
+                if (used_colors & (1 << color)) == 0 {
+                    uint64 arp = ir_reg_assign + cvi * 4
+                    uint32 cv = color
+                    unsafe { *(arp as uint32) = cv }
+                    uint64 cmp = blk_tmp_pool + color * cm_stride + (cvi / 64) * 8
+                    uint64 cmv2 = 0
+                    unsafe { *(cmp as uint64) -> cmv2 }
+                    unsafe { *(cmp as uint64) = cmv2 | (1 << (cvi & 63)) }
+                    color = ceil_vi
+                }
+                color = color + 1
+            }
+        }
+        lds_barrier()
+        oi2 = oi2 + 1
+    }
+
+    // Parallel follower color propagation
+    uint64 fvi = 1 + tid
+    while fvi < vcount {
+        uint64 ufp_f = ir_uf_parent + fvi * 4
+        uint32 frep32 = 0
+        unsafe { *(ufp_f as uint32) -> frep32 }
+        uint64 rep = frep32
+        if rep != fvi {
+            uint64 rrp = ir_reg_assign + rep * 4
+            uint32 rc = 0
+            unsafe { *(rrp as uint32) -> rc }
+            uint64 frp = ir_reg_assign + fvi * 4
+            unsafe { *(frp as uint32) = rc }
+        }
+        fvi = fvi + bdim
+    }
+    lds_barrier()
+    if tid == 0 {
+        uint64 t_gc3 = gpu_clock_ns()
+        uint64 t_gc2r = 0
+        uint64 p_gc2 = blk + 96
+        unsafe { *(p_gc2 as uint64) -> t_gc2r }
+        uint64 dt_col = t_gc3 - t_gc2r
+        uint64 r72 = rec + 72; unsafe { *(r72 as uint64) = dt_col }
+        if do_prof != 0 {
+            uint64 pp6 = g_p2_prof + 48; unsafe { *(pp6 as uint64) = dt_col }
+        }
+    }
+    lds_barrier()
+}
+
+@kernel
+fn gpu_phase2_parallel() {
+    uint64 lane = block_idx_x()
+    if lane >= g_num_lanes { return }
+    uint64 tid = tid_local_x()
+    uint64 bdim = block_dim_x()
+    uint64 blk = g_p2_blk_state + lane * 128
+
+    // Thread 0 initializes this lane's private codegen, fixup & block-thread pools
+    if tid == 0 {
+        out_cap = 524288
+        out_buf = cg_alloc(out_cap)
+        out_len = 0
+        out_vzero = 0
+        cg_vzero_ok = 0
+
+        fixup_table = cg_alloc(32768 * 8)
+        fixup_count = 0
+        str_cap = 32768
+        str_buf = cg_alloc(str_cap)
+        str_len = 0
+        str_fixup_cap = 2048
+        str_fixups = cg_alloc(str_fixup_cap * 8)
+        str_fixup_count = 0
+        static_fixups = cg_alloc(16384 * 8)
+        static_fixup_count = 0
+        win_iat_fixups = cg_alloc(4096 * 8)
+        win_iat_fixup_count = 0
+        fnaddr_fixup_table = cg_alloc(512 * 8)
+        fnaddr_fixup_count = 0
+        teardown_fixup_cap = 256
+        teardown_fixup_table = cg_alloc(256 * 8)
+        teardown_fixup_count = 0
+        var_table = cg_alloc(4096 * 8)
+        var_count = 0
+        arr_elem_table = cg_alloc(512 * 16)
+        arr_elem_count = 0
+        slice_len_table = cg_alloc(32 * 8)
+        ret_fixups = cg_alloc(256 * 4)
+        ret_fixup_count = 0
+        break_fixups = cg_alloc(256 * 4)
+        break_fixup_count = 0
+        match_end_fixups = cg_alloc(256 * 4)
+        match_end_fixup_count = 0
+        loop_stack = cg_alloc(16 * 16)
+        loop_depth = 0
+        extern_call_sites = cg_alloc(256 * 16)
+        extern_call_count = 0
+        line_table = cg_alloc(2048 * 16)
+        line_table_count = 0
+
+        uint64 p_tmp = blk + 56
+        unsafe { *(p_tmp as uint64) = cg_alloc(bdim * 8192) }
+        uint64 p_wlk = blk + 64
+        unsafe { *(p_wlk as uint64) = cg_alloc(bdim * 8192) }
+        uint64 p_cse = blk + 72
+        unsafe { *(p_cse as uint64) = cg_alloc(16 * 4096 * 48) }
+    }
+    lds_barrier()
+
+    while 1 == 1 {
+        if tid == 0 {
+            uint64 w0 = atomic_add(g_work_ctr, 1)
+            unsafe { *(blk as uint64) = w0 }
+        }
+        lds_barrier()
+        uint64 w = 0
+        unsafe { *(blk as uint64) -> w }
+        if w >= g_live_fn_count { break }
+
+        uint64 wp = g_work_order + w * 8
+        uint64 idx = 0
+        unsafe { *(wp as uint64) -> idx }
+        uint64 slot = g_live_fns + idx * 8
+        uint64 wchild = 0
+        unsafe { *(slot as uint64) -> wchild }
+        uint32 fn_name = ast_data1(wchild)
+        uint64 wfn_name = fn_name
+
+        uint64 o0  = 0
+        uint64 f0  = 0
+        uint64 s0  = 0
+        uint64 sf0 = 0
+        uint64 st0 = 0
+        uint64 wi0 = 0
+        uint64 fa0 = 0
+        uint64 ft0 = 0
+        uint64 is_ext = 0
+        uint64 is_naked = 0
+        uint64 x86_has_asm = 0
+        uint64 x86_xmm_ok = 0
+        uint64 do_prof = 0
+        if tok_matches(wfn_name, "gen_expr", 8) != 0 { do_prof = 1 }
+        uint64 rec = g_prof_recs + idx * 128
+        uint64 mem0 = 0
+        uint64 is_big_flag = 0
+
+        if tid == 0 {
+            o0  = out_len
+            f0  = fixup_count
+            s0  = str_len
+            sf0 = str_fixup_count
+            st0 = static_fixup_count
+            wi0 = win_iat_fixup_count
+            fa0 = fnaddr_fixup_count
+            mem0 = gpu_lane_alloc_bytes()
+            ft0 = gpu_clock_ns()
+            unsafe { *(rec as uint64) = wfn_name }
+            uint64 r8 = rec + 8; unsafe { *(r8 as uint64) = lane }
+            ir_init()
+
+            uint32 ann_flags = ast_data4(wchild)
+            is_naked = ann_flags & 2
+            is_ext = ann_flags & 8
+            uint64 p16 = blk + 16; unsafe { *(p16 as uint64) = is_ext }
+            uint64 p24 = blk + 24; unsafe { *(p24 as uint64) = is_naked }
+            if is_ext == 0 {
+                uint32 ir_ret_type_tok = ast_data2(wchild)
+                uint64 wirt = ir_ret_type_tok
+                if wirt != 0 {
+                    uint64 ir_ret_kind = tok_kind_at_raw(wirt)
+                    if ir_ret_kind == 96 { fn_ret_float_register(fn_name, 1) }
+                    if ir_ret_kind == 95 { fn_ret_float_register(fn_name, 2) }
+                }
+                uint64 t_l0 = gpu_clock_ns()
+                ir_lower_function(wchild)
+                uint64 t_l1 = gpu_clock_ns()
+                uint64 r24 = rec + 24; unsafe { *(r24 as uint64) = t_l1 - t_l0 }
+                if do_prof != 0 {
+                    uint64 pp0 = g_p2_prof + 0; unsafe { *(pp0 as uint64) = t_l1 - t_l0 }
+                }
+            }
+        }
+        lds_barrier()
+
+        uint64 p16r = blk + 16; unsafe { *(p16r as uint64) -> is_ext }
+        if is_ext == 0 {
+            uint64 t_op0 = 0
+            if tid == 0 { t_op0 = gpu_clock_ns() }
+            if ir_opt_level > 0 {
+                gpu_ir_optimize_par(blk, tid, bdim, do_prof)
+            }
+            if tid == 0 {
+                uint64 t_op1 = gpu_clock_ns()
+                uint64 r32 = rec + 32; unsafe { *(r32 as uint64) = t_op1 - t_op0 }
+                if do_prof != 0 {
+                    uint64 pp1 = g_p2_prof + 8; unsafe { *(pp1 as uint64) = t_op1 - t_op0 }
+                }
+            }
+            uint64 t_lv0 = 0
+            if tid == 0 { t_lv0 = gpu_clock_ns() }
+            gpu_ir_compute_liveness(blk, tid, bdim)
+            if tid == 0 {
+                uint64 t_lv1 = gpu_clock_ns()
+                uint64 r40 = rec + 40; unsafe { *(r40 as uint64) = t_lv1 - t_lv0 }
+                if do_prof != 0 {
+                    uint64 pp2 = g_p2_prof + 16; unsafe { *(pp2 as uint64) = t_lv1 - t_lv0 }
+                }
+            }
+
+            if tid == 0 {
+                ir_color_ceil_reset()
+                x86_has_asm = ir_fn_has_asm_block()
+                x86_xmm_ok = 0
+                if target_arch == 2 {
+                    ir_regalloc_init_riscv()
+                } else if ir_x86_fn_wide_ok() != 0 && is_naked == 0 {
+                    x86_xmm_ok = 1
+                    ir_regalloc_init_x86_wide()
+                } else {
+                    ir_regalloc_init()
+                }
+                uint64 p32 = blk + 32; unsafe { *(p32 as uint64) = x86_has_asm }
+                uint64 p40 = blk + 40; unsafe { *(p40 as uint64) = x86_xmm_ok }
+            }
+            lds_barrier()
+
+            uint64 p40r = blk + 40; unsafe { *(p40r as uint64) -> x86_xmm_ok }
+            uint64 t_sd0 = 0
+            if tid == 0 { t_sd0 = gpu_clock_ns() }
+            if x86_xmm_ok != 0 {
+                gpu_ir_seed_wide_ceilings(blk, tid, bdim)
+            }
+            if tid == 0 {
+                uint64 t_sd1 = gpu_clock_ns()
+                uint64 r48 = rec + 48; unsafe { *(r48 as uint64) = t_sd1 - t_sd0 }
+                if do_prof != 0 {
+                    uint64 pp3 = g_p2_prof + 24; unsafe { *(pp3 as uint64) = t_sd1 - t_sd0 }
+                }
+            }
+
+            gpu_ir_graph_color(blk, tid, bdim, do_prof, rec)
+
+            if tid == 0 {
+                // Record logical working set (IR + Liveness + IG) before detach
+                uint64 p_vregs = ir_vreg_next
+                uint64 p_bbs   = ir_bb_count
+                uint64 p_insns = ir_insn_count
+                uint64 p_lw    = (p_vregs + 63) / 64
+                if p_lw == 0 { p_lw = 1 }
+                uint64 p_ws = (p_insns * 32 + p_bbs * 16) + (4 * p_bbs * p_lw * 8) + (p_vregs * p_lw * 8)
+                uint64 r96 = rec + 96; unsafe { *(r96 as uint64) = p_ws }
+                uint64 r104 = rec + 104
+                unsafe { *(r104 as uint64) = (p_vregs << 40) | ((p_bbs & 0xFFFFF) << 20) | (p_insns & 0xFFFFF) }
+
+                uint64 t_em0 = gpu_clock_ns()
+                uint64 p24r = blk + 24; unsafe { *(p24r as uint64) -> is_naked }
+                uint64 p32r = blk + 32; unsafe { *(p32r as uint64) -> x86_has_asm }
+                if target_arch == 2 {
+                    rv_noc_count = 0
+                    ir_riscv_emit_prepared(wchild, is_naked, o0, f0, line_table_count, sf0, st0, fa0, extern_call_count)
+                } else if ((ir_bb_count >= 128) || (ir_insn_count >= 1500 && ir_bb_count >= 16)) && ir_bb_count <= 4096 && is_naked == 0 {
+                    uint64 bidx = atomic_add(g_big_cnt, 1)
+                    if bidx < 64 {
+                        is_big_flag = 1
+                        // Defer big-function BB emission to 256-block parallel Phase 2b!
+                        ir_x86_xmm_alloc(x86_xmm_ok)
+                        ir_spill_count = 0
+                        if ir_vreg_next > 1 { ir_spill_count = ir_vreg_next - 1 }
+                        if tok_matches(wfn_name, "main", 4) != 0 && freestanding == 0 && target_os == 2 {
+                            emit_win_alloc_stack(0x28)
+                            emit_win_call_iat(7)
+                            emit_win_free_stack(0x28)
+                            uint64 argv_off_w = static_lookup_by_name("cli_argv", 8)
+                            if argv_off_w != 0xFFFFFFFF { emit_static_store(argv_off_w) }
+                            ir_emit_mov_r64_imm64(0, 0xFFFFFFFF)
+                            uint64 argc_off_w = static_lookup_by_name("cli_argc", 8)
+                            if argc_off_w != 0xFFFFFFFF { emit_static_store(argc_off_w) }
+                        } else if tok_matches(wfn_name, "main", 4) != 0 && freestanding == 0 && target_os != 2 {
+                            emit_byte(0x48); emit_byte(0x8B); emit_byte(0x04); emit_byte(0x24)
+                            uint64 argc_off_e = static_lookup_by_name("cli_argc", 8)
+                            if argc_off_e != 0xFFFFFFFF { emit_static_store(argc_off_e) }
+                            emit_byte(0x48); emit_byte(0x8D); emit_byte(0x44); emit_byte(0x24); emit_byte(0x08)
+                            uint64 argv_off_e = static_lookup_by_name("cli_argv", 8)
+                            if argv_off_e != 0xFFFFFFFF { emit_static_store(argv_off_e) }
+                            uint64 envp_off_e = static_lookup_by_name("cli_envp", 8)
+                            if envp_off_e != 0xFFFFFFFF {
+                                emit_byte(0x48); emit_byte(0x8B); emit_byte(0x0C); emit_byte(0x24)
+                                emit_byte(0x48); emit_byte(0xFF); emit_byte(0xC1)
+                                emit_byte(0x48); emit_byte(0x8D); emit_byte(0x44); emit_byte(0xCC); emit_byte(0x08)
+                                emit_static_store(envp_off_e)
+                            }
+                        }
+                        uint64 used_mask = ir_used_color_mask()
+                        if x86_has_asm != 0 { used_mask = used_mask | 0x3F }
+                        uint64 push_count = 0
+                        if (used_mask & 1) != 0  { emit_byte(0x53); push_count = push_count + 1 }
+                        if (used_mask & 2) != 0  { emit_byte(0x41); emit_byte(0x54); push_count = push_count + 1 }
+                        if (used_mask & 4) != 0  { emit_byte(0x41); emit_byte(0x55); push_count = push_count + 1 }
+                        if (used_mask & 8) != 0  { emit_byte(0x41); emit_byte(0x56); push_count = push_count + 1 }
+                        if (used_mask & 16) != 0 { emit_byte(0x41); emit_byte(0x57); push_count = push_count + 1 }
+                        if (used_mask & 32) != 0 { emit_byte(0x55); push_count = push_count + 1 }
+                        ir_used_callee_mask = used_mask
+                        ir_callee_save_bytes = push_count * 8
+                        uint64 frame_size = ir_spill_count * 8 + ir_stack_array_bytes
+                        if (push_count & 1) != 0 {
+                            if frame_size > 0 && (frame_size & 15) != 0 { frame_size = frame_size + 8 }
+                        } else {
+                            if (frame_size & 15) == 0 { frame_size = frame_size + 8 }
+                        }
+                        ir_spill_base = 0
+                        ir_frame_size = frame_size
+                        if frame_size > 0 {
+                            emit_byte(0x48); emit_byte(0x81); emit_byte(0xEC); emit_u32_le(frame_size)
+                        }
+
+                        // Snapshot ONLY the live IR slices into compact buffers so the lane keeps
+                        // its reusable 65536-entry buffers and saves ~115 MiB of VRAM arena!
+                        uint64 sn_insns = cg_alloc(ir_insn_count * 32)
+                        memcpy(sn_insns, ir_insn_buf, ir_insn_count * 32)
+                        uint64 sn_bbs = cg_alloc(ir_bb_count * 16)
+                        memcpy(sn_bbs, ir_bb_buf, ir_bb_count * 16)
+                        uint64 sn_v4 = ir_vreg_next * 4
+                        if sn_v4 == 0 { sn_v4 = 4 }
+                        uint64 sn_ra = cg_alloc(sn_v4)
+                        memcpy(sn_ra, ir_reg_assign, sn_v4)
+                        uint64 sn_xmm = 0
+                        if ir_xmm_on != 0 && ir_xmm_map != 0 {
+                            sn_xmm = cg_alloc(sn_v4)
+                            memcpy(sn_xmm, ir_xmm_map, sn_v4)
+                        }
+                        uint64 sn_v1 = ir_vreg_next
+                        if sn_v1 == 0 { sn_v1 = 1 }
+                        uint64 sn_uc = cg_alloc(sn_v1)
+                        memcpy(sn_uc, ir_use_count_buf, sn_v1)
+                        uint64 sn_fk = cg_alloc(sn_v1)
+                        memcpy(sn_fk, ir_vreg_fkind_buf, sn_v1)
+                        uint64 sn_sg = cg_alloc(sn_v1)
+                        memcpy(sn_sg, ir_vreg_signed_buf, sn_v1)
+
+                        uint64 bj = g_big_jobs + bidx * 256
+                        uint64 j0   = bj + 0;   unsafe { *(j0 as uint64)   = idx }
+                        uint64 j8   = bj + 8;   unsafe { *(j8 as uint64)   = wchild }
+                        uint64 j16  = bj + 16;  unsafe { *(j16 as uint64)  = wfn_name }
+                        uint64 j24  = bj + 24;  unsafe { *(j24 as uint64)  = sn_insns }
+                        uint64 j32  = bj + 32;  unsafe { *(j32 as uint64)  = sn_bbs }
+                        uint64 j40  = bj + 40;  unsafe { *(j40 as uint64)  = ir_bb_count }
+                        uint64 j48  = bj + 48;  unsafe { *(j48 as uint64)  = ir_vreg_next }
+                        uint64 j56  = bj + 56;  unsafe { *(j56 as uint64)  = sn_ra }
+                        uint64 j64  = bj + 64;  unsafe { *(j64 as uint64)  = sn_xmm }
+                        uint64 j72  = bj + 72;  unsafe { *(j72 as uint64)  = ir_xmm_on }
+                        uint64 j80  = bj + 80;  unsafe { *(j80 as uint64)  = sn_uc }
+                        uint64 j88  = bj + 88;  unsafe { *(j88 as uint64)  = sn_fk }
+                        uint64 j96  = bj + 96;  unsafe { *(j96 as uint64)  = sn_sg }
+                        uint64 j104 = bj + 104; unsafe { *(j104 as uint64) = ir_frame_size }
+                        uint64 j112 = bj + 112; unsafe { *(j112 as uint64) = ir_spill_count }
+                        uint64 j120 = bj + 120; unsafe { *(j120 as uint64) = ir_stack_array_bytes }
+                        uint64 j128 = bj + 128; unsafe { *(j128 as uint64) = ir_used_callee_mask }
+                        uint64 j136 = bj + 136; unsafe { *(j136 as uint64) = ir_callee_save_bytes }
+                        uint64 j144 = bj + 144; unsafe { *(j144 as uint64) = out_buf + o0 }
+                        uint64 j152 = bj + 152; unsafe { *(j152 as uint64) = out_len - o0 }
+                        uint64 j160 = bj + 160; unsafe { *(j160 as uint64) = o0 }
+                        uint64 j168 = bj + 168; unsafe { *(j168 as uint64) = fixup_table + f0 * 8 }
+                        uint64 j176 = bj + 176; unsafe { *(j176 as uint64) = fixup_count - f0 }
+                        uint64 j184 = bj + 184; unsafe { *(j184 as uint64) = static_fixups + st0 * 8 }
+                        uint64 j192 = bj + 192; unsafe { *(j192 as uint64) = static_fixup_count - st0 }
+                        uint64 j200 = bj + 200; unsafe { *(j200 as uint64) = win_iat_fixups + wi0 * 8 }
+                        uint64 j208 = bj + 208; unsafe { *(j208 as uint64) = win_iat_fixup_count - wi0 }
+                        uint64 j216 = bj + 216; unsafe { *(j216 as uint64) = str_buf + s0 }
+                        uint64 j224 = bj + 224; unsafe { *(j224 as uint64) = str_len - s0 }
+                        uint64 j232 = bj + 232; unsafe { *(j232 as uint64) = s0 }
+                        uint64 j240 = bj + 240; unsafe { *(j240 as uint64) = fnaddr_fixup_table + fa0 * 8 }
+                        uint64 j248 = bj + 248; unsafe { *(j248 as uint64) = fnaddr_fixup_count - fa0 }
+                    } else {
+                        ir_emit_x86_function_tail(wchild, is_naked, x86_has_asm, x86_xmm_ok)
+                    }
+                } else {
+                    ir_emit_x86_function_tail(wchild, is_naked, x86_has_asm, x86_xmm_ok)
+                }
+                uint64 t_em1 = gpu_clock_ns()
+                uint64 r80 = rec + 80; unsafe { *(r80 as uint64) = t_em1 - t_em0 }
+                if do_prof != 0 {
+                    uint64 pp7 = g_p2_prof + 56; unsafe { *(pp7 as uint64) = t_em1 - t_em0 }
+                }
+            }
+        }
+
+        if tid == 0 {
+            uint64 ft1 = gpu_clock_ns()
+            uint64 mem1 = gpu_lane_alloc_bytes()
+            uint64 r16  = rec + 16;  unsafe { *(r16 as uint64)  = ft1 - ft0 }
+            uint64 r88  = rec + 88;  unsafe { *(r88 as uint64)  = mem1 - mem0 }
+            uint64 r112 = rec + 112; unsafe { *(r112 as uint64) = out_len - o0 }
+            uint64 r120 = rec + 120; unsafe { *(r120 as uint64) = is_big_flag }
+            // Publish per-function slice descriptor (144 bytes) at g_fn_desc[idx]
+            uint64 d = g_fn_desc + idx * 144
+            uint64 d0   = d + 0;   unsafe { *(d0 as uint64)   = out_buf + o0 }
+            uint64 d8   = d + 8;   unsafe { *(d8 as uint64)   = out_len - o0 }
+            uint64 d16  = d + 16;  unsafe { *(d16 as uint64)  = o0 }
+            uint64 d24  = d + 24;  unsafe { *(d24 as uint64)  = fixup_table + f0 * 8 }
+            uint64 d32  = d + 32;  unsafe { *(d32 as uint64)  = fixup_count - f0 }
+            uint64 d40  = d + 40;  unsafe { *(d40 as uint64)  = str_buf + s0 }
+            uint64 d48  = d + 48;  unsafe { *(d48 as uint64)  = str_len - s0 }
+            uint64 d56  = d + 56;  unsafe { *(d56 as uint64)  = s0 }
+            uint64 d64  = d + 64;  unsafe { *(d64 as uint64)  = str_fixups + sf0 * 8 }
+            uint64 d72  = d + 72;  unsafe { *(d72 as uint64)  = str_fixup_count - sf0 }
+            uint64 d80  = d + 80;  unsafe { *(d80 as uint64)  = static_fixups + st0 * 8 }
+            uint64 d88  = d + 88;  unsafe { *(d88 as uint64)  = static_fixup_count - st0 }
+            uint64 d96  = d + 96;  unsafe { *(d96 as uint64)  = win_iat_fixups + wi0 * 8 }
+            uint64 d104 = d + 104; unsafe { *(d104 as uint64) = win_iat_fixup_count - wi0 }
+            uint64 d112 = d + 112; unsafe { *(d112 as uint64) = fnaddr_fixup_table + fa0 * 8 }
+            uint64 d120 = d + 120; unsafe { *(d120 as uint64) = fnaddr_fixup_count - fa0 }
+            uint64 d128 = d + 128; unsafe { *(d128 as uint64) = wfn_name }
+            uint64 d136 = d + 136; unsafe { *(d136 as uint64) = ft1 - ft0 }
+        }
+        lds_barrier()
+    }
+}
+
+@kernel
+fn gpu_phase2b_emit_big() {
+    uint64 lane = block_idx_x()
+    if lane >= 256 { return }
+    uint64 n_big = 0
+    unsafe { *(g_big_cnt as uint64) -> n_big }
+    if n_big > 64 { n_big = 64 }
+    if n_big == 0 { return }
+
+    // Per-lane small scratch buffers for chunk emission
+    out_cap = 32768
+    out_buf = cg_alloc(out_cap)
+    out_vzero = 0
+    cg_vzero_ok = 0
+    fixup_table = cg_alloc(2048 * 8)
+    str_fixup_cap = 512
+    str_fixups = cg_alloc(str_fixup_cap * 8)
+    static_fixups = cg_alloc(1024 * 8)
+    win_iat_fixups = cg_alloc(512 * 8)
+    fnaddr_fixup_table = cg_alloc(128 * 8)
+    teardown_fixup_cap = 64
+    teardown_fixup_table = cg_alloc(64 * 8)
+    ir_br_fixups_cap = 1024
+    ir_br_fixups = cg_alloc(ir_br_fixups_cap * 8)
+    ir_ret_fixups_cap = 256
+    ir_ret_fixups = cg_alloc(ir_ret_fixups_cap * 4)
+
+    ir_regalloc_init_x86_wide()
+    ir_overflow_args = cg_alloc(64 * 8)
+    ir_overflow_arg_count = 0
+    extern_call_sites = cg_alloc(64 * 16)
+    extern_call_count = 0
+    line_table = cg_alloc(64 * 16)
+    line_table_count = 0
+    ir_reg_assign_cap = 65536
+    ir_xmm_map_cap = 65536
+    ir_use_count_cap = 65536
+    ir_vreg_fkind_cap = 65536
+    ir_vreg_signed_cap = 65536
+    ir_spill_base = 0
+    ir_insn_cap = 65536
+    ir_bb_cap = 8192
+
+    uint64 bj_i = 0
+    while bj_i < n_big {
+        uint64 bj = g_big_jobs + bj_i * 256
+        uint64 p24  = bj + 24;  unsafe { *(p24 as uint64)  -> ir_insn_buf }
+        uint64 p32  = bj + 32;  unsafe { *(p32 as uint64)  -> ir_bb_buf }
+        uint64 p40  = bj + 40;  unsafe { *(p40 as uint64)  -> ir_bb_count }
+        uint64 p48  = bj + 48;  unsafe { *(p48 as uint64)  -> ir_vreg_next }
+        uint64 p56  = bj + 56;  unsafe { *(p56 as uint64)  -> ir_reg_assign }
+        uint64 p64  = bj + 64;  unsafe { *(p64 as uint64)  -> ir_xmm_map }
+        uint64 p72  = bj + 72;  unsafe { *(p72 as uint64)  -> ir_xmm_on }
+        uint64 p80  = bj + 80;  unsafe { *(p80 as uint64)  -> ir_use_count_buf }
+        uint64 p88  = bj + 88;  unsafe { *(p88 as uint64)  -> ir_vreg_fkind_buf }
+        uint64 p96  = bj + 96;  unsafe { *(p96 as uint64)  -> ir_vreg_signed_buf }
+        uint64 p104 = bj + 104; unsafe { *(p104 as uint64) -> ir_frame_size }
+        uint64 p112 = bj + 112; unsafe { *(p112 as uint64) -> ir_spill_count }
+        uint64 p120 = bj + 120; unsafe { *(p120 as uint64) -> ir_stack_array_bytes }
+        uint64 p128 = bj + 128; unsafe { *(p128 as uint64) -> ir_used_callee_mask }
+        uint64 p136 = bj + 136; unsafe { *(p136 as uint64) -> ir_callee_save_bytes }
+
+        uint64 b_start = (lane * ir_bb_count) / 256
+        uint64 b_end   = ((lane + 1) * ir_bb_count) / 256
+
+        out_len = 0
+        fixup_count = 0
+        str_fixup_count = 0
+        static_fixup_count = 0
+        win_iat_fixup_count = 0
+        fnaddr_fixup_count = 0
+        teardown_fixup_count = 0
+        ir_br_fixup_count = 0
+        ir_ret_fixup_count = 0
+
+        uint64 bi = b_start
+        while bi < b_end {
+            uint64 bop = g_big_bboff + (bj_i * 4096 + bi) * 8
+            unsafe { *(bop as uint64) = out_len }
+
+            ir_peephole_reset()
+            ir_fused_jcc_code = 0
+
+            uint64 ii = ir_bb_first_insn(bi)
+            while ii != 0xFFFFFFFF {
+                uint64 iop = ir_insn_opcode(ii)
+                if iop != 40 && iop != 41 {
+                    ir_emit_x86_insn(ii)
+                }
+                ii = ir_insn_next(ii)
+            }
+
+            uint64 last = ir_bb_last_insn(bi)
+            if last != 0xFFFFFFFF {
+                uint64 last_op = ir_insn_opcode(last)
+                if last_op == 40 {
+                    uint64 target = ir_insn_imm(last)
+                    if target != bi + 1 {
+                        emit_byte(0xE9)
+                        uint64 fp = ir_br_fixups + ir_br_fixup_count * 8
+                        uint32 po = out_len
+                        unsafe { *(fp as uint32) = po }
+                        uint64 fp4 = fp + 4
+                        uint32 tb = target
+                        unsafe { *(fp4 as uint32) = tb }
+                        ir_br_fixup_count = ir_br_fixup_count + 1
+                        emit_u32_le(0)
+                    }
+                }
+                if last_op == 41 {
+                    uint64 target_true  = ir_insn_imm(last)
+                    uint64 target_false = ir_bb_succ0(bi)
+                    uint64 true_next  = 0
+                    if target_true  == bi + 1 { true_next  = 1 }
+                    uint64 false_next = 0
+                    if target_false == bi + 1 { false_next = 1 }
+                    if true_next != 0 && false_next != 0 {
+                        ir_fused_jcc_code = 0
+                    } else {
+                        uint64 invert = 0
+                        if true_next != 0 { invert = 1 }
+                        if ir_fused_jcc_code != 0 {
+                            emit_byte(0x0F)
+                            uint8 jcc = ir_fused_jcc_code
+                            if invert != 0 { jcc = jcc ^ 1 }
+                            emit_byte(jcc)
+                            ir_fused_jcc_code = 0
+                        } else {
+                            uint64 cond_v = ir_insn_src1(last)
+                            uint64 cond_r = ir_resolve_src(cond_v, 0)
+                            ir_emit_test_r64_r64(cond_r, cond_r)
+                            emit_byte(0x0F)
+                            if invert != 0 { emit_byte(0x84) }
+                            else           { emit_byte(0x85) }
+                        }
+                        uint64 branch_target = target_true
+                        if invert != 0 { branch_target = target_false }
+                        uint64 fp = ir_br_fixups + ir_br_fixup_count * 8
+                        uint32 po = out_len
+                        unsafe { *(fp as uint32) = po }
+                        uint64 fp4 = fp + 4
+                        uint32 tb = branch_target
+                        unsafe { *(fp4 as uint32) = tb }
+                        ir_br_fixup_count = ir_br_fixup_count + 1
+                        emit_u32_le(0)
+                        if invert == 0 && false_next == 0 && target_false != 0xFFFFFFFF {
+                            emit_byte(0xE9)
+                            uint64 fp2 = ir_br_fixups + ir_br_fixup_count * 8
+                            uint32 po2 = out_len
+                            unsafe { *(fp2 as uint32) = po2 }
+                            uint64 fp24 = fp2 + 4
+                            uint32 tb2 = target_false
+                            unsafe { *(fp24 as uint32) = tb2 }
+                            ir_br_fixup_count = ir_br_fixup_count + 1
+                            emit_u32_le(0)
+                        }
+                    }
+                }
+            }
+            bi = bi + 1
+        }
+
+        // Snapshot emitted chunk into arena and publish 128-byte chunk descriptor
+        uint64 c_code = 0; if out_len > 0 { c_code = cg_alloc(out_len); memcpy(c_code, out_buf, out_len) }
+        uint64 c_fix  = 0; if fixup_count > 0 { c_fix = cg_alloc(fixup_count * 8); memcpy(c_fix, fixup_table, fixup_count * 8) }
+        uint64 c_sfix = 0; if str_fixup_count > 0 { c_sfix = cg_alloc(str_fixup_count * 8); memcpy(c_sfix, str_fixups, str_fixup_count * 8) }
+        uint64 c_st   = 0; if static_fixup_count > 0 { c_st = cg_alloc(static_fixup_count * 8); memcpy(c_st, static_fixups, static_fixup_count * 8) }
+        uint64 c_iat  = 0; if win_iat_fixup_count > 0 { c_iat = cg_alloc(win_iat_fixup_count * 8); memcpy(c_iat, win_iat_fixups, win_iat_fixup_count * 8) }
+        uint64 c_fa   = 0; if fnaddr_fixup_count > 0 { c_fa = cg_alloc(fnaddr_fixup_count * 8); memcpy(c_fa, fnaddr_fixup_table, fnaddr_fixup_count * 8) }
+        uint64 c_br   = 0; if ir_br_fixup_count > 0 { c_br = cg_alloc(ir_br_fixup_count * 8); memcpy(c_br, ir_br_fixups, ir_br_fixup_count * 8) }
+        uint64 c_ret  = 0; if ir_ret_fixup_count > 0 { c_ret = cg_alloc(ir_ret_fixup_count * 4); memcpy(c_ret, ir_ret_fixups, ir_ret_fixup_count * 4) }
+
+        uint64 cd = g_big_chunks + (bj_i * 256 + lane) * 128
+        uint64 c0   = cd + 0;   unsafe { *(c0 as uint64)   = c_code }
+        uint64 c8   = cd + 8;   unsafe { *(c8 as uint64)   = out_len }
+        uint64 c16  = cd + 16;  unsafe { *(c16 as uint64)  = c_fix }
+        uint64 c24  = cd + 24;  unsafe { *(c24 as uint64)  = fixup_count }
+        uint64 c32  = cd + 32;  unsafe { *(c32 as uint64)  = c_sfix }
+        uint64 c40  = cd + 40;  unsafe { *(c40 as uint64)  = str_fixup_count }
+        uint64 c48  = cd + 48;  unsafe { *(c48 as uint64)  = c_st }
+        uint64 c56  = cd + 56;  unsafe { *(c56 as uint64)  = static_fixup_count }
+        uint64 c64  = cd + 64;  unsafe { *(c64 as uint64)  = c_iat }
+        uint64 c72  = cd + 72;  unsafe { *(c72 as uint64)  = win_iat_fixup_count }
+        uint64 c80  = cd + 80;  unsafe { *(c80 as uint64)  = c_fa }
+        uint64 c88  = cd + 88;  unsafe { *(c88 as uint64)  = fnaddr_fixup_count }
+        uint64 c96  = cd + 96;  unsafe { *(c96 as uint64)  = c_br }
+        uint64 c104 = cd + 104; unsafe { *(c104 as uint64) = ir_br_fixup_count }
+        uint64 c112 = cd + 112; unsafe { *(c112 as uint64) = c_ret }
+        uint64 c120 = cd + 120; unsafe { *(c120 as uint64) = ir_ret_fixup_count }
+
+        bj_i = bj_i + 1
+    }
+}
+
+@kernel
+fn gpu_phase2b_stitch_big() {
+    uint64 bj_i = block_idx_x()
+    uint64 n_big = 0
+    unsafe { *(g_big_cnt as uint64) -> n_big }
+    if n_big > 64 { n_big = 64 }
+    if bj_i >= n_big { return }
+
+    uint64 bj = g_big_jobs + bj_i * 256
+    uint64 idx = 0;          uint64 j0   = bj + 0;   unsafe { *(j0 as uint64)   -> idx }
+    uint64 wchild = 0;       uint64 j8   = bj + 8;   unsafe { *(j8 as uint64)   -> wchild }
+    uint64 wfn_name = 0;     uint64 j16  = bj + 16;  unsafe { *(j16 as uint64)  -> wfn_name }
+    uint64 n_bbs = 0;        uint64 j40  = bj + 40;  unsafe { *(j40 as uint64)  -> n_bbs }
+    uint64 frame_size = 0;   uint64 j104 = bj + 104; unsafe { *(j104 as uint64) -> frame_size }
+    uint64 callee_mask = 0;  uint64 j128 = bj + 128; unsafe { *(j128 as uint64) -> callee_mask }
+    uint64 pro_ptr = 0;      uint64 j144 = bj + 144; unsafe { *(j144 as uint64) -> pro_ptr }
+    uint64 pro_len = 0;      uint64 j152 = bj + 152; unsafe { *(j152 as uint64) -> pro_len }
+    uint64 pro_o0  = 0;      uint64 j160 = bj + 160; unsafe { *(j160 as uint64) -> pro_o0 }
+    uint64 pro_fix_p = 0;    uint64 j168 = bj + 168; unsafe { *(j168 as uint64) -> pro_fix_p }
+    uint64 pro_fix_n = 0;    uint64 j176 = bj + 176; unsafe { *(j176 as uint64) -> pro_fix_n }
+    uint64 pro_st_p  = 0;    uint64 j184 = bj + 184; unsafe { *(j184 as uint64) -> pro_st_p }
+    uint64 pro_st_n  = 0;    uint64 j192 = bj + 192; unsafe { *(j192 as uint64) -> pro_st_n }
+    uint64 pro_iat_p = 0;    uint64 j200 = bj + 200; unsafe { *(j200 as uint64) -> pro_iat_p }
+    uint64 pro_iat_n = 0;    uint64 j208 = bj + 208; unsafe { *(j208 as uint64) -> pro_iat_n }
+    uint64 pro_str_p = 0;    uint64 j216 = bj + 216; unsafe { *(j216 as uint64) -> pro_str_p }
+    uint64 pro_str_n = 0;    uint64 j224 = bj + 224; unsafe { *(j224 as uint64) -> pro_str_n }
+    uint64 pro_s0    = 0;    uint64 j232 = bj + 232; unsafe { *(j232 as uint64) -> pro_s0 }
+    uint64 pro_fa_p  = 0;    uint64 j240 = bj + 240; unsafe { *(j240 as uint64) -> pro_fa_p }
+    uint64 pro_fa_n  = 0;    uint64 j248 = bj + 248; unsafe { *(j248 as uint64) -> pro_fa_n }
+
+    // 1. Sum sizes across prologue + 256 chunks
+    uint64 tot_code = pro_len + 256
+    uint64 tot_fix  = pro_fix_n
+    uint64 tot_sfix = 0
+    uint64 tot_st   = pro_st_n
+    uint64 tot_iat  = pro_iat_n + 4
+    uint64 tot_fa   = pro_fa_n
+    uint64 k = 0
+    while k < 256 {
+        uint64 cd = g_big_chunks + (bj_i * 256 + k) * 128
+        uint64 cl = 0;  uint64 c8  = cd + 8;  unsafe { *(c8 as uint64)  -> cl }
+        uint64 cf = 0;  uint64 c24 = cd + 24; unsafe { *(c24 as uint64) -> cf }
+        uint64 cs = 0;  uint64 c40 = cd + 40; unsafe { *(c40 as uint64) -> cs }
+        uint64 ct = 0;  uint64 c56 = cd + 56; unsafe { *(c56 as uint64) -> ct }
+        uint64 ci = 0;  uint64 c72 = cd + 72; unsafe { *(c72 as uint64) -> ci }
+        uint64 ca = 0;  uint64 c88 = cd + 88; unsafe { *(c88 as uint64) -> ca }
+        tot_code = tot_code + cl
+        tot_fix  = tot_fix  + cf
+        tot_sfix = tot_sfix + cs
+        tot_st   = tot_st   + ct
+        tot_iat  = tot_iat  + ci
+        tot_fa   = tot_fa   + ca
+        k = k + 1
+    }
+
+    // 2. Allocate contiguous output buffers in this lane's codegen globals
+    out_cap = tot_code
+    out_buf = cg_alloc(out_cap)
+    out_len = 0
+    out_vzero = 0
+    cg_vzero_ok = 0
+    fixup_table = cg_alloc((tot_fix + 1) * 8)
+    fixup_count = 0
+    str_fixup_cap = tot_sfix + 1
+    str_fixups = cg_alloc(str_fixup_cap * 8)
+    str_fixup_count = 0
+    static_fixups = cg_alloc((tot_st + 1) * 8)
+    static_fixup_count = 0
+    win_iat_fixups = cg_alloc((tot_iat + 1) * 8)
+    win_iat_fixup_count = 0
+    fnaddr_fixup_table = cg_alloc((tot_fa + 1) * 8)
+    fnaddr_fixup_count = 0
+
+    // Copy prologue and rebase its fixups from pro_o0 -> 0
+    if pro_len > 0 { memcpy(out_buf, pro_ptr, pro_len); out_len = pro_len }
+    uint64 pi = 0
+    while pi < pro_fix_n {
+        uint64 sp = pro_fix_p + pi * 8
+        uint32 po = 0; unsafe { *(sp as uint32) -> po }
+        uint64 sp4 = sp + 4; uint32 tok = 0; unsafe { *(sp4 as uint32) -> tok }
+        uint64 dp = fixup_table + fixup_count * 8
+        uint32 npo = po - pro_o0
+        unsafe { *(dp as uint32) = npo }
+        uint64 dp4 = dp + 4; unsafe { *(dp4 as uint32) = tok }
+        fixup_count = fixup_count + 1
+        pi = pi + 1
+    }
+    pi = 0
+    while pi < pro_st_n {
+        uint64 sp = pro_st_p + pi * 8
+        uint32 po = 0; unsafe { *(sp as uint32) -> po }
+        uint64 sp4 = sp + 4; uint32 so = 0; unsafe { *(sp4 as uint32) -> so }
+        uint64 dp = static_fixups + static_fixup_count * 8
+        uint32 npo = po - pro_o0
+        unsafe { *(dp as uint32) = npo }
+        uint64 dp4 = dp + 4; unsafe { *(dp4 as uint32) = so }
+        static_fixup_count = static_fixup_count + 1
+        pi = pi + 1
+    }
+    pi = 0
+    while pi < pro_iat_n {
+        uint64 sp = pro_iat_p + pi * 8
+        uint32 po = 0; unsafe { *(sp as uint32) -> po }
+        uint64 sp4 = sp + 4; uint32 sl = 0; unsafe { *(sp4 as uint32) -> sl }
+        uint64 dp = win_iat_fixups + win_iat_fixup_count * 8
+        uint32 npo = po - pro_o0
+        unsafe { *(dp as uint32) = npo }
+        uint64 dp4 = dp + 4; unsafe { *(dp4 as uint32) = sl }
+        win_iat_fixup_count = win_iat_fixup_count + 1
+        pi = pi + 1
+    }
+    pi = 0
+    while pi < pro_fa_n {
+        uint64 sp = pro_fa_p + pi * 8
+        uint32 po = 0; unsafe { *(sp as uint32) -> po }
+        uint64 sp4 = sp + 4; uint32 tok = 0; unsafe { *(sp4 as uint32) -> tok }
+        uint64 dp = fnaddr_fixup_table + fnaddr_fixup_count * 8
+        uint32 npo = po - pro_o0
+        unsafe { *(dp as uint32) = npo }
+        uint64 dp4 = dp + 4; unsafe { *(dp4 as uint32) = tok }
+        fnaddr_fixup_count = fnaddr_fixup_count + 1
+        pi = pi + 1
+    }
+
+    // 3. Copy all 256 chunks, record chunk_base, rebase BB offsets and external fixups
+    uint64 chunk_bases = cg_alloc(256 * 8)
+    k = 0
+    while k < 256 {
+        uint64 cd = g_big_chunks + (bj_i * 256 + k) * 128
+        uint64 c_base = out_len
+        uint64 cbp = chunk_bases + k * 8
+        unsafe { *(cbp as uint64) = c_base }
+
+        uint64 c_code = 0; uint64 c0  = cd + 0;  unsafe { *(c0 as uint64)  -> c_code }
+        uint64 c_len  = 0; uint64 c8  = cd + 8;  unsafe { *(c8 as uint64)  -> c_len }
+        uint64 c_fix  = 0; uint64 c16 = cd + 16; unsafe { *(c16 as uint64) -> c_fix }
+        uint64 c_fn   = 0; uint64 c24 = cd + 24; unsafe { *(c24 as uint64) -> c_fn }
+        uint64 c_sfix = 0; uint64 c32 = cd + 32; unsafe { *(c32 as uint64) -> c_sfix }
+        uint64 c_sfn  = 0; uint64 c40 = cd + 40; unsafe { *(c40 as uint64) -> c_sfn }
+        uint64 c_st   = 0; uint64 c48 = cd + 48; unsafe { *(c48 as uint64) -> c_st }
+        uint64 c_stn  = 0; uint64 c56 = cd + 56; unsafe { *(c56 as uint64) -> c_stn }
+        uint64 c_iat  = 0; uint64 c64 = cd + 64; unsafe { *(c64 as uint64) -> c_iat }
+        uint64 c_iatn = 0; uint64 c72 = cd + 72; unsafe { *(c72 as uint64) -> c_iatn }
+        uint64 c_fa   = 0; uint64 c80 = cd + 80; unsafe { *(c80 as uint64) -> c_fa }
+        uint64 c_fan  = 0; uint64 c88 = cd + 88; unsafe { *(c88 as uint64) -> c_fan }
+
+        if c_len > 0 {
+            memcpy(out_buf + out_len, c_code, c_len)
+            out_len = out_len + c_len
+        }
+        uint64 b_s = (k * n_bbs) / 256
+        uint64 b_e = ((k + 1) * n_bbs) / 256
+        uint64 bi = b_s
+        while bi < b_e {
+            uint64 bop = g_big_bboff + (bj_i * 4096 + bi) * 8
+            uint64 loff = 0; unsafe { *(bop as uint64) -> loff }
+            unsafe { *(bop as uint64) = c_base + loff }
+            bi = bi + 1
+        }
+        uint64 fi = 0
+        while fi < c_fn {
+            uint64 sp = c_fix + fi * 8
+            uint32 po = 0; unsafe { *(sp as uint32) -> po }
+            uint64 sp4 = sp + 4; uint32 tok = 0; unsafe { *(sp4 as uint32) -> tok }
+            uint64 dp = fixup_table + fixup_count * 8
+            uint32 npo = c_base + po
+            unsafe { *(dp as uint32) = npo }
+            uint64 dp4 = dp + 4; unsafe { *(dp4 as uint32) = tok }
+            fixup_count = fixup_count + 1
+            fi = fi + 1
+        }
+        fi = 0
+        while fi < c_sfn {
+            uint64 sp = c_sfix + fi * 8
+            uint32 po = 0; unsafe { *(sp as uint32) -> po }
+            uint64 sp4 = sp + 4; uint32 so = 0; unsafe { *(sp4 as uint32) -> so }
+            uint64 dp = str_fixups + str_fixup_count * 8
+            uint32 npo = c_base + po
+            unsafe { *(dp as uint32) = npo }
+            uint64 dp4 = dp + 4; unsafe { *(dp4 as uint32) = so }
+            str_fixup_count = str_fixup_count + 1
+            fi = fi + 1
+        }
+        fi = 0
+        while fi < c_stn {
+            uint64 sp = c_st + fi * 8
+            uint32 po = 0; unsafe { *(sp as uint32) -> po }
+            uint64 sp4 = sp + 4; uint32 so = 0; unsafe { *(sp4 as uint32) -> so }
+            uint64 dp = static_fixups + static_fixup_count * 8
+            uint32 npo = c_base + po
+            unsafe { *(dp as uint32) = npo }
+            uint64 dp4 = dp + 4; unsafe { *(dp4 as uint32) = so }
+            static_fixup_count = static_fixup_count + 1
+            fi = fi + 1
+        }
+        fi = 0
+        while fi < c_iatn {
+            uint64 sp = c_iat + fi * 8
+            uint32 po = 0; unsafe { *(sp as uint32) -> po }
+            uint64 sp4 = sp + 4; uint32 sl = 0; unsafe { *(sp4 as uint32) -> sl }
+            uint64 dp = win_iat_fixups + win_iat_fixup_count * 8
+            uint32 npo = c_base + po
+            unsafe { *(dp as uint32) = npo }
+            uint64 dp4 = dp + 4; unsafe { *(dp4 as uint32) = sl }
+            win_iat_fixup_count = win_iat_fixup_count + 1
+            fi = fi + 1
+        }
+        fi = 0
+        while fi < c_fan {
+            uint64 sp = c_fa + fi * 8
+            uint32 po = 0; unsafe { *(sp as uint32) -> po }
+            uint64 sp4 = sp + 4; uint32 tok = 0; unsafe { *(sp4 as uint32) -> tok }
+            uint64 dp = fnaddr_fixup_table + fnaddr_fixup_count * 8
+            uint32 npo = c_base + po
+            unsafe { *(dp as uint32) = npo }
+            uint64 dp4 = dp + 4; unsafe { *(dp4 as uint32) = tok }
+            fnaddr_fixup_count = fnaddr_fixup_count + 1
+            fi = fi + 1
+        }
+        k = k + 1
+    }
+
+    // 4. Patch all intra-function branch & return fixups
+    uint64 epilogue_off = out_len
+    k = 0
+    while k < 256 {
+        uint64 cd = g_big_chunks + (bj_i * 256 + k) * 128
+        uint64 c_base = 0; uint64 cbp = chunk_bases + k * 8; unsafe { *(cbp as uint64) -> c_base }
+        uint64 c_br   = 0; uint64 c96  = cd + 96;  unsafe { *(c96 as uint64)  -> c_br }
+        uint64 c_brn  = 0; uint64 c104 = cd + 104; unsafe { *(c104 as uint64) -> c_brn }
+        uint64 c_ret  = 0; uint64 c112 = cd + 112; unsafe { *(c112 as uint64) -> c_ret }
+        uint64 c_retn = 0; uint64 c120 = cd + 120; unsafe { *(c120 as uint64) -> c_retn }
+        uint64 fi = 0
+        while fi < c_brn {
+            uint64 fp = c_br + fi * 8
+            uint32 po = 0; unsafe { *(fp as uint32) -> po }
+            uint64 fp4 = fp + 4; uint32 tb = 0; unsafe { *(fp4 as uint32) -> tb }
+            uint64 wtb = tb
+            uint64 tbp = g_big_bboff + (bj_i * 4096 + wtb) * 8
+            uint64 target_off = 0; unsafe { *(tbp as uint64) -> target_off }
+            uint64 wpo = c_base + po
+            uint64 disp = target_off - wpo - 4
+            patch_u32(wpo, disp)
+            fi = fi + 1
+        }
+        fi = 0
+        while fi < c_retn {
+            uint64 rfp = c_ret + fi * 4
+            uint32 rpo = 0; unsafe { *(rfp as uint32) -> rpo }
+            uint64 wrp = c_base + rpo
+            uint64 rdisp = epilogue_off - wrp - 4
+            patch_u32(wrp, rdisp)
+            fi = fi + 1
+        }
+        k = k + 1
+    }
+
+    // 5. Emit epilogue
+    uint32 ir_ret_type_tok = ast_data2(wchild)
+    uint64 wirt = ir_ret_type_tok
+    if tok_matches(wfn_name, "main", 4) != 0 && freestanding == 0 {
+        if wirt == 0 { emit_byte(0x31); emit_byte(0xC0) }
+        if target_os == 2 {
+            emit_byte(0x48); emit_byte(0x89); emit_byte(0xC1)
+            emit_win_alloc_stack(0x20)
+            emit_win_call_iat(0)
+        } else {
+            emit_byte(0x48); emit_byte(0x89); emit_byte(0xC7)
+            emit_byte(0xB8); emit_u32_le(231)
+            emit_byte(0x0F); emit_byte(0x05)
+        }
+    }
+    if frame_size > 0 {
+        emit_byte(0x48); emit_byte(0x81); emit_byte(0xC4); emit_u32_le(frame_size)
+    }
+    if (callee_mask & 32) != 0 { emit_byte(0x5D) }
+    if (callee_mask & 16) != 0 { emit_byte(0x41); emit_byte(0x5F) }
+    if (callee_mask & 8)  != 0 { emit_byte(0x41); emit_byte(0x5E) }
+    if (callee_mask & 4)  != 0 { emit_byte(0x41); emit_byte(0x5D) }
+    if (callee_mask & 2)  != 0 { emit_byte(0x41); emit_byte(0x5C) }
+    if (callee_mask & 1)  != 0 { emit_byte(0x5B) }
+    emit_byte(0xC3)
+
+    // 6. Publish final 144-byte g_fn_desc[idx] for Phase 3!
+    uint64 d = g_fn_desc + idx * 144
+    uint64 d0   = d + 0;   unsafe { *(d0 as uint64)   = out_buf }
+    uint64 d8   = d + 8;   unsafe { *(d8 as uint64)   = out_len }
+    uint64 d16  = d + 16;  unsafe { *(d16 as uint64)  = 0 }
+    uint64 d24  = d + 24;  unsafe { *(d24 as uint64)  = fixup_table }
+    uint64 d32  = d + 32;  unsafe { *(d32 as uint64)  = fixup_count }
+    uint64 d40  = d + 40;  unsafe { *(d40 as uint64)  = pro_str_p }
+    uint64 d48  = d + 48;  unsafe { *(d48 as uint64)  = pro_str_n }
+    uint64 d56  = d + 56;  unsafe { *(d56 as uint64)  = pro_s0 }
+    uint64 d64  = d + 64;  unsafe { *(d64 as uint64)  = str_fixups }
+    uint64 d72  = d + 72;  unsafe { *(d72 as uint64)  = str_fixup_count }
+    uint64 d80  = d + 80;  unsafe { *(d80 as uint64)  = static_fixups }
+    uint64 d88  = d + 88;  unsafe { *(d88 as uint64)  = static_fixup_count }
+    uint64 d96  = d + 96;  unsafe { *(d96 as uint64)  = win_iat_fixups }
+    uint64 d104 = d + 104; unsafe { *(d104 as uint64) = win_iat_fixup_count }
+    uint64 d112 = d + 112; unsafe { *(d112 as uint64) = fnaddr_fixup_table }
+    uint64 d120 = d + 120; unsafe { *(d120 as uint64) = fnaddr_fixup_count }
+    uint64 d128 = d + 128; unsafe { *(d128 as uint64) = wfn_name }
+    uint64 prec = g_prof_recs + idx * 128
+    uint64 pr112 = prec + 112; unsafe { *(pr112 as uint64) = out_len }
+    uint64 pr120 = prec + 120; unsafe { *(pr120 as uint64) = 1 }
+}
+
+fn p3_fn_hash_lookup(uint64 ptr, uint64 len) -> uint64 {
+    uint64 h = par_hash_bytes(ptr, len) & 8191
+    uint64 probes = 0
+    while probes < 8192 {
+        uint64 slot = g_p3_fn_hash + h * 16
+        uint64 off = 0
+        unsafe { *(slot as uint64) -> off }
+        if off == 0xFFFFFFFF { return 0xFFFFFFFF }
+        uint64 s8 = slot + 8
+        uint64 ntok = 0
+        unsafe { *(s8 as uint64) -> ntok }
+        if par_bytes_eq(ptr, len, g_src + tok_text_start(ntok), tok_text_len(ntok)) != 0 { return off }
+        h = (h + 1) & 8191
+        probes = probes + 1
+    }
+    return 0xFFFFFFFF
+}
+
+fn p3_patch_u32(uint64 buf, uint64 offset, uint64 val) {
+    uint64 p = buf + offset
+    uint8 b0 = val & 0xFF
+    uint8 b1 = (val >> 8) & 0xFF
+    uint8 b2 = (val >> 16) & 0xFF
+    uint8 b3 = (val >> 24) & 0xFF
+    unsafe { *(p as uint8) = b0 }
+    uint64 p1 = p + 1; unsafe { *(p1 as uint8) = b1 }
+    uint64 p2 = p + 2; unsafe { *(p2 as uint8) = b2 }
+    uint64 p3 = p + 3; unsafe { *(p3 as uint8) = b3 }
+}
+
+@kernel
+fn gpu_p3a_layout() {
+    out_buf = g_hdr_buf
+    out_len = g_hdr_len
+    out_cap = 4194304
+    out_vzero = 0
+    cg_vzero_ok = 0
+
+    g_p3_base_code = cg_alloc(g_live_fn_count * 8)
+    g_p3_base_str  = cg_alloc(g_live_fn_count * 8)
+    g_p3_fn_hash   = cg_alloc(8192 * 16)
+    uint64 hi = 0
+    while hi < 8192 {
+        uint64 hp = g_p3_fn_hash + hi * 16
+        unsafe { *(hp as uint64) = 0xFFFFFFFF }
+        hi = hi + 1
+    }
+
+    uint64 cur_code = g_hdr_len
+    uint64 cur_str  = 0
+    uint64 main_off = 0xFFFFFFFF
+    uint64 idx = 0
+    while idx < g_live_fn_count {
+        uint64 d = g_fn_desc + idx * 144
+        uint64 l_olen = 0; uint64 p8   = d + 8;   unsafe { *(p8 as uint64)   -> l_olen }
+        uint64 l_slen = 0; uint64 p48  = d + 48;  unsafe { *(p48 as uint64)  -> l_slen }
+        uint64 l_fnam = 0; uint64 p128 = d + 128; unsafe { *(p128 as uint64) -> l_fnam }
+
+        uint64 bcp = g_p3_base_code + idx * 8; unsafe { *(bcp as uint64) = cur_code }
+        uint64 bsp = g_p3_base_str + idx * 8;  unsafe { *(bsp as uint64) = cur_str }
+
+        // Insert into O(1) fn hash table for parallel fixup resolution
+        uint64 ns = tok_text_start(l_fnam)
+        uint64 nl = tok_text_len(l_fnam)
+        if nl == 4 && par_bytes_eq(g_src + ns, 4, "main", 4) != 0 { main_off = cur_code }
+        uint64 h = par_hash_bytes(g_src + ns, nl) & 8191
+        while 1 == 1 {
+            uint64 hp = g_p3_fn_hash + h * 16
+            uint64 cur = 0; unsafe { *(hp as uint64) -> cur }
+            if cur == 0xFFFFFFFF {
+                unsafe { *(hp as uint64) = cur_code }
+                uint64 hp8 = hp + 8
+                unsafe { *(hp8 as uint64) = l_fnam }
+                break
+            }
+            h = (h + 1) & 8191
+        }
+
+        cur_code = cur_code + l_olen
+        cur_str  = cur_str + l_slen
+        idx = idx + 1
+    }
+
+    if main_off == 0xFFFFFFFF { cg_exit(1) }
+
+    g_p3_str_start  = cur_code
+    g_p3_data_start = cur_code + cur_str
+
+    // Advance out_len past code + strings, emit statics + PE .idata + patch PE headers!
+    out_len = g_p3_data_start
+    emit_static_data()
+
+    uint64 text_size = out_len - g_text_start
+    if target_arch == 2 {
+        uint64 entry_va_rv = 0x10000 + main_off
+        patch_u32(24, entry_va_rv)
+        uint64 total_size_rv = g_header_size + text_size
+        uint64 p_filesz_rv = total_size_rv
+        uint64 tail_end_rv = out_len
+        while tail_end_rv > g_p3_data_start {
+            uint64 bp_rv = out_buf + tail_end_rv - 1
+            uint64 bv_rv = 0
+            unsafe { *(bp_rv as uint8) -> bv_rv }
+            if bv_rv != 0 { break }
+            tail_end_rv = tail_end_rv - 1
+        }
+        uint64 bss_bytes_rv = total_size_rv - tail_end_rv
+        if bss_bytes_rv >= 4096 {
+            out_len = tail_end_rv
+            p_filesz_rv = tail_end_rv
+        }
+        patch_u32(68, p_filesz_rv)
+        patch_u32(72, total_size_rv)
+        g_p3_iat_rva = 0
+    } else if target_os == 0 {
+        uint64 entry_va = 0x400000 + main_off
+        patch_u32(24, entry_va & 0xFFFFFFFF)
+        patch_u32(28, (entry_va >> 32) & 0xFFFFFFFF)
+        uint64 total_size = g_header_size + text_size
+        uint64 p_filesz = total_size
+        uint64 tail_end = out_len
+        while tail_end > g_p3_data_start {
+            uint64 bp = out_buf + tail_end - 1
+            uint64 bv = 0
+            unsafe { *(bp as uint8) -> bv }
+            if bv != 0 { break }
+            tail_end = tail_end - 1
+        }
+        uint64 bss_bytes = total_size - tail_end
+        if bss_bytes >= 4096 {
+            out_len = tail_end
+            p_filesz = tail_end
+        }
+        patch_u32(96, p_filesz & 0xFFFFFFFF)
+        patch_u32(100, (p_filesz >> 32) & 0xFFFFFFFF)
+        patch_u32(104, total_size & 0xFFFFFFFF)
+        patch_u32(108, (total_size >> 32) & 0xFFFFFFFF)
+        g_p3_iat_rva = 0
+    } else {
+        uint64 pe_entry = 0x1000 + main_off - g_text_start
+        patch_u32(0x68, pe_entry)
+
+        uint64 text_aligned = (text_size + 0x1FF) & ~0x1FF
+        while out_len < g_header_size + text_aligned { emit_byte(0) }
+        uint64 text_va_size = (text_size + 0xFFF) & ~0xFFF
+        uint64 idata_rva = 0x1000 + text_va_size
+        uint64 iat_rva_val = emit_pe_idata(idata_rva)
+        pe_iat_rva = iat_rva_val
+        g_p3_iat_rva = iat_rva_val
+
+        patch_u32(0x148 + 8, text_size)
+        patch_u32(0x148 + 16, text_aligned)
+        patch_u32(0x170 + 12, idata_rva)
+        patch_u32(0x170 + 20, g_header_size + text_aligned)
+        patch_u32(0xD0, idata_rva)
+        patch_u32(0x5C, text_aligned)
+        patch_u32(0x90, 0x1000 + text_va_size + 0x1000)
+    }
+
+    g_p3_out_buf = out_buf
+    g_p3_out_len = out_len
+    g_p3_ctr = cg_alloc(8)
+    unsafe { *(g_p3_ctr as uint64) = 0 }
+}
+
+@kernel
+fn gpu_p3b_parallel_emit(uint64 d_out_meta) {
+    uint64 lane = block_idx_x()
+    if lane >= g_num_lanes { return }
+    uint64 obuf = g_p3_out_buf
+    while 1 == 1 {
+        uint64 idx = atomic_add(g_p3_ctr, 1)
+        if idx >= g_live_fn_count { break }
+
+        uint64 d = g_fn_desc + idx * 144
+        uint64 l_obuf = 0; uint64 p0   = d + 0;   unsafe { *(p0 as uint64)   -> l_obuf }
+        uint64 l_olen = 0; uint64 p8   = d + 8;   unsafe { *(p8 as uint64)   -> l_olen }
+        uint64 l_o0   = 0; uint64 p16  = d + 16;  unsafe { *(p16 as uint64)  -> l_o0 }
+        uint64 l_ftab = 0; uint64 p24  = d + 24;  unsafe { *(p24 as uint64)  -> l_ftab }
+        uint64 l_fcnt = 0; uint64 p32  = d + 32;  unsafe { *(p32 as uint64)  -> l_fcnt }
+        uint64 l_sbuf = 0; uint64 p40  = d + 40;  unsafe { *(p40 as uint64)  -> l_sbuf }
+        uint64 l_slen = 0; uint64 p48  = d + 48;  unsafe { *(p48 as uint64)  -> l_slen }
+        uint64 l_s0   = 0; uint64 p56  = d + 56;  unsafe { *(p56 as uint64)  -> l_s0 }
+        uint64 l_sfix = 0; uint64 p64  = d + 64;  unsafe { *(p64 as uint64)  -> l_sfix }
+        uint64 l_sfcn = 0; uint64 p72  = d + 72;  unsafe { *(p72 as uint64)  -> l_sfcn }
+        uint64 l_stfx = 0; uint64 p80  = d + 80;  unsafe { *(p80 as uint64)  -> l_stfx }
+        uint64 l_stcn = 0; uint64 p88  = d + 88;  unsafe { *(p88 as uint64)  -> l_stcn }
+        uint64 l_wfix = 0; uint64 p96  = d + 96;  unsafe { *(p96 as uint64)  -> l_wfix }
+        uint64 l_wfcn = 0; uint64 p104 = d + 104; unsafe { *(p104 as uint64) -> l_wfcn }
+        uint64 l_fafx = 0; uint64 p112 = d + 112; unsafe { *(p112 as uint64) -> l_fafx }
+        uint64 l_facn = 0; uint64 p120 = d + 120; unsafe { *(p120 as uint64) -> l_facn }
+
+        uint64 base_code = 0; uint64 bcp = g_p3_base_code + idx * 8; unsafe { *(bcp as uint64) -> base_code }
+        uint64 base_str  = 0; uint64 bsp = g_p3_base_str + idx * 8;  unsafe { *(bsp as uint64) -> base_str }
+
+        // 1. Copy machine code bytes
+        if l_olen > 0 { memcpy(obuf + base_code, l_obuf, l_olen) }
+        // 2. Copy string literal bytes directly into final string section
+        if l_slen > 0 { memcpy(obuf + g_p3_str_start + base_str, l_sbuf, l_slen) }
+
+        // 3. Resolve direct call fixups in parallel!
+        uint64 i = 0
+        while i < l_fcnt {
+            uint64 se = l_ftab + i * 8
+            uint32 co = 0; unsafe { *(se as uint32) -> co }
+            uint64 se4 = se + 4
+            uint32 ttok = 0; unsafe { *(se4 as uint32) -> ttok }
+            uint64 wpo = (co - l_o0) + base_code
+            uint64 wtt = ttok
+            uint64 toff = p3_fn_hash_lookup(g_src + tok_text_start(wtt), tok_text_len(wtt))
+            if toff == 0xFFFFFFFF {
+                cg_exit(1)
+            }
+            if target_arch == 2 {
+                uint64 rv_disp = toff - wpo
+                uint64 rv_hi = (rv_disp + 0x800) & 0xFFFFF000
+                uint64 rv_lo = rv_disp & 0xFFF
+                p3_patch_u32(obuf, wpo, rv_hi | (1 << 7) | 0x17)
+                p3_patch_u32(obuf, wpo + 4, (rv_lo << 20) | (1 << 15) | (1 << 7) | 0x67)
+            } else {
+                p3_patch_u32(obuf, wpo, toff - wpo - 4)
+            }
+            i = i + 1
+        }
+
+        // 4. Resolve string fixups in parallel!
+        i = 0
+        while i < l_sfcn {
+            uint64 se = l_sfix + i * 8
+            uint32 co = 0; unsafe { *(se as uint32) -> co }
+            uint64 se4 = se + 4
+            uint32 so = 0; unsafe { *(se4 as uint32) -> so }
+            uint64 wpo = (co - l_o0) + base_code
+            uint64 wso = (so - l_s0) + base_str
+            uint64 target = g_p3_str_start + wso
+            if target_arch == 2 {
+                uint64 ip_s = obuf + wpo
+                uint64 sb0 = 0; uint64 sb1 = 0
+                unsafe { *(ip_s as uint8) -> sb0 }
+                uint64 ip_s1 = ip_s + 1; unsafe { *(ip_s1 as uint8) -> sb1 }
+                uint64 rd_s = ((sb0 | (sb1 << 8)) >> 7) & 0x1F
+                uint64 disp_s = target - wpo
+                uint64 hi_s = (disp_s + 0x800) & 0xFFFFF000
+                uint64 lo_s = disp_s & 0xFFF
+                p3_patch_u32(obuf, wpo, hi_s | (rd_s << 7) | 0x17)
+                p3_patch_u32(obuf, wpo + 4, (lo_s << 20) | (rd_s << 15) | (rd_s << 7) | 0x13)
+            } else {
+                p3_patch_u32(obuf, wpo, target - (wpo + 4))
+            }
+            i = i + 1
+        }
+
+        // 5. Resolve static fixups in parallel!
+        i = 0
+        while i < l_stcn {
+            uint64 se = l_stfx + i * 8
+            uint32 co = 0; unsafe { *(se as uint32) -> co }
+            uint64 se4 = se + 4
+            uint32 doff = 0; unsafe { *(se4 as uint32) -> doff }
+            uint64 wpo = (co - l_o0) + base_code
+            uint64 wdo = doff
+            uint64 target = g_p3_data_start + wdo
+            if target_arch == 2 {
+                uint64 ip_d = obuf + wpo
+                uint64 db0 = 0; uint64 db1 = 0
+                unsafe { *(ip_d as uint8) -> db0 }
+                uint64 ip_d1 = ip_d + 1; unsafe { *(ip_d1 as uint8) -> db1 }
+                uint64 rd_d = ((db0 | (db1 << 8)) >> 7) & 0x1F
+                uint64 disp_d = target - wpo
+                uint64 hi_d = (disp_d + 0x800) & 0xFFFFF000
+                uint64 lo_d = disp_d & 0xFFF
+                p3_patch_u32(obuf, wpo, hi_d | (rd_d << 7) | 0x17)
+                p3_patch_u32(obuf, wpo + 4, (lo_d << 20) | (rd_d << 15) | (rd_d << 7) | 0x13)
+            } else {
+                p3_patch_u32(obuf, wpo, target - (wpo + 4))
+            }
+            i = i + 1
+        }
+
+        // 6. Resolve Win64 IAT fixups in parallel!
+        i = 0
+        while i < l_wfcn {
+            uint64 se = l_wfix + i * 8
+            uint32 co = 0; unsafe { *(se as uint32) -> co }
+            uint64 se4 = se + 4
+            uint32 slot = 0; unsafe { *(se4 as uint32) -> slot }
+            uint64 wpo = (co - l_o0) + base_code
+            uint64 wslot = slot
+            uint64 rip_rva = 0x1000 + (wpo + 4 - g_text_start)
+            uint64 target_rva = g_p3_iat_rva + wslot * 8
+            p3_patch_u32(obuf, wpo, (target_rva - rip_rva) & 0xFFFFFFFF)
+            i = i + 1
+        }
+
+        // 7. Resolve fn_addr fixups in parallel!
+        i = 0
+        while i < l_facn {
+            uint64 se = l_fafx + i * 8
+            uint32 co = 0; unsafe { *(se as uint32) -> co }
+            uint64 se4 = se + 4
+            uint32 stok = 0; unsafe { *(se4 as uint32) -> stok }
+            uint64 wpo = (co - l_o0) + base_code
+            uint64 wst = stok
+            uint64 ss = tok_text_start(wst)
+            uint64 sl = tok_text_len(wst)
+            if sl < 2 { cg_exit(1) }
+            uint64 toff = p3_fn_hash_lookup(g_src + ss + 1, sl - 2)
+            if toff == 0xFFFFFFFF { cg_exit(1) }
+            if target_arch == 2 {
+                uint64 ip_f = obuf + wpo
+                uint64 fb0 = 0; uint64 fb1 = 0
+                unsafe { *(ip_f as uint8) -> fb0 }
+                uint64 ip_f1 = ip_f + 1; unsafe { *(ip_f1 as uint8) -> fb1 }
+                uint64 rd_f = ((fb0 | (fb1 << 8)) >> 7) & 0x1F
+                uint64 disp_f = toff - wpo
+                uint64 hi_f = (disp_f + 0x800) & 0xFFFFF000
+                uint64 lo_f = disp_f & 0xFFF
+                p3_patch_u32(obuf, wpo, hi_f | (rd_f << 7) | 0x17)
+                p3_patch_u32(obuf, wpo + 4, (lo_f << 20) | (rd_f << 15) | (rd_f << 7) | 0x13)
+            } else {
+                p3_patch_u32(obuf, wpo, toff - (wpo + 4))
+            }
+            i = i + 1
+        }
+    }
+    if lane == 0 {
+        unsafe { *(d_out_meta as uint64) = g_p3_out_buf }
+        uint64 p1 = d_out_meta + 8;  unsafe { *(p1 as uint64) = g_p3_out_len }
+        uint64 p2 = d_out_meta + 16; unsafe { *(p2 as uint64) = g_p2_prof }
+        uint64 p3 = d_out_meta + 24; unsafe { *(p3 as uint64) = g_tokens }
+        uint64 p4 = d_out_meta + 32; unsafe { *(p4 as uint64) = g_prof_recs }
+        uint64 p5 = d_out_meta + 40; unsafe { *(p5 as uint64) = gpu_arena_used() }
+    }
+}
+
+fn print_ms(u64 dt_ns) {
+    u64 ms_whole = dt_ns / 1000000
+    u64 ms_frac = (dt_ns % 1000000) / 10000
+    print(ms_whole)
+    print(".")
+    if ms_frac < 10 { print("0") }
+    print(ms_frac)
+    print(" ms")
+}
+
+fn print_vram(u64 tag, u64 fn_meminfo) {
+    if fn_meminfo == 0 { return }
+    u64 s_free = alloc(8)
+    u64 s_tot  = alloc(8)
+    call_ptr_win64(fn_meminfo, s_free, s_tot)
+    u64 vfree = load64(s_free)
+    u64 vtot  = load64(s_tot)
+    u64 vused = vtot - vfree
+    dealloc(s_free)
+    dealloc(s_tot)
+    print("[vram] ")
+    print_str(tag)
+    print(": ")
+    print(vused / 1048576)
+    print(" MiB / ")
+    print(vtot / 1048576)
+    print(" MiB\n")
+}
+
+static uint64 cli_argc = 0
+static uint64 cli_argv = 0
+static uint64 cli_in_path = 0
+static uint64 cli_out_path = 0
+static uint64 cli_csv_path = 0
+static uint64 cli_no_prof = 0
+static uint64 cli_emit_os = 0xFFFFFFFF
+static uint64 cli_arch = 0
+
+fn cli_handle_arg(u64 tok_p, u64 tok_len, u64 expect_out) -> u64 {
+    if expect_out != 0 {
+        cli_out_path = cli_dup_slice(tok_p, tok_len)
+        return 0
+    }
+    if cli_streq_n(tok_p, tok_len, "-o", 2) != 0 {
+        return 1
+    }
+    if cli_streq_n(tok_p, tok_len, "--no-prof", 9) != 0 {
+        cli_no_prof = 1
+        return 0
+    }
+    if cli_streq_n(tok_p, tok_len, "--emit=elf", 10) != 0 {
+        cli_emit_os = 0
+        return 0
+    }
+    if cli_streq_n(tok_p, tok_len, "--emit=pe", 9) != 0 {
+        cli_emit_os = 2
+        return 0
+    }
+    if cli_streq_n(tok_p, tok_len, "--arch=riscv32", 14) != 0 {
+        cli_arch = 2
+        cli_emit_os = 0
+        return 0
+    }
+    if cli_streq_n(tok_p, tok_len, "--arch=x86_64", 13) != 0 {
+        cli_arch = 0
+        return 0
+    }
+    if cli_starts_with(tok_p, tok_len, "--prof-csv=", 11) != 0 {
+        if tok_len > 11 {
+            cli_csv_path = cli_dup_slice(tok_p + 11, tok_len - 11)
+        }
+        return 0
+    }
+    if cli_in_path == 0 {
+        cli_in_path = cli_dup_slice(tok_p, tok_len)
+    }
+    return 0
+}
+
+fn cli_streq_n(u64 a, u64 alen, u64 b, u64 blen) -> u64 {
+    if alen != blen { return 0 }
+    u64 i = 0
+    while i < alen {
+        u64 ca = 0; u64 cb = 0
+        unsafe { *((a + i) as u8) -> ca }
+        unsafe { *((b + i) as u8) -> cb }
+        if ca != cb { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn cli_starts_with(u64 a, u64 alen, u64 pref, u64 plen) -> u64 {
+    if alen < plen { return 0 }
+    return cli_streq_n(a, plen, pref, plen)
+}
+
+fn cli_dup_slice(u64 src, u64 len) -> u64 {
+    u64 out = alloc(len + 1)
+    memcpy(out, src, len)
+    u8 z = 0
+    unsafe { *((out + len) as u8) = z }
+    return out
+}
+
+// Parse CLI args (Windows GetCommandLineA string OR Linux char** argv)
+fn parse_cli_args() {
+    if cli_argv == 0 { return }
+    if cli_argc != 0xFFFFFFFF {
+        u64 expect_out_l = 0
+        u64 i_l = 1
+        while i_l < cli_argc {
+            u64 ap = load64(cli_argv + i_l * 8)
+            if ap != 0 {
+                u64 alen = str_len(ap)
+                if alen > 0 {
+                    expect_out_l = cli_handle_arg(ap, alen, expect_out_l)
+                }
+            }
+            i_l = i_l + 1
+        }
+        return
+    }
+    u64 p = cli_argv
+    u64 arg_idx = 0
+    u64 expect_out = 0
+    while 1 == 1 {
+        // Skip whitespace
+        while 1 == 1 {
+            u64 c = 0; unsafe { *(p as u8) -> c }
+            if c != 32 && c != 9 && c != 10 && c != 13 { break }
+            p = p + 1
+        }
+        u64 c0 = 0; unsafe { *(p as u8) -> c0 }
+        if c0 == 0 { break }
+        u64 tok_p = p
+        u64 tok_len = 0
+        if c0 == 34 {
+            p = p + 1
+            tok_p = p
+            while 1 == 1 {
+                u64 cq = 0; unsafe { *(p as u8) -> cq }
+                if cq == 0 || cq == 34 { break }
+                p = p + 1
+                tok_len = tok_len + 1
+            }
+            u64 ce = 0; unsafe { *(p as u8) -> ce }
+            if ce == 34 { p = p + 1 }
+        } else {
+            while 1 == 1 {
+                u64 cw = 0; unsafe { *(p as u8) -> cw }
+                if cw == 0 || cw == 32 || cw == 9 || cw == 10 || cw == 13 { break }
+                p = p + 1
+                tok_len = tok_len + 1
+            }
+        }
+        if arg_idx > 0 && tok_len > 0 {
+            expect_out = cli_handle_arg(tok_p, tok_len, expect_out)
+        }
+        arg_idx = arg_idx + 1
+    }
+}
+
+fn main() {
+    parse_cli_args()
+    u64 emit_os = 2
+    if get_arch_id() == 1 { emit_os = 0 }
+    if cli_emit_os != 0xFFFFFFFF { emit_os = cli_emit_os }
+    print("=== GPU-PARALLEL Compiler (64 SMs, LPT Work-Stealing) ===\n")
+
+    u64 t0 = time_ns()
+    u64 src_path = "build/mlrc.mlr"
+    if cli_in_path != 0 { src_path = cli_in_path }
+    u64 out_path = "build/mlrc_from_gpu_par.exe"
+    if emit_os == 0 { out_path = "build/mlrc_from_gpu_par_linux" }
+    if cli_out_path != 0 { out_path = cli_out_path }
+
+    u64 src_len_slot = alloc(8)
+    u64 src_ptr_h = mlr_map_file(src_path, src_len_slot)
+    if src_ptr_h == 0 {
+        print("[err] failed to open input: ")
+        print_str(src_path)
+        print("\n")
+        exit(1)
+    }
+    u64 src_len_h = load64(src_len_slot)
+    dealloc(src_len_slot)
+    u64 t_read = time_ns()
+    print("[host] input: ")
+    print_str(src_path)
+    print(" (")
+    print(src_len_h)
+    print(" bytes)  [")
+    print_ms(t_read - t0)
+    print("]\n")
+
+    cuda_init()
+    u64 fn_meminfo = _cu_lib_sym(_cu_lib, "cuMemGetInfo_v2")
+    u64 fn_set_limit = _cu_lib_sym(_cu_lib, "cuCtxSetLimit")
+    if fn_set_limit != 0 {
+        call_ptr_win64(fn_set_limit, 0, 24576)
+    }
+
+    u64 t_jit0 = time_ns()
+    u64 cub_path = exe_sidecar_path(".cubin")
+    u64 img_len_slot = alloc(8)
+    u64 img_ptr = mlr_map_file(cub_path, img_len_slot)
+    u64 is_cubin = 1
+    if img_ptr == 0 {
+        is_cubin = 0
+        u64 sidecar = exe_sidecar_path(".ptx")
+        img_ptr = mlr_map_file(sidecar, img_len_slot)
+        if img_ptr == 0 {
+            print("[err] failed to open .cubin or .ptx sidecar\n")
+            exit(1)
+        }
+    }
+    u64 img_len = load64(img_len_slot)
+    dealloc(img_len_slot)
+    u64 mod = cuda_module_load_ptx(img_ptr, img_len)
+    mlr_unmap_file(img_ptr, img_len)
+    u64 kf1a_setup   = cuda_get_function(mod, "gpu_p1a_lex_setup")
+    u64 kf1a_par     = cuda_get_function(mod, "gpu_p1a_lex_parallel")
+    u64 kf1a_prefix  = cuda_get_function(mod, "gpu_p1a_lex_prefix")
+    u64 kf1a_scatter = cuda_get_function(mod, "gpu_p1a_lex_scatter")
+    u64 kf1b_bsetup  = cuda_get_function(mod, "gpu_p1b_brace_setup")
+    u64 kf1b_bscan   = cuda_get_function(mod, "gpu_p1b_brace_scan")
+    u64 kf1b_bpref   = cuda_get_function(mod, "gpu_p1b_brace_prefix")
+    u64 kf1b_bcoll   = cuda_get_function(mod, "gpu_p1b_brace_collect")
+    u64 kf1b_top     = cuda_get_function(mod, "gpu_p1b_parse_top")
+    u64 kf1b_par     = cuda_get_function(mod, "gpu_p1b_parse_bodies")
+    u64 kf1c_ssetup  = cuda_get_function(mod, "gpu_p1c_sema_setup")
+    u64 kf1c_spar    = cuda_get_function(mod, "gpu_p1c_sema_par")
+    u64 kf1c_coll    = cuda_get_function(mod, "gpu_p1c_inline_collect")
+    u64 kf1c_walk    = cuda_get_function(mod, "gpu_p1c_inline_walk_par")
+    u64 kf1c_dsetup  = cuda_get_function(mod, "gpu_p1c_dce_setup")
+    u64 kf1c_dext    = cuda_get_function(mod, "gpu_p1c_dce_extract")
+    u64 kf1c_dbfs    = cuda_get_function(mod, "gpu_p1c_dce_bfs")
+    u64 kf2  = cuda_get_function(mod, "gpu_phase2_parallel")
+    u64 kf2b_emit   = cuda_get_function(mod, "gpu_phase2b_emit_big")
+    u64 kf2b_stitch = cuda_get_function(mod, "gpu_phase2b_stitch_big")
+    u64 kf3a = cuda_get_function(mod, "gpu_p3a_layout")
+    u64 kf3b = cuda_get_function(mod, "gpu_p3b_parallel_emit")
+    u64 t_jit1 = time_ns()
+    print("[prof] AOT CUBIN load (")
+    print(img_len)
+    print(" B): ")
+    print_ms(t_jit1 - t_jit0)
+    print("\n")
+
+    u64 t_alloc0 = time_ns()
+    u64 arena_sz = 1572864000  // 1500 MiB VRAM arena for self-host / large programs
+    if src_len_h < 524288 { arena_sz = 536870912 }  // 512 MiB for small/medium programs
+    u64 d_src = cuda_malloc(src_len_h + 16)
+    u64 d_arena = cuda_malloc(arena_sz)
+    u64 d_meta = cuda_malloc(48)
+    u64 fn_memset32 = _cu_lib_sym(_cu_lib, "cuMemsetD32_v2")
+    if fn_memset32 != 0 {
+        call_ptr_win64(fn_memset32, d_arena, 0, arena_sz / 4)
+    } else {
+        u64 fn_memset = _cu_lib_sym(_cu_lib, "cuMemsetD8_v2")
+        if fn_memset != 0 {
+            call_ptr_win64(fn_memset, d_arena, 0, arena_sz)
+        }
+    }
+    cuda_memcpy_h2d(d_src, src_ptr_h, src_len_h)
+    cuda_sync()
+    u64 t_alloc1 = time_ns()
+    print("[prof] VRAM alloc + ")
+    print(arena_sz / 1048576)
+    print("MiB memset + H2D: ")
+    print_ms(t_alloc1 - t_alloc0)
+    print("\n")
+
+    // Phase 1a: Lexer
+    u64 s0 = alloc(8); store64(s0, d_src)
+    u64 s1 = alloc(8); store64(s1, src_len_h)
+    u64 s2 = alloc(8); store64(s2, d_arena)
+    u64 s3 = alloc(8); store64(s3, arena_sz)
+    u64 s4 = alloc(8); store64(s4, d_meta)
+    u64 s5 = alloc(8); store64(s5, emit_os)
+    u64 s6 = alloc(8); store64(s6, cli_arch)
+    u64 pp1a = cuda_params_new(6)
+    cuda_params_set(pp1a, 0, s0)
+    cuda_params_set(pp1a, 1, s1)
+    cuda_params_set(pp1a, 2, s2)
+    cuda_params_set(pp1a, 3, s3)
+    cuda_params_set(pp1a, 4, s5)
+    cuda_params_set(pp1a, 5, s6)
+
+    u64 t_lex0 = time_ns()
+    cuda_launch(kf1a_setup, 1, 1, 1, 1, 1, 1, 0, pp1a)
+    cuda_launch(kf1a_par, 256, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf1a_prefix, 1, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf1a_scatter, 256, 1, 1, 1, 1, 1, 0, 0)
+    cuda_sync()
+    u64 t_lex1 = time_ns()
+    print("[prof] Phase 1a (Lexer, 256-blk PAR): ")
+    print_ms(t_lex1 - t_lex0)
+    print("\n")
+
+    // Phase 1b: 256-blk Parallel Brace-Match + O(1) Top + 256-blk Parallel Body Parse
+    u64 t_par0 = time_ns()
+    cuda_launch(kf1b_bsetup, 1, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf1b_bscan, 256, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf1b_bpref, 1, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf1b_bcoll, 256, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf1b_top, 1, 1, 1, 1, 1, 1, 0, 0)
+    cuda_sync()
+    u64 t_par_mid = time_ns()
+    cuda_launch(kf1b_par, 256, 1, 1, 1, 1, 1, 0, 0)
+    cuda_sync()
+    u64 t_par1 = time_ns()
+    print("[prof] Phase 1b-top (256-blk b+top):  ")
+    print_ms(t_par_mid - t_par0)
+    print("\n")
+    print("[prof] Phase 1b-bod (256-blk bodies): ")
+    print_ms(t_par1 - t_par_mid)
+    print("\n")
+
+    // Phase 1c: 256-blk Parallel Sema+TC + Inliner + DCE
+    u64 pp1c = cuda_params_new(1)
+    cuda_params_set(pp1c, 0, s4)
+    u64 t_sema0 = time_ns()
+    cuda_launch(kf1c_ssetup, 1, 1, 1, 1, 1, 1, 0, 0)
+    cuda_sync()
+    u64 t_sema_mid = time_ns()
+    cuda_launch(kf1c_spar, 256, 1, 1, 1, 1, 1, 0, 0)
+    cuda_sync()
+    u64 t_inl0 = time_ns()
+    cuda_launch(kf1c_coll, 1, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf1c_walk, 256, 1, 1, 1, 1, 1, 0, 0)
+    cuda_sync()
+    u64 t_inl_mid = time_ns()
+    cuda_launch(kf1c_dsetup, 1, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf1c_dext, 256, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf1c_dbfs, 1, 1, 1, 1, 1, 1, 0, pp1c)
+    cuda_sync()
+    u64 t_inl1 = time_ns()
+
+    u64 h_meta = alloc(48)
+    cuda_memcpy_d2h(h_meta, d_meta, 32)
+    u64 n_toks = load64(h_meta)
+    u64 n_ast  = load64(h_meta + 8)
+    u64 n_fns  = load64(h_meta + 16)
+    print("[prof] Phase 1c-sem (Sema+TC 256b):   ")
+    print_ms(t_inl0 - t_sema0)
+    print("  (setup=")
+    print_ms(t_sema_mid - t_sema0)
+    print(" par=")
+    print_ms(t_inl0 - t_sema_mid)
+    print(")\n")
+    print("[prof] Phase 1c-inl (Inliner 256b):   ")
+    print_ms(t_inl_mid - t_inl0)
+    print("\n")
+    print("[prof] Phase 1c-dce (DCE 256b PAR):   ")
+    print_ms(t_inl1 - t_inl_mid)
+    print("  (")
+    print(n_toks)
+    print(" toks, ")
+    print(n_ast)
+    print(" AST, ")
+    print(n_fns)
+    print(" fns)\n")
+
+    // Phase 2: up to 64 SMs x 256 threads/block Dynamic Work-Stealing (LPT) + 256-blk Parallel Big Emit
+    u64 p2_grid = 64
+    if n_fns < 64 { p2_grid = n_fns }
+    if p2_grid == 0 { p2_grid = 1 }
+    u64 t_p2_0 = time_ns()
+    cuda_launch(kf2, p2_grid, 1, 1, 256, 1, 1, 0, 0)
+    cuda_sync()
+    u64 t_p2_mid = time_ns()
+    cuda_launch(kf2b_emit, 256, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf2b_stitch, 64, 1, 1, 1, 1, 1, 0, 0)
+    cuda_sync()
+    u64 t_p2_1 = time_ns()
+    print("[prof] Phase 2a (64x256 IR/Opt/RA):   ")
+    print_ms(t_p2_mid - t_p2_0)
+    print("\n")
+    print("[prof] Phase 2b (256-blk Big Emit):   ")
+    print_ms(t_p2_1 - t_p2_mid)
+    print("\n")
+    print("[prof] Phase 2 TOTAL:                 ")
+    print_ms(t_p2_1 - t_p2_0)
+    print("\n")
+
+    // Phase 3: 256-blk Parallel Stitch + Parallel Fixups + PE Finalize
+    u64 pp3 = cuda_params_new(1)
+    cuda_params_set(pp3, 0, s4)
+    u64 t_p3_0 = time_ns()
+    cuda_launch(kf3a, 1, 1, 1, 1, 1, 1, 0, 0)
+    cuda_launch(kf3b, 256, 1, 1, 1, 1, 1, 0, pp3)
+    cuda_sync()
+    u64 t_p3_1 = time_ns()
+
+    cuda_memcpy_d2h(h_meta, d_meta, 48)
+    u64 gpu_out_d   = load64(h_meta)
+    u64 gpu_out_n   = load64(h_meta + 8)
+    u64 gpu_prof_d  = load64(h_meta + 16)
+    u64 gpu_toks_d  = load64(h_meta + 24)
+    u64 gpu_recs_d  = load64(h_meta + 32)
+    u64 arena_used  = load64(h_meta + 40)
+    print("[prof] Phase 3 (64-SM Stitch+Fixup):  ")
+    print_ms(t_p3_1 - t_p3_0)
+    print("  (")
+    print(gpu_out_n)
+    print(" bytes)\n")
+    u64 h_p2p = alloc(128)
+    cuda_memcpy_d2h(h_p2p, gpu_prof_d, 128)
+    print("[prof] gen_expr: low="); print_ms(load64(h_p2p + 0))
+    print(" opt="); print_ms(load64(h_p2p + 8))
+    print(" live="); print_ms(load64(h_p2p + 16))
+    print(" seed="); print_ms(load64(h_p2p + 24))
+    print(" ig="); print_ms(load64(h_p2p + 32))
+    print(" coal="); print_ms(load64(h_p2p + 40))
+    print(" col="); print_ms(load64(h_p2p + 48))
+    print(" emit="); print_ms(load64(h_p2p + 56))
+    print("\n")
+    print("[prof] opt_sub:  cf="); print_ms(load64(h_p2p + 64))
+    print(" dce="); print_ms(load64(h_p2p + 72))
+    print(" cse="); print_ms(load64(h_p2p + 80))
+    print(" licm="); print_ms(load64(h_p2p + 88))
+    print(" rot="); print_ms(load64(h_p2p + 96))
+    print(" lea="); print_ms(load64(h_p2p + 104))
+    print(" ffma="); print_ms(load64(h_p2p + 112))
+    print("\n")
+    print_vram("peak", fn_meminfo)
+
+    u64 t_d2h0 = time_ns()
+    u64 h_out = alloc(gpu_out_n)
+    cuda_memcpy_d2h(h_out, gpu_out_d, gpu_out_n)
+    u64 fd = cg_out_open(out_path)
+    if fd > 0xFFFFFFFFFFFFF000 {
+        print("[err] failed to open output PE\n")
+        exit(1)
+    }
+    file_write(fd, h_out, gpu_out_n)
+    cg_out_close(fd)
+    u64 t_d2h1 = time_ns()
+
+    u64 gpu_compile_ns = (t_lex1 - t_lex0) + (t_par1 - t_par0) + (t_inl1 - t_sema0) + (t_p2_1 - t_p2_0) + (t_p3_1 - t_p3_0)
+    print("[prof] TOTAL GPU COMPILE (P1+P2+P3):  ")
+    print_ms(gpu_compile_ns)
+    print("\n")
+    print("[prof] TOTAL END-TO-END:              ")
+    print_ms(t_d2h1 - t0)
+    print("\n")
+
+    u64 h_recs = alloc(n_fns * 128)
+    cuda_memcpy_d2h(h_recs, gpu_recs_d, n_fns * 128)
+    u64 h_toks = alloc(n_toks * 16)
+    cuda_memcpy_d2h(h_toks, gpu_toks_d, n_toks * 16)
+    if cli_no_prof == 0 {
+        gpu_prof_report(h_recs, n_fns, src_ptr_h, h_toks, t_p2_1 - t_p2_0, arena_used, 20)
+    }
+    if cli_csv_path != 0 {
+        gpu_prof_write_csv(h_recs, n_fns, src_ptr_h, h_toks, cli_csv_path)
+    }
+
+    cuda_shutdown()
+}

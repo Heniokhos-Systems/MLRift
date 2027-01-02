@@ -1,0 +1,264 @@
+// Stage 2 GPU Self-Host Milestone:
+// Run MLRift's real Lexer + AST + Parser + Inliner + DCE + IR + x86_64 PE Codegen
+// on the RTX 5080 over a real MLRift program (and then build/mlrc.mlr itself!).
+// First let's test Lexer + AST + Parser on all 5.4 MB of build/mlrc.mlr!
+
+import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
+import "../std/io.mlr"
+import "../src/lexer.mlr"
+import "../src/ast.mlr"
+import "../src/parser.mlr"
+import "../src/codegen.mlr"
+import "../src/ir.mlr"
+import "../src/inliner.mlr"
+import "../src/format_pe.mlr"
+import "../src/dyn_sym_registry.mlr"
+
+// Minimal compiler globals/helpers referenced by lexer/parser/codegen
+static uint64 import_buf = 0
+static uint64 srcmap_count = 0
+static uint64 srcmap_table = 0
+static uint64 codegen_will_use_legacy = 0
+static uint64 sema_source = 0
+static uint64 a64_var_base = 0
+static uint64 a64_win_iat_fixups = 0
+static uint64 a64_win_iat_fixup_count = 0
+static uint64 a64_digit_buf = 0
+static uint64 target_amdgpu_native = 0
+static uint64 target_nvptx = 0
+static uint64 target_gpu = 0
+static uint64 freestanding = 0
+static uint64 debug_info_mode = 0
+static uint64 emit_ir_mode = 1
+static uint64 auto_teardown_disabled = 0
+
+fn srcmap_file(uint64 off) -> uint64 { return 0 }
+fn srcmap_line(uint64 off) -> uint64 { return 1 }
+fn diag_line_in(uint64 src, uint64 start) -> uint64 { return 1 }
+fn diag_col_in(uint64 src, uint64 start) -> uint64 { return 1 }
+fn diag_head_at(uint64 src, uint64 start, uint64 severity) {}
+fn diag_loc_head(uint64 tok_idx, uint64 severity) {}
+fn diag_span_of(uint64 tok_idx) {}
+fn diag_print_source_line(uint64 src, uint64 line_num, uint64 col, uint64 len) {}
+fn wzm_check_launcher_const(uint64 a, uint64 b) {}
+fn report_error_at(uint64 a, uint64 b) {}
+fn dyn_call_record(uint64 a, uint64 b) {}
+fn ir_a64_spill_offset(uint64 v) -> uint64 { return 0 }
+fn ir_a64_op_widesafe(uint64 o) -> uint64 { return 0 }
+fn ptx_arena_init(uint64 base, uint64 size) {}
+
+@builtin_fallback
+fn str_len(uint64 s) -> uint64 {
+    uint64 i = 0
+    while 1 == 1 {
+        uint64 p = s + i
+        uint64 c = 0
+        unsafe { *(p as uint8) -> c }
+        if c == 0 { return i }
+        i = i + 1
+    }
+    return i
+}
+
+@builtin_fallback
+fn fmt_uint(uint64 buf, uint64 val) -> uint64 {
+    if val == 0 {
+        unsafe { *(buf as uint8) = 48 }
+        return 1
+    }
+    uint8[24] tmp
+    uint64 n = 0
+    uint64 v = val
+    while v > 0 {
+        uint64 d = v % 10
+        uint64 tp = tmp + n
+        uint8 ch = 48 + d
+        unsafe { *(tp as uint8) = ch }
+        n = n + 1
+        v = v / 10
+    }
+    uint64 i = 0
+    while i < n {
+        uint64 sp = tmp + (n - 1 - i)
+        uint64 c = 0
+        unsafe { *(sp as uint8) -> c }
+        uint64 dp = buf + i
+        uint8 c8 = c
+        unsafe { *(dp as uint8) = c8 }
+        i = i + 1
+    }
+    return n
+}
+
+@kernel
+fn gpu_parse_kernel(uint64 d_src, uint64 d_slen, uint64 d_arena, uint64 arena_sz, uint64 d_out_meta) {
+    ptx_arena_init(d_arena, arena_sz)
+    uint64 max_tok = 1048576
+    uint64 my_tokens = cg_alloc(max_tok * 16)
+    lexer_init(d_src, d_slen, my_tokens, max_tok)
+    uint64 tcount = lexer_run()
+
+    ast_init(524288)
+    codegen_init(4194304, d_src, my_tokens)
+    parser_init(my_tokens, tcount)
+    uint64 root = parse_module()
+
+    // Output metadata: [0]=tcount, [8]=ast_count, [16]=root, [24]=ast_buf
+    unsafe { *(d_out_meta as uint64) = tcount }
+    uint64 p1 = d_out_meta + 8
+    unsafe { *(p1 as uint64) = ast_count }
+    uint64 p2 = d_out_meta + 16
+    unsafe { *(p2 as uint64) = root }
+    uint64 p3 = d_out_meta + 24
+    unsafe { *(p3 as uint64) = ast_buf }
+}
+
+fn main() {
+    print("=== Stage 2: GPU Self-Host Lexer + Parser on RTX 5080 ===\n")
+
+    u64 src_len_slot = alloc(8)
+    u64 src_ptr_h = mlr_map_file("build/mlrc.mlr", src_len_slot)
+    if src_ptr_h == 0 {
+        print("[err] failed to open build/mlrc.mlr\n")
+        exit(1)
+    }
+    u64 src_len_h = load64(src_len_slot)
+    dealloc(src_len_slot)
+    print("[host] loaded build/mlrc.mlr: ")
+    print(src_len_h)
+    print(" bytes\n")
+
+    // CPU reference
+    u64 max_tok = 1048576
+    u64 cpu_tokens = cg_alloc(max_tok * 16)
+    lexer_init(src_ptr_h, src_len_h, cpu_tokens, max_tok)
+    u64 cpu_tcount = lexer_run()
+    ast_init(524288)
+    codegen_init(4194304, src_ptr_h, cpu_tokens)
+    parser_init(cpu_tokens, cpu_tcount)
+    u64 cpu_root = parse_module()
+    u64 cpu_acount = ast_count
+    u64 cpu_ast_buf = ast_buf
+    print("[cpu]  tokens=")
+    print(cpu_tcount)
+    print(" ast_nodes=")
+    print(cpu_acount)
+    print(" root=")
+    print(cpu_root)
+    print("\n")
+
+    // GPU run
+    cuda_init()
+    // Raise per-thread GPU stack size from 1 KiB default to 2 MiB for recursive-descent parser!
+    u64 fn_set_limit = _cu_lib_sym(_cu_lib, "cuCtxSetLimit")
+    if fn_set_limit != 0 {
+        u64 rc_lim = call_ptr_win64(fn_set_limit, 0, 131072)
+        print("[gpu]  cuCtxSetLimit(STACK_SIZE=128KiB) rc=")
+        print(rc_lim)
+        print("\n")
+    }
+    u64 sidecar = exe_sidecar_path(".ptx")
+    u64 ptx_len_slot = alloc(8)
+    u64 ptx = mlr_map_file(sidecar, ptx_len_slot)
+    if ptx == 0 {
+        print("[err] failed to open PTX sidecar\n")
+        exit(1)
+    }
+    u64 ptx_len = load64(ptx_len_slot)
+    dealloc(ptx_len_slot)
+    print("[gpu]  loaded PTX sidecar: ")
+    print(ptx_len)
+    print(" bytes\n")
+
+    u64 mod = cuda_module_load_ptx(ptx, ptx_len)
+    mlr_unmap_file(ptx, ptx_len)
+    u64 kf = cuda_get_function(mod, "gpu_parse_kernel")
+
+    u64 arena_sz = 134217728  // 128 MiB VRAM arena
+    u64 d_src = cuda_malloc(src_len_h + 16)
+    u64 d_arena = cuda_malloc(arena_sz)
+    u64 d_meta = cuda_malloc(32)
+    u64 fn_memset = _cu_lib_sym(_cu_lib, "cuMemsetD8_v2")
+    if fn_memset != 0 {
+        call_ptr_win64(fn_memset, d_arena, 0, arena_sz)
+    }
+    cuda_memcpy_h2d(d_src, src_ptr_h, src_len_h)
+
+    u64 s0 = alloc(8); store64(s0, d_src)
+    u64 s1 = alloc(8); store64(s1, src_len_h)
+    u64 s2 = alloc(8); store64(s2, d_arena)
+    u64 s3 = alloc(8); store64(s3, arena_sz)
+    u64 s4 = alloc(8); store64(s4, d_meta)
+
+    u64 pp = cuda_params_new(5)
+    cuda_params_set(pp, 0, s0)
+    cuda_params_set(pp, 1, s1)
+    cuda_params_set(pp, 2, s2)
+    cuda_params_set(pp, 3, s3)
+    cuda_params_set(pp, 4, s4)
+
+    print("[gpu]  launching gpu_parse_kernel on RTX 5080...\n")
+    cuda_launch(kf, 1, 1, 1, 1, 1, 1, 0, pp)
+    cuda_sync()
+
+    u64 h_meta = alloc(32)
+    cuda_memcpy_d2h(h_meta, d_meta, 32)
+    u64 gpu_tcount = load64(h_meta)
+    u64 gpu_acount = load64(h_meta + 8)
+    u64 gpu_root   = load64(h_meta + 16)
+    u64 gpu_ast_d  = load64(h_meta + 24)
+    print("[gpu]  tokens=")
+    print(gpu_tcount)
+    print(" ast_nodes=")
+    print(gpu_acount)
+    print(" root=")
+    print(gpu_root)
+    print("\n")
+
+    if gpu_tcount != cpu_tcount || gpu_acount != cpu_acount || gpu_root != cpu_root {
+        print("FAIL: metadata mismatch!\n")
+        exit(1)
+    }
+
+    u64 ast_bytes = cpu_acount * 32
+    u64 gpu_ast_h = alloc(ast_bytes)
+    cuda_memcpy_d2h(gpu_ast_h, gpu_ast_d, ast_bytes)
+
+    u64 i = 0
+    u64 bad = 0
+    while i < ast_bytes {
+        u64 pa = cpu_ast_buf + i
+        u64 pb = gpu_ast_h + i
+        u64 ca = 0
+        u64 cb = 0
+        unsafe { *(pa as uint8) -> ca }
+        unsafe { *(pb as uint8) -> cb }
+        if ca != cb {
+            if bad == 0 {
+                print("FAIL: first AST byte mismatch at ")
+                print(i)
+                print(" cpu=")
+                print(ca)
+                print(" gpu=")
+                print(cb)
+                print("\n")
+            }
+            bad = bad + 1
+        }
+        i = i + 1
+    }
+
+    cuda_shutdown()
+    if bad != 0 {
+        print("FAIL: total AST byte mismatches = ")
+        print(bad)
+        print("\n")
+        exit(1)
+    }
+    print("PASS: RTX 5080 GPU LEXER + PARSER BIT-IDENTICAL TO CPU (")
+    print(cpu_acount)
+    print(" AST nodes, ")
+    print(ast_bytes)
+    print(" bytes)!\n")
+}

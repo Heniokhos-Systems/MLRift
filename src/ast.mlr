@@ -137,6 +137,9 @@ enum AstKind {
 static uint64 ast_buf = 0       // pointer to node arena
 static uint64 ast_count = 0     // number of nodes allocated
 static uint64 ast_capacity = 0  // max nodes
+static uint64 ast_par_ctr = 0   // non-zero pointer => batched atomic_add(ast_par_ctr, 64) for parallel GPU parse/inline
+static uint64 ast_par_cur = 0   // per-lane chunk cursor (1-based)
+static uint64 ast_par_end = 0   // per-lane chunk limit (exclusive, 1-based)
 
 // Node size in bytes
 // const uint64 NODE_SIZE = 32  -- can't use const with uint64 yet, hardcode 32
@@ -149,30 +152,42 @@ fn ast_init(uint64 max_nodes) {
     ast_buf = cg_alloc(max_nodes * 32)
     ast_count = 0
     ast_capacity = max_nodes
+    ast_par_cur = 0
+    ast_par_end = 0
 }
 
 // Allocate a new AST node. Returns the node index (1-based, 0 = null).
 @export
 fn ast_alloc(uint64 kind) -> uint64 {
-    if ast_count >= ast_capacity {
-        write(2, "error: AST node arena exhausted\n", 32)
-        cg_exit(1)
+    uint64 idx = 0
+    if ast_par_ctr != 0 {
+        if ast_par_cur >= ast_par_end {
+            uint64 base_i = atomic_add(ast_par_ctr, 64) + 1
+            ast_par_cur = base_i
+            ast_par_end = base_i + 64
+        }
+        idx = ast_par_cur
+        ast_par_cur = ast_par_cur + 1
+        if idx > ast_capacity {
+            write(2, "error: AST node arena exhausted\n", 32)
+            cg_exit(1)
+        }
+    } else {
+        if ast_count >= ast_capacity {
+            write(2, "error: AST node arena exhausted\n", 32)
+            cg_exit(1)
+        }
+        ast_count = ast_count + 1
+        idx = ast_count
     }
-    ast_count = ast_count + 1
-    uint64 idx = ast_count
     uint64 base = ast_buf + (idx - 1) * 32
 
-    // Zero-fill
-    uint64 i = 0
-    while i < 32 {
-        uint64 p = base + i
-        unsafe { *(p as uint8) = 0 }
-        i = i + 1
-    }
-
-    // Set kind
-    uint32 k32 = kind
-    unsafe { *(base as uint32) = k32 }
+    // Zero-fill + set kind in 4 aligned u64 stores (replaces 32 byte stores)
+    uint64 k64 = kind & 0xFFFFFFFF
+    unsafe { *(base as uint64) = k64 }
+    unsafe { *((base + 8) as uint64) = 0 }
+    unsafe { *((base + 16) as uint64) = 0 }
+    unsafe { *((base + 24) as uint64) = 0 }
 
     return idx
 }

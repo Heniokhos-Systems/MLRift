@@ -7,6 +7,10 @@
 static uint64 p_tok_buf = 0
 static uint64 p_tok_count = 0
 static uint64 p_tok_pos = 0       // current token index
+static uint64 p_defer_bodies = 0  // 1 => skip { ... } in parse_fn_decl and record jobs for parallel GPU parsing
+static uint64 p_body_jobs = 0     // [fn_node(u64), body_start_tok(u64)] x N
+static uint64 p_body_job_count = 0
+static uint64 p_brace_match = 0   // optional u32[tok_count]: open_tok -> close_tok for O(1) body skip
 
 // Read a token field
 fn tok_kind_at(uint64 idx) -> uint32 {
@@ -2145,6 +2149,7 @@ fn parse_stmt() -> uint64 {
 fn parse_block() -> uint64 {
     expect(12)
     uint64 block = ast_alloc(AstKind.Block)
+    uint64 blk_tail = 0
     while cur_kind() != 13 && cur_kind() != 0 {
         // Skip semicolons (statement separators)
         while cur_kind() == 18 {
@@ -2152,7 +2157,13 @@ fn parse_block() -> uint64 {
         }
         if cur_kind() != 13 && cur_kind() != 0 {
             uint64 stmt = parse_stmt()
-            ast_append_child(block, stmt)
+            uint32 s32 = stmt
+            if blk_tail == 0 {
+                ast_set_child(block, s32)
+            } else {
+                ast_set_next(blk_tail, s32)
+            }
+            blk_tail = stmt
         }
     }
     expect(13)
@@ -2294,6 +2305,32 @@ fn parse_fn_decl() -> uint64 {
     }
 
     // Body
+    if p_defer_bodies != 0 && cur_kind() == 12 {
+        uint64 bj = p_body_jobs + p_body_job_count * 16
+        unsafe { *(bj as uint64) = node }
+        uint64 bj8 = bj + 8
+        unsafe { *(bj8 as uint64) = p_tok_pos }
+        p_body_job_count = p_body_job_count + 1
+        if p_brace_match != 0 {
+            uint64 bmp = p_brace_match + p_tok_pos * 4
+            uint32 ctok = 0
+            unsafe { *(bmp as uint32) -> ctok }
+            uint64 wctok = ctok
+            if wctok != 0 {
+                p_tok_pos = wctok + 1
+                return node
+            }
+        }
+        advance_tok()
+        uint64 bdepth = 1
+        while bdepth > 0 && cur_kind() != 0 {
+            uint64 bk = cur_kind()
+            if bk == 12 { bdepth = bdepth + 1 }
+            else if bk == 13 { bdepth = bdepth - 1 }
+            advance_tok()
+        }
+        return node
+    }
     uint64 body = parse_block()
     uint32 b32 = body
     ast_set_data3(node, b32)
@@ -2349,6 +2386,7 @@ fn type_alias_check_cycles() {
 @export
 fn parse_module() -> uint64 {
     uint64 mod_node = ast_alloc(AstKind.Module)
+    uint64 mod_tail = 0
 
     // Mid-file `import` detection (ported from KernRift src/parser.kr).
     // main.mlr's import_process() reads only a LEADING run of import lines: it
@@ -2625,7 +2663,13 @@ fn parse_module() -> uint64 {
                 uint64 wfn_name = fn_name_tok
                 fn_section_set(wfn_name, ann_section_start, ann_section_len)
             }
-            ast_append_child(mod_node, fn_node)
+            uint32 fn32 = fn_node
+            if mod_tail == 0 {
+                ast_set_child(mod_node, fn32)
+            } else {
+                ast_set_next(mod_tail, fn32)
+            }
+            mod_tail = fn_node
         } else if kind == 74 {
             // extern fn name(params) -> rettype;
             //
@@ -2704,7 +2748,13 @@ fn parse_module() -> uint64 {
                 if tok_matches(ext_name_tok, "hypotf",    6) != 0 { dyn_sym_set_abi(ext_name_tok, 2) }
             }
 
-            ast_append_child(mod_node, ext_fn_node)
+            uint32 efn32 = ext_fn_node
+            if mod_tail == 0 {
+                ast_set_child(mod_node, efn32)
+            } else {
+                ast_set_next(mod_tail, efn32)
+            }
+            mod_tail = ext_fn_node
             eat(18)  // optional trailing semicolon
         } else if kind == 70 {
             // const TYPE name = value — treat as a scalar static with a

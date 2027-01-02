@@ -1,0 +1,425 @@
+// Stage 3 GPU Self-Host Milestone:
+// FULL SELF-COMPILATION OF MLRift (`build/mlrc.mlr` -> `build/mlrc_from_gpu.exe`)
+// ENTIRELY ON THE RTX 5080 GPU!
+//
+// Split into 3 device kernels sharing `.global` VRAM state across launches so
+// no single launch ever approaches Windows WDDM's 2-second TDR timeout:
+//   1. gpu_phase1_frontend      : Lexer + AST + Parser + Inliner + DCE + PE header
+//   2. gpu_phase2_codegen_chunk : IR lower + opt + liveness + regalloc + x86_64 emit (batched)
+//   3. gpu_phase3_finalize      : Fixups + strings + statics + PE .idata + header patch
+
+import "../std/cuda.mlr"
+import "../std/exe_path.mlr"
+import "../std/io.mlr"
+import "../src/lexer.mlr"
+import "../src/ast.mlr"
+import "../src/parser.mlr"
+import "../src/codegen.mlr"
+import "../src/ir.mlr"
+import "../src/inliner.mlr"
+import "../src/format_pe.mlr"
+import "../src/dyn_sym_registry.mlr"
+
+static uint64 import_buf = 0
+static uint64 srcmap_count = 0
+static uint64 srcmap_table = 0
+static uint64 codegen_will_use_legacy = 0
+static uint64 sema_source = 0
+static uint64 a64_var_base = 0
+static uint64 a64_win_iat_fixups = 0
+static uint64 a64_win_iat_fixup_count = 0
+static uint64 a64_digit_buf = 0
+static uint64 target_amdgpu_native = 0
+static uint64 target_nvptx = 0
+static uint64 target_gpu = 0
+static uint64 freestanding = 0
+static uint64 debug_info_mode = 0
+static uint64 emit_ir_mode = 1
+static uint64 auto_teardown_disabled = 0
+
+// Shared device state across the 3 GPU compiler phases
+static uint64 g_root = 0
+static uint64 g_tcount = 0
+static uint64 g_header_size = 0
+static uint64 g_text_start = 0
+static uint64 g_live_fns = 0
+static uint64 g_live_fn_count = 0
+
+fn srcmap_file(uint64 off) -> uint64 { return 0 }
+fn srcmap_line(uint64 off) -> uint64 { return 1 }
+fn diag_line_in(uint64 src, uint64 start) -> uint64 { return 1 }
+fn diag_col_in(uint64 src, uint64 start) -> uint64 { return 1 }
+fn diag_head_at(uint64 src, uint64 start, uint64 severity) {}
+fn diag_loc_head(uint64 tok_idx, uint64 severity) {}
+fn diag_span_of(uint64 tok_idx) {}
+fn diag_print_source_line(uint64 src, uint64 line_num, uint64 col, uint64 len) {}
+fn wzm_check_launcher_const(uint64 a, uint64 b) {}
+fn report_error_at(uint64 a, uint64 b) {}
+fn dyn_call_record(uint64 a, uint64 b) {}
+fn ir_a64_spill_offset(uint64 v) -> uint64 { return 0 }
+fn ir_a64_op_widesafe(uint64 o) -> uint64 { return 0 }
+fn ptx_arena_init(uint64 base, uint64 size) {}
+
+@builtin_fallback
+fn str_len(uint64 s) -> uint64 {
+    uint64 i = 0
+    while 1 == 1 {
+        uint64 p = s + i
+        uint64 c = 0
+        unsafe { *(p as uint8) -> c }
+        if c == 0 { return i }
+        i = i + 1
+    }
+    return i
+}
+
+@builtin_fallback
+fn fmt_uint(uint64 buf, uint64 val) -> uint64 {
+    if val == 0 {
+        unsafe { *(buf as uint8) = 48 }
+        return 1
+    }
+    uint8[24] tmp
+    uint64 n = 0
+    uint64 v = val
+    while v > 0 {
+        uint64 d = v % 10
+        uint64 tp = tmp + n
+        uint8 ch = 48 + d
+        unsafe { *(tp as uint8) = ch }
+        n = n + 1
+        v = v / 10
+    }
+    uint64 i = 0
+    while i < n {
+        uint64 sp = tmp + (n - 1 - i)
+        uint64 c = 0
+        unsafe { *(sp as uint8) -> c }
+        uint64 dp = buf + i
+        uint8 c8 = c
+        unsafe { *(dp as uint8) = c8 }
+        i = i + 1
+    }
+    return n
+}
+
+@kernel
+fn gpu_phase1_frontend(uint64 d_src, uint64 d_slen, uint64 d_arena, uint64 arena_sz, uint64 d_out_meta) {
+    ptx_arena_init(d_arena, arena_sz)
+    set_target_arch(0)
+    target_os = 2
+
+    uint64 max_tok = 1048576
+    uint64 my_tokens = cg_alloc(max_tok * 16)
+    lexer_init(d_src, d_slen, my_tokens, max_tok)
+    g_tcount = lexer_run()
+
+    ast_init(524288)
+    codegen_init(4194304, d_src, my_tokens)
+    parser_init(my_tokens, g_tcount)
+    g_root = parse_module()
+
+    inline_pass(g_root)
+    dce_init()
+    dce_scan(g_root)
+
+    g_header_size = emit_pe_headers_x64(0)
+    g_text_start = codegen_output_len()
+
+    // Collect live FnDecl nodes into a flat array so Phase 2 can batch them.
+    g_live_fns = cg_alloc(4096 * 8)
+    g_live_fn_count = 0
+    uint32 child = ast_child(g_root)
+    uint64 wchild = child
+    while wchild != 0 {
+        uint32 ck = ast_kind(wchild)
+        if ck == 2 {
+            uint32 fn_name = ast_data1(wchild)
+            if dce_is_live(fn_name) != 0 {
+                uint64 slot = g_live_fns + g_live_fn_count * 8
+                unsafe { *(slot as uint64) = wchild }
+                g_live_fn_count = g_live_fn_count + 1
+            }
+        }
+        uint32 nx = ast_next(wchild)
+        wchild = nx
+    }
+
+    unsafe { *(d_out_meta as uint64) = g_tcount }
+    uint64 p1 = d_out_meta + 8
+    unsafe { *(p1 as uint64) = ast_count }
+    uint64 p2 = d_out_meta + 16
+    unsafe { *(p2 as uint64) = g_live_fn_count }
+}
+
+@kernel
+fn gpu_phase2_codegen_chunk(uint64 start_idx, uint64 end_idx) {
+    uint64 i = start_idx
+    while i < end_idx && i < g_live_fn_count {
+        uint64 slot = g_live_fns + i * 8
+        uint64 wchild = 0
+        unsafe { *(slot as uint64) -> wchild }
+        uint32 fn_name = ast_data1(wchild)
+        fn_register(fn_name, out_len)
+        line_table_record_fn_entry(fn_name)
+        ir_init()
+        ir_emit_x86_function(wchild)
+        i = i + 1
+    }
+}
+
+@kernel
+fn gpu_phase3_finalize(uint64 d_out_meta) {
+    resolve_fixups()
+    resolve_fnaddr_fixups()
+
+    uint64 str_start = codegen_output_len()
+    emit_string_data()
+    resolve_string_fixups(str_start)
+
+    uint64 data_start = codegen_output_len()
+    emit_static_data()
+    resolve_static_fixups(data_start)
+
+    uint64 text_size = codegen_output_len() - g_text_start
+    uint64 main_off = find_main_offset()
+    uint64 pe_entry = 0x1000 + main_off - g_text_start
+    patch_u32(0x68, pe_entry)
+
+    uint64 text_aligned = (text_size + 0x1FF) & ~0x1FF
+    while codegen_output_len() < g_header_size + text_aligned { emit_byte(0) }
+    uint64 text_va_size = (text_size + 0xFFF) & ~0xFFF
+    uint64 idata_rva = 0x1000 + text_va_size
+    uint64 iat_rva_val = emit_pe_idata(idata_rva)
+    pe_iat_rva = iat_rva_val
+
+    patch_u32(0x148 + 8, text_size)
+    patch_u32(0x148 + 16, text_aligned)
+    patch_u32(0x170 + 12, idata_rva)
+    patch_u32(0x170 + 20, g_header_size + text_aligned)
+    patch_u32(0xD0, idata_rva)
+    patch_u32(0x5C, text_aligned)
+    patch_u32(0x90, 0x1000 + text_va_size + 0x1000)
+    resolve_win_iat_fixups(g_text_start, iat_rva_val)
+
+    unsafe { *(d_out_meta as uint64) = out_buf }
+    uint64 p1 = d_out_meta + 8
+    unsafe { *(p1 as uint64) = out_len }
+}
+
+fn print_ms(u64 dt_ns) {
+    u64 ms_whole = dt_ns / 1000000
+    u64 ms_frac = (dt_ns % 1000000) / 10000
+    print(ms_whole)
+    print(".")
+    if ms_frac < 10 { print("0") }
+    print(ms_frac)
+    print(" ms")
+}
+
+fn print_vram(u64 tag, u64 fn_meminfo) {
+    if fn_meminfo == 0 { return }
+    u64 s_free = alloc(8)
+    u64 s_tot  = alloc(8)
+    call_ptr_win64(fn_meminfo, s_free, s_tot)
+    u64 vfree = load64(s_free)
+    u64 vtot  = load64(s_tot)
+    u64 vused = vtot - vfree
+    dealloc(s_free)
+    dealloc(s_tot)
+    print("[vram] ")
+    print_str(tag)
+    print(": ")
+    print(vused / 1048576)
+    print(" MiB / ")
+    print(vtot / 1048576)
+    print(" MiB\n")
+}
+
+fn main() {
+    print("=== Stage 3 Profile: FULL MLRift Self-Compilation on RTX 5080 ===\n")
+
+    u64 t0 = time_ns()
+    u64 src_path = "build/mlrc.mlr"
+    u64 out_path = "build/mlrc_from_gpu.exe"
+
+    u64 src_len_slot = alloc(8)
+    u64 src_ptr_h = mlr_map_file(src_path, src_len_slot)
+    if src_ptr_h == 0 {
+        print("[err] failed to open build/mlrc.mlr\n")
+        exit(1)
+    }
+    u64 src_len_h = load64(src_len_slot)
+    dealloc(src_len_slot)
+    u64 t_read = time_ns()
+    print("[host] input: build/mlrc.mlr (")
+    print(src_len_h)
+    print(" bytes)  [")
+    print_ms(t_read - t0)
+    print("]\n")
+
+    cuda_init()
+    u64 fn_meminfo = _cu_lib_sym(_cu_lib, "cuMemGetInfo_v2")
+    print_vram("after cuda_init", fn_meminfo)
+
+    u64 fn_set_limit = _cu_lib_sym(_cu_lib, "cuCtxSetLimit")
+    if fn_set_limit != 0 {
+        // 64 KiB per-thread stack (~7 GiB VRAM total; recursive parser + inliner + DCE need >16 KiB on mlrc.mlr)
+        call_ptr_win64(fn_set_limit, 0, 65536)
+    }
+    print_vram("after cuCtxSetLimit(64KiB)", fn_meminfo)
+
+    u64 t_jit0 = time_ns()
+    u64 cub_path = exe_sidecar_path(".cubin")
+    u64 img_len_slot = alloc(8)
+    u64 img_ptr = mlr_map_file(cub_path, img_len_slot)
+    u64 is_cubin = 1
+    if img_ptr == 0 {
+        is_cubin = 0
+        u64 sidecar = exe_sidecar_path(".ptx")
+        img_ptr = mlr_map_file(sidecar, img_len_slot)
+        if img_ptr == 0 {
+            print("[err] failed to open .cubin or .ptx sidecar\n")
+            exit(1)
+        }
+    }
+    u64 img_len = load64(img_len_slot)
+    dealloc(img_len_slot)
+    u64 mod = cuda_module_load_ptx(img_ptr, img_len)
+    mlr_unmap_file(img_ptr, img_len)
+    u64 kf1 = cuda_get_function(mod, "gpu_phase1_frontend")
+    u64 kf2 = cuda_get_function(mod, "gpu_phase2_codegen_chunk")
+    u64 kf3 = cuda_get_function(mod, "gpu_phase3_finalize")
+    u64 t_jit1 = time_ns()
+    if is_cubin != 0 {
+        print("[prof] AOT CUBIN load (ZERO JIT, ")
+    } else {
+        print("[prof] PTX load+JIT (")
+    }
+    print(img_len)
+    print(" B): ")
+    print_ms(t_jit1 - t_jit0)
+    print("\n")
+    print_vram("after module load", fn_meminfo)
+
+    u64 t_alloc0 = time_ns()
+    u64 arena_sz = 1073741824  // 1 GiB VRAM arena
+    u64 d_src = cuda_malloc(src_len_h + 16)
+    u64 d_arena = cuda_malloc(arena_sz)
+    u64 d_meta = cuda_malloc(32)
+    u64 fn_memset = _cu_lib_sym(_cu_lib, "cuMemsetD8_v2")
+    if fn_memset != 0 {
+        call_ptr_win64(fn_memset, d_arena, 0, arena_sz)
+    }
+    cuda_memcpy_h2d(d_src, src_ptr_h, src_len_h)
+    cuda_sync()
+    u64 t_alloc1 = time_ns()
+    print("[prof] VRAM alloc + 1GiB memset + H2D: ")
+    print_ms(t_alloc1 - t_alloc0)
+    print("\n")
+    print_vram("after 1GiB arena alloc", fn_meminfo)
+
+    // Phase 1: Frontend (Lexer + AST + Parser + Inliner + DCE)
+    u64 s0 = alloc(8); store64(s0, d_src)
+    u64 s1 = alloc(8); store64(s1, src_len_h)
+    u64 s2 = alloc(8); store64(s2, d_arena)
+    u64 s3 = alloc(8); store64(s3, arena_sz)
+    u64 s4 = alloc(8); store64(s4, d_meta)
+    u64 pp1 = cuda_params_new(5)
+    cuda_params_set(pp1, 0, s0)
+    cuda_params_set(pp1, 1, s1)
+    cuda_params_set(pp1, 2, s2)
+    cuda_params_set(pp1, 3, s3)
+    cuda_params_set(pp1, 4, s4)
+
+    u64 t_p1_0 = time_ns()
+    cuda_launch(kf1, 1, 1, 1, 1, 1, 1, 0, pp1)
+    cuda_sync()
+    u64 t_p1_1 = time_ns()
+
+    u64 h_meta = alloc(32)
+    cuda_memcpy_d2h(h_meta, d_meta, 32)
+    u64 n_toks = load64(h_meta)
+    u64 n_ast  = load64(h_meta + 8)
+    u64 n_fns  = load64(h_meta + 16)
+    print("[prof] Phase 1 (Lexer + Parser + Inline + DCE): ")
+    print_ms(t_p1_1 - t_p1_0)
+    print("  (")
+    print(n_toks)
+    print(" toks, ")
+    print(n_ast)
+    print(" AST, ")
+    print(n_fns)
+    print(" live fns)\n")
+    print_vram("after Phase 1", fn_meminfo)
+
+    // Phase 2: IR + Opt + Liveness + Regalloc + x86_64 Codegen in chunks of 32 functions
+    u64 c0 = alloc(8)
+    u64 c1 = alloc(8)
+    u64 pp2 = cuda_params_new(2)
+    cuda_params_set(pp2, 0, c0)
+    cuda_params_set(pp2, 1, c1)
+
+    u64 t_p2_0 = time_ns()
+    u64 chunk = 32
+    u64 idx = 0
+    while idx < n_fns {
+        u64 end = idx + chunk
+        if end > n_fns { end = n_fns }
+        store64(c0, idx)
+        store64(c1, end)
+        cuda_launch(kf2, 1, 1, 1, 1, 1, 1, 0, pp2)
+        cuda_sync()
+        idx = end
+    }
+    u64 t_p2_1 = time_ns()
+    print("[prof] Phase 2 (IR + Opt + Liveness + Regalloc + x86_64, ")
+    print(n_fns)
+    print(" fns): ")
+    print_ms(t_p2_1 - t_p2_0)
+    print("\n")
+    print_vram("after Phase 2", fn_meminfo)
+
+    // Phase 3: Fixups + Strings + Statics + PE Finalize
+    u64 pp3 = cuda_params_new(1)
+    cuda_params_set(pp3, 0, s4)
+    u64 t_p3_0 = time_ns()
+    cuda_launch(kf3, 1, 1, 1, 1, 1, 1, 0, pp3)
+    cuda_sync()
+    u64 t_p3_1 = time_ns()
+
+    cuda_memcpy_d2h(h_meta, d_meta, 16)
+    u64 gpu_out_d = load64(h_meta)
+    u64 gpu_out_n = load64(h_meta + 8)
+    print("[prof] Phase 3 (Fixups + Data + PE Finalize): ")
+    print_ms(t_p3_1 - t_p3_0)
+    print("  (")
+    print(gpu_out_n)
+    print(" bytes)\n")
+    print_vram("after Phase 3 (peak)", fn_meminfo)
+
+    u64 t_d2h0 = time_ns()
+    u64 h_out = alloc(gpu_out_n)
+    cuda_memcpy_d2h(h_out, gpu_out_d, gpu_out_n)
+    u64 fd = cg_out_open(out_path)
+    if fd > 0xFFFFFFFFFFFFF000 {
+        print("[err] failed to open output PE\n")
+        exit(1)
+    }
+    file_write(fd, h_out, gpu_out_n)
+    cg_out_close(fd)
+    u64 t_d2h1 = time_ns()
+    print("[prof] D2H + write PE: ")
+    print_ms(t_d2h1 - t_d2h0)
+    print("\n")
+
+    u64 gpu_compile_ns = (t_p1_1 - t_p1_0) + (t_p2_1 - t_p2_0) + (t_p3_1 - t_p3_0)
+    print("[prof] TOTAL GPU COMPILE (P1+P2+P3): ")
+    print_ms(gpu_compile_ns)
+    print("\n")
+    print("[prof] TOTAL END-TO-END: ")
+    print_ms(t_d2h1 - t0)
+    print("\n")
+
+    cuda_shutdown()
+}

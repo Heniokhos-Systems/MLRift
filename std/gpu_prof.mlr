@@ -1,0 +1,414 @@
+// MLRift GPU Per-Function Timing & Memory Profiler (std/gpu_prof.mlr)
+//
+// Captures per-function GPU timing (%globaltimer ns) and memory footprint
+// (exact per-lane VRAM bump-arena bytes + logical IR/Liveness/IG working set)
+// across all compiled functions, then prints Top-N time/memory tables,
+// per-sub-pass aggregate breakdown, and optional CSV export.
+//
+// GpuProfRec layout (128 bytes = 16 x uint64 per function):
+//   [0]   fn_name_tok   (u64)  token index of function name
+//   [8]   lane_id       (u64)  block_idx_x() that compiled this function
+//   [16]  t_total_ns    (u64)  total Phase 2a time in ns
+//   [24]  t_lower_ns    (u64)  ir_lower_function ns
+//   [32]  t_opt_ns      (u64)  ir_optimize ns
+//   [40]  t_live_ns     (u64)  ir_compute_liveness ns
+//   [48]  t_seed_ns     (u64)  ir_x86_seed_wide_ceilings ns
+//   [56]  t_ig_ns       (u64)  IG zero + build + degree popcount ns
+//   [64]  t_coal_ns     (u64)  Briggs/George coalescing ns
+//   [72]  t_col_ns      (u64)  greedy coloring ns
+//   [80]  t_emit_ns     (u64)  x86 emission / prologue ns
+//   [88]  arena_bytes   (u64)  exact VRAM arena bytes allocated by this lane
+//   [96]  ws_bytes      (u64)  logical working set (IR + Liveness + IG bytes)
+//   [104] ir_stats      (u64)  (vregs << 40) | (bbs << 20) | (insns & 0xFFFFF)
+//   [112] code_bytes    (u64)  emitted x86_64 bytes
+//   [120] flags         (u64)  bit 0 = deferred to 256-blk Phase 2b big emit
+
+fn gpu_prof_pad(u64 n) {
+    u64 i = 0
+    while i < n {
+        print(" ")
+        i = i + 1
+    }
+}
+
+fn gpu_prof_u64_digits(u64 v) -> u64 {
+    if v < 10 { return 1 }
+    u64 d = 0
+    u64 x = v
+    while x > 0 {
+        x = x / 10
+        d = d + 1
+    }
+    return d
+}
+
+fn gpu_prof_print_u64_r(u64 v, u64 width) {
+    u64 d = gpu_prof_u64_digits(v)
+    if width > d { gpu_prof_pad(width - d) }
+    print(v)
+}
+
+fn gpu_prof_print_ms_r(u64 dt_ns, u64 width) {
+    u64 whole = dt_ns / 1000000
+    u64 frac  = (dt_ns % 1000000) / 10000
+    u64 d = gpu_prof_u64_digits(whole) + 3
+    if width > d { gpu_prof_pad(width - d) }
+    print(whole)
+    print(".")
+    if frac < 10 { print("0") }
+    print(frac)
+}
+
+fn gpu_prof_print_bytes_r(u64 bytes, u64 width) {
+    if bytes >= 1048576 {
+        u64 mib = bytes / 1048576
+        u64 frac = ((bytes % 1048576) * 10) / 1048576
+        u64 d = gpu_prof_u64_digits(mib) + 6
+        if width > d { gpu_prof_pad(width - d) }
+        print(mib)
+        print(".")
+        print(frac)
+        print(" MiB")
+    } else if bytes >= 1024 {
+        u64 kib = bytes / 1024
+        u64 d = gpu_prof_u64_digits(kib) + 4
+        if width > d { gpu_prof_pad(width - d) }
+        print(kib)
+        print(" KiB")
+    } else {
+        u64 d = gpu_prof_u64_digits(bytes) + 2
+        if width > d { gpu_prof_pad(width - d) }
+        print(bytes)
+        print(" B")
+    }
+}
+
+fn gpu_prof_print_tok(u64 h_src, u64 h_toks, u64 tok_idx, u64 width) {
+    u64 tp = h_toks + tok_idx * 16
+    u32 tstart = 0
+    u32 tlen = 0
+    u64 tp4 = tp + 4
+    u64 tp8 = tp + 8
+    unsafe { *(tp4 as u32) -> tstart }
+    unsafe { *(tp8 as u32) -> tlen }
+    u64 wl = tlen
+    u64 show = wl
+    if show > width { show = width }
+    write(1, h_src + tstart, show)
+    if width > show { gpu_prof_pad(width - show) }
+}
+
+fn gpu_prof_rec_field(u64 h_recs, u64 idx, u64 off) -> u64 {
+    u64 p = h_recs + idx * 128 + off
+    u64 v = 0
+    unsafe { *(p as u64) -> v }
+    return v
+}
+
+fn gpu_prof_report(u64 h_recs, u64 n_fns, u64 h_src, u64 h_toks, u64 wall_p2_ns, u64 arena_used_bytes, u64 top_n) {
+    if n_fns == 0 { return }
+    u64 sum_total = 0
+    u64 sum_low   = 0
+    u64 sum_opt   = 0
+    u64 sum_live  = 0
+    u64 sum_seed  = 0
+    u64 sum_ig    = 0
+    u64 sum_coal  = 0
+    u64 sum_col   = 0
+    u64 sum_emit  = 0
+    u64 sum_arena = 0
+    u64 sum_ws    = 0
+    u64 max_ws    = 0
+    u64 sum_code  = 0
+    u64 n_big     = 0
+
+    u64 i = 0
+    while i < n_fns {
+        sum_total = sum_total + gpu_prof_rec_field(h_recs, i, 16)
+        sum_low   = sum_low   + gpu_prof_rec_field(h_recs, i, 24)
+        sum_opt   = sum_opt   + gpu_prof_rec_field(h_recs, i, 32)
+        sum_live  = sum_live  + gpu_prof_rec_field(h_recs, i, 40)
+        sum_seed  = sum_seed  + gpu_prof_rec_field(h_recs, i, 48)
+        sum_ig    = sum_ig    + gpu_prof_rec_field(h_recs, i, 56)
+        sum_coal  = sum_coal  + gpu_prof_rec_field(h_recs, i, 64)
+        sum_col   = sum_col   + gpu_prof_rec_field(h_recs, i, 72)
+        sum_emit  = sum_emit  + gpu_prof_rec_field(h_recs, i, 80)
+        sum_arena = sum_arena + gpu_prof_rec_field(h_recs, i, 88)
+        u64 ws = gpu_prof_rec_field(h_recs, i, 96)
+        sum_ws = sum_ws + ws
+        if ws > max_ws { max_ws = ws }
+        sum_code = sum_code + gpu_prof_rec_field(h_recs, i, 112)
+        if (gpu_prof_rec_field(h_recs, i, 120) & 1) != 0 { n_big = n_big + 1 }
+        i = i + 1
+    }
+
+    print("\n================ GPU PROFILER REPORT (")
+    print(n_fns)
+    print(" functions, ")
+    print(n_big)
+    print(" big-emit) ================\n")
+
+    print("  Phase 2 wall time:         "); gpu_prof_print_ms_r(wall_p2_ns, 8); print(" ms\n")
+    print("  Sum of per-fn GPU time:    "); gpu_prof_print_ms_r(sum_total, 8); print(" ms")
+    if wall_p2_ns > 0 {
+        u64 par_x10 = (sum_total * 10) / wall_p2_ns
+        print("  (effective inter-fn parallelism: ")
+        print(par_x10 / 10); print("."); print(par_x10 % 10); print("x)")
+    }
+    print("\n")
+    print("  Total VRAM arena used:     "); gpu_prof_print_bytes_r(arena_used_bytes, 10)
+    print("  (per-fn P2 arena allocs: "); gpu_prof_print_bytes_r(sum_arena, 1); print(")\n")
+    print("  Max single-fn working set: "); gpu_prof_print_bytes_r(max_ws, 10)
+    print("  (sum across all fns:     "); gpu_prof_print_bytes_r(sum_ws, 1); print(")\n")
+    print("  Total emitted x86_64 code: "); gpu_prof_print_bytes_r(sum_code, 10); print("\n")
+
+    // Aggregate per-sub-pass breakdown across all functions
+    u64 sub_sum = sum_low + sum_opt + sum_live + sum_seed + sum_ig + sum_coal + sum_col + sum_emit
+    if sub_sum == 0 { sub_sum = 1 }
+    print("\n--- Per-Sub-Pass Aggregate (sum across all ")
+    print(n_fns)
+    print(" functions) ---\n")
+    print("  lower: "); gpu_prof_print_ms_r(sum_low, 8);  print(" ms ("); gpu_prof_print_u64_r((sum_low * 100) / sub_sum, 2);  print("%)   ")
+    print("opt:  ");  gpu_prof_print_ms_r(sum_opt, 8);  print(" ms ("); gpu_prof_print_u64_r((sum_opt * 100) / sub_sum, 2);  print("%)   ")
+    print("live: ");  gpu_prof_print_ms_r(sum_live, 8); print(" ms ("); gpu_prof_print_u64_r((sum_live * 100) / sub_sum, 2); print("%)   ")
+    print("seed: ");  gpu_prof_print_ms_r(sum_seed, 8); print(" ms ("); gpu_prof_print_u64_r((sum_seed * 100) / sub_sum, 2); print("%)\n")
+    print("  ig:    "); gpu_prof_print_ms_r(sum_ig, 8);   print(" ms ("); gpu_prof_print_u64_r((sum_ig * 100) / sub_sum, 2);   print("%)   ")
+    print("coal: ");  gpu_prof_print_ms_r(sum_coal, 8); print(" ms ("); gpu_prof_print_u64_r((sum_coal * 100) / sub_sum, 2); print("%)   ")
+    print("col:  ");  gpu_prof_print_ms_r(sum_col, 8);  print(" ms ("); gpu_prof_print_u64_r((sum_col * 100) / sub_sum, 2);  print("%)   ")
+    print("emit: ");  gpu_prof_print_ms_r(sum_emit, 8); print(" ms ("); gpu_prof_print_u64_r((sum_emit * 100) / sub_sum, 2); print("%)\n")
+
+    // Top-N by Time
+    u64 used = alloc(n_fns)
+    memset(used, 0, n_fns)
+    u64 lim = top_n
+    if lim > n_fns { lim = n_fns }
+
+    print("\n--- Top ")
+    print(lim)
+    print(" Functions by GPU Time (ms) ---\n")
+    print("  #  Function                 SM   Total    Low    Opt   Live   Seed     IG   Coal    Col   Emit   VRegs  BBs  Insns    Code     WorkSet  ArenaAlloc\n")
+    u64 rank = 0
+    while rank < lim {
+        u64 best_i = 0xFFFFFFFF
+        u64 best_v = 0
+        u64 k = 0
+        while k < n_fns {
+            u64 up = used + k
+            u8 uv = 0; unsafe { *(up as u8) -> uv }
+            if uv == 0 {
+                u64 tv = gpu_prof_rec_field(h_recs, k, 16)
+                if best_i == 0xFFFFFFFF || tv > best_v {
+                    best_i = k
+                    best_v = tv
+                }
+            }
+            k = k + 1
+        }
+        if best_i == 0xFFFFFFFF { break }
+        u64 upb = used + best_i; u8 one8 = 1; unsafe { *(upb as u8) = one8 }
+
+        gpu_prof_print_u64_r(rank + 1, 3); print("  ")
+        gpu_prof_print_tok(h_src, h_toks, gpu_prof_rec_field(h_recs, best_i, 0), 23); print(" ")
+        gpu_prof_print_u64_r(gpu_prof_rec_field(h_recs, best_i, 8), 3); print(" ")
+        gpu_prof_print_ms_r(gpu_prof_rec_field(h_recs, best_i, 16), 7)
+        gpu_prof_print_ms_r(gpu_prof_rec_field(h_recs, best_i, 24), 7)
+        gpu_prof_print_ms_r(gpu_prof_rec_field(h_recs, best_i, 32), 7)
+        gpu_prof_print_ms_r(gpu_prof_rec_field(h_recs, best_i, 40), 7)
+        gpu_prof_print_ms_r(gpu_prof_rec_field(h_recs, best_i, 48), 7)
+        gpu_prof_print_ms_r(gpu_prof_rec_field(h_recs, best_i, 56), 7)
+        gpu_prof_print_ms_r(gpu_prof_rec_field(h_recs, best_i, 64), 7)
+        gpu_prof_print_ms_r(gpu_prof_rec_field(h_recs, best_i, 72), 7)
+        gpu_prof_print_ms_r(gpu_prof_rec_field(h_recs, best_i, 80), 7)
+        u64 stats = gpu_prof_rec_field(h_recs, best_i, 104)
+        u64 vregs = stats >> 40
+        u64 bbs   = (stats >> 20) & 0xFFFFF
+        u64 insns = stats & 0xFFFFF
+        print(" ")
+        gpu_prof_print_u64_r(vregs, 6); print(" ")
+        gpu_prof_print_u64_r(bbs, 4); print(" ")
+        gpu_prof_print_u64_r(insns, 6); print(" ")
+        gpu_prof_print_bytes_r(gpu_prof_rec_field(h_recs, best_i, 112), 8); print(" ")
+        gpu_prof_print_bytes_r(gpu_prof_rec_field(h_recs, best_i, 96), 10); print(" ")
+        gpu_prof_print_bytes_r(gpu_prof_rec_field(h_recs, best_i, 88), 10)
+        if (gpu_prof_rec_field(h_recs, best_i, 120) & 1) != 0 { print(" [2b]") }
+        print("\n")
+        rank = rank + 1
+    }
+
+    // Top-N by Memory (Working Set)
+    memset(used, 0, n_fns)
+    u64 mlim = 15
+    if mlim > n_fns { mlim = n_fns }
+    print("\n--- Top ")
+    print(mlim)
+    print(" Functions by Memory Footprint (Working Set = IR + Live + IG) ---\n")
+    print("  #  Function                    WorkSet  ArenaAlloc    IR_Mem   Live_Mem     IG_Mem   VRegs  BBs  Insns    Total\n")
+    rank = 0
+    while rank < mlim {
+        u64 best_i = 0xFFFFFFFF
+        u64 best_v = 0
+        u64 k = 0
+        while k < n_fns {
+            u64 up = used + k
+            u8 uv = 0; unsafe { *(up as u8) -> uv }
+            if uv == 0 {
+                u64 mv = gpu_prof_rec_field(h_recs, k, 96)
+                if best_i == 0xFFFFFFFF || mv > best_v {
+                    best_i = k
+                    best_v = mv
+                }
+            }
+            k = k + 1
+        }
+        if best_i == 0xFFFFFFFF { break }
+        u64 upb = used + best_i; u8 one8 = 1; unsafe { *(upb as u8) = one8 }
+
+        u64 stats = gpu_prof_rec_field(h_recs, best_i, 104)
+        u64 vregs = stats >> 40
+        u64 bbs   = (stats >> 20) & 0xFFFFF
+        u64 insns = stats & 0xFFFFF
+        u64 ir_mem = insns * 32 + bbs * 16
+        u64 lw = (vregs + 63) / 64
+        if lw == 0 { lw = 1 }
+        u64 live_mem = 4 * bbs * lw * 8
+        u64 ig_mem = vregs * lw * 8
+
+        gpu_prof_print_u64_r(rank + 1, 3); print("  ")
+        gpu_prof_print_tok(h_src, h_toks, gpu_prof_rec_field(h_recs, best_i, 0), 23); print(" ")
+        gpu_prof_print_bytes_r(best_v, 10); print(" ")
+        gpu_prof_print_bytes_r(gpu_prof_rec_field(h_recs, best_i, 88), 11); print(" ")
+        gpu_prof_print_bytes_r(ir_mem, 9); print(" ")
+        gpu_prof_print_bytes_r(live_mem, 10); print(" ")
+        gpu_prof_print_bytes_r(ig_mem, 10); print(" ")
+        gpu_prof_print_u64_r(vregs, 6); print(" ")
+        gpu_prof_print_u64_r(bbs, 4); print(" ")
+        gpu_prof_print_u64_r(insns, 6); print(" ")
+        gpu_prof_print_ms_r(gpu_prof_rec_field(h_recs, best_i, 16), 7); print(" ms\n")
+        rank = rank + 1
+    }
+    print("===========================================================================================\n")
+    dealloc(used)
+}
+
+// ---------------------------------------------------------------------------
+// CSV export (buffered single-write dump of all per-function GPU records)
+// ---------------------------------------------------------------------------
+
+fn gpu_prof_buf_bytes(u64 buf, u64 pos, u64 src, u64 n) -> u64 {
+    if n == 0 { return pos }
+    memcpy(buf + pos, src, n)
+    return pos + n
+}
+
+fn gpu_prof_buf_ch(u64 buf, u64 pos, u64 ch) -> u64 {
+    u8 c8 = ch
+    unsafe { *((buf + pos) as u8) = c8 }
+    return pos + 1
+}
+
+fn gpu_prof_buf_u64(u64 buf, u64 pos, u64 v) -> u64 {
+    if v == 0 { return gpu_prof_buf_ch(buf, pos, 48) }
+    u8[24] tmp
+    u64 n = 0
+    u64 x = v
+    while x > 0 {
+        u64 d = x % 10
+        tmp[n] = 48 + d
+        x = x / 10
+        n = n + 1
+    }
+    while n > 0 {
+        n = n - 1
+        u64 c = tmp[n]
+        pos = gpu_prof_buf_ch(buf, pos, c)
+    }
+    return pos
+}
+
+fn gpu_prof_buf_ms(u64 buf, u64 pos, u64 dt_ns) -> u64 {
+    u64 whole = dt_ns / 1000000
+    u64 frac  = (dt_ns % 1000000) / 1000
+    pos = gpu_prof_buf_u64(buf, pos, whole)
+    pos = gpu_prof_buf_ch(buf, pos, 46)
+    if frac < 100 { pos = gpu_prof_buf_ch(buf, pos, 48) }
+    if frac < 10  { pos = gpu_prof_buf_ch(buf, pos, 48) }
+    pos = gpu_prof_buf_u64(buf, pos, frac)
+    return pos
+}
+
+fn gpu_prof_write_csv(u64 h_recs, u64 n_fns, u64 h_src, u64 h_toks, u64 csv_path) {
+    if n_fns == 0 || csv_path == 0 { return }
+    u64 cap = n_fns * 256 + 1024
+    u64 buf = alloc(cap)
+    u64 pos = 0
+    u64 hdr = "name,sm,total_ms,lower_ms,opt_ms,live_ms,seed_ms,ig_ms,coal_ms,col_ms,emit_ms,vregs,bbs,insns,code_bytes,ws_bytes,arena_bytes,big_emit\n"
+    pos = gpu_prof_buf_bytes(buf, pos, hdr, str_len(hdr))
+
+    u64 i = 0
+    while i < n_fns {
+        if pos + 512 > cap { break }
+        u64 tok_idx = gpu_prof_rec_field(h_recs, i, 0)
+        u64 tp = h_toks + tok_idx * 16
+        u32 tstart = 0
+        u32 tlen = 0
+        unsafe { *((tp + 4) as u32) -> tstart }
+        unsafe { *((tp + 8) as u32) -> tlen }
+        pos = gpu_prof_buf_bytes(buf, pos, h_src + tstart, tlen)
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_u64(buf, pos, gpu_prof_rec_field(h_recs, i, 8))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_ms(buf, pos, gpu_prof_rec_field(h_recs, i, 16))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_ms(buf, pos, gpu_prof_rec_field(h_recs, i, 24))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_ms(buf, pos, gpu_prof_rec_field(h_recs, i, 32))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_ms(buf, pos, gpu_prof_rec_field(h_recs, i, 40))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_ms(buf, pos, gpu_prof_rec_field(h_recs, i, 48))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_ms(buf, pos, gpu_prof_rec_field(h_recs, i, 56))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_ms(buf, pos, gpu_prof_rec_field(h_recs, i, 64))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_ms(buf, pos, gpu_prof_rec_field(h_recs, i, 72))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_ms(buf, pos, gpu_prof_rec_field(h_recs, i, 80))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        u64 stats = gpu_prof_rec_field(h_recs, i, 104)
+        pos = gpu_prof_buf_u64(buf, pos, stats >> 40)
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_u64(buf, pos, (stats >> 20) & 0xFFFFF)
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_u64(buf, pos, stats & 0xFFFFF)
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_u64(buf, pos, gpu_prof_rec_field(h_recs, i, 112))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_u64(buf, pos, gpu_prof_rec_field(h_recs, i, 96))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_u64(buf, pos, gpu_prof_rec_field(h_recs, i, 88))
+        pos = gpu_prof_buf_ch(buf, pos, 44)
+        pos = gpu_prof_buf_u64(buf, pos, gpu_prof_rec_field(h_recs, i, 120) & 1)
+        pos = gpu_prof_buf_ch(buf, pos, 10)
+        i = i + 1
+    }
+
+    u64 fd = cg_out_open(csv_path)
+    if fd > 0xFFFFFFFFFFFFF000 {
+        print("[prof] failed to open CSV output: ")
+        write(1, csv_path, str_len(csv_path))
+        print("\n")
+        dealloc(buf)
+        return
+    }
+    file_write(fd, buf, pos)
+    cg_out_close(fd)
+    dealloc(buf)
+    print("[prof] wrote ")
+    print(n_fns)
+    print(" rows (")
+    print(pos)
+    print(" bytes) to ")
+    write(1, csv_path, str_len(csv_path))
+    print("\n")
+}
