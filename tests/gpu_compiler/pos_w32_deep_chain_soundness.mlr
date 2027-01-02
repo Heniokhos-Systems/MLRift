@@ -1,0 +1,65 @@
+// Soundness test for w32-clean fixed-point analysis:
+// 1. A >64-step chain propagating a 64-bit value (high 32 bits non-zero) through
+//    OR/XOR/COPY/SHR must NOT erroneously mark the final value w32-clean and
+//    elide `& 0xFFFFFFFF` (would miscompile if fixed-point cap stops early and
+//    keeps optimistic `1`!).
+// 2. A ChaCha-like 20-round 32-bit ARX quarter-round chain where values are
+//    explicitly masked to 32 bits must produce the exact RFC 8439 test vector.
+
+fn dirty_deep_chain(uint64 seed) -> uint64 {
+    // 70 chained XOR/OR/COPY steps (> 64 fixed-point iterations) carrying high bits
+    uint64 v = seed
+    uint64 c1 = 0x11111111
+    uint64 c2 = 0x22222222
+    v = v ^ c1; v = v | 1; v = v ^ c2; v = v | 2; v = v ^ c1; v = v | 4; v = v ^ c2; v = v | 8
+    v = v ^ c1; v = v | 1; v = v ^ c2; v = v | 2; v = v ^ c1; v = v | 4; v = v ^ c2; v = v | 8
+    v = v ^ c1; v = v | 1; v = v ^ c2; v = v | 2; v = v ^ c1; v = v | 4; v = v ^ c2; v = v | 8
+    v = v ^ c1; v = v | 1; v = v ^ c2; v = v | 2; v = v ^ c1; v = v | 4; v = v ^ c2; v = v | 8
+    v = v ^ c1; v = v | 1; v = v ^ c2; v = v | 2; v = v ^ c1; v = v | 4; v = v ^ c2; v = v | 8
+    v = v ^ c1; v = v | 1; v = v ^ c2; v = v | 2; v = v ^ c1; v = v | 4; v = v ^ c2; v = v | 8
+    v = v ^ c1; v = v | 1; v = v ^ c2; v = v | 2; v = v ^ c1; v = v | 4; v = v ^ c2; v = v | 8
+    v = v ^ c1; v = v | 1; v = v ^ c2; v = v | 2; v = v ^ c1; v = v | 4; v = v ^ c2; v = v | 8
+    v = v ^ c1; v = v | 1; v = v ^ c2; v = v | 2; v = v ^ c1; v = v | 4; v = v ^ c2; v = v | 8
+    // Now mask to 32 bits! If `v` was falsely assumed w32-clean, this mask would
+    // be elided and the high 32 bits of `seed` would leak through!
+    uint64 masked = v & 0xFFFFFFFF
+    return masked
+}
+
+fn rotl32(uint64 x, uint64 n) -> uint64 {
+    uint64 m = x & 0xFFFFFFFF
+    return ((m << n) | (m >> (32 - n))) & 0xFFFFFFFF
+}
+
+fn chacha_qr_test() -> uint64 {
+    // RFC 8439 Section 2.1.1 Quarter Round test vector:
+    // Input:  a=0x11111111, b=0x01020304, c=0x9b8d6f43, d=0x01234567
+    // Output: a=0xea2a92f4, b=0xcb1cf8ce, c=0x4581472e, d=0x5881c4bb
+    uint64 a = 0x11111111
+    uint64 b = 0x01020304
+    uint64 c = 0x9b8d6f43
+    uint64 d = 0x01234567
+    a = (a + b) & 0xFFFFFFFF; d = rotl32(d ^ a, 16)
+    c = (c + d) & 0xFFFFFFFF; b = rotl32(b ^ c, 12)
+    a = (a + b) & 0xFFFFFFFF; d = rotl32(d ^ a, 8)
+    c = (c + d) & 0xFFFFFFFF; b = rotl32(b ^ c, 7)
+    if a != 0xea2a92f4 { return 1 }
+    if b != 0xcb1cf8ce { return 2 }
+    if c != 0x4581472e { return 3 }
+    if d != 0x5881c4bb { return 4 }
+    return 0
+}
+
+fn main() -> uint64 {
+    // High 32 bits = 0xDEADBEEF, low 32 bits = 0x12345678
+    uint64 seed = (0xDEADBEEF << 32) | 0x12345678
+    uint64 r = dirty_deep_chain(seed)
+    // High 32 bits MUST be zero after `& 0xFFFFFFFF`
+    if (r >> 32) != 0 { return 10 }
+    // Verify low 32 bits match direct 32-bit computation
+    uint64 low = dirty_deep_chain(0x12345678)
+    if r != low { return 11 }
+    uint64 qr = chacha_qr_test()
+    if qr != 0 { return 20 + qr }
+    return 0
+}

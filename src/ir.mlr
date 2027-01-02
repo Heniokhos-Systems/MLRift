@@ -10759,8 +10759,8 @@ fn ir_emit_x86_insn(uint64 ii) {
             // the heap (a segfault far away from the real cause, with no
             // diagnostic). The legacy x86 path (codegen.mlr) has always had
             // this check; the IR path was missing it. Fail loudly instead.
-            if fixup_count >= 131072 {
-                write(2, "error: fixup_table overflow (max 131072)\n", 41)
+            if fixup_count >= fixup_table_cap {
+                write(2, "error: fixup_table overflow\n", 28)
                 cg_exit(1)
             }
             uint64 fentry = fixup_table + fixup_count * 8
@@ -10865,15 +10865,17 @@ fn ir_emit_x86_insn(uint64 ii) {
         uint64 fnaddr_patch = out_len
         emit_u32_le(0)
         // Record in fnaddr fixup table
-        if fnaddr_fixup_count < 1024 {
-            uint64 fentry_fa = fnaddr_fixup_table + fnaddr_fixup_count * 8
-            uint32 fa_off = fnaddr_patch
-            unsafe { *(fentry_fa as uint32) = fa_off }
-            uint64 fe4_fa = fentry_fa + 4
-            uint32 fa_tok = imm
-            unsafe { *(fe4_fa as uint32) = fa_tok }
-            fnaddr_fixup_count = fnaddr_fixup_count + 1
+        if fnaddr_fixup_count >= fnaddr_fixup_cap {
+            write(2, "error: fnaddr_fixup_table overflow\n", 35)
+            cg_exit(1)
         }
+        uint64 fentry_fa = fnaddr_fixup_table + fnaddr_fixup_count * 8
+        uint32 fa_off = fnaddr_patch
+        unsafe { *(fentry_fa as uint32) = fa_off }
+        uint64 fe4_fa = fentry_fa + 4
+        uint32 fa_tok = imm
+        unsafe { *(fe4_fa as uint32) = fa_tok }
+        fnaddr_fixup_count = fnaddr_fixup_count + 1
         // Result in rax
         if dst_r != 0xFFFFFFFF && dst_r != 0 {
             ir_emit_mov_r64_r64(dst_r, 0)
@@ -12908,7 +12910,7 @@ fn ir_opt_const_fold() {
     }
     uint64 w32_chg = 1
     uint64 w32_iter = 0
-    while w32_chg != 0 && w32_iter < 16 {
+    while w32_chg != 0 && w32_iter < 64 {
         w32_chg = 0
         w32_iter = w32_iter + 1
         uint64 wi = 0
@@ -12956,6 +12958,11 @@ fn ir_opt_const_fold() {
             }
             wi = wi + 1
         }
+    }
+    // Soundness fallback: if fixed point did not converge within 64 iterations,
+    // conservatively clear all ir_w32_clean flags rather than keeping stale optimistic 1s.
+    if w32_chg != 0 {
+        memset(ir_w32_clean, 0, wvc)
     }
     uint64 ii = 0
     uint64 cur_bb = 0xFFFFFFFF
